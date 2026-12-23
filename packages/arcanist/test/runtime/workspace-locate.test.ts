@@ -99,6 +99,7 @@ describe('WorkspaceCatalog.locate', () => {
       kind: 'unique',
       node: 'dev',
       path: '/srv/proj',
+      nodeId: 'node-d',
     })
   })
 
@@ -120,6 +121,7 @@ describe('WorkspaceCatalog.locate', () => {
       kind: 'unique',
       node: 'offline-node',
       path: '/srv/proj',
+      nodeId: 'node-o',
     })
   })
 
@@ -142,6 +144,7 @@ describe('WorkspaceCatalog.locate', () => {
       kind: 'unique',
       node: 'beta',
       path: '/srv/other/proj',
+      nodeId: 'node-b',
     })
 
     catalog.clearNode('beta')
@@ -162,7 +165,12 @@ describe('Bindings.locate', () => {
     const rpc = { request: async () => ({}) } as unknown as RpcPort
     const bindings = new Bindings(registry, catalog, rpc, new NodeChains())
 
-    expect(bindings.locate('proj')).toEqual({ kind: 'unique', node: 'dev', path: '/srv/proj' })
+    expect(bindings.locate('proj')).toEqual({
+      kind: 'unique',
+      node: 'dev',
+      path: '/srv/proj',
+      nodeId: 'node-d',
+    })
     expect(bindings.locate('missing')).toEqual({ kind: 'unknown' })
   })
 })
@@ -250,6 +258,7 @@ describe('Bindings.bind global names', () => {
       kind: 'unique',
       node: 'alpha',
       path: '/srv/repo',
+      nodeId: 'id-alpha',
     })
   })
 
@@ -326,6 +335,7 @@ describe('Bindings.bind global names', () => {
       kind: 'unique',
       node: 'beta',
       path: '/srv/beta/repo',
+      nodeId: 'id-beta',
     })
   })
 })
@@ -410,6 +420,7 @@ describe('workspace lease identity', () => {
         kind: 'unique',
         node: 'dev',
         path: '/srv/repo',
+        nodeId: 'id-dev',
       })
     }
   })

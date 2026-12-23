@@ -3,7 +3,7 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "lsp_request"
   description =
-    "Send one raw LSP method with JSON payload, or build parameters from path and position. Use `result_read` to continue a stored response."
+    "Send one raw LSP method with JSON payload, or build parameters from path and position. Use `read` with {target: \"result\", path: \"<opaque-id>\", selector?} to continue a stored response."
   adapter = "lsp.request"
   resultable = true
 
@@ -16,11 +16,14 @@ tool = new Tool.Tool {
     ["line"] = Tool.integer("Optional one-based line number", 1)
     ["column"] = Tool.integer("Optional one-based character column", 1)
     ["symbol"] = Tool.string("Optional symbol substring; #N selects the Nth match")
-    ["timeout"] = Tool.boundedInteger("Request timeout in seconds, between 5 and 300", 5, 300)
+    ["timeout"] = (
+      Tool.boundedInteger("Request timeout in seconds, between 5 and 300; defaults to 30", 5, 300)
+    ) {
+      default = 30
+    }
   }
 
   required {
-    "timeout"
     "query"
   }
 }

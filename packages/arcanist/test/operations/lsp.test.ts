@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
+import { CONTRACTS } from '#arcanist/contracts/catalog'
 import {
   lspCapabilities,
   lspCodeActions,
@@ -18,6 +19,7 @@ import {
   lspSymbols,
   lspTypeDefinition,
 } from '#arcanist/operations/lsp'
+import { validateArguments } from '#arcanist/tools/pipeline'
 
 import { makeContext } from '../support/context.js'
 
@@ -452,12 +454,51 @@ describe('lsp operations', () => {
     expect(query).not.toHaveBeenCalled()
   })
 
+  it('applies each LSP contract default only when timeout is omitted', async () => {
+    const { ctx, query } = recording()
+    const contract = (name: string) => {
+      const entry = CONTRACTS.find((candidate) => candidate.name === name)
+      if (entry === undefined) throw new Error(`missing ${name} contract`)
+      return entry
+    }
+    const list = vi.fn(async () => produced)
+    const listCtx = context({ lsp: { list, query } })
+
+    const listed = validateArguments(contract('lsp_ls').parameters, {})
+    expect(listed.timeout).toBe(30)
+    await lspList(listed, listCtx)
+    expect(list).toHaveBeenCalledWith(scope, undefined, 30_000)
+
+    const diagnostics = validateArguments(contract('lsp_diagnostics').parameters, {
+      path: 'src/a.ts',
+    })
+    expect(diagnostics.timeout).toBe(60)
+    await lspDiagnostics(diagnostics, ctx)
+    expect(query).toHaveBeenLastCalledWith(scope, 'diagnostics', {
+      path: 'src/a.ts',
+      deadlineMs: 60_000,
+    })
+
+    const reload = validateArguments(contract('lsp_reload').parameters, {})
+    expect(reload.timeout).toBe(60)
+    await lspReload(reload, ctx)
+    expect(query).toHaveBeenLastCalledWith(scope, 'reload', { deadlineMs: 60_000 })
+
+    const explicit = validateArguments(contract('lsp_stat').parameters, { timeout: 12 })
+    expect(explicit.timeout).toBe(12)
+  })
+
   it('refuses a timeout outside the Pkl bounds', async () => {
     const { ctx, query } = recording()
 
     await expect(lspStatus({ timeout: 4 }, ctx)).rejects.toMatchObject({
       code: 'bad_frame',
-      data: { reason: 'invalid_arguments', field: 'timeout' },
+      data: {
+        reason: 'invalid_arguments',
+        field: 'timeout',
+        minimum: 5,
+        maximum: 300,
+      },
     })
     await expect(lspStatus({ timeout: 301 }, ctx)).rejects.toMatchObject({ code: 'bad_frame' })
     expect(query).not.toHaveBeenCalled()

@@ -1,10 +1,30 @@
 import { isNodeName } from 'sigil'
 
+import { CONTRACTS } from '#arcanist/contracts/catalog'
 import { isRecord } from '#arcanist/domain/json'
 
 // JSON already escapes C0 controls, but permits other control characters,
 // line separators and bidi overrides. Escape those even in copyable arguments.
 const unsafe = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}]/gu
+
+/** Reload suggestion budgets come from the Pkl contract defaults, never a local copy. */
+function reloadTimeout(name: 'lsp_reload' | 'mcp_reload'): number {
+  const schema = CONTRACTS.find((contract) => contract.name === name)?.parameters.properties.timeout
+  if (schema?.type !== 'integer' || schema.default === undefined) {
+    throw new Error(`contract ${name} declares no default timeout`)
+  }
+  return schema.default
+}
+
+const RELOAD_TIMEOUT = {
+  lsp: reloadTimeout('lsp_reload'),
+  mcp: reloadTimeout('mcp_reload'),
+} as const
+
+/** The reload wait budget the Pkl contract declares for its omitted-timeout default. */
+export function reloadTimeoutMs(family: 'lsp' | 'mcp'): number {
+  return RELOAD_TIMEOUT[family]
+}
 
 function inlineJson(value: string | object): string {
   return JSON.stringify(value).replace(
@@ -41,7 +61,11 @@ export function configChangesText(target: string, changes: unknown): string {
       typeof server === 'string' &&
       (family === 'mcp' ? isNodeName(server) : server.length > 0)
     ) {
-      const args = { target, server, timeout: family === 'mcp' ? 30000 : 30 }
+      const args = {
+        target,
+        server,
+        timeout: reloadTimeoutMs(family === 'mcp' ? 'mcp' : 'lsp'),
+      }
       lines.push(
         `${family} ${kind}: ${display(server)} (not applied). To apply: ${family}_reload ${inlineJson(args)}`,
       )

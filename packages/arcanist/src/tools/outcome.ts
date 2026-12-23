@@ -23,7 +23,15 @@ export interface Execution {
   readonly server?: string
   readonly tool?: string
   readonly method?: string
-  readonly stored?: { readonly id: string; readonly selector: readonly string[] }
+  readonly stored?: {
+    readonly target: 'result'
+    readonly path: string
+    readonly selector: readonly string[]
+  }
+  /** The producer ran; a failed registration is not permission to replay it. */
+  readonly storageError?: 'result_unavailable'
+  /** Provenance comes from the transport, not nested tool data. */
+  readonly recovery?: 'not_dispatched' | 'unknown' | 'in_progress' | 'read_only'
   /** MCP retention, without duplicating block descriptions already in the value. */
   readonly facts?: Pick<
     Facts,

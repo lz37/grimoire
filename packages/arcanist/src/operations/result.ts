@@ -1,63 +1,51 @@
 import { CoreError } from '#arcanist/domain/errors'
-import { optionalStrings, requiredString } from '#arcanist/operations/args'
+import { optionalStrings } from '#arcanist/operations/args'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { assertSelector } from '#arcanist/selection/schema'
 
-import type { ResultPlace } from '#arcanist/sources/types'
-import type { Operation, OperationContext } from '#arcanist/tools/pipeline'
-import type { OperationTable } from '#arcanist/tools/registry'
+import type { Operation, ValidatedArgs } from '#arcanist/tools/pipeline'
 
-/**
- * The place one result call reads from, decided by its already-resolved target.
- *
- * A node target names that node's provider, a workspace target names the node
- * the workspace resolved to, and `global` names the deployment's host provider.
- * Nothing is re-resolved here and nothing is widened: the pipeline has already
- * authorized the target, and a global call never becomes a node call.
- */
-function resultPlace(ctx: OperationContext): ResultPlace {
-  const target = ctx.target
-  if (target === undefined) {
-    throw new CoreError('node_required', 'this operation needs a target')
+/** The opaque logical result id shape issued by the deployment. */
+const RESULT_PATH = /^[0-9a-f]{32}$/u
+
+/** A malformed result path is a caller error, never a path to normalize or probe. */
+function invalidResultPath(): never {
+  throw new CoreError(
+    'bad_frame',
+    'result path must be "." to list stored results or a 32-character lowercase hexadecimal result id from a trusted receipt',
+    {
+      reason: 'invalid_params',
+      field: 'path',
+      accepted: ['.', '32 lowercase hexadecimal characters'],
+    },
+  )
+}
+
+/** Only exact `.` lists; every other accepted path is an issued opaque logical id. */
+export function resultPath(args: ValidatedArgs): string {
+  const path = args['path']
+  if (typeof path !== 'string' || (path !== '.' && !RESULT_PATH.test(path))) {
+    invalidResultPath()
   }
-  if (target.kind === 'global') return { kind: 'global' }
-  if (target.kind === 'workspace') {
-    return { node: target.node, workspace: target.workspace }
-  }
-  return { node: target.node }
+  return path
 }
 
 /**
- * `result.list`: the stored results this caller still has in one place.
+ * The read-only `result` resource target, reached through `read`.
  *
- * The provider owns the bytes, the numbering and the page, so the operation
- * forwards the selector unchanged. `target` decides the provider: a node or
- * workspace answers from the node that holds the results, `global` from the
- * host's own execution results. Global files never enter this listing.
+ * `path: "."` lists this Agent's visible stored results through the listing
+ * capability; an issued opaque path reads one page through the content
+ * capability. Neither path resolves an execution target, reads or changes a
+ * default, touches a file, or records a file observation. The source owns
+ * ownership, current permission, and page selection.
  */
-export const resultList: Operation = async (args, ctx) => {
-  const place = resultPlace(ctx)
+export const readStored: Operation = async (args, ctx) => {
+  const path = resultPath(args)
   const selector = optionalStrings(args, 'selector')
-  assertSelector(READ_CAPABILITIES['result.list'], selector)
-  return ctx.results.list(place, selector)
-}
-
-/**
- * `result.read`: one stored result, paged by the selected provider.
- *
- * A logical selector (including `raw`) travels to the provider untouched — this
- * call never parses a range, it asks the provider to render the page. The
- * contract declares no budget of its own, so the call passes none.
- */
-export const resultRead: Operation = async (args, ctx) => {
-  const place = resultPlace(ctx)
-  const selector = optionalStrings(args, 'selector')
+  if (path === '.') {
+    assertSelector(READ_CAPABILITIES['result.list'], selector)
+    return ctx.results.list(selector)
+  }
   assertSelector(READ_CAPABILITIES['result.read'], selector)
-  return ctx.results.read(place, requiredString(args, 'id'), { selector })
-}
-
-/** The P3 result adapters, keyed by the contract adapter names that select them. */
-export const resultOperations: OperationTable = {
-  'result.list': resultList,
-  'result.read': resultRead,
+  return ctx.results.read(path, { selector })
 }

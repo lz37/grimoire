@@ -8,13 +8,13 @@ tool = new Tool.Tool {
   description =
     """
     Run one async JavaScript function body in a cloud sandbox. Use `await` and return a JSON value.
-    Select `target("global")`, `target("node:name")` or `target("ws:name")` before each tool operation.
-    Use the target's `fs` for files. Other methods take one object with the tool's business arguments, without target or display selectors.
-    Methods return data, not display pages. Use `result_read` with the original target, id and selector to read a stored page.
+    Select `target("global")`, `target("node:name")` or `target("ws:name")` before each execution operation.
+    Use the execution target's `fs` for files. Other methods take one object with the tool's business arguments, without target or display selectors.
+    Read this Agent's stored results only with `target("result").read({ path, selector })`: it is a read-only resource receiver with no `fs` or other methods, and a continuation keeps `path` and replaces `selector`.
     Each call uses this Agent's current permissions. No recursive code_mode calls.
     No local filesystem or network access. Use `mcp_tool_call` on a chosen target or `shell` on a node or workspace.
     Network failures apply to that route only. LSP methods require a workspace.
-    For oversized script output, follow the returned `result_read` instructions instead of rerunning the script.
+    For oversized script output, follow the returned `read` instructions instead of rerunning the script.
     """
   adapter = "code_mode.run"
   resultable = true
@@ -48,22 +48,21 @@ local function accepts(source: Tool.Tool, kind: String): Boolean =
 
 // Project only the JS inputs, not model-facing descriptions, paging flags or
 // storage policy. Fields inside MCP arguments are never routing instructions.
-local function acceptsField(source: Tool.Tool, key: String): Boolean =
-  key != "target" && (key != "selector" || source.adapter == "result.read")
+local function acceptsField(key: String): Boolean = key != "target" && key != "selector"
 
 local function signature(source: Tool.Tool): Tool.ObjectParameter =
   Tool.shape(
     null,
     new Mapping {
       for (key, field in source.parameters) {
-        when (acceptsField(source, key)) {
+        when (acceptsField(key)) {
           [key] = field
         }
       }
     },
     new Listing {
       for (key in source.required) {
-        when (acceptsField(source, key)) {
+        when (acceptsField(key)) {
           key
         }
       }
@@ -78,6 +77,8 @@ local contracts: Listing<Tool.Tool> = new Listing {
 
 // A receiver is not a permission grant. Check the caller on each operation,
 // reject an extra target and refuse re-entry at the trusted dispatcher.
+// Stored results are a read-only resource receiver, not an execution target:
+// `target("result")` exposes only `read` and never `fs`.
 methods: Mapping<String, Mapping<String, Tool.ObjectParameter>> = new Mapping {
   for (kind in Tool.allTargetKinds) {
     [kind] = new Mapping {
@@ -87,6 +88,20 @@ methods: Mapping<String, Mapping<String, Tool.ObjectParameter>> = new Mapping {
         }
       }
     }
+  }
+  ["result"] = new Mapping {
+    ["read"] =
+      Tool.shape(
+        "Read one page of this Agent's stored results; path \".\" lists them and an opaque result id reads one",
+        new Mapping {
+          ["path"] =
+            Tool.string(
+              "\".\" to list this Agent's stored results, or an opaque result id to read one",
+            )
+          ["selector"] = Tool.selector
+        },
+        new Listing { "path" },
+      )
   }
 }
 

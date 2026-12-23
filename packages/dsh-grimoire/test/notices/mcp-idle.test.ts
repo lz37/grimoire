@@ -85,7 +85,7 @@ describe('reading an idle-stop payload', () => {
     expect(text).toContain('900000 ms')
     expect(text).toContain('node alpha stopped MCP server "docs" in workspace "proj"')
     expect(text).toContain(
-      'call `mcp_reload { target: "ws:proj", server: "docs", timeout: 30000 }`',
+      'call `mcp_reload { target: "ws:proj", server: "docs", timeout: 60000 }`',
     )
     expect(text).toContain('`ws_ls`')
     expect(text).toContain('`ws_open { target: "node:alpha", path: "..." }`')

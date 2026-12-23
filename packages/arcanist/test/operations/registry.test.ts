@@ -42,8 +42,6 @@ const implementedKeys = [
   'mcp.tool_describe',
   'node.info',
   'node.list',
-  'result.list',
-  'result.read',
   'shell.run',
   'wait.settle',
   'workspace.close',
@@ -61,7 +59,7 @@ const stages: ContractStages = {
 }
 
 describe('P3 operation composition', () => {
-  it('binds exactly the 41 existing implementations and names the later adapter', () => {
+  it('binds exactly the 39 existing implementations and names the later adapter', () => {
     expect(Object.keys(OPERATIONS).toSorted()).toEqual(implementedKeys)
     expect(
       CONTRACTS.filter((contract) => !(contract.adapter in OPERATIONS))

@@ -31,14 +31,16 @@ const ADAPTERS = {
   write: 'fs.write',
   edit: 'fs.edit',
   delete: 'fs.delete',
+  glob: 'fs.glob',
+  grep: 'fs.grep',
   mcpList: 'mcp.list',
   mcpDescribe: 'mcp.tool_describe',
   mcpCall: 'mcp.tool_call',
+  mcpReload: 'mcp.reload',
   mcpResources: 'mcp.resources',
   lspList: 'lsp.list',
   lspDiagnostics: 'lsp.diagnostics',
-  resultList: 'result.list',
-  resultRead: 'result.read',
+  lspReload: 'lsp.reload',
   shell: 'shell.run',
   jobList: 'job.list',
   wait: 'wait.settle',
@@ -57,19 +59,28 @@ type AdapterKey = keyof typeof ADAPTERS
 const REQUIRED_ARGUMENTS: Partial<Record<AdapterKey, readonly string[]>> = {
   open: ['target', 'path'],
   subagent: ['permissions', 'default_target'],
-  resultRead: ['target', 'id', 'selector'],
   close: ['target', 'timeout'],
   defaultTarget: ['target'],
-  read: ['target', 'path'],
+  read: ['target', 'path', 'selector'],
   write: ['target', 'path'],
   edit: ['target', 'path'],
   delete: ['target', 'path'],
-  shell: ['target', 'workdir'],
+  glob: ['target', 'path', 'pattern'],
+  grep: ['target', 'path', 'pattern'],
+  mcpCall: ['target', 'server', 'tool', 'timeout'],
+  mcpReload: ['timeout'],
+  lspReload: ['timeout'],
+  shell: ['target', 'workdir', 'command', 'timeout'],
 } as const
 
 /** Resolve every public name from the one composed surface; never hardcode it. */
 function toolNames(contracts: readonly ToolContract[]): Readonly<Record<AdapterKey, string>> {
   const byAdapter = new Map(contracts.map((contract) => [contract.adapter, contract]))
+  for (const retired of ['result.list', 'result.read']) {
+    if (byAdapter.has(retired)) {
+      throw new Error(`the workflow surface must not expose the retired result tool ${retired}`)
+    }
+  }
   const missing = Object.values(ADAPTERS).filter((adapter) => !byAdapter.has(adapter))
   if (missing.length > 0) {
     throw new Error(
@@ -96,6 +107,38 @@ function toolNames(contracts: readonly ToolContract[]): Readonly<Record<AdapterK
     getter.required.length !== 0
   ) {
     throw new Error('the workflow requires get_default_target to accept no arguments')
+  }
+  const reader = byAdapter.get(ADAPTERS.read)?.parameters
+  if (
+    reader === undefined ||
+    !reader.required.includes('path') ||
+    reader.required.includes('target') ||
+    reader.required.includes('selector') ||
+    !Object.hasOwn(reader.properties, 'target') ||
+    !Object.hasOwn(reader.properties, 'selector')
+  ) {
+    throw new Error(
+      'the workflow requires read to accept the read-only result target with a required path',
+    )
+  }
+  const shell = byAdapter.get(ADAPTERS.shell)?.parameters
+  if (
+    shell === undefined ||
+    !shell.required.includes('command') ||
+    shell.required.includes('workdir') ||
+    shell.required.includes('timeout') ||
+    !Object.hasOwn(shell.properties, 'workdir') ||
+    !Object.hasOwn(shell.properties, 'timeout')
+  ) {
+    throw new Error('the workflow requires shell to default workdir and timeout when omitted')
+  }
+  for (const contract of contracts) {
+    if (
+      Object.hasOwn(contract.parameters.properties, 'timeout') &&
+      contract.parameters.required.includes('timeout')
+    ) {
+      throw new Error(`the workflow requires ${contract.adapter} to default timeout when omitted`)
+    }
   }
   const child = byAdapter.get(ADAPTERS.subagent)?.parameters
   const policy = child?.properties['permissions']
@@ -129,16 +172,19 @@ export function buildWorkflowSection(
   if (missing.size !== 0) throw new Error(`missing Grimoire tools: ${[...missing].join(', ')}`)
   const name = toolNames(contracts)
   const code = (value: string): string => `\`${value}\``
-  return `Grimoire tools address one target: ${code('global')}, ${code('node:<node>')}, or ${code('ws:<workspace>')}. For a tool that needs a target, supply one or set a default.
+  return `Grimoire tools address one execution target: ${code('global')}, ${code('node:<node>')}, or ${code('ws:<workspace>')}. For a tool that needs a target, supply one or set a default. ${code('result')} is a read-only resource target for ${code(name.read)}, never an execution target or a default.
 
-1. ${code(name.open)} ${code('{target: "node:<node>", path}')} opens an absolute directory on that node. Copy the returned ${code('ws:<name>')} target for work inside it. ${code(name.close)} needs the same workspace target and a millisecond ${code('timeout')}.
+1. ${code(name.open)} ${code('{target: "node:<node>", path}')} opens an absolute directory on that node. Copy the returned ${code('ws:<name>')} target for work inside it. ${code(name.close)} needs the same workspace target; its millisecond ${code('timeout')} is optional and defaults to 10000.
 2. ${code(name.defaultTargetRead)} ${code('{}')} reads this agent's default target: ${code('{target: ...}')} or ${code('{target: null}')} when unset. ${code(name.defaultTarget)} ${code('{target?}')} replaces this agent's default target; omitting ${code('target')} clears it. An explicit target overrides the whole default. ${code(name.subagent)} inherits neither defaults nor permissions. Pass ${code('default_target')} for a child default and specify ${code('permissions')} within your own. Omitting ${code('allow')} leaves it unrestricted before denies, not inherited; ${code('allow: []')} allows nothing.
-3. With ${code('target: "ws:<workspace>"')} or ${code('target: "global"')}, ${code('path')} and ${code('workdir')} are relative; with ${code('target: "node:<node>"')}, they are absolute.
-4. Discover before calling. ${code(name.mcpList)} lists MCP servers and tools; ${code(name.mcpDescribe)} returns one tool's schema and call shape; ${code(name.mcpCall)} runs it. ${code(name.lspList)} lists language servers; use the ${code('lsp_*')} tools for diagnostics, navigation, rename, and reload. ${code(name.jobList)} lists background jobs; ${code(name.resultRead)} reads their stored output.
-5. Results carry fields. Copy a returned ${code('target')}, ${code('id')}, ${code('path')}, ${code('server')}, ${code('tool')}, or ${code('selector')} into the next call unchanged; never rebuild one by cutting or joining strings.
+3. With ${code('target: "ws:<workspace>"')} or ${code('target: "global"')}, ${code('path')} and ${code('workdir')} are relative; with ${code('target: "node:<node>"')}, they are absolute. ${code(name.shell)} requires only ${code('command')}: omitted ${code('workdir')} means ${code('.')} on a workspace and the node's configured or default directory on a node, while omitted ${code('timeout')} defaults to 120000 ms. ${code(name.glob)} and ${code(name.grep)} may omit ${code('path')} for the workspace root or the node's safe default directory; write, edit, delete, open, read, and specific-file LSP calls do not invent a path. Omitted ${code(name.mcpCall)} ${code('timeout')} defaults to 120000 ms, ${code(name.mcpReload)} to 60000 ms, and LSP timeouts to 30 seconds (60 for diagnostics and reload). Omitted ${code(name.wait)} ${code('timeout')} defaults to 30000 ms. Explicit null, zero, negative, fractional, or out-of-range timeout values are rejected.
+4. Discover before calling. ${code(name.mcpList)} lists MCP servers and tools; ${code(name.mcpDescribe)} returns one tool's schema and call shape; ${code(name.mcpCall)} runs it. ${code(name.lspList)} lists language servers; use the ${code('lsp_*')} tools for diagnostics, navigation, rename, and reload. ${code(name.jobList)} lists background jobs. Stored output uses ${code(name.read)}:
+   - ${code(name.read)} ${code('{target: "result", path: "."}')} lists this Agent's visible stored results; ${code(name.read)} ${code('{target: "result", path: "<opaque-id>", selector?}')} pages one, omitting ${code('selector')} for the first page. ${code('path')} must be exactly ${code('.')} or a system-issued opaque 32-character lowercase hex logical ID, never a normalized path, provider-local id, job id, file path, or URI.
+   - A trusted receipt's ${code('result')} reference (${code('{target: "result", path, selector}')}) can be passed to ${code(name.read)} unchanged. To continue a page, keep ${code('target')} and ${code('path')} and replace only ${code('selector')}. List and content pages use their logical-line, folded-line, ${code('raw')}, and ${code('next_selector')} rules; ${code('img')} is not accepted on ${code('result')}. Result list rows put the logical ${code('path')} in the ID column.
+   - ${code('result')} is read-only and needs neither a default target nor global permission. Every result list or read re-checks the calling Agent, current tool permission, and original execution ownership at the source; an ID alone grants nothing, job ids do not substitute for result paths, denied, unknown, or expired entries are indistinguishable, and only an authorized owner can learn the result's provider is offline. Without ${code('target: "result"')}, ${code(name.read)} keeps ordinary file, directory, and ${code('img')} behavior under the normal target rules.
+5. Results carry fields. Copy a returned ${code('target')}, ${code('path')}, ${code('server')}, ${code('tool')}, or ${code('selector')} into the next call unchanged; never rebuild one by cutting or joining strings.
 6. On ${code('target_invalid')}, check the reason: ${code('target_missing')} needs an explicit target or a default; ${code('kind_not_allowed')} needs a target of a supported kind. For ${code('workspace_unknown')} or ${code('workspace_ambiguous')}, use ${code(name.wsList)} to find a unique workspace, never combine a node and a workspace target. On ${code('target_denied')}, stay within the allowed targets.
 
-The global layer uses ${code(name.read)}/${code(name.write)}/${code(name.edit)}/${code(name.delete)} with ${code('target: "global"')}; it is text-only dsh-side state, never executables, and ${code('shell')}/${code('job')}/${code('LSP')}/${code('glob')}/${code('grep')} are not global. Stored execution results use ${code(name.resultList)}/${code(name.resultRead)}. ${code(name.shell)} starts foreground or background work; ${code(name.wait)} waits for jobs and subagents; ${code(name.subagent)} starts a managed child whose completion arrives as a message.`
+The global layer uses ${code(name.read)}/${code(name.write)}/${code(name.edit)}/${code(name.delete)} with ${code('target: "global"')}; it is text-only dsh-side state, never executables, and ${code('shell')}/${code('job')}/${code('LSP')}/${code(name.glob)}/${code(name.grep)} are not global. ${code(name.read)} is the only model-facing result entry; there are no separate result tools. ${code(name.shell)} starts foreground or background work; ${code(name.wait)} waits for jobs and subagents; ${code(name.subagent)} starts a managed child whose completion arrives as a message.`
 }
 
 /** The slice of the prompt service this plugin uses. */

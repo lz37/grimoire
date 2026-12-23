@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import { buildPorts } from '#dsh-grimoire/host/ports'
 import { createAgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
+import { GLOBAL_FILES_DOMAIN, GLOBAL_FILES_TABLE } from '#dsh-grimoire/storage/global'
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { AgentAccessStore } from 'arcanist'
@@ -39,8 +40,8 @@ function hubOf(answer: () => Promise<WorkspaceReleaseResult>): {
   return { hub, routed }
 }
 
-function portsOf(hub: SigilHub, releases: AgentWorkspaceReleaser) {
-  return buildPorts({} as Context, hub, {
+function portsOf(hub: SigilHub, releases: AgentWorkspaceReleaser, ctx: Context = {} as Context) {
+  return buildPorts(ctx, hub, {
     access: {} as AgentAccessStore,
     formatOnWrite: false,
     releases,
@@ -58,6 +59,53 @@ function portsOf(hub: SigilHub, releases: AgentWorkspaceReleaser) {
     },
   })
 }
+
+/** A context with one open global files table over the given records. */
+function contextWithGlobal(records: Map<string, unknown>): Context {
+  const table = {
+    get: (key: string) => records.get(key),
+    entries: () => records.entries(),
+    put: async (key: string, value: unknown) => {
+      records.set(key, value)
+    },
+    delete: async (key: string) => records.delete(key),
+  }
+  return {
+    get: (service: string) =>
+      service === 'storageDomain'
+        ? {
+            get: (domain: string) =>
+              domain === GLOBAL_FILES_DOMAIN
+                ? {
+                    table: (name: string) => (name === GLOBAL_FILES_TABLE ? table : undefined),
+                  }
+                : undefined,
+          }
+        : undefined,
+  } as unknown as Context
+}
+
+describe('global deletion', () => {
+  it('removes a skill directory’s real key so a guarded create can follow', async () => {
+    const records = new Map<string, unknown>([
+      ['skills/report/SKILL.md', { body: 'old report', updatedAt: 5 }],
+      ['skills/other/SKILL.md', { body: 'other', updatedAt: 7 }],
+    ])
+    const { hub } = hubOf(async () => ({ agent: 'agent-1', workspaces: [] }))
+    const releases = createAgentWorkspaceReleaser({ hub, log: () => {} })
+    const ports = portsOf(hub, releases, contextWithGlobal(records))
+
+    await ports.global.delete('skills/report')
+    expect(records.has('skills/report/SKILL.md')).toBe(false)
+    expect(records.has('skills/other/SKILL.md')).toBe(true)
+
+    const created = await ports.global.write('skills/report/SKILL.md', 'fresh report', null)
+    expect(records.get('skills/report/SKILL.md')).toEqual({
+      body: 'fresh report',
+      updatedAt: created.updatedAt,
+    })
+  })
+})
 
 describe('workspace.open lease gate', () => {
   it('does not let an Agent open overtake its pending release', async () => {
@@ -83,6 +131,29 @@ describe('workspace.open lease gate', () => {
     expect(routed.map((call) => call.method)).toEqual(['workspace.release', 'workspace.open'])
   })
 
+  it('rechecks the grant after a blocking release and before sending the open', async () => {
+    const answer = Promise.withResolvers<WorkspaceReleaseResult>()
+    const { hub, routed } = hubOf(() => answer.promise)
+    const releases = createAgentWorkspaceReleaser({ hub, log: () => {} })
+    const ports = portsOf(hub, releases)
+    void releases.release('agent-1')
+    let allowed = true
+    const opening = ports.rpc.request(
+      'alpha',
+      'workspace.open',
+      { path: '/srv/proj' },
+      {
+        agent: 'agent-1',
+        beforeSend() {
+          if (!allowed) throw new Error('revoked')
+        },
+      },
+    )
+    allowed = false
+    answer.resolve({ agent: 'agent-1', workspaces: [] })
+    await expect(opening).rejects.toThrow('revoked')
+    expect(routed.map((call) => call.method)).toEqual(['workspace.release'])
+  })
   it('leaves other methods and unlabelled opens alone', async () => {
     const { hub, routed } = hubOf(async () => ({ agent: 'agent-1', workspaces: [] }))
     const releases = createAgentWorkspaceReleaser({ hub, log: () => {} })

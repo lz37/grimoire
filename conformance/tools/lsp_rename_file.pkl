@@ -10,11 +10,14 @@ tool = new Tool.Tool {
     ["path"] = Tool.string("Current file path")
     ["new_name"] = Tool.string("Destination file path")
     ["apply"] = Tool.boolean("Apply the move and edits; defaults to true, false previews them")
-    ["timeout"] = Tool.boundedInteger("Request timeout in seconds, between 5 and 300", 5, 300)
+    ["timeout"] = (
+      Tool.boundedInteger("Request timeout in seconds, between 5 and 300; defaults to 30", 5, 300)
+    ) {
+      default = 30
+    }
   }
 
   required {
-    "timeout"
     "path"
     "new_name"
   }

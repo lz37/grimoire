@@ -3,47 +3,18 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { CoreError } from '#arcanist/domain/errors'
 import { parseTarget } from '#arcanist/domain/target'
-import { fsSource } from '#arcanist/sources/fs'
-import { jobSource } from '#arcanist/sources/job'
-import { lspSource } from '#arcanist/sources/lsp'
 import { mcpSource } from '#arcanist/sources/mcp'
-import { DEFAULT_SHELL_TIMEOUT_MS, shellSource } from '#arcanist/sources/shell'
 
-import type { HostMcpPort, RpcPort } from '#arcanist/ports/types'
-
-const scope = { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' }
-
-function makeRpc(handler: (node: string, method: string, params: unknown) => unknown) {
-  const request = vi.fn(async (node: string, method: string, params: unknown) =>
-    handler(node, method, params),
-  )
-  return { port: { request: request as unknown as RpcPort['request'] }, request }
-}
-
-const mcpFacts = {
-  bytes_seen: 2,
-  bytes_kept: 2,
-  total_lines: 1,
-  head_dropped: false,
-  partial_first_line: false,
-  source_complete: true,
-}
-
-const listPage = {
-  text: '1:| Server | Tool | Description |\n2:| --- | --- | --- |\n3:| files | read_file | Read one file |',
-  first_line: 1,
-  last_line: 3,
-  total_lines: 3,
-  truncated: false,
-}
-
-const resourcesPage = {
-  text: '1:| Server | Kind | Address | Name | Media type | Description |\n2:| --- | --- | --- | --- | --- | --- |\n3:| files | resource | file:///tmp/a.txt |  | text/plain |  |',
-  first_line: 1,
-  last_line: 3,
-  total_lines: 3,
-  truncated: false,
-}
+import {
+  listPage,
+  makeRpc,
+  mcpFacts,
+  registerStored,
+  resourcesPage,
+  scope,
+  storedPath,
+  storedReadHint,
+} from './protocol-fixtures.js'
 
 describe('mcp source', () => {
   it('keeps pending configuration out of the catalog and its pagination', async () => {
@@ -61,7 +32,7 @@ describe('mcp source', () => {
     expect(list.value).toMatchObject({ page, servers: [] })
     expect(list.text).toContain('next: mcp_ls')
     expect(list.text).toContain('[config changed] target=ws:proj')
-    expect(list.text).toContain('mcp_reload {"target":"ws:proj","server":"new","timeout":30000}')
+    expect(list.text).toContain('mcp_reload {"target":"ws:proj","server":"new","timeout":60000}')
     expect(list.text).toContain('invalid configuration')
     expect(list.text).not.toMatch(/private-|inject/)
   })
@@ -78,26 +49,11 @@ describe('mcp source', () => {
       code: 'mcp_unavailable',
       data,
       message: expect.stringContaining(
-        'mcp_reload {"target":"node:dev","server":"docs","timeout":30000}',
+        'mcp_reload {"target":"node:dev","server":"docs","timeout":60000}',
       ),
     })
   })
 
-  it('uses a seconds budget for workspace LSP hints, never suggesting reload for watch failures', async () => {
-    const { port } = makeRpc(() => ({
-      workspace: 'proj',
-      servers: [],
-      page: listPage,
-      pending_config: [
-        { family: 'lsp', kind: 'modified', server: 'ts' },
-        { family: 'lsp', kind: 'watch_failed' },
-      ],
-    }))
-    const status = await lspSource(port).query(scope, 'status', {})
-    expect(status.text).toContain('lsp_reload {"target":"ws:proj","server":"ts","timeout":30}')
-    expect(status.text).toContain('watcher unavailable')
-    expect(status.text?.match(/lsp_reload/g)).toHaveLength(1)
-  })
   it('forwards the native catalog, resource listing and call with a workspace', async () => {
     const { port, request } = makeRpc((_node, method) => {
       if (method === 'mcp.list') {
@@ -545,19 +501,112 @@ describe('mcp source', () => {
       id: '3-1k',
       facts: mcpFacts,
     }))
-    const call = await mcpSource(port).call(scope, 'files', 'read_file', {})
+    const call = await mcpSource(port, undefined, registerStored).call(
+      scope,
+      'files',
+      'read_file',
+      {},
+    )
     expect(call.isError).toBe(true)
     expect(call.execution).toEqual({
       target: 'ws:proj',
       server: 'files',
       tool: 'read_file',
       facts: mcpFacts,
-      stored: { id: '3-1k', selector: ['1-1'] },
+      stored: { target: 'result', path: storedPath, selector: ['1-1'] },
     })
-    expect(JSON.parse(call.text!)).toEqual({
+    const parsed = JSON.parse(call.text!) as { readonly isError: boolean; readonly content: string }
+    expect(parsed.isError).toBe(true)
+    expect(parsed.content).toContain('invalid input')
+    expect(parsed.content).toContain(`read with ${storedReadHint(['1-1'])}`)
+  })
+
+  it('keeps a heavily escaped rejection valid, with the real tail and read address', async () => {
+    const result = '\u0000"\\\n\u{20000}'.repeat(4500) + 'retained-end'
+    const summary = { result, isError: true, bytes: 80_000, complete: true, parts: [] }
+    const { port, request } = makeRpc(() => ({ value: summary, id: '3-1k', facts: mcpFacts }))
+    const call = await mcpSource(port, undefined, registerStored).call(
+      scope,
+      'files',
+      'read_file',
+      {},
+    )
+    expect(call.value).toBe(summary)
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(Buffer.byteLength(call.text!)).toBeLessThan(50_000)
+    const rejection = JSON.parse(call.text!) as { isError: boolean; content: string }
+    expect(rejection.isError).toBe(true)
+    expect(rejection.content).toContain('retained-end')
+    expect(rejection.content).toContain(storedReadHint(['1-1']))
+    expect(rejection.content.isWellFormed()).toBe(true)
+  })
+
+  it('bounds skipped-block notes for thousands of parts and keeps the read receipt', async () => {
+    const skipped = Array.from({ length: 2_000 }, (_value, index) => ({
+      index: index + 1,
+      kind: 'image' as const,
+      mime: 'image/png',
+      bytes: 16,
+      stored: false,
+    }))
+    const summary = {
+      result: 'tail line\n',
+      bytes: 70_000,
+      complete: true,
+      parts: [{ index: 0, kind: 'text' as const, bytes: 69_984, stored: true }, ...skipped],
+    }
+    const facts = { ...mcpFacts, bytes_seen: 70_000, bytes_kept: 70_000, total_lines: 1_200 }
+    const { port } = makeRpc(() => ({ value: summary, id: '3-1k', facts }))
+
+    const call = await mcpSource(port, undefined, registerStored).call(
+      scope,
+      'files',
+      'read_file',
+      {},
+    )
+
+    expect(Buffer.byteLength(call.text!)).toBeLessThan(50_000)
+    expect(call.text).toContain('tail line')
+    expect(call.text).toContain('2000 block(s) not stored: image image/png (16 B)')
+    expect(call.text).toMatch(/; \+\d+ more/u)
+    expect(call.text).toContain('1200 lines stored; read with')
+    expect(call.text).toContain(storedReadHint(['-200']))
+  })
+
+  it('bounds an escaped rejection with skipped notes under 50 kB and keeps facts', async () => {
+    const result = '\u0000"\\\n\u{20000}'.repeat(4500) + 'retained-end'
+    const skipped = Array.from({ length: 1_200 }, (_value, index) => ({
+      index: index + 1,
+      kind: 'image' as const,
+      mime: 'image/png',
+      bytes: 16,
+      stored: false,
+    }))
+    const summary = {
+      result,
       isError: true,
-      content: expect.stringMatching(/invalid input[\s\S]+result_read .*ws:proj.*3-1k/u),
-    })
+      bytes: 80_000,
+      complete: true,
+      parts: [{ index: 0, kind: 'text' as const, bytes: 79_984, stored: true }, ...skipped],
+    }
+    const facts = { ...mcpFacts, bytes_seen: 80_000, bytes_kept: 80_000, total_lines: 1_200 }
+    const { port } = makeRpc(() => ({ value: summary, id: '3-1k', facts }))
+
+    const call = await mcpSource(port, undefined, registerStored).call(
+      scope,
+      'files',
+      'read_file',
+      {},
+    )
+
+    expect(Buffer.byteLength(call.text!)).toBeLessThan(50_000)
+    const rejection = JSON.parse(call.text!) as { isError: boolean; content: string }
+    expect(rejection.isError).toBe(true)
+    expect(rejection.content).toContain('retained-end')
+    expect(rejection.content).toContain('1200 block(s) not stored')
+    expect(rejection.content).toContain('1200 lines stored; read with')
+    expect(rejection.content).toContain(storedReadHint(['-200']))
+    expect(rejection.content.isWellFormed()).toBe(true)
   })
 
   it('renders a stored answer as its tail, its skipped blocks and a result hint', async () => {
@@ -581,16 +630,17 @@ describe('mcp source', () => {
       id: '3-1k',
       facts,
     }))
-    const source = mcpSource(port)
+    const source = mcpSource(port, undefined, registerStored)
 
     const call = await source.call(scope, 'files', 'read_file', {})
 
     expect(call.value).toBe(summary)
+    expect(call.execution).toMatchObject({
+      stored: { target: 'result', path: storedPath, selector: ['-200'] },
+    })
     expect(call.text).toContain('tail line')
     expect(call.text).toContain('1 block(s) not stored: image image/png (16 B)')
-    expect(call.text).toContain(
-      '1200 lines stored; read with result_read { target: "ws:proj", id: "3-1k", selector: ["-200"] }',
-    )
+    expect(call.text).toContain(`1200 lines stored; read with ${storedReadHint(['-200'])}`)
     expect(request).toHaveBeenCalledWith('dev', 'mcp.call', {
       workspace: 'proj',
       server: 'files',
@@ -598,6 +648,43 @@ describe('mcp source', () => {
       arguments: {},
       max_bytes: 51200,
     })
+  })
+
+  it('keeps the tail and facts without an address when registration is unavailable', async () => {
+    const summary = {
+      result: 'tail line\n',
+      bytes: 70_000,
+      complete: true,
+      parts: [
+        { index: 0, kind: 'text', bytes: 69_984, stored: true },
+        { index: 1, kind: 'image', mime: 'image/png', bytes: 16, stored: false },
+      ],
+    }
+    const facts = {
+      ...mcpFacts,
+      bytes_seen: 70_000,
+      bytes_kept: 70_000,
+      total_lines: 1_200,
+    }
+    const { port } = makeRpc(() => ({ value: summary, id: '3-1k', facts }))
+
+    const call = await mcpSource(port).call(scope, 'files', 'read_file', {})
+
+    expect(call.value).toBe(summary)
+    expect(call.execution).toMatchObject({
+      target: 'ws:proj',
+      server: 'files',
+      tool: 'read_file',
+      facts,
+      storageError: 'result_unavailable',
+    })
+    expect(call.execution?.stored).toBeUndefined()
+    expect(call.text).toContain('tail line')
+    expect(call.text).toContain(
+      '1200 lines stored; execution accepted; result registration unavailable. Do not repeat the operation.',
+    )
+    expect(call.text).not.toContain('read {')
+    expect(call.text).not.toContain('3-1k')
   })
 
   it('refuses a static resource answer that was stored as a result', async () => {
@@ -744,469 +831,5 @@ describe('mcp source', () => {
   it('requires a resolved target', async () => {
     const source = mcpSource({ request: vi.fn() })
     await expect(source.list(undefined)).rejects.toMatchObject({ code: 'target_required' })
-  })
-})
-
-/** A node link that fails if a global MCP call ever reaches a node. */
-const unusedRpc = (): RpcPort =>
-  makeRpc(() => {
-    throw new Error('a node must never answer a global MCP call')
-  }).port
-
-function hostPort(list: HostMcpPort['list'], call: HostMcpPort['call']): HostMcpPort {
-  return {
-    list,
-    call,
-    resources: vi.fn(),
-    resource: vi.fn(),
-    describe: vi.fn(),
-    reload: vi.fn(),
-  }
-}
-
-describe('host MCP plane', () => {
-  it('forwards the host catalog page and its one continuation', async () => {
-    const page = {
-      text: '1:| Server | Tool | Description |\n2:| --- | --- | --- |\n3:| files | read_file | Read one file |',
-      first_line: 1,
-      last_line: 3,
-      total_lines: 42,
-      truncated: true,
-      next_selector: ['folded:4-43'],
-    }
-    const result = {
-      servers: [{ server: 'files', tools: [{ name: 'read_file' }], total: 40 }],
-      page,
-    }
-    const list = vi.fn(async () => result)
-    const call = vi.fn()
-    const source = mcpSource(unusedRpc(), hostPort(list, call))
-
-    const outcome = await source.hostList('files', ['folded:1-3'])
-
-    expect(outcome.text).toBe(
-      `${page.text}\nnext: mcp_ls { target: "global", server: "files", selector: ["folded:4-43"] }`,
-    )
-    expect(outcome.value).toBe(result)
-    expect(list.mock.calls).toEqual([['files', ['folded:1-3']]])
-    expect(call).not.toHaveBeenCalled()
-
-    // One catalog page over every host server continues without a server field.
-    const whole = await source.hostList()
-    expect(whole.text).toContain('next: mcp_ls { target: "global", selector: ["folded:4-43"] }')
-  })
-
-  it('forwards the host describe page and continues with server and tool', async () => {
-    const page = {
-      text: '1:## read_file\n2:type Files_ReadFileArgs = Record<string, unknown>;',
-      first_line: 1,
-      last_line: 2,
-      total_lines: 4,
-      truncated: true,
-      next_selector: ['folded:3-4'],
-    }
-    const described = { tool: { name: 'read_file' }, page }
-    const describeTool = vi.fn(async () => described)
-    const source = mcpSource(unusedRpc(), { ...hostPort(vi.fn(), vi.fn()), describe: describeTool })
-
-    const outcome = await source.hostDescribe('files', 'read_file', ['folded:1-2'])
-
-    expect(describeTool).toHaveBeenCalledWith('files', 'read_file', ['folded:1-2'])
-    expect(outcome.value).toBe(described)
-    expect(outcome.text).toBe(
-      `${page.text}\nnext: mcp_tool_describe { target: "global", server: "files", tool: "read_file", selector: ["folded:3-4"] }`,
-    )
-  })
-
-  it('forwards the budget and signal and renders a fitting host answer', async () => {
-    const upstream = { content: [{ type: 'text', text: 'ok' }], isError: false }
-    const call = vi.fn(async () => ({ value: upstream, facts: mcpFacts }))
-    const source = mcpSource(unusedRpc(), hostPort(vi.fn(), call))
-    const controller = new AbortController()
-
-    const outcome = await source.hostCall(
-      'files',
-      'read_file',
-      { path: '/tmp/a' },
-      { timeout: 1500, signal: controller.signal, agent: 'agent' },
-    )
-
-    expect(outcome.value).toBe(upstream)
-    expect(outcome.text).toBe('ok')
-    expect(call.mock.calls).toEqual([
-      [
-        'files',
-        'read_file',
-        { path: '/tmp/a' },
-        { timeout: 1500, signal: controller.signal, agent: 'agent' },
-      ],
-    ])
-  })
-
-  it('keeps the host answer intact but flags tool rejection without rendering private metadata', async () => {
-    const upstream = {
-      content: [
-        { type: 'text', text: 'bad arguments' },
-        {
-          type: 'resource',
-          resource: { uri: 'file:///test', text: 'detail', _meta: { trace: 'private' } },
-          _meta: { internal: 'private' },
-        },
-      ],
-      isError: true,
-      _meta: { internal: 'private' },
-    }
-    const call = vi.fn(async () => ({ value: upstream, facts: mcpFacts }))
-    const source = mcpSource(unusedRpc(), hostPort(vi.fn(), call))
-
-    const outcome = await source.hostCall(
-      'files',
-      'read_file',
-      {},
-      { timeout: 100, agent: 'agent' },
-    )
-
-    expect(outcome.value).toBe(upstream)
-    expect(outcome.isError).toBe(true)
-    expect(JSON.parse(outcome.text!)).toEqual({
-      isError: true,
-      content:
-        'bad arguments\n{"type":"resource","resource":{"uri":"file:///test","text":"detail"}}',
-    })
-    expect(upstream.content[1]?.resource?._meta.trace).toBe('private')
-  })
-
-  it('renders a host overflow as the node summary and a global continuation', async () => {
-    const summary = {
-      result: 'tail line\n',
-      bytes: 70_000,
-      complete: true,
-      parts: [
-        { index: 0, kind: 'text', bytes: 69_984, stored: true },
-        { index: 1, kind: 'image', mime: 'image/png', bytes: 16, stored: false },
-      ],
-    }
-    const facts = { ...mcpFacts, bytes_seen: 70_000, bytes_kept: 70_000, total_lines: 1_200 }
-    const call = vi.fn(async () => ({ value: summary, id: '9-1k', facts }))
-    const source = mcpSource(unusedRpc(), hostPort(vi.fn(), call))
-
-    const outcome = await source.hostCall(
-      'files',
-      'read_file',
-      {},
-      { timeout: 500, agent: 'agent' },
-    )
-
-    expect(outcome.value).toBe(summary)
-    expect(outcome.execution).toEqual({
-      target: 'global',
-      server: 'files',
-      tool: 'read_file',
-      facts,
-      stored: { id: '9-1k', selector: ['-200'] },
-    })
-    expect(outcome.text).toContain('tail line')
-    expect(outcome.text).toContain('1 block(s) not stored: image image/png (16 B)')
-    expect(outcome.text).toContain(
-      '1200 lines stored; read with result_read { target: "global", id: "9-1k", selector: ["-200"] }',
-    )
-  })
-
-  it('refuses a global list and call when no host runtime is mounted', async () => {
-    const source = mcpSource(unusedRpc())
-
-    await expect(source.hostList('files')).rejects.toMatchObject({
-      code: 'mcp_unavailable',
-      data: { reason: 'mcp_unavailable' },
-    })
-    await expect(
-      source.hostCall('files', 'ping', {}, { timeout: 100, agent: 'agent' }),
-    ).rejects.toMatchObject({
-      code: 'mcp_unavailable',
-      data: { reason: 'mcp_unavailable' },
-    })
-  })
-
-  it('forwards global static resource pages with global continuations and no result id', async () => {
-    const hostListingPage = {
-      text: '1:| Server | Kind | Address | Name | Media type | Description |\n2:| --- | --- | --- | --- | --- | --- |\n3:| files | resource | memo://a |  |  |  |',
-      first_line: 1,
-      last_line: 3,
-      total_lines: 6,
-      truncated: true,
-      next_selector: ['folded:4-6'],
-    }
-    const hostResourcePage = {
-      text: '1:a',
-      first_line: 1,
-      last_line: 1,
-      total_lines: 2,
-      truncated: true,
-      next_selector: ['2-2'],
-    }
-    const port: HostMcpPort = {
-      ...hostPort(vi.fn(), vi.fn()),
-      resources: async () => ({
-        servers: [{ server: 'files', resources: [{ uri: 'memo://a' }], templates: [], total: 2 }],
-        page: hostListingPage,
-      }),
-      resource: async () => ({
-        value: { server: 'files', contents: [{ uri: 'memo://a' }], page: hostResourcePage },
-        facts: mcpFacts,
-      }),
-    }
-    const source = mcpSource(unusedRpc(), port)
-
-    const listed = await source.hostResources('files')
-    expect(listed.text).toContain(
-      'next: mcp_res_ls { target: "global", server: "files", selector: ["folded:4-6"] }',
-    )
-    const read = await source.hostResource('files', 'memo://a')
-    expect(read.text).not.toContain('result_read')
-    expect(read.text).toBe(
-      `${hostResourcePage.text}\nnext: mcp_res { target: "global", server: "files", uri: "memo://a", selector: ["2-2"] }`,
-    )
-  })
-})
-
-describe('lsp source', () => {
-  it('preserves native diagnostics and navigation pages', async () => {
-    const { port, request } = makeRpc((_node, method) => {
-      const page = { first_line: 1, last_line: 1, total_lines: 1, truncated: false }
-      const identity = { workspace: 'proj', path: 'src/a.ts' }
-      if (method === 'workspace.status') {
-        return {
-          lsp: [{ server: 'pyright', status: 'running' }],
-          page: {
-            ...page,
-            text: '3:| pyright | running |',
-            first_line: 3,
-            last_line: 3,
-            total_lines: 4,
-            truncated: true,
-            next_selector: ['4-4'],
-          },
-        }
-      }
-      if (method === 'lsp.diagnostics') {
-        return { ...identity, version: 1, page: { ...page, text: '1:| pyright | 3 | x |' } }
-      }
-      return { ...identity, page: { ...page, text: '1:| pyright | src/a.ts | 3 | 1 |' } }
-    })
-    const source = lspSource(port)
-
-    const list = await source.list(scope)
-    expect(list.text).toBe(
-      '3:| pyright | running |\nnext: lsp_ls { target: "ws:proj", selector: ["4-4"] }',
-    )
-    expect(request).toHaveBeenLastCalledWith('dev', 'workspace.status', {
-      name: 'proj',
-      view: 'lsp',
-      selector: [],
-    })
-
-    const diag = await source.query(scope, 'diagnostics', { path: 'src/a.ts' })
-    expect(diag.text).toBe('1:| pyright | 3 | x |')
-
-    const def = await source.query(scope, 'definition', { path: 'src/a.ts', line: 4, column: 2 })
-    expect(def.text).toBe('1:| pyright | src/a.ts | 3 | 1 |')
-
-    // The position crosses as the 1-based character pair the schema documents;
-    // the node owns the UTF-16 conversion and needs the real line to do it.
-    expect(request).toHaveBeenLastCalledWith('dev', 'lsp.definition', {
-      workspace: 'proj',
-      path: 'src/a.ts',
-      line: 4,
-      column: 2,
-    })
-  })
-})
-
-describe('shell source', () => {
-  it('runs and starts jobs', async () => {
-    const { port, request } = makeRpc((_node, method) => {
-      if (method === 'shell.start') {
-        return { resolved_as: 'bash', id: '3-1k', workdir: '/roots/dev/proj/src' }
-      }
-      return {
-        resolved_as: 'bash',
-        tail: { stdout: 'ok', stderr: '' },
-        facts: {
-          bytes_seen: 2,
-          bytes_kept: 2,
-          total_lines: 1,
-          head_dropped: false,
-          partial_first_line: false,
-          source_complete: true,
-          exit_code: 0,
-        },
-      }
-    })
-    const source = shellSource(port)
-
-    const run = await source.run(scope, { workdir: 'src', command: 'true' })
-    expect(run.text).toBe('[exit 0]\nok')
-
-    const bg = await source.run(scope, {
-      workdir: 'src',
-      command: 'sleep 1',
-      runInBackground: true,
-    })
-    expect(bg.text).toContain('started 3-1k')
-    // The id is the job's stored result: one name for `job`, `result` and the
-    // `job_finished` notice.
-    expect(bg.value).toMatchObject({ id: '3-1k', resolved_as: 'bash' })
-    expect(bg.execution).toEqual({ target: 'ws:proj', stored: { id: '3-1k', selector: ['-200'] } })
-    expect(run.execution).toEqual({ target: 'ws:proj' })
-
-    // A description is job metadata: the background start carries it, while a
-    // foreground run has no job to attach it to and its wire params stay as
-    // they were.
-    await source.run(scope, {
-      workdir: 'src',
-      command: 'sleep 2',
-      runInBackground: true,
-      description: 'wait a moment',
-    })
-    expect(request).toHaveBeenCalledWith('dev', 'shell.start', {
-      command: 'sleep 2',
-      workdir: 'src',
-      max_bytes: 50 * 1024,
-      workspace: 'proj',
-      description: 'wait a moment',
-    })
-
-    // `shell.run` has no "no budget" state on the wire: the node kills the
-    // command at its own timeout, so an omitted tool budget still crosses as one.
-    expect(request).toHaveBeenNthCalledWith(1, 'dev', 'shell.run', {
-      command: 'true',
-      workdir: 'src',
-      timeout_ms: DEFAULT_SHELL_TIMEOUT_MS,
-      max_bytes: 50 * 1024,
-      workspace: 'proj',
-    })
-
-    await source.run(scope, {
-      workdir: 'src',
-      command: 'true',
-      timeoutMs: 5,
-      description: 'ignored by a foreground run',
-    })
-    expect(request).toHaveBeenLastCalledWith('dev', 'shell.run', {
-      command: 'true',
-      workdir: 'src',
-      timeout_ms: 5,
-      max_bytes: 50 * 1024,
-      workspace: 'proj',
-    })
-  })
-})
-
-describe('job source', () => {
-  it('asks for neutral facts once, forwards one node view, and kills by id', async () => {
-    const listed = {
-      id: '3-1k',
-      kind: 'bash',
-      label: 'x',
-      status: 'running',
-      started_at: 1,
-      bytes: 64,
-      lines: 2,
-    }
-    const page = {
-      text: '| Target | Job | Status |\n| --- | --- | --- |\n| ws:proj | 3-1k | running |',
-      first_line: 1,
-      last_line: 3,
-      total_lines: 3,
-      truncated: true,
-      next_selector: ['folded:3-'],
-    }
-    const { port, request } = makeRpc((_node, method, params) => {
-      if (method === 'job.list') {
-        // A view request names the target and the selector; the neutral request
-        // carries neither and answers the complete retained facts.
-        return params !== null && typeof params === 'object' && 'view' in params
-          ? { jobs: [listed], total: 9, page }
-          : { jobs: [listed], total: 9 }
-      }
-      return { outcome: 'cancellation-requested', job: listed }
-    })
-    const source = jobSource(port)
-
-    const jobs = await source.list(scope)
-    expect(jobs.map((row) => row.id)).toEqual(['3-1k'])
-    expect(request).toHaveBeenNthCalledWith(1, 'dev', 'job.list', {})
-
-    // The node's page is the answer: the source forwards its rows and fields
-    // without re-rendering or re-selecting anything.
-    const viewed = await source.view({ node: 'dev', target: 'ws:proj', selector: ['folded:1-3'] })
-    expect(viewed).toEqual({ jobs: [listed], total: 9, page })
-    expect(request).toHaveBeenNthCalledWith(2, 'dev', 'job.list', {
-      view: { target: 'ws:proj', selector: ['folded:1-3'] },
-    })
-
-    // The id is the job's result, so killing is addressed by it and the node
-    // travels in the scope rather than inside the id.
-    const killed = await source.kill({ node: 'dev', id: '3-1k' })
-    expect(killed.text).toBe('cancellation requested for 3-1k')
-    expect(killed.value).toMatchObject({ outcome: 'cancellation-requested', job: { id: '3-1k' } })
-    expect(request).toHaveBeenLastCalledWith('dev', 'job.kill', { id: '3-1k' })
-  })
-
-  it('reports an already finished job without claiming it was signalled', async () => {
-    const finished = {
-      id: '3-2k',
-      kind: 'bash',
-      label: 'x',
-      status: 'completed',
-      started_at: 1,
-      finished_at: 2,
-      bytes: 64,
-      lines: 2,
-      detail: 'exit 0',
-    }
-    const { port, request } = makeRpc(() => ({ outcome: 'already-finished', job: finished }))
-    const source = jobSource(port)
-
-    const result = await source.kill({ node: 'dev', id: '3-2k' })
-
-    expect(result.text).toBe('3-2k had already finished; nothing was signalled — exit 0')
-    expect(result.value).toEqual({ outcome: 'already-finished', job: finished })
-    expect(request).toHaveBeenCalledExactlyOnceWith('dev', 'job.kill', { id: '3-2k' })
-  })
-})
-
-describe('fs source wire shape', () => {
-  it('crosses the selector, never a window or a page budget', async () => {
-    const { port, request } = makeRpc((_node, method) => {
-      if (method === 'fs.stat') return { kind: 'file' }
-      return {
-        path: '/roots/dev/proj/src/a.ts',
-        text: '100:a\n101:b',
-        first_line: 1,
-        last_line: 101,
-        total_lines: 120,
-        truncated: false,
-        version: 'v1',
-        resolved_as: 'literal',
-      }
-    })
-    const source = fsSource(port)
-
-    const outcome = await source.read(scope, 'src/a.ts', {
-      selector: ['100-200'],
-      mode: 'text',
-    })
-
-    expect(outcome.text).toBe('100:a\n101:b')
-    expect(request).toHaveBeenLastCalledWith('dev', 'fs.read', {
-      path: 'src/a.ts',
-      workspace: 'proj',
-      selector: ['100-200'],
-    })
-    // The old window fields and the hidden page budget are gone from the
-    // request, not merely unused.
-    const params = request.mock.calls.at(-1)?.[2] as Record<string, unknown>
-    expect(Object.keys(params).sort()).toEqual(['path', 'selector', 'workspace'])
   })
 })

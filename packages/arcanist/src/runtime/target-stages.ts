@@ -64,6 +64,10 @@ export function createTargetStages(locator: WorkspaceLocator): ContractStages {
   return {
     resolveTarget(contract: ToolContract, args: ValidatedArgs, ctx: ToolContext) {
       const access = requireAgentAccess(ctx.access, ctx.agentId)
+      // `result` is a read-only resource space, not an execution target: it
+      // never reads or replaces the Agent's default target. The operation
+      // routes and authorizes the original authority itself.
+      if (contract.adapter === 'fs.read' && args['target'] === 'result') return undefined
       const declaration = primaryTarget(contract)
       if (declaration === undefined || omissionIsBare(contract, args)) return undefined
       const explicit = explicitTarget(args, declaration)

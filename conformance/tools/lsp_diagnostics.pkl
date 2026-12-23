@@ -10,12 +10,15 @@ tool = new Tool.Tool {
     ["target"] = Tool.workspaceTarget
     ["path"] = Tool.string("File path: relative for a ws target, absolute otherwise")
     ["selector"] = Tool.selector
-    ["timeout"] = Tool.boundedInteger("Request timeout in seconds, between 5 and 300", 5, 300)
+    ["timeout"] = (
+      Tool.boundedInteger("Request timeout in seconds, between 5 and 300; defaults to 60", 5, 300)
+    ) {
+      default = 60
+    }
   }
 
   required {
     "path"
-    "timeout"
   }
 }
 

@@ -58,10 +58,16 @@ const wait: RuntimePorts['wait'] = {
   }),
 }
 
+function rootAccess() {
+  const access = new MemoryAgentAccessStore()
+  access.registerRoot('agent-1')
+  return access
+}
+
 /** One core, with a transport that answers the method a test drives. */
 function arcanistAnswering(
   answers: Readonly<Record<string, unknown>>,
-  access = new MemoryAgentAccessStore(),
+  access = rootAccess(),
 ): {
   context: (call?: Partial<CallContext>) => ToolContext
 } {
@@ -318,7 +324,7 @@ describe('mutation advice offers', () => {
         ({ path: `${ROOT}/${FILE}`, version: 'v6', lsp: [{ server: 'ts', version: 1 }] }) as never,
     }
     const ports: RuntimePorts = {
-      access: new MemoryAgentAccessStore(),
+      access: rootAccess(),
       rpc,
       registry,
       global,

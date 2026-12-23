@@ -38,7 +38,11 @@ import {
   createHostMcpRuntime,
   REASON_MCP_INVALID_CONFIG,
 } from '#dsh-grimoire/mcp/index'
-import { asJobFinished, deliverJobFinished, jobReadPlace } from '#dsh-grimoire/notices/job-finished'
+import {
+  asJobFinished,
+  createJobFinishedDedup,
+  deliverJobFinished,
+} from '#dsh-grimoire/notices/job-finished'
 import { asMcpIdleStop, deliverMcpIdleStopped } from '#dsh-grimoire/notices/mcp-idle'
 import { ContextPush } from '#dsh-grimoire/push/context-push'
 import { createHostResultProvider } from '#dsh-grimoire/result/index'
@@ -774,27 +778,31 @@ function createNotices(
    * the job and its id — but losing it silently would hide a link between the
    * two halves that is no longer working.
    */
-  const deliverFinishedJob = (link: SigilLink, notice: NodeNotice): void => {
+  const finishedJobs = createJobFinishedDedup()
+  const deliverFinishedJob = async (link: SigilLink, notice: NodeNotice): Promise<void> => {
     const finished = asJobFinished(notice)
     if (finished === undefined) {
       log.warn('sigil: dropping a job_finished notice whose payload cannot be read')
       return
     }
     const node = noticeNode(link, notice.kind)
-    if (node === undefined) return
+    const nodeId = link.nodeId
+    if (node === undefined || nodeId === undefined) return
+    const path =
+      finished.agent === undefined
+        ? undefined
+        : await arcanist.finishJob(finished.agent, node, nodeId, finished.job, finished.workspace)
+    if (hub.registry.findByName(node)?.node_id !== nodeId) return
     const outcome = deliverJobFinished({
+      nodeId,
+      dedup: finishedJobs,
       agents: ctx.agents.list().filter((agent) => modeAgents.has(String(agent.id))),
       agent: finished.agent,
-      place: jobReadPlace(
-        node,
-        finished.workspace,
-        finished.agent === undefined ? undefined : host.access.get(finished.agent)?.permissions,
-        (name) => arcanist.locateWorkspace(name, link.nodeId),
-      ),
+      path,
       job: finished.job,
       deliver: deliverAgentMessage,
     })
-    if (!outcome.delivered) {
+    if (!outcome.delivered && outcome.reason !== 'duplicate') {
       log.warn(`sigil: dropping job_finished for job ${finished.job.id}: ${outcome.reason}`)
     }
   }
@@ -816,7 +824,9 @@ function createNotices(
         deliverIdleStop(link, notice)
         return
       case NOTIFY_JOB_FINISHED:
-        deliverFinishedJob(link, notice)
+        void deliverFinishedJob(link, notice).catch((error: unknown) =>
+          log.warn(`sigil: cannot deliver job completion: ${describeError(error)}`),
+        )
         return
       default:
         return
@@ -868,7 +878,7 @@ function installArcanist(host: Host): ArcanistParts {
   })
 
   const push: PushPort = {
-    async deliver({ agentId, node, workspace, signal }) {
+    async deliver({ agentId, node, workspace, signal, binding, beforeSend }) {
       const meta = hub.registry.findByName(node)
       const link = meta === undefined ? undefined : hub.linkFor(meta.node_id)
       if (meta === undefined || link === undefined) return undefined
@@ -879,14 +889,25 @@ function installArcanist(host: Host): ArcanistParts {
           node,
           nodeId: meta.node_id,
           rpc: {
-            request: (target, method, params, requestOptions) =>
-              hub.request(target, method, params, {
+            request: (target, method, params, requestOptions) => {
+              beforeSend?.()
+              return hub.request(target, method, params, {
+                binding:
+                  requestOptions?.binding ??
+                  (binding !== undefined &&
+                  typeof params === 'object' &&
+                  params !== null &&
+                  'workspace' in params &&
+                  params.workspace === workspace
+                    ? binding
+                    : { node_id: binding?.node_id ?? meta.node_id }),
                 ...(requestOptions?.deadlineMs === undefined
                   ? {}
                   : { deadlineMs: requestOptions.deadlineMs }),
                 ...(requestOptions?.signal === undefined ? {} : { signal: requestOptions.signal }),
                 ...(requestOptions?.agent === undefined ? {} : { agent: requestOptions.agent }),
-              }),
+              })
+            },
           },
           workspace,
           ...(signal === undefined ? {} : { signal }),
@@ -911,6 +932,7 @@ function installArcanist(host: Host): ArcanistParts {
       // deployment has none, and each refuses its own `global` target instead of
       // borrowing a node's.
       ...(host.results === undefined ? {} : { hostResults: host.results }),
+      resultIndex: host.results?.index ?? null,
       hostMcp: host.mcp,
       releases,
       wait: createWaitPort({
@@ -920,8 +942,8 @@ function installArcanist(host: Host): ArcanistParts {
       }),
     }),
   )
-  const releaseMirror = (nodeId: string, name: string): void => {
-    arcanist.forgetWorkspace(nodeId, name)
+  const releaseMirror = (nodeId: string, name: string, registration: string): void => {
+    arcanist.forgetWorkspace(nodeId, name, registration)
   }
   releases.onReleased(releaseMirror)
   return { arcanist, lspAdvice, contextPush }

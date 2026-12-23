@@ -19,13 +19,15 @@ import {
 import { CoreError } from '#arcanist/domain/errors'
 import { withPendingConfig } from '#arcanist/render/config-changes'
 import { pageText, textProduced } from '#arcanist/render/text'
-import { placeTarget, storedHint } from '#arcanist/sources/result'
+import { placeTarget, storedHint, storedPreview, storedReceipt } from '#arcanist/sources/result'
+import { withProgram } from '#arcanist/tools/produced'
 
 import type { LspRequestResult, WorkspaceStatusResult } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
 import type { RpcPort } from '#arcanist/ports/types'
+import type { RegisterResult } from '#arcanist/sources/result'
 import type { LspInput, LspOp, LspSource } from '#arcanist/sources/types'
 import type { Produced } from '#arcanist/tools/produced'
 
@@ -208,7 +210,11 @@ function paramsOf(op: LspOp, workspace: string, input: LspInput): Record<string,
     case 'status':
       return { ...base, ...(input.selector === undefined ? {} : { selector: input.selector }) }
     case 'reload':
-      return { ...base, ...(input.server === undefined ? {} : { server: input.server }) }
+      return {
+        ...base,
+        ...(input.server === undefined ? {} : { server: input.server }),
+        ...(input.deadlineMs === undefined ? {} : { timeout_ms: input.deadlineMs }),
+      }
     case 'capabilities':
       return {
         ...base,
@@ -292,8 +298,28 @@ function paramsOf(op: LspOp, workspace: string, input: LspInput): Record<string,
   }
 }
 
+/**
+ * The largest delay `setTimeout` accepts.
+ *
+ * A larger deadline would overflow into an immediate timer, so the transport
+ * deadline below is clamped to it rather than handed a number no timer can hold.
+ */
+const MAX_TIMER_MILLISECONDS = 2_147_483_647
+
+/**
+ * Extra transport budget one reload request gets beyond its native wait.
+ *
+ * The caller's timeout is a wait budget: the node answers `timeout` with
+ * `lsp_reload_in_progress` while the accepted reload continues. The request
+ * deadline must outlive that wait, or this side's own timer expires first and
+ * the model sees a bare transport timeout instead of the node's structured
+ * answer. The reserve bounds one round trip and stays fixed: a slow link must
+ * not extend the wait the caller asked for.
+ */
+const LSP_RELOAD_DEADLINE_HEADROOM_MS = 5_000
+
 /** Language servers for one workspace. */
-export function lspSource(rpc: RpcPort): LspSource {
+export function lspSource(rpc: RpcPort, register?: RegisterResult): LspSource {
   return {
     async list(scope: Scope | undefined, selector, deadlineMs): Promise<Produced> {
       if (scope?.workspace === undefined) {
@@ -324,46 +350,73 @@ export function lspSource(rpc: RpcPort): LspSource {
     },
 
     async query(scope, op: LspOp, input: LspInput): Promise<Produced> {
-      if (scope.workspace === undefined) {
+      const { workspace } = scope
+      if (workspace === undefined) {
         throw new CoreError('target_required', 'LSP needs a workspace')
       }
       const method = METHOD_BY_LSP_OP[op]
-      const params = paramsOf(op, scope.workspace, input)
-      const result =
+      const params = paramsOf(op, workspace, input)
+      // The reload wait crosses as its own field and the transport deadline
+      // carries headroom over it, so the node's structured timeout is what
+      // reaches the model. The call's own cancellation still ends this request.
+      const deadlineMs =
         input.deadlineMs === undefined
-          ? await rpc.request<unknown>(scope.node, method, params)
-          : await rpc.request<unknown>(scope.node, method, params, {
-              deadlineMs: input.deadlineMs,
-            })
+          ? undefined
+          : op === 'reload'
+            ? Math.min(input.deadlineMs + LSP_RELOAD_DEADLINE_HEADROOM_MS, MAX_TIMER_MILLISECONDS)
+            : input.deadlineMs
+      const response =
+        deadlineMs === undefined
+          ? await rpc.request<object>(scope.node, method, params)
+          : await rpc.request<object>(scope.node, method, params, { deadlineMs })
       if (op === 'request') {
-        const { page, result_id: id, server, method: requested } = result as LspRequestResult
+        const { result_id: id, ...payload } = response as LspRequestResult
+        const { page, server, method: requested } = payload
         const target = placeTarget(scope)
-        const value = result as Json
+        const value = payload as Json
         if (id === undefined)
           return { value, text: page.text, execution: { target, server, method: requested } }
         const label = page.next_selector === undefined ? 'stored' : 'next'
-        const stored = { id, selector: page.next_selector ?? [] }
+        const receipt = storedReceipt(
+          register,
+          scope,
+          id,
+          {
+            bytes: payload.result_bytes ?? 0,
+            lines: payload.result_lines ?? page.total_lines,
+            closed: true,
+            createdMs:
+              payload.result_created_s === undefined ? undefined : payload.result_created_s * 1000,
+          },
+          page.next_selector ?? [],
+        )
         return {
           value,
-          text: pageText(page, `${label}: ${storedHint(target, stored)}`),
-          execution: { target, server, method: requested, stored },
+          text: pageText(
+            { text: storedPreview(page.text, receipt, 'first-page') },
+            storedHint(receipt, `${label}: `),
+          ),
+          execution: { target, server, method: requested, ...receipt },
         }
       }
 
-      const body = renderResult(result, op)
-      const text = op === 'status' ? withPendingConfig(body, `ws:${scope.workspace}`, result) : body
-      const next = recordOf(recordOf(result)?.page)?.next_selector
-      if (!Array.isArray(next)) return textProduced(result as Json, text)
+      return withProgram(response, (result) => {
+        const body = renderResult(result, op)
+        const text =
+          op === 'status' ? withPendingConfig(body, `ws:${scope.workspace}`, result) : body
+        const next = recordOf(recordOf(result)?.page)?.next_selector
+        if (!Array.isArray(next)) return textProduced(result as Json, text)
 
-      const { workspace: _workspace, selector: _selector, facts: _facts, ...replay } = params
-      if (op === 'code_actions') {
-        // Following a list page must not reapply the previous action.
-        delete replay.apply
-        delete replay.query
-      }
-      const tool = op === 'status' ? 'lsp_stat' : `lsp_${op}`
-      const note = nextNote(tool, next, scope.workspace, input.deadlineMs, replay)
-      return textProduced(result as Json, `${text}${note}`)
+        const { workspace: _workspace, selector: _selector, facts: _facts, ...replay } = params
+        if (op === 'code_actions') {
+          // Following a list page must not reapply the previous action.
+          delete replay.apply
+          delete replay.query
+        }
+        const tool = op === 'status' ? 'lsp_stat' : `lsp_${op}`
+        const note = nextNote(tool, next, workspace, input.deadlineMs, replay)
+        return textProduced(result as Json, `${text}${note}`)
+      })
     },
   }
 }

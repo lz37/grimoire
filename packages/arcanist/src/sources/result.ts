@@ -1,127 +1,166 @@
-import { METHOD_RESULT_LIST, METHOD_RESULT_READ } from 'sigil'
+import { isSigilError, METHOD_RESULT_READ } from 'sigil'
 
-import { CoreError } from '#arcanist/domain/errors'
-import { formatTarget } from '#arcanist/domain/target'
 import { textProduced } from '#arcanist/render/text'
+import { providerMiss, resultUnavailable } from '#arcanist/runtime/result-index'
+import { readResultPage } from '#arcanist/selection/core'
+import { programOf } from '#arcanist/tools/produced'
 
-import type { ResultListResult, ResultReadResult } from 'sigil'
+import type { ResultReadResult } from 'sigil'
 
 import type { HostResultPort, RpcPort } from '#arcanist/ports/types'
-import type { HostResultPlace, ResultPlace, ResultSource } from '#arcanist/sources/types'
-import type { Produced } from '#arcanist/tools/produced'
+import type { ResultFacts, ResultIndex } from '#arcanist/runtime/result-index'
+import type { ResultPlace, ResultSource } from '#arcanist/sources/types'
+import type { Execution } from '#arcanist/tools/outcome'
 
-/** Whether one place names the host's own store rather than a node's. */
-function isHostPlace(place: ResultPlace): place is HostResultPlace {
-  return 'kind' in place && place.kind === 'global'
-}
-
-/**
- * The canonical target spelling a continuation hint must hand back.
- *
- * The hint repeats the address the caller already used, so a workspace stays a
- * workspace (`ws:<name>`) even though its node answered, and the host store
- * stays `global`.
- */
-export function placeTarget(place: ResultPlace): string {
-  if (isHostPlace(place)) return formatTarget({ kind: 'global' })
-  if (place.workspace === undefined) return formatTarget({ kind: 'node', node: place.node })
-  return formatTarget({ kind: 'workspace', workspace: place.workspace })
-}
-
-/** The `target: "..."` address a continuation hint hands back. */
-export function continuationAddress(place: ResultPlace): string {
-  return `target: ${JSON.stringify(placeTarget(place))}`
-}
-
-/** The initial window for command output and dynamic MCP answers. */
-export function storedTail(id: string, lines: number) {
-  return { id, selector: [lines > 200 ? '-200' : `1-${Math.max(lines, 1)}`] }
-}
-
-/** Format exactly the read address handed to programmatic callers. */
-export function storedHint(
-  target: string,
-  stored: { id: string; selector: readonly string[] },
-): string {
-  return `result_read { target: ${JSON.stringify(target)}, id: ${JSON.stringify(stored.id)}, selector: ${JSON.stringify(stored.selector)} }`
-}
-
-/** One `result_read` continuation for the same place. */
-export function resultReadContinuation(
+export type RegisterResult = (
   place: ResultPlace,
   id: string,
-  selector: readonly string[],
-): string {
-  return storedHint(placeTarget(place), { id, selector })
+  facts: ResultFacts,
+) => string | undefined
+
+export function placeTarget(place: ResultPlace): string {
+  if ('kind' in place) return 'global'
+  return place.workspace === undefined ? `node:${place.node}` : `ws:${place.workspace}`
 }
 
-/** The page plus the facts a caller needs to decide whether to read on. */
-function renderPage(page: ResultReadResult, place: ResultPlace, id: string): string {
+export function resultReadContinuation(path: string, selector: readonly string[]): string {
+  return `read { target: "result", path: ${JSON.stringify(path)}, selector: ${JSON.stringify(selector)} }`
+}
+
+/** Only emit a read address after durable registration. Keep execution and storage failure separate. */
+export function storedReceipt(
+  register: RegisterResult | undefined,
+  place: ResultPlace,
+  id: string,
+  facts: ResultFacts,
+  selector: readonly string[] = [facts.lines > 200 ? '-200' : `1-${Math.max(facts.lines, 1)}`],
+): Pick<Execution, 'stored' | 'storageError'> {
+  const path = register?.(place, id, facts)
+  return path === undefined
+    ? { storageError: 'result_unavailable' }
+    : { stored: { target: 'result', path, selector } }
+}
+
+export function storedHint(
+  receipt: Pick<Execution, 'stored' | 'storageError'>,
+  prefix = 'read with ',
+): string {
+  const stored = receipt.stored
+  return stored === undefined
+    ? 'execution accepted; result registration unavailable. Do not repeat the operation.'
+    : `${prefix}${resultReadContinuation(stored.path, stored.selector)}`
+}
+
+// The host otherwise spills a second copy at 50,000 bytes and tells the model to
+// open a host path. Reserve space for status, trusted read hints and advisories.
+// This is only the preview: never clip an explicitly requested result page.
+const PREVIEW_BYTES = 46_000
+
+function previewWidth(point: number, quoted: boolean): number {
+  if (quoted) {
+    if (point === 34 || point === 92) return 2
+    // Overestimate control escapes rather than serializing another copy of a rejection.
+    if (point < 32 || (point >= 0xd800 && point <= 0xdfff)) return 6
+  }
+  if (point < 128) return 1
+  if (point < 2048) return 2
+  return point < 65536 ? 3 : 4
+}
+
+export function storedPreview(
+  text: string,
+  receipt: Pick<Execution, 'stored' | 'storageError'>,
+  kind: 'tail' | 'json-tail' | 'first-page' = 'tail',
+): string {
+  if (receipt.stored === undefined && receipt.storageError === undefined) return text
+  const quoted = kind === 'json-tail'
+  // Even JSON control escapes cost at most six bytes per UTF-16 unit.
+  if (text.length * (quoted ? 6 : 3) <= PREVIEW_BYTES) return text
+  if (!quoted && Buffer.byteLength(text) <= PREVIEW_BYTES) return text
+
+  // Select on the unescaped body so the caller can still produce valid JSON.
+  const first = kind === 'first-page'
+  let start = first ? 0 : text.length
+  let remaining = PREVIEW_BYTES
+  while (remaining > 0 && (first ? start < text.length : start > 0)) {
+    let index = first ? start : start - 1
+    if (!first && index > 0 && text.codePointAt(index - 1)! >= 65536) index--
+    const point = text.codePointAt(index)!
+    const bytes = previewWidth(point, quoted)
+    if (remaining < bytes) break
+    remaining -= bytes
+    start = first ? index + (point >= 65536 ? 2 : 1) : index
+  }
+  if (start === (first ? text.length : 0)) return text
+  if (!first) return `[preview shortened]\n${text.slice(start)}`
+  // The continuation still refers to the next complete page, not to the
+  // preview boundary. The current one remains available without a selector.
+  const line = text.lastIndexOf('\n', start)
+  const recovery = receipt.stored
+    ? '; to read this first page in full, omit selector on the same result'
+    : ''
+  return `${text.slice(0, line > 0 ? line : start)}\n[preview shortened${recovery}]`
+}
+
+function renderPage(page: ResultReadResult, path: string): string {
   const notes: string[] = []
-  if (page.facts.head_dropped) {
+  if (page.facts.head_dropped)
     notes.push(`the head was dropped; this result starts at line ${page.first_line}`)
-  }
-  if (page.facts.partial_first_line) {
-    notes.push('the first line is only its tail')
-  }
-  if (page.next_selector !== undefined) {
-    notes.push(`next: ${resultReadContinuation(place, id, page.next_selector)}`)
-  }
-  if (page.facts.incomplete_reason !== undefined) {
+  if (page.facts.partial_first_line) notes.push('the first line is only its tail')
+  if (page.next_selector !== undefined)
+    notes.push(`next: ${resultReadContinuation(path, page.next_selector)}`)
+  if (page.facts.incomplete_reason !== undefined)
     notes.push(`incomplete (${page.facts.incomplete_reason})`)
-  }
   return notes.length === 0 ? page.text : `${page.text}\n${notes.join('\n')}`
 }
 
-/**
- * Stored execution results, read from whichever provider holds them.
- *
- * A node or workspace place keeps the node's own provider: this source forwards
- * the workspace as well as the id or selector. A listing's body is the
- * provider's page as it came — the shared renderer decides the rows, their order
- * and the page coordinates, so the only thing added here is the continuation
- * envelope. The host place asks the deployment's host provider the same question,
- * with the calling Agent's id, so ownership is explicit rather than inferred from
- * the target. Neither path slices, caches or parses a selector, and neither ever
- * falls back to the other: a deployment with no host provider refuses `global`
- * instead of reading a node or a global file.
- */
-export function resultSource(rpc: RpcPort, agentId: string, host?: HostResultPort): ResultSource {
-  const hostProvider = (): HostResultPort => {
-    if (host === undefined) {
-      throw new CoreError('gone', 'no host result provider is mounted', {
-        reason: 'result_unavailable',
-      })
-    }
-    return host
+/** Listings are index-only. A read goes to exactly one owner with the caller's selector. */
+export function resultSource(
+  rpc: RpcPort,
+  agent: string,
+  index: ResultIndex,
+  host?: HostResultPort,
+  maxBytes?: number,
+): ResultSource {
+  const produce = (result: Parameters<typeof textProduced>[0], text: string) => {
+    const display = textProduced(result, text)
+    return maxBytes === undefined ? display : { ...display, program: programOf(result, maxBytes) }
   }
-
   return {
-    async list(place, selector) {
-      const result = isHostPlace(place)
-        ? await hostProvider().list(agentId, selector)
-        : await rpc.request<ResultListResult>(place.node, METHOD_RESULT_LIST, {
-            ...(place.workspace === undefined ? {} : { workspace: place.workspace }),
-            ...(selector === undefined ? {} : { selector }),
-          })
-      // The body is the shared renderer's page as it came: the rows, their order
-      // and the page coordinates are decided once, so a node and the host store
-      // read the same catalogue the same way.
-      const text = result.page.text
-      if (result.page.next_selector === undefined) return textProduced(result, text)
-      const continuation = `result_ls { ${continuationAddress(place)}, selector: ${JSON.stringify(result.page.next_selector)} }`
-      return textProduced(result, `${text}\nnext: ${continuation}`)
+    async list(selector) {
+      const result = readResultPage(index.list(agent), selector)
+      const { text, next_selector: next } = result.page
+      return produce(
+        result,
+        next === undefined ? text : `${text}\nnext: ${resultReadContinuation('.', next)}`,
+      )
     },
-
-    async read(place, id, input): Promise<Produced> {
-      const page = isHostPlace(place)
-        ? await hostProvider().read(agentId, id, input)
-        : await rpc.request<ResultReadResult>(place.node, METHOD_RESULT_READ, {
-            id,
+    async read(path, input) {
+      const { entry, place } = index.resolve(agent, path)
+      let page: ResultReadResult
+      try {
+        if ('kind' in place) {
+          if (host === undefined) throw resultUnavailable()
+          page = await host.read(agent, entry.localId, input)
+        } else {
+          page = await rpc.request<ResultReadResult>(place.node, METHOD_RESULT_READ, {
+            id: entry.localId,
             ...(place.workspace === undefined ? {} : { workspace: place.workspace }),
             ...(input.selector === undefined ? {} : { selector: input.selector }),
           })
-      return textProduced(page, renderPage(page, place, id))
+        }
+      } catch (error) {
+        if (isSigilError(error) && error.code === 'precondition_failed') throw resultUnavailable()
+        if (!providerMiss(error) || ('kind' in place && host === undefined)) throw error
+        index.observe(agent, entry, undefined)
+        throw resultUnavailable()
+      }
+      index.observe(agent, entry, {
+        bytes: page.facts.bytes_kept,
+        lines: page.facts.total_lines,
+        closed: page.closed,
+      })
+      return produce(page, renderPage(page, path))
     },
   }
 }

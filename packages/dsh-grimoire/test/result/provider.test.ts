@@ -8,7 +8,7 @@
  * node's own codes, the injected clock drives the idle sweep, a restart seals what the
  * previous process left open, and a dispose deletes nothing.
  */
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, rmSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { createHostResultProvider } from '#dsh-grimoire/result/provider'
 
+import type { ResultEntry } from 'arcanist'
 import type { ResultLimitOverrides } from 'result-core-wasm'
 
 import type { HostResultProvider } from '#dsh-grimoire/result/provider'
@@ -121,8 +122,8 @@ describe('a foreground body', () => {
         truncated: false,
       },
     })
-    // Nothing was stored: the namespace holds only the epoch record.
-    expect(readdirSync(root)).toEqual(['epoch'])
+    // Nothing was stored: the namespace holds only the epoch record and its catalog.
+    expect(readdirSync(root).toSorted()).toEqual(['catalog', 'epoch'])
     // Finishing released the handle, so this is the no-op a `finally` runs.
     expect(() => stream.release()).not.toThrow()
   })
@@ -171,6 +172,26 @@ describe('a foreground body', () => {
     // A read slides the result's idle clock, through the same injected clock.
     const touched = (await provider.list('agent-a')).results[0]
     expect(touched?.last_read_s).toBe(Math.trunc(clock.ms / 1000))
+  })
+
+  it('seals a result that crossed the ceiling and reports the truncation', async () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: Date.now() }
+    const { provider } = open(root, clock)
+
+    const stream = provider.foreground('agent-a', 1_024)
+    stream.write(utf8('y'.repeat(40_000)))
+    const done = stream.finish()
+    const id = stored(done.id)
+
+    expect(done.facts.source_complete).toBe(false)
+    expect(done.facts.incomplete_reason).toBe('ceiling')
+    expect(done.facts.bytes_seen).toBeGreaterThan(LIMITS.discard ?? 0)
+    expect(done.tail.body.length).toBeGreaterThan(0)
+
+    const page = await provider.read('agent-a', id, {})
+    expect(page.closed).toBe(true)
+    expect(page.facts.incomplete_reason).toBe('ceiling')
   })
 
   it('takes its ranges from the core, not from a host parser or a page budget', async () => {
@@ -309,6 +330,33 @@ describe('the lifecycle the plugin owns', () => {
     await expect(provider.read('agent-a', idle, {})).rejects.toMatchObject({ code: 'gone' })
   })
 
+  it('reclaims expired host result metadata during a sweep', () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: 100_000 }
+    const { provider, warnings } = open(root, clock)
+    const expired: ResultEntry = {
+      path: 'a'.repeat(32),
+      source: '["global","shell","1"]',
+      target: 'global',
+      localId: '1',
+      createdMs: 0,
+      touchedMs: 0,
+      bytes: 10,
+      lines: 1,
+      closed: true,
+      idleMs: 1_000,
+      lifetimeMs: 10_000,
+    }
+    provider.index.save('agent-a', [expired])
+    expect(provider.index.load('agent-a')).toEqual([expired])
+
+    provider.sweep()
+
+    expect(warnings).toEqual([])
+    expect(provider.index.load('agent-a')).toEqual([])
+    expect(readdirSync(join(root, 'catalog'))).toEqual([])
+  })
+
   it('keeps the namespace under its quota', async () => {
     const root = join(fresh(), 'results')
     const clock = { ms: Date.now() }
@@ -354,6 +402,44 @@ describe('the lifecycle the plugin owns', () => {
     expect(page.facts.incomplete_reason).toBe('node-shutdown')
   })
 
+  it('a fresh epoch after deleting the epoch record does not alias an old result body', async () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: Date.now() }
+    const first = open(root, clock)
+    const oldStream = first.provider.foreground('agent-a', 1_024)
+    oldStream.write(utf8(`old\n${'o'.repeat(2_000)}\n`))
+    const oldId = stored(oldStream.finish().id)
+    first.provider.index.save('agent-a', [
+      {
+        path: 'a'.repeat(32),
+        source: JSON.stringify(['global', null, null, oldId]),
+        target: 'global',
+        localId: oldId,
+        createdMs: clock.ms,
+        touchedMs: clock.ms,
+        bytes: 10,
+        lines: 2,
+        closed: true,
+      },
+    ])
+    first.provider.close()
+    unlinkSync(join(root, 'epoch'))
+
+    const second = open(root, clock)
+    const newStream = second.provider.foreground('agent-a', 1_024)
+    newStream.write(utf8(`new\n${'n'.repeat(2_000)}\n`))
+    const newId = stored(newStream.finish().id)
+    expect(newId).not.toBe(oldId)
+    expect(second.provider.index.load('agent-a')[0]?.localId).toBe(oldId)
+
+    const oldPage = await second.provider.read('agent-a', oldId, {})
+    expect(oldPage.text).toContain('old')
+    expect(oldPage.text).not.toContain('new')
+    const newPage = await second.provider.read('agent-a', newId, {})
+    expect(newPage.text).toContain('new')
+    expect(newPage.text).not.toContain('old')
+  })
+
   it('closes without deleting a result, and refuses work after it', async () => {
     const root = join(fresh(), 'results')
     const clock = { ms: Date.now() }
@@ -367,7 +453,8 @@ describe('the lifecycle the plugin owns', () => {
     // one are all still here.
     const names = readdirSync(root)
     expect(names).toContain('epoch')
-    expect(names).toHaveLength(3)
+    expect(names).toContain('catalog')
+    expect(names.filter((name) => name !== 'catalog')).toHaveLength(3)
     // Sweeping and closing again are the plugin's shutdown path, not failures.
     expect(provider.sweep()).toBeUndefined()
     expect(() => provider.close()).not.toThrow()

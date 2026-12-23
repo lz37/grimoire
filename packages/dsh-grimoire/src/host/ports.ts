@@ -16,6 +16,7 @@ import type {
   GlobalStorePort,
   HostMcpPort,
   HostResultPort,
+  ResultIndexStore,
   NodeInfo,
   NodeRegistryPort,
   PushPort,
@@ -42,10 +43,11 @@ export interface HostPortOptions {
   /**
    * The host's own stored execution results, when this host opened a provider.
    *
-   * Absent means `result_read` / `result_ls` on `global` refuse rather than
+   * Absent means reads of host-owned results refuse rather than
    * reading a node or a global file.
    */
   readonly hostResults?: HostResultPort
+  readonly resultIndex?: ResultIndexStore | null
   /**
    * The host plane's own MCP servers, when this deployment configured them.
    *
@@ -113,6 +115,8 @@ function registryPort(hub: SigilHub): NodeRegistryPort {
     nodeId(name) {
       return hub.registry.findByName(name)?.node_id
     },
+    onlineGeneration: (nodeId) => hub.registry.onlineGeneration(nodeId),
+    resultRetention: (nodeId) => hub.registry.resultRetention(nodeId),
   }
 }
 
@@ -141,8 +145,8 @@ function globalPort(ctx: Context): GlobalStorePort {
       }
       return { body: found.body, updatedAt: Number(found.version) }
     },
-    async write(file, body) {
-      const written = await store().write(file, body)
+    async write(file, body, expected) {
+      const written = await store().write(file, body, expected)
       return { updatedAt: Number(written.version) }
     },
     async delete(file) {
@@ -187,8 +191,10 @@ export function buildPorts(ctx: Context, hub: SigilHub, options: HostPortOptions
       // would drop the lease the open is about to record.
       if (method === METHOD_WORKSPACE_OPEN && requestOptions?.agent !== undefined) {
         await options.releases.beforeOpen(requestOptions.agent, node, requestOptions.signal)
+        requestOptions.beforeSend?.()
       }
       return hub.request(node, method, wireParams(method, params, options.formatOnWrite), {
+        ...(requestOptions?.binding === undefined ? {} : { binding: requestOptions.binding }),
         ...(requestOptions?.deadlineMs === undefined
           ? {}
           : { deadlineMs: requestOptions.deadlineMs }),
@@ -222,6 +228,7 @@ export function buildPorts(ctx: Context, hub: SigilHub, options: HostPortOptions
     ...(options.advice === undefined ? {} : { advice: options.advice }),
     ...(options.push === undefined ? {} : { push: options.push }),
     ...(options.hostResults === undefined ? {} : { hostResults: options.hostResults }),
+    ...(options.resultIndex === undefined ? {} : { resultIndex: options.resultIndex }),
     ...(options.hostMcp === undefined ? {} : { hostMcp: options.hostMcp }),
   }
 }

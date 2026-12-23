@@ -17,7 +17,7 @@ import type { LspInput } from '#arcanist/sources/types'
 import type { Operation, OperationContext, ValidatedArgs } from '#arcanist/tools/pipeline'
 import type { OperationTable } from '#arcanist/tools/registry'
 
-/** The Pkl timeout bounds, in seconds: a flat LSP call always carries one. */
+/** The Pkl timeout bounds, in seconds: validation supplies the contract default on omission. */
 const MIN_TIMEOUT_SECONDS = 5
 const MAX_TIMEOUT_SECONDS = 300
 
@@ -56,11 +56,12 @@ function lspScope(ctx: OperationContext): Scope {
 }
 
 /**
- * The call's required timeout as an RPC deadline.
+ * The call's validated timeout as an RPC deadline.
  *
- * The pipeline enforces the same 5–300 bound from the contract; a direct call
- * is checked here so a missing or unbounded budget cannot silently become the
- * default request deadline. The wire takes milliseconds.
+ * The pipeline enforces the same 5–300 bound and supplies the contract default
+ * only when the caller omitted `timeout`; explicit values arrive unchanged. A
+ * direct call is checked here so a missing or unbounded budget cannot silently
+ * become the default request deadline. The wire takes milliseconds.
  */
 function deadlineMsOf(args: ValidatedArgs): number {
   const seconds = requiredNumber(args, 'timeout')
@@ -71,8 +72,13 @@ function deadlineMsOf(args: ValidatedArgs): number {
   ) {
     throw new CoreError(
       'bad_frame',
-      `timeout must be a whole number of seconds between ${MIN_TIMEOUT_SECONDS} and ${MAX_TIMEOUT_SECONDS}`,
-      { reason: 'invalid_arguments', field: 'timeout' },
+      `timeout must be a whole number of seconds between ${MIN_TIMEOUT_SECONDS} and ${MAX_TIMEOUT_SECONDS}; the smallest valid value is ${MIN_TIMEOUT_SECONDS}`,
+      {
+        reason: 'invalid_arguments',
+        field: 'timeout',
+        minimum: MIN_TIMEOUT_SECONDS,
+        maximum: MAX_TIMEOUT_SECONDS,
+      },
     )
   }
   return seconds * 1000
@@ -301,7 +307,7 @@ export const lspRequest: Operation = async (args, ctx) => {
 /**
  * `lsp.reload`: reconcile one server, or every server with `*`/omitted.
  *
- * The required timeout is the caller's wait budget, not a cancellation token:
+ * The timeout is the caller's wait budget (or the contract default on omission), not a cancellation token:
  * an expiry (and a concurrent `lsp_reload_in_progress`) surfaces as the node's
  * own error, so a timed-out call is never rendered as a completed reload.
  */

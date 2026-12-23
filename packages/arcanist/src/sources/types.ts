@@ -1,4 +1,4 @@
-import type { JobInfo, ReadPage } from 'sigil'
+import type { JobInfo, ReadPage, RequestBinding } from 'sigil'
 
 import type { Scope } from '#arcanist/domain/scope'
 import type { Window } from '#arcanist/domain/window'
@@ -76,7 +76,7 @@ export interface LspInput {
  * node's, which is why it travels with the call.
  */
 export interface ShellInput {
-  readonly workdir: string
+  readonly workdir?: string
   readonly command: string
   readonly shell?: string
   /**
@@ -85,7 +85,7 @@ export interface ShellInput {
    */
   readonly description?: string
   readonly runInBackground?: boolean
-  readonly timeoutMs?: number
+  readonly timeoutMs: number
   readonly maxBytes?: number
 }
 
@@ -156,8 +156,18 @@ export interface FsSource {
   write(scope: Scope, path: string, content: string): Promise<Produced>
   edit(scope: Scope, path: string, op: EditOp): Promise<Produced>
   delete(scope: Scope, path: string, recursive: boolean): Promise<Produced>
-  glob(scope: Scope, path: string, pattern: string, selector?: readonly string[]): Promise<Produced>
-  grep(scope: Scope, path: string, pattern: string, options: GrepOpts): Promise<Produced>
+  glob(
+    scope: Scope,
+    path: string | undefined,
+    pattern: string,
+    selector?: readonly string[],
+  ): Promise<Produced>
+  grep(
+    scope: Scope,
+    path: string | undefined,
+    pattern: string,
+    options: GrepOpts,
+  ): Promise<Produced>
 }
 
 /** MCP servers and tools at global, node, or workspace targets. */
@@ -262,8 +272,8 @@ export type ResultPlace = Scope | HostResultPlace
 
 /** Stored results: the ones `shell`, a job or a global call produced. */
 export interface ResultSource {
-  list(place: ResultPlace, selector?: readonly string[]): Promise<Produced>
-  read(place: ResultPlace, id: string, input: ResultReadInput): Promise<Produced>
+  list(selector?: readonly string[]): Promise<Produced>
+  read(path: string, input: ResultReadInput): Promise<Produced>
 }
 
 /** Remote shell. */
@@ -298,9 +308,9 @@ export interface JobViewResult {
  * with that page untouched, so a single-target read is the node's answer.
  */
 export interface JobSource {
-  list(scope: Scope): Promise<readonly JobInfo[]>
-  view(input: JobViewInput): Promise<JobViewResult>
-  kill(input: JobKillInput): Promise<Produced>
+  list(scope: Scope, binding?: RequestBinding): Promise<readonly JobInfo[]>
+  view(input: JobViewInput, binding?: RequestBinding): Promise<JobViewResult>
+  kill(input: JobKillInput, binding?: RequestBinding): Promise<Produced>
 }
 
 /** `all` waits for every reference; `any` returns on the first terminal one. */
@@ -351,6 +361,32 @@ export interface WaitInput {
   readonly mode: WaitMode
   readonly timeoutMs: number
   readonly signal: AbortSignal
+  /**
+   * Host-only destination slot for one node's `job.wait`.
+   *
+   * The core captures each planned destination's authority before any budget
+   * is awaited, then the host sends through this callback so the slot rechecks
+   * live access and binding at the actual send. `markDispatched` marks the
+   * held slot as actually dispatching immediately before the node request.
+   * Absent contexts without a dispatch call the host transport directly.
+   */
+  readonly run?: <T>(
+    node: string,
+    signal: AbortSignal,
+    send: (binding: RequestBinding | undefined, markDispatched?: () => void) => Promise<T>,
+  ) => Promise<T>
+  /**
+   * Host-only destination slot for a subagent-only wait with no node target.
+   *
+   * The host starts its absolute deadline before invoking this, so slot queueing
+   * is bounded by the caller's budget, cancelled on abort, and accounted as one
+   * local call under a real per-agent slot. Absent contexts without a dispatch
+   * wait directly on the ledger.
+   */
+  readonly runLocal?: <T>(
+    signal: AbortSignal,
+    send: (markDispatched?: () => void) => Promise<T>,
+  ) => Promise<T>
 }
 
 /**

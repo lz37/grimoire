@@ -1,8 +1,7 @@
-import { evaluateTarget, resultReadContinuation } from 'arcanist'
+import { resultReadContinuation } from 'arcanist'
 import { NOTIFY_JOB_FINISHED } from 'sigil'
 
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import type { Permissions, Scope, WorkspaceLocation } from 'arcanist'
 import type { JobStatus, NodeNotice } from 'sigil'
 
 import type { NoticeAgent } from '#dsh-grimoire/notices/agent'
@@ -41,6 +40,8 @@ export interface JobFinished {
   readonly status: JobStatus
   /** The leader's exit code, when it had one. */
   readonly exitCode?: number
+  /** Milliseconds since the epoch when the job finished, when the node reported it. */
+  readonly completed_ms?: number
   /** Bytes the closed result holds. */
   readonly bytes: number
   /** Lines the closed result holds. */
@@ -51,8 +52,12 @@ export interface JobFinished {
 export interface JobFinishedNotice {
   /** The Agent that started the job, when the node recorded one. */
   readonly agent: string | undefined
-  /** Original binding; neither field is an authorization decision. */
-  readonly workspace?: { readonly name: string; readonly root: string | undefined }
+  /** Original binding; never an authorization decision on its own. */
+  readonly workspace?: {
+    readonly name: string
+    readonly root: string | undefined
+    readonly registration?: string
+  }
   /** The job itself. */
   readonly job: JobFinished
 }
@@ -87,63 +92,94 @@ export function asJobFinished(notice: NodeNotice): JobFinishedNotice | undefined
   // `exit_code` is likewise only written when the command ended with one.
   const code = 'exit_code' in data ? data.exit_code : undefined
   if (code !== undefined && !isCount(code)) return undefined
+  const completed = 'completed_ms' in data ? data.completed_ms : undefined
+  if (completed !== undefined && !isCount(completed)) return undefined
   const name = 'workspace' in data ? data.workspace : undefined
   const root = 'workspace_root' in data ? data.workspace_root : undefined
+  const registration = 'workspace_registration' in data ? data.workspace_registration : undefined
   if (name !== undefined && typeof name !== 'string') return undefined
   if (root !== undefined && (typeof root !== 'string' || name === undefined)) return undefined
+  if (
+    registration !== undefined &&
+    (typeof registration !== 'string' || registration.length === 0 || name === undefined)
+  )
+    return undefined
   return {
     agent: named,
-    ...(name === undefined ? {} : { workspace: { name, root } }),
+    ...(name === undefined
+      ? {}
+      : {
+          workspace: {
+            name,
+            root,
+            ...(registration === undefined ? {} : { registration }),
+          },
+        }),
     job: {
       id,
       status,
       bytes,
       lines,
       ...(code === undefined ? {} : { exitCode: code }),
+      ...(completed === undefined ? {} : { completed_ms: completed }),
     },
   }
 }
 
-/** A non-negative whole count, as the node reports bytes and lines. */
+/** A non-negative finite safe integer, as the node reports counters and timestamps. */
 function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
-/** A job lives on its authenticated node, never on the Agent's current default. */
-export function jobReadPlace(
-  node: string,
-  workspace: JobFinishedNotice['workspace'],
-  permissions: Permissions | undefined,
-  locate: (name: string) => WorkspaceLocation,
-): Scope | undefined {
-  if (permissions === undefined) return undefined
-  if (workspace !== undefined) {
-    const location = locate(workspace.name)
-    if (
-      location.kind === 'unique' &&
-      location.node === node &&
-      location.path === workspace.root &&
-      evaluateTarget(permissions, { kind: 'workspace', workspace: workspace.name }, node) ===
-        'allow'
-    )
-      return { node, workspace: workspace.name }
-    // The node still knows the job ID, but cannot read a workspace-owned result.
-    return undefined
-  }
-  return evaluateTarget(permissions, { kind: 'node', node }) === 'allow' ? { node } : undefined
-}
-
-/** Keep the completion even when there is no longer a usable read address. */
-export function jobFinishedText(place: Scope | undefined, job: JobFinished): string {
+/** Keep the completion even when there is no confirmed stored-result link. */
+export function jobFinishedText(path: string | undefined, job: JobFinished): string {
   const settled = job.exitCode === undefined ? job.status : `${job.status}, exit ${job.exitCode}`
   const summary = `${JOB_FINISHED_LABEL} job ${job.id} finished (${settled}, ${job.lines} lines)`
-  return place === undefined
-    ? `${summary}; no confirmed read target. Check the original shell target with result_ls when it is available. A job_ls target is for job control only.`
-    : `${summary}; read: ${resultReadContinuation(place, job.id, JOB_FINISHED_SELECTOR)}`
+  return path === undefined
+    ? `${summary}; no confirmed read target. List visible stored results with read { target: "result", path: "." } when allowed.`
+    : `${summary}; read: ${resultReadContinuation(path, JOB_FINISHED_SELECTOR)}`
 }
 
 /** Why a finished-job notice reached nobody. */
-export type JobFinishedDrop = 'agent_missing' | 'agent_unknown' | 'undelivered'
+export type JobFinishedDrop = 'agent_missing' | 'agent_unknown' | 'undelivered' | 'duplicate'
+
+/** Bounded once-only mark for one identity tuple `(nodeId, agent, job id)`. */
+export interface JobFinishedDedup {
+  /**
+   * Claim one finished-job identity.
+   * @returns `true` the first time, `false` for a duplicate still in the window.
+   */
+  claim(nodeId: string, agent: string, jobId: string): boolean
+}
+
+/**
+ * Create a bounded FIFO deduplicator for job-finished frames.
+ *
+ * The identity is scoped by authenticated node identity, recipient Agent, and
+ * job id, so a replacement node or another Agent is never confused with the
+ * original event. The oldest identity is evicted once `limit` entries exist.
+ * @param limit - maximum identities retained; defaults to 1024.
+ */
+export function createJobFinishedDedup(limit = 1024): JobFinishedDedup {
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw new Error('job-finished dedup limit must be a positive safe integer')
+  }
+  const order: string[] = []
+  const seen = new Set<string>()
+  return {
+    claim(nodeId, agent, jobId) {
+      const key = JSON.stringify([nodeId, agent, jobId])
+      if (seen.has(key)) return false
+      seen.add(key)
+      order.push(key)
+      if (order.length > limit) {
+        const oldest = order.shift()
+        if (oldest !== undefined) seen.delete(oldest)
+      }
+      return true
+    },
+  }
+}
 
 /** What one delivery did. */
 export type JobFinishedOutcome =
@@ -156,8 +192,12 @@ export interface JobFinishedDelivery {
   readonly agents: readonly DeliverableAgent[]
   /** The Agent the notice names, when the payload named one. */
   readonly agent: string | undefined
-  /** Confirmed read address for the recipient, if any. */
-  readonly place: Scope | undefined
+  /** Authenticated node identity behind the link that delivered the frame, when known. */
+  readonly nodeId?: string | undefined
+  /** Bounded once-only mark; active when both `nodeId` and `agent` are present. */
+  readonly dedup?: JobFinishedDedup | undefined
+  /** Confirmed stored-result logical path for the recipient, if any. */
+  readonly path?: string | undefined
   /** The job, as the notice described it. */
   readonly job: JobFinished
   /**
@@ -199,9 +239,16 @@ export interface JobFinishedDelivery {
 export function deliverJobFinished(delivery: JobFinishedDelivery): JobFinishedOutcome {
   const agent = delivery.agent
   if (agent === undefined) return { delivered: false, reason: 'agent_missing' }
+  if (
+    delivery.nodeId !== undefined &&
+    delivery.dedup !== undefined &&
+    !delivery.dedup.claim(delivery.nodeId, agent, delivery.job.id)
+  ) {
+    return { delivered: false, reason: 'duplicate' }
+  }
   const target = delivery.agents.find((candidate) => candidate.id === agent)
   if (target === undefined) return { delivered: false, reason: 'agent_unknown' }
-  if (!delivery.deliver(target, jobFinishedText(delivery.place, delivery.job))) {
+  if (!delivery.deliver(target, jobFinishedText(delivery.path, delivery.job))) {
     return { delivered: false, reason: 'undelivered' }
   }
   return { delivered: true, agent }

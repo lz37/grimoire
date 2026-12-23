@@ -3,7 +3,7 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "job_kill"
   description =
-    "Stop a background job by the id from `shell` or `job_ls`. Stopping does not delete its output. Use `result_read` on the original `shell` target to read it."
+    "Stop a background job by the id from `shell` or `job_ls`. Stopping does not delete its output. Read output with `read` using {target: \"result\", path: \"<opaque-id>\", selector?} from the original receipt."
   adapter = "job.kill"
 
   parameters {

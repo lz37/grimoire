@@ -86,11 +86,12 @@ export async function mcpToolDescribe(
  * `arguments` is the upstream tool's own JSON object, passed through unchanged:
  * the node validates it against the tool's schema, not this layer.
  *
- * A `global` target runs on the host plane and carries the contract's required
- * millisecond `timeout` plus the caller's signal, so the host cancels the
- * upstream request itself. Node and workspace targets carry the same budget as
- * the Sigil request deadline and caller signal; the node maps expiry or request
- * withdrawal to the MCP cancellation notification and timeout result.
+ * A `global` target runs on the host plane and carries the contract's
+ * millisecond `timeout` (its default supplied by validation on omission) plus
+ * the caller's signal, so the host cancels the upstream request itself. Node
+ * and workspace targets carry the same budget as the Sigil request deadline and
+ * caller signal; the node maps expiry or request withdrawal to the MCP
+ * cancellation notification and timeout result.
  */
 export async function mcpToolCall(args: ValidatedArgs, ctx: OperationContext): Promise<Produced> {
   const server = requiredString(args, 'server')
@@ -102,6 +103,7 @@ export async function mcpToolCall(args: ValidatedArgs, ctx: OperationContext): P
       timeout,
       signal: ctx.signal,
       agent: ctx.agentId,
+      ...(ctx.program === undefined ? {} : { programBytes: ctx.program.maxBytes }),
     })
   }
   return ctx.mcp.call(operationScope(ctx), server, tool, callArgs, undefined, {

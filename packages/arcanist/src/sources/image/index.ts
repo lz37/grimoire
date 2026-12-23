@@ -140,6 +140,7 @@ export function imagePort(deps: ImagePortDeps): ImagePort {
           deadlineMs: IMAGE_DEADLINE_MS,
           ...(options.signal === undefined ? {} : { signal: options.signal }),
           ...(options.agent === undefined ? {} : { agent: options.agent }),
+          ...(options.binding === undefined ? {} : { binding: options.binding }),
           onEvent: (event) => {
             stream.accept(event as RequestEvent)
           },

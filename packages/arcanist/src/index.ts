@@ -47,7 +47,12 @@ export type {
   AdviceTool,
   AdviceTrigger,
 } from '#arcanist/runtime/advice'
-export type { Produced } from '#arcanist/tools/produced'
+export type { Produced, ProgramData } from '#arcanist/tools/produced'
+export { programOf } from '#arcanist/tools/produced'
+export { ProgramBudget } from '#arcanist/runtime/budget'
+export type { BudgetSnapshot, ProgramBudgetOptions } from '#arcanist/runtime/budget'
+export { resultEntryExpired } from '#arcanist/runtime/result-index'
+export type { ResultEntry, ResultIndexStore } from '#arcanist/runtime/result-index'
 export { project } from '#arcanist/tools/project'
 export type { JsonSchema, JsonSchemaObject } from '#arcanist/tools/schema'
 export { MemoryAgentAccessStore, requireAgentAccess } from '#arcanist/domain/access'
@@ -94,7 +99,7 @@ export {
   IMAGE_REASON_TYPE_NOT_ACCEPTED,
 } from '#arcanist/sources/image'
 export type { ImageAttachmentStore } from '#arcanist/sources/image'
-export { configChangesText } from '#arcanist/render/config-changes'
+export { configChangesText, reloadTimeoutMs } from '#arcanist/render/config-changes'
 export { textProduced } from '#arcanist/render/text'
 export {
   NESTED_RULES_MAX,

@@ -70,6 +70,7 @@ function expectRawSchema(
     case 'integer':
       expect(schema.minimum).toBe(raw.minimum ?? undefined)
       expect(schema.maximum).toBe(raw.maximum ?? undefined)
+      expect(schema.default).toBe(raw.default ?? undefined)
       return
     case 'boolean':
       return
@@ -174,10 +175,10 @@ describe('tool contract catalog', () => {
   })
 
   it('pins the frozen tool sets', () => {
-    expect(CONTRACTS).toHaveLength(42)
-    expect(new Set(CONTRACTS.map((entry) => entry.name)).size).toBe(42)
-    expect(new Set(CONTRACTS.map((entry) => entry.adapter)).size).toBe(42)
-    expect(CONTRACTS.filter((entry) => entry.nextSelectable)).toHaveLength(25)
+    expect(CONTRACTS).toHaveLength(40)
+    expect(new Set(CONTRACTS.map((entry) => entry.name)).size).toBe(40)
+    expect(new Set(CONTRACTS.map((entry) => entry.adapter)).size).toBe(40)
+    expect(CONTRACTS.filter((entry) => entry.nextSelectable)).toHaveLength(23)
     expect(CONTRACTS.filter((entry) => entry.resultable).map((entry) => entry.name)).toEqual([
       'lsp_request',
       'mcp_tool_call',
@@ -195,7 +196,7 @@ describe('tool contract catalog', () => {
         entry.executionParameter,
       ]),
     ).toEqual([['shell', 'run_in_background']])
-    expect(CONTRACTS.filter((entry) => entry.execution === 'sync')).toHaveLength(40)
+    expect(CONTRACTS.filter((entry) => entry.execution === 'sync')).toHaveLength(38)
     for (const entry of CONTRACTS) {
       if (entry.execution === 'by_parameter') continue
       expect(entry.executionParameter).toBeNull()
@@ -312,8 +313,9 @@ describe('tool contract catalog', () => {
     expect(schemaAt(contract('mcp_reload'), ['timeout'])).toMatchObject({
       type: 'integer',
       minimum: 1,
+      maximum: 2_147_478_647,
+      default: 60_000,
     })
-    expect(schemaAt(contract('mcp_reload'), ['timeout'])).not.toHaveProperty('maximum')
     expect(schemaAt(contract('lsp_definition'), ['line'])).toEqual({
       type: 'integer',
       description: 'One-based line number',
@@ -327,6 +329,48 @@ describe('tool contract catalog', () => {
       description:
         'Logical ranges ("100-200", "-100", "100+20"), folded ranges ("folded:1-2000"), or "raw" to drop line numbers; omit for folded:1-2000. Do not mix logical and folded coordinates; raw is incompatible with folded.',
     })
+  })
+
+  it('encodes each timeout default once in its normalized schema', () => {
+    const expected: Record<string, number> = {
+      lsp_capabilities: 30,
+      lsp_code_actions: 30,
+      lsp_definition: 30,
+      lsp_diagnostics: 60,
+      lsp_hover: 30,
+      lsp_implementation: 30,
+      lsp_ls: 30,
+      lsp_references: 30,
+      lsp_reload: 60,
+      lsp_rename: 30,
+      lsp_rename_file: 30,
+      lsp_request: 30,
+      lsp_stat: 30,
+      lsp_symbols: 30,
+      lsp_type_definition: 30,
+      mcp_reload: 60_000,
+      mcp_tool_call: 120_000,
+      shell: 120_000,
+      ws_close: 10_000,
+    }
+    const actual: Record<string, number> = {}
+    for (const entry of CONTRACTS) {
+      const timeout = entry.parameters.properties.timeout
+      if (timeout?.type !== 'integer' || timeout.default === undefined) continue
+      actual[entry.name] = timeout.default
+      expect(entry.parameters.required).not.toContain('timeout')
+    }
+    expect(actual).toEqual(expected)
+    for (const name of ['mcp_reload', 'mcp_tool_call', 'shell', 'ws_close']) {
+      const timeout = schemaAt(contract(name), ['timeout'])
+      expect(timeout).toMatchObject({ minimum: 1, maximum: 2_147_478_647 })
+    }
+    expect(contract('wait').parameters.properties.timeout).toMatchObject({
+      type: 'integer',
+      minimum: 1,
+      maximum: 600_000,
+    })
+    expect(contract('wait').parameters.properties.timeout).not.toHaveProperty('default')
   })
 
   it('extracts target kinds and selector profiles without schema leakage', () => {

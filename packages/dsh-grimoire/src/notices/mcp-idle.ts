@@ -1,3 +1,4 @@
+import { reloadTimeoutMs } from 'arcanist'
 import { NOTIFY_MCP_IDLE_STOPPED } from 'sigil'
 
 import type { NodeNotice } from 'sigil'
@@ -61,7 +62,7 @@ export function mcpIdleStoppedText(node: string, stop: McpIdleStop): string {
     `${MCP_IDLE_STOPPED_LABEL} node ${node} stopped MCP server "${stop.server}" in workspace ` +
     `"${stop.workspace}" after ${stop.idleMs} ms without a request. Its tools answer ` +
     `\`mcp_unavailable\` with reason \`idle_stopped\` until it is started again: call ` +
-    `\`mcp_reload { target: ${JSON.stringify(`ws:${stop.workspace}`)}, server: ${JSON.stringify(stop.server)}, timeout: 30000 }\`. ` +
+    `\`mcp_reload { target: ${JSON.stringify(`ws:${stop.workspace}`)}, server: ${JSON.stringify(stop.server)}, timeout: ${reloadTimeoutMs('mcp')} }\`. ` +
     `If that workspace is no longer open, find it with \`ws_ls\` and reopen it with ` +
     `\`ws_open { target: ${JSON.stringify(`node:${node}`)}, path: "..." }\`.`
   )

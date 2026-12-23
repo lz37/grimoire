@@ -15,9 +15,11 @@ import type { OperationTable } from '#arcanist/tools/registry'
  * `shell.run`: one command in a fresh shell on the resolved target.
  *
  * `workdir`, `command`, `shell`, `timeout` and `run_in_background` map onto the
- * current shell port unchanged, in the order the flat contract names: the
- * path shape is checked against the scope before the node ever sees it, and the
- * timeout is the caller's own budget with no default substituted.
+ * current shell port unchanged, in the order the flat contract names: an
+ * explicit path shape is checked against the scope before the node ever sees
+ * it, while omitted `workdir` lets the shell source resolve the target default.
+ * The timeout is the validated contract budget, with the contract default
+ * already supplied when the caller omitted it.
  *
  * `description` is job metadata: the operation forwards it with the request and
  * the shell source sends it only on a background start, where a job exists to
@@ -25,11 +27,11 @@ import type { OperationTable } from '#arcanist/tools/registry'
  */
 export const shellRun: Operation = async (args, ctx) => {
   const scope = operationScope(ctx)
-  const workdir = requiredString(args, 'workdir')
-  assertPathShape(scope, workdir)
+  const workdir = optionalString(args, 'workdir')
+  if (workdir !== undefined) assertPathShape(scope, workdir)
   const description = optionalString(args, 'description')
   const input: ShellInput = {
-    workdir,
+    ...(workdir === undefined ? {} : { workdir }),
     command: requiredString(args, 'command'),
     shell: optionalString(args, 'shell'),
     runInBackground: optionalBoolean(args, 'run_in_background') ?? false,

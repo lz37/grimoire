@@ -655,11 +655,11 @@ describe('host plane', () => {
       {
         type: 'text',
         text: expect.stringContaining(
-          'lsp added: TypeScript Language Server (not applied). To apply: lsp_reload {"target":"ws:proj","server":"TypeScript Language Server","timeout":30}',
+          'lsp added: TypeScript Language Server (not applied). To apply: lsp_reload {"target":"ws:proj","server":"TypeScript Language Server","timeout":60}',
         ),
       },
     ])
-    const unsafeReload = `lsp_reload ${JSON.stringify({ target: 'ws:proj', server: unsafe, timeout: 30 })}`
+    const unsafeReload = `lsp_reload ${JSON.stringify({ target: 'ws:proj', server: unsafe, timeout: 60 })}`
     const noticeText = (notice ?? [])
       .map((block) => (block.type === 'text' ? block.text : ''))
       .join('\n')

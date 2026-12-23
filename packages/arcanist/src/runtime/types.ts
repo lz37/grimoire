@@ -1,3 +1,5 @@
+import type { RequestBinding } from 'sigil'
+
 import type { AgentAccessStore } from '#arcanist/domain/access'
 import type { WorkspaceLocation } from '#arcanist/domain/target'
 import type { ObservationStore } from '#arcanist/ports/types'
@@ -13,6 +15,7 @@ import type {
 } from '#arcanist/ports/types'
 import type { AdviceProvider } from '#arcanist/runtime/advice'
 import type { FanoutOptions } from '#arcanist/runtime/fanout'
+import type { ResultIndexStore } from '#arcanist/runtime/result-index'
 import type { WaitSource } from '#arcanist/sources/types'
 import type { ContractStages } from '#arcanist/tools/pipeline'
 import type { CallContext, ToolContext, ToolSpec } from '#arcanist/tools/spec'
@@ -23,6 +26,8 @@ export interface PushPort {
     readonly agentId: string
     readonly node: string
     readonly workspace: string
+    readonly binding?: RequestBinding
+    readonly beforeSend?: () => void
     readonly signal?: AbortSignal
   }): Promise<string | undefined>
 }
@@ -37,14 +42,10 @@ export interface RuntimePorts {
   readonly registry: NodeRegistryPort
   /** Global-layer storage. */
   readonly global: GlobalStorePort
-  /**
-   * Host-owned execution results, when this deployment mounted a provider.
-   *
-   * Absent means the `global` target of `result_read` / `result_ls` refuses
-   * rather than reading a node or a global file: the two stores never stand in
-   * for each other.
-   */
+  /** Host-owned bodies for global producers, never a fallback for nodes. */
   readonly hostResults?: HostResultPort
+  /** A durable index; null signals an unavailable deployment, omission is in-memory. */
+  readonly resultIndex?: ResultIndexStore | null
   /**
    * The host plane's own MCP servers, when this deployment mounted them.
    *
@@ -90,13 +91,34 @@ export interface Arcanist {
   readonly access: AgentAccessStore
   readonly targetStages: ContractStages
   readonly observations: ObservationStore
-  /** The 41 arcanist-owned contract tools; the host adds the subagent wrapper. */
+  /** Arcanist-owned contract tools; the host adds the subagent wrapper. */
   readonly toolSpecs: readonly ToolSpec[]
   readonly contextFor: ContextFor
+  /** A completion updates a previously admitted job; it cannot mint a new address. */
+  finishJob(
+    agent: string,
+    node: string,
+    nodeId: string,
+    job: {
+      readonly id: string
+      readonly lines: number
+      readonly bytes: number
+      readonly completed_ms?: number
+    },
+    workspace?: {
+      readonly name: string
+      readonly root: string | undefined
+      readonly registration?: string
+    },
+  ): Promise<string | undefined>
   /** Drop workspace listings that came from one replaced node identity. */
   forgetNodeId(nodeId: string): void
-  /** Drop one workspace a confirmed release removed, without touching a sibling. */
-  forgetWorkspace(nodeId: string, name: string): void
+  /**
+   * Drop one workspace a confirmed release removed, without touching a sibling.
+   * The registration token fences it from a reopened replacement; absent means
+   * fail safe and keep the mirrored entry.
+   */
+  forgetWorkspace(nodeId: string, name: string, registration?: string): void
   /** A notice may only use a unique binding reported by its authenticated node. */
   locateWorkspace(name: string, expectedNodeId?: string): WorkspaceLocation
 }

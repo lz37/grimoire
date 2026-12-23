@@ -33,22 +33,58 @@ export interface WorkspaceCatalogEntry {
   readonly name: string
   /** Canonical target-native root directory of the workspace. */
   readonly path: string
+  /** Durable registration token the node reported with this workspace. */
+  readonly registration?: string
 }
 
-/** The half of a workspace descriptor a root needs. */
-export type WorkspaceCatalogInfo = Pick<WorkspaceInfo, 'name' | 'path'>
+/** The fields a workspace descriptor needs to enter the mirror. */
+export type WorkspaceCatalogInfo = Pick<WorkspaceInfo, 'name' | 'path'> & {
+  /** Durable registration token; absent only for legacy fixtures/payloads. */
+  readonly registration?: string
+}
+
+/** One remembered workspace root and its durable registration token. */
+interface WorkspaceRecord {
+  readonly path: string
+  readonly registration?: string
+}
 
 /** One node's listing together with the identity that produced it. */
 interface NodeWorkspaces {
   readonly nodeId: string
-  readonly workspaces: Map<string, string>
+  readonly workspaces: Map<string, WorkspaceRecord>
+  /** Monotonic local revision, bumped by every mutation of this node's bucket. */
+  revision: number
+}
+
+/**
+ * A snapshot of what the mirror held before a request was sent.
+ *
+ * Compare it with [`WorkspaceCatalog.current`] after the answer arrives: an
+ * answer for an old node identity, a reopened registration, or a listing that
+ * raced a mutation must not overwrite the newer mirror state.
+ */
+export interface WorkspaceFence {
+  readonly node: string
+  readonly nodeId: string | undefined
+  readonly revision: number | undefined
+  readonly name: string | undefined
+  readonly present: boolean
+  readonly path: string | undefined
+  readonly registration: string | undefined
 }
 
 /** One node's workspaces in name order, compared by code point, not by locale. */
 function entriesOf(node: string, record: NodeWorkspaces): WorkspaceCatalogEntry[] {
   return [...record.workspaces.entries()]
     .toSorted(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-    .map(([name, path]) => ({ node, nodeId: record.nodeId, name, path }))
+    .map(([name, entry]) => ({
+      node,
+      nodeId: record.nodeId,
+      name,
+      path: entry.path,
+      ...(entry.registration === undefined ? {} : { registration: entry.registration }),
+    }))
 }
 
 /**
@@ -66,6 +102,8 @@ function entriesOf(node: string, record: NodeWorkspaces): WorkspaceCatalogEntry[
  */
 export class WorkspaceCatalog {
   readonly #nodes = new Map<string, NodeWorkspaces>()
+  /** Last whole-node revision issued per alias, surviving bucket deletion. */
+  readonly #lastRevision = new Map<string, number>()
 
   /** Every remembered workspace, ordered by node name and then workspace name. */
   list(node?: string): WorkspaceCatalogEntry[] {
@@ -81,45 +119,150 @@ export class WorkspaceCatalog {
       })
   }
 
-  /** Record one workspace the node reports. */
-  upsert(node: string, nodeId: string, info: WorkspaceCatalogInfo): void {
-    const record = this.#record(node, nodeId)
-    record.workspaces.set(info.name, info.path)
+  /** The authenticated node identity currently mirrored under one alias. */
+  nodeIdOf(node: string): string | undefined {
+    return this.#nodes.get(node)?.nodeId
   }
 
-  /** Replace one node's whole listing with the answer a node just gave. */
-  replace(node: string, nodeId: string, infos: readonly WorkspaceCatalogInfo[]): void {
-    const workspaces = new Map<string, string>()
-    for (const info of infos) workspaces.set(info.name, info.path)
-    this.#nodes.set(node, { nodeId, workspaces })
-  }
-
-  /** Forget one workspace, e.g. after a successful `workspace.close`. */
-  remove(node: string, name: string): void {
-    const record = this.#nodes.get(node)
-    if (record === undefined) return
-    record.workspaces.delete(name)
-    if (record.workspaces.size === 0) this.#nodes.delete(node)
+  /** The registration token currently mirrored for one workspace, if any. */
+  registrationOf(node: string, name: string): string | undefined {
+    return this.#nodes.get(node)?.workspaces.get(name)?.registration
   }
 
   /**
-   * Forget one workspace reported by exactly one node identity.
+   * Capture the mirror state a request is about to observe.
+   *
+   * With `name`, the fence compares that workspace's presence, path and
+   * registration; without it, the whole node bucket's identity and revision.
+   */
+  fence(node: string, name?: string): WorkspaceFence {
+    const record = this.#nodes.get(node)
+    if (name === undefined) {
+      return {
+        node,
+        nodeId: record?.nodeId,
+        revision: record?.revision ?? this.#lastRevision.get(node),
+        name: undefined,
+        present: record !== undefined,
+        path: undefined,
+        registration: undefined,
+      }
+    }
+    const entry = record?.workspaces.get(name)
+    return {
+      node,
+      nodeId: record?.nodeId,
+      revision: record?.revision,
+      name,
+      present: entry !== undefined,
+      path: entry?.path,
+      registration: entry?.registration,
+    }
+  }
+
+  /** Whether the mirror still matches a fence captured before the request. */
+  current(node: string, fence: WorkspaceFence): boolean {
+    if (fence.node !== node) return false
+    const record = this.#nodes.get(node)
+    if (record?.nodeId !== fence.nodeId) return false
+    if (fence.name === undefined) {
+      if (fence.present !== (record !== undefined)) return false
+      return (record?.revision ?? this.#lastRevision.get(node)) === fence.revision
+    }
+    const entry = record?.workspaces.get(fence.name)
+    if (fence.present !== (entry !== undefined)) return false
+    if (!fence.present) return true
+    return entry?.path === fence.path && entry?.registration === fence.registration
+  }
+
+  /** Record one workspace the node reports, unless its identity moved on. */
+  upsert(node: string, nodeId: string, info: WorkspaceCatalogInfo, fence?: WorkspaceFence): void {
+    if (fence !== undefined) {
+      if (!this.current(node, fence)) return
+      if (fence.nodeId !== undefined && fence.nodeId !== nodeId) return
+    }
+    const record = this.#record(node, nodeId)
+    record.workspaces.set(info.name, {
+      path: info.path,
+      ...(info.registration === undefined ? {} : { registration: info.registration }),
+    })
+    record.revision = this.#nextRevision(node)
+  }
+
+  /** Replace one node's whole listing with the answer a node just gave. */
+  replace(
+    node: string,
+    nodeId: string,
+    infos: readonly WorkspaceCatalogInfo[],
+    fence?: WorkspaceFence,
+  ): void {
+    if (fence !== undefined) {
+      if (!this.current(node, fence)) return
+      if (fence.nodeId !== undefined && fence.nodeId !== nodeId) return
+    }
+    const workspaces = new Map<string, WorkspaceRecord>()
+    for (const info of infos) {
+      workspaces.set(info.name, {
+        path: info.path,
+        ...(info.registration === undefined ? {} : { registration: info.registration }),
+      })
+    }
+    this.#nodes.set(node, {
+      nodeId,
+      workspaces,
+      revision: this.#nextRevision(node),
+    })
+  }
+
+  /**
+   * Forget one workspace, e.g. after a successful `workspace.close`.
+   *
+   * When `nodeId` or `registration` is supplied, the removal is conditional:
+   * a late close answer must not remove a newer node identity's or a reopened
+   * registration's entry under the same alias.
+   */
+  remove(node: string, name: string, nodeId?: string, registration?: string): void {
+    const record = this.#nodes.get(node)
+    if (record === undefined) return
+    if (nodeId !== undefined && record.nodeId !== nodeId) return
+    const entry = record.workspaces.get(name)
+    if (entry === undefined) return
+    if (registration !== undefined && entry.registration !== registration) return
+    record.workspaces.delete(name)
+    if (record.workspaces.size === 0) {
+      this.#nodes.delete(node)
+      this.#nextRevision(node)
+      return
+    }
+    record.revision = this.#nextRevision(node)
+  }
+
+  /**
+   * Forget one workspace reported by exactly one node identity and registration.
    *
    * A release answers with an identity, not an alias: the node may have been
    * renamed or replaced while the request was in flight, and an alias match
-   * would let the old answer delete the new machine's entry.
+   * would let the old answer delete the new machine's entry. The registration
+   * token fences the removal against a reopened workspace under the same name;
+   * without a token this fails safe and removes nothing.
    */
-  removeByIdentity(nodeId: string, name: string): void {
+  removeByIdentity(nodeId: string, name: string, registration?: string): void {
+    if (registration === undefined) return
     for (const [node, record] of this.#nodes) {
       if (record.nodeId !== nodeId) continue
+      const entry = record.workspaces.get(name)
+      if (entry === undefined || entry.registration !== registration) continue
       record.workspaces.delete(name)
-      if (record.workspaces.size === 0) this.#nodes.delete(node)
+      if (record.workspaces.size === 0) {
+        this.#nodes.delete(node)
+        this.#nextRevision(node)
+      } else record.revision = this.#nextRevision(node)
     }
   }
 
   /** Drop everything a node reported, without recording a new listing. */
   clearNode(node: string): void {
-    this.#nodes.delete(node)
+    if (this.#nodes.delete(node)) this.#nextRevision(node)
   }
 
   /**
@@ -133,16 +276,29 @@ export class WorkspaceCatalog {
   locate(name: string, expectedNodeId?: string): WorkspaceLocation {
     const matches: WorkspaceCatalogEntry[] = []
     for (const [node, record] of this.#nodes) {
-      const path = record.workspaces.get(name)
-      if (path === undefined) continue
-      matches.push({ node, nodeId: record.nodeId, name, path })
+      const entry = record.workspaces.get(name)
+      if (entry === undefined) continue
+      matches.push({
+        node,
+        nodeId: record.nodeId,
+        name,
+        path: entry.path,
+        ...(entry.registration === undefined ? {} : { registration: entry.registration }),
+      })
     }
     if (matches.length === 0) return { kind: 'unknown' }
     if (matches.length === 1) {
       if (expectedNodeId !== undefined && matches[0].nodeId !== expectedNodeId) {
         return { kind: 'unknown' }
       }
-      return { kind: 'unique', node: matches[0].node, path: matches[0].path }
+      const location = {
+        kind: 'unique' as const,
+        node: matches[0].node,
+        path: matches[0].path,
+        nodeId: matches[0].nodeId,
+        ...(matches[0].registration === undefined ? {} : { registration: matches[0].registration }),
+      }
+      return location
     }
     return {
       kind: 'ambiguous',
@@ -155,15 +311,30 @@ export class WorkspaceCatalog {
   /** Drop every listing that came from one node identity, wherever it is filed. */
   clearNodeId(nodeId: string): void {
     for (const [node, record] of this.#nodes) {
-      if (record.nodeId === nodeId) this.#nodes.delete(node)
+      if (record.nodeId !== nodeId) continue
+      this.#nodes.delete(node)
+      this.#nextRevision(node)
     }
+  }
+
+  /** Next whole-node revision for one alias; a deleted bucket never repeats it. */
+  #nextRevision(node: string): number {
+    const next = (this.#lastRevision.get(node) ?? 0) + 1
+    this.#lastRevision.set(node, next)
+    return next
   }
 
   /** The bucket for one identity, discarding a listing from another identity. */
   #record(node: string, nodeId: string): NodeWorkspaces {
     const existing = this.#nodes.get(node)
     if (existing !== undefined && existing.nodeId === nodeId) return existing
-    const fresh: NodeWorkspaces = { nodeId, workspaces: new Map() }
+    const fresh: NodeWorkspaces = {
+      nodeId,
+      workspaces: new Map(),
+      revision: this.#lastRevision.get(node) ?? 0,
+    }
+    // Callers assign the issued revision when they insert; #lastRevision only
+    // advances through #nextRevision so a deleted bucket cannot repeat one.
     this.#nodes.set(node, fresh)
     return fresh
   }
@@ -282,20 +453,30 @@ export class Bindings {
       node === undefined
         ? (await this.#registry.list()).filter((meta) => meta.online)
         : [await this.#registry.info(node)].filter((meta) => meta !== undefined)
-    const visible = permitNode === undefined ? metas : metas.filter((meta) => permitNode(meta.name))
     const rows: WorkspaceSummary[] = []
-    for (const meta of visible) {
+    for (const meta of metas) {
+      const visible = () =>
+        (permitNode === undefined || permitNode(meta.name)) &&
+        (meta.nodeId === undefined || this.#registry.nodeId(meta.name) === meta.nodeId)
+      if (!visible()) continue
       // The node answers its whole registration list; the model-facing page is
       // laid out later from these neutral facts.
+      const fence = this.#catalog.fence(meta.name)
       const answer = await this.#rpc.request<WorkspaceListResult>(
         meta.name,
         METHOD_WORKSPACE_LIST,
         {},
         { mirror: false },
       )
+      // Recheck after the await as well: never mirror or return a replaced node.
+      if (!visible()) continue
       const workspaces = Array.isArray(answer.workspaces) ? answer.workspaces : []
       if (meta.nodeId !== undefined) {
-        this.#catalog.replace(meta.name, meta.nodeId, workspaces)
+        if (fence.nodeId === undefined || fence.nodeId === meta.nodeId) {
+          this.#catalog.replace(meta.name, meta.nodeId, workspaces, fence)
+        } else {
+          this.#catalog.replace(meta.name, meta.nodeId, workspaces)
+        }
       }
       for (const info of workspaces) rows.push(summaryOf(meta.name, info))
     }

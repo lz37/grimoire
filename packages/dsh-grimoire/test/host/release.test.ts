@@ -217,20 +217,43 @@ describe('Agent workspace release', () => {
       agent: 'agent-1',
       workspaces: [
         { name: 'shared', outcome: 'released', holder_count: 1 },
-        { name: 'gone', outcome: 'closed', holder_count: 0 },
+        { name: 'gone', outcome: 'closed', holder_count: 0, registration: 'boot-a:gone' },
         { name: 'draining', outcome: 'closing', holder_count: 0 },
         { name: 'broken', outcome: 'failed', holder_count: 0, reason: 'cleanup_failed' },
       ],
     }))
     const releaser = createAgentWorkspaceReleaser({ hub, log: () => {} })
     const seen: string[][] = []
-    releaser.onReleased((nodeId, name) => seen.push([nodeId, name]))
+    releaser.onReleased((nodeId, name, registration) => seen.push([nodeId, name, registration]))
 
     await releaser.release('agent-1')
 
     // `released` still has another holder, `closing`/`failed` keep a binding the
-    // node can answer for; only `closed` removed it from the mirror.
-    expect(seen).toEqual([['id-alpha', 'gone']])
+    // node can answer for; only `closed` removed it from the mirror, fenced by
+    // the registration it actually closed.
+    expect(seen).toEqual([['id-alpha', 'gone', 'boot-a:gone']])
+  })
+
+  it('forwards the closed registration and fails safe when a closed row has none', async () => {
+    const lines: string[] = []
+    const { hub } = hubOf([meta('alpha')], async () => ({
+      agent: 'agent-1',
+      workspaces: [
+        { name: 'reopened', outcome: 'closed', holder_count: 0, registration: 'boot-a:old' },
+        { name: 'legacy', outcome: 'closed', holder_count: 0 },
+        { name: 'shared', outcome: 'released', holder_count: 1 },
+      ],
+    }))
+    const releaser = createAgentWorkspaceReleaser({ hub, log: (line) => lines.push(line) })
+    const seen: (readonly [string, string, string])[] = []
+    releaser.onReleased((nodeId, name, registration) => seen.push([nodeId, name, registration]))
+
+    await releaser.release('agent-1')
+
+    expect(seen).toEqual([['id-alpha', 'reopened', 'boot-a:old']])
+    expect(
+      lines.some((line) => line.includes('legacy') && line.includes('without a registration')),
+    ).toBe(true)
   })
 
   it('holds a same-id replacement open behind the delayed release', async () => {

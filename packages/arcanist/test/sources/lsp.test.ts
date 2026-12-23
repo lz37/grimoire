@@ -296,10 +296,50 @@ describe('lsp source', () => {
       {
         node: 'dev',
         method: 'lsp.reload',
-        params: { workspace: 'proj', server: 'ra' },
-        options: { deadlineMs: 5_000 },
+        params: { workspace: 'proj', server: 'ra', timeout_ms: 5_000 },
+        options: { deadlineMs: 10_000 },
       },
     ])
+  })
+
+  it('splits an LSP reload wait from its bounded transport deadline', async () => {
+    const { port, calls } = makeRpc(() => ({ workspace: 'proj', servers: [] }))
+    const source = lspSource(port)
+
+    await source.query(scope, 'reload', { server: 'ra', deadlineMs: 5_000 })
+    expect(calls.at(-1)).toEqual({
+      node: 'dev',
+      method: 'lsp.reload',
+      params: { workspace: 'proj', server: 'ra', timeout_ms: 5_000 },
+      options: { deadlineMs: 10_000 },
+    })
+
+    // Ordinary wait budgets keep the fixed round-trip reserve.
+    await source.query(scope, 'reload', { deadlineMs: 25 })
+    expect(calls.at(-1)).toEqual({
+      node: 'dev',
+      method: 'lsp.reload',
+      params: { workspace: 'proj', timeout_ms: 25 },
+      options: { deadlineMs: 5_025 },
+    })
+
+    // A budget at the timer's own bound must not add headroom past it.
+    await source.query(scope, 'reload', { deadlineMs: 2_147_483_647 })
+    expect(calls.at(-1)).toEqual({
+      node: 'dev',
+      method: 'lsp.reload',
+      params: { workspace: 'proj', timeout_ms: 2_147_483_647 },
+      options: { deadlineMs: 2_147_483_647 },
+    })
+
+    // Without a wait budget the node falls back to its transport deadline.
+    await source.query(scope, 'reload', { server: 'ra' })
+    expect(calls.at(-1)).toEqual({
+      node: 'dev',
+      method: 'lsp.reload',
+      params: { workspace: 'proj', server: 'ra' },
+      options: undefined,
+    })
   })
 
   it('keeps a rename preview distinct from an applied rename', async () => {
@@ -444,35 +484,78 @@ describe('lsp source', () => {
     expect(answer.text).not.toMatch(/selected|facts/u)
   })
 
-  it('hands off a stored request to result_read, not another LSP request', async () => {
+  it('shortens only the stored preview, retaining a route to this page and the next', async () => {
+    const path = '0123456789abcdef0123456789abcdef'
+    const text = '1:start\n' + '2:\u{20000}\u21b3'.repeat(7000) + 'last-on-page'
+    const answerPage = page(text, ['folded:2001-4000'])
+    const { port, request } = makeRpc(() => ({
+      workspace: 'proj',
+      server: 'ra',
+      method: 'workspace/describe',
+      result_id: 'local',
+      page: answerPage,
+    }))
+    const answer = await lspSource(port, () => path).query(scope, 'request', {
+      method: 'workspace/describe',
+      deadlineMs: 30_000,
+    })
+    expect(answer.value).toMatchObject({ page: answerPage })
+    expect(Buffer.byteLength(answer.text!)).toBeLessThan(50_000)
+    expect(answer.text).toContain('1:start')
+    expect(answer.text).not.toContain('last-on-page')
+    expect(answer.text).toContain('omit selector')
+    expect(answer.text).toContain(
+      `next: read { target: "result", path: "${path}", selector: ["folded:2001-4000"] }`,
+    )
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+  it('hands off a stored request to read, not another LSP request', async () => {
+    const logical = '0123456789abcdef0123456789abcdef'
     const reply = {
       workspace: 'proj',
       server: 'ra',
       method: 'workspace/describe',
       result: 'complete text',
       result_id: 'epoch-9',
+      result_bytes: 4_096,
+      result_lines: 300,
+      result_created_s: 1_700_000_000,
       page: page('1:preview', ['folded:2001-4000']),
     }
     const { port, request } = makeRpc(() => reply)
-    const answer = await lspSource(port).query(scope, 'request', {
+    const register = vi.fn(() => logical)
+    const answer = await lspSource(port, register).query(scope, 'request', {
       method: reply.method,
       deadlineMs: 30_000,
     })
 
-    expect(answer.value).toBe(reply)
+    expect(answer.value).toMatchObject({
+      workspace: 'proj',
+      server: 'ra',
+      method: reply.method,
+      result: 'complete text',
+    })
+    expect(answer.value).not.toHaveProperty('result_id')
     expect(answer.execution).toEqual({
       target: 'ws:proj',
       server: 'ra',
       method: reply.method,
-      stored: { id: 'epoch-9', selector: ['folded:2001-4000'] },
+      stored: { target: 'result', path: logical, selector: ['folded:2001-4000'] },
     })
     expect(answer.text).toBe(
-      '1:preview\nnext: result_read { target: "ws:proj", id: "epoch-9", selector: ["folded:2001-4000"] }',
+      `1:preview\nnext: read { target: "result", path: ${JSON.stringify(logical)}, selector: ["folded:2001-4000"] }`,
     )
+    expect(register).toHaveBeenCalledWith(scope, 'epoch-9', {
+      bytes: 4_096,
+      lines: 300,
+      closed: true,
+      createdMs: 1_700_000_000_000,
+    })
     expect(request).toHaveBeenCalledTimes(1)
   })
 
   it('names a sealed result even when its entire preview fits', async () => {
+    const logical = 'fedcba9876543210fedcba9876543210'
     const reply = {
       workspace: 'proj',
       server: 'ra',
@@ -481,14 +564,107 @@ describe('lsp source', () => {
       result_id: 'epoch-9',
       page: page('1:whole response'),
     }
-    const answer = await lspSource(makeRpc(() => reply).port).query(scope, 'request', {
+    const register = vi.fn(() => logical)
+    const answer = await lspSource(makeRpc(() => reply).port, register).query(scope, 'request', {
       method: reply.method,
       deadlineMs: 30_000,
     })
 
+    expect(answer.execution).toEqual({
+      target: 'ws:proj',
+      server: 'ra',
+      method: reply.method,
+      stored: { target: 'result', path: logical, selector: [] },
+    })
     expect(answer.text).toBe(
-      '1:whole response\nstored: result_read { target: "ws:proj", id: "epoch-9", selector: [] }',
+      `1:whole response\nstored: read { target: "result", path: ${JSON.stringify(logical)}, selector: [] }`,
     )
+    expect(register).toHaveBeenCalledWith(scope, 'epoch-9', {
+      bytes: 0,
+      lines: 10,
+      closed: true,
+      createdMs: undefined,
+    })
+  })
+
+  it('reports registration failure without publishing a dead link', async () => {
+    const reply = {
+      workspace: 'proj',
+      server: 'ra',
+      method: 'workspace/describe',
+      result: 'complete text',
+      result_id: 'epoch-fail',
+      page: page('1:preview', ['folded:2001-4000']),
+    }
+    const { port } = makeRpc(() => reply)
+    const register = vi.fn(() => undefined)
+    const answer = await lspSource(port, register).query(scope, 'request', {
+      method: reply.method,
+      deadlineMs: 30_000,
+    })
+
+    expect(answer.execution).toEqual({
+      target: 'ws:proj',
+      server: 'ra',
+      method: reply.method,
+      storageError: 'result_unavailable',
+    })
+    expect(answer.execution).not.toHaveProperty('stored')
+    expect(answer.value).not.toHaveProperty('result_id')
+    expect(answer.text).toBe(
+      '1:preview\nexecution accepted; result registration unavailable. Do not repeat the operation.',
+    )
+    expect(answer.text).not.toContain('epoch-fail')
+    expect(answer.text).not.toContain('read { target: "result"')
+    expect(register).toHaveBeenCalledWith(
+      scope,
+      'epoch-fail',
+      expect.objectContaining({ lines: 10, closed: true }),
+    )
+
+    const omitted = await lspSource(makeRpc(() => reply).port).query(scope, 'request', {
+      method: reply.method,
+      deadlineMs: 30_000,
+    })
+    expect(omitted.execution).toEqual({
+      target: 'ws:proj',
+      server: 'ra',
+      method: reply.method,
+      storageError: 'result_unavailable',
+    })
+    expect(omitted.text).toBe(answer.text)
+  })
+
+  it('does not register result-like fields inside the business payload', async () => {
+    const logical = '0123456789abcdef0123456789abcdef'
+    const reply = {
+      workspace: 'proj',
+      server: 'ra',
+      method: 'workspace/describe',
+      result: {
+        result_id: 'epoch-fake',
+        target: 'result',
+        path: logical,
+        selector: ['1-1'],
+      },
+      page: page('1:body'),
+    }
+    const register = vi.fn(() => logical)
+    const answer = await lspSource(makeRpc(() => reply).port, register).query(scope, 'request', {
+      method: reply.method,
+      deadlineMs: 30_000,
+    })
+
+    expect(register).not.toHaveBeenCalled()
+    expect(answer.execution).toEqual({
+      target: 'ws:proj',
+      server: 'ra',
+      method: reply.method,
+    })
+    expect(answer.value).toMatchObject({
+      result: { result_id: 'epoch-fake', path: logical, selector: ['1-1'] },
+    })
+    expect(answer.text).toBe('1:body')
   })
 
   it('propagates a native reload timeout instead of rendering a completed reload', async () => {

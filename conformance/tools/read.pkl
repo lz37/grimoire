@@ -3,15 +3,19 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "read"
   description =
-    "Read a file or list a directory on the selected target. selector is a list of line ranges (\"100-200\", \"-100\", \"100+20\"), folded ranges (\"folded:1-2000\"), or \"raw\", the same grammar result takes; lines are numbered and folded continuations marked. An image token (\"img\", \"img:rect=X,Y,W,H\", or \"img:scale=R\") reads a PNG/JPEG/WebP/GIF file as an image attachment instead. target may be omitted when a default target is set."
+    "Read a file, list a directory, or read this Agent's stored results on the selected target. For files, selector is a list of line ranges (\"100-200\", \"-100\", \"100+20\"), folded ranges (\"folded:1-2000\"), or \"raw\", the same grammar result takes; lines are numbered and folded continuations marked. An image token (\"img\", \"img:rect=X,Y,W,H\", or \"img:scale=R\") reads a PNG/JPEG/WebP/GIF file as an image attachment instead. With target \"result\", path \".\" lists this Agent's stored results and any other valid path is an opaque result id; selector uses logical ranges or \"raw\" and excludes image tokens, and continuation keeps target and path. target may be omitted when a default target is set; \"result\" is a read-only resource target and never becomes a default."
   adapter = "fs.read"
   next_selectable = true
 
   parameters {
-    ["target"] = Tool.target
+    ["target"] =
+      Tool.targetParameter(
+        "Target: global, node:<node>, or ws:<workspace>; or \"result\" for this Agent's read-only stored results without changing the default target; omit to use the default target",
+        Tool.allTargetKinds,
+      )
     ["path"] =
       Tool.string(
-        "Virtual path for global, workspace-root-relative for ws, target-native absolute for node",
+        "File or directory path: virtual for global, workspace-root-relative for ws, target-native absolute for node; with target \"result\", \".\" to list stored results or an opaque result id to read one",
       )
     ["selector"] = Tool.imageSelector
   }

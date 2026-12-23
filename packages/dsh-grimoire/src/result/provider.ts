@@ -6,7 +6,7 @@
  * `shell.run` result is. This provider is that store: it opens one namespace
  * directory, hands the core a synchronous storage adapter, and answers the two
  * questions the rest of the host asks — the wire's listing and page DTOs for
- * `result_ls`/`result_read`, and a body-only stream for a producer that is still
+ * stored reads, and a body-only stream for a producer that is still
  * running.
  *
  * Nothing here decides what a result is. Ids, folding, the tail, `Y`/`Yp`/`D`,
@@ -34,11 +34,13 @@ import {
   streamForeground,
   streamId,
   streamRelease,
+  streamState,
   streamTail,
   streamWrite,
 } from 'result-core-wasm'
 
 import { createResultFileBridge } from '#dsh-grimoire/result/bridge'
+import { openResultIndex } from '#dsh-grimoire/result/catalog'
 
 import type { Logger } from '@deepseek-ai/cordis'
 import type { FailureCode, HostResultPort, ResultReadInput } from 'arcanist'
@@ -52,6 +54,7 @@ import type {
 import type { Facts, ResultInfo, ResultListResult, ResultReadResult } from 'sigil'
 
 import type { ResultFileBridge } from '#dsh-grimoire/result/bridge'
+import type { ResultIndexCatalog } from '#dsh-grimoire/result/catalog'
 
 /**
  * Bytes one core write carries: the writer's own group size.
@@ -110,14 +113,15 @@ export interface HostResultProviderOptions {
  * is why the port stays optional in `RuntimePorts`.
  */
 export interface HostResultProvider extends HostResultPort {
+  readonly index: ResultIndexCatalog
   /** Start one body-only result for one Agent. */
   foreground(agentId: string, maxBytes: number): ForegroundResultStream
   /**
-   * Run one core sweep: idle and absolute lifetime first, then the quota.
+   * Run one core sweep and reclaim expired host result metadata.
    *
-   * `undefined` means the sweep could not run; the failure is in the log. The
-   * provider swallows it on purpose — a plugin lifecycle timer calling this must
-   * never take the host down.
+   * `undefined` means the core sweep could not run; the failure is in the log.
+   * The provider swallows failures on purpose — a plugin lifecycle timer calling
+   * this must never take the host down.
    */
   sweep(): SweepReport | undefined
   /** Release every stream and file handle. Deletes nothing; idempotent. */
@@ -147,6 +151,7 @@ function wireFacts(facts: ResultFacts): Facts {
       : { incomplete_reason: facts.incomplete_reason }),
     ...(facts.exit_code === undefined ? {} : { exit_code: facts.exit_code }),
     ...(facts.signal === undefined ? {} : { signal: facts.signal }),
+    ...(facts.created_s === undefined ? {} : { created_s: facts.created_s }),
     ...(facts.duration_ms === undefined ? {} : { duration_ms: facts.duration_ms }),
     ...(facts.parts === undefined ? {} : { parts: facts.parts.map((part) => ({ ...part })) }),
   }
@@ -189,20 +194,27 @@ class Results implements HostResultProvider {
   readonly #store: number
   readonly #files: ResultFileBridge
   readonly #log: Pick<Logger, 'warn'>
+  readonly #nowMs: () => number
   readonly #streams = new Set<ForegroundBody>()
   readonly sweepIntervalMs: number
   #closed = false
 
+  readonly index: ResultIndexCatalog
+
   constructor(
+    index: ResultIndexCatalog,
     store: number,
     sweepIntervalMs: number,
     files: ResultFileBridge,
     log: Pick<Logger, 'warn'>,
+    nowMs: () => number,
   ) {
+    this.index = index
     this.#store = store
     this.sweepIntervalMs = sweepIntervalMs
     this.#files = files
     this.#log = log
+    this.#nowMs = nowMs
   }
 
   /** Whether the store was released; a stream asks before it reports. */
@@ -284,6 +296,13 @@ class Results implements HostResultProvider {
   sweep(): SweepReport | undefined {
     if (this.#closed) return undefined
     try {
+      this.index.sweep?.(this.#nowMs())
+    } catch (thrown) {
+      this.#log.warn(
+        `result store: index sweep failed: ${thrown instanceof Error ? thrown.message : String(thrown)}`,
+      )
+    }
+    try {
       return storeSweep(this.#store)
     } catch (thrown) {
       const failure = asCoreError(thrown)
@@ -355,6 +374,16 @@ class ForegroundBody implements ForegroundResultStream {
     // not by the caller: a producer that ran into the ceiling produced a result the
     // node cancelled, and the file has to say so.
     const facts = core(() => streamFinish(handle, this.#ceiling ? 'ceiling' : 'source-end'))
+    // A failed append or seal reports facts (with `disconnect`) and may leave a
+    // result id behind without ever writing the `end` record. The stream's own
+    // state is the authority; never publish a stream that is still open, and
+    // check before releasing the handle.
+    if (!core(() => streamState(handle)).closed) {
+      this.#drop()
+      throw new CoreError('gone', 'the result stream did not close; its answer is unavailable', {
+        reason: 'result_unavailable',
+      })
+    }
     // The tail is read after the close: the last unterminated line only folds out
     // when the core finishes the stream.
     const tail = core(() => streamTail(handle))
@@ -416,9 +445,11 @@ class ForegroundBody implements ForegroundResultStream {
  * @throws CoreError when the directory or the store cannot be opened.
  */
 export function createHostResultProvider(options: HostResultProviderOptions): HostResultProvider {
+  const nowMs = options.nowMs ?? Date.now
+  const index = openResultIndex(options.path)
   const files = createResultFileBridge({
     root: options.path,
-    nowMs: options.nowMs ?? Date.now,
+    nowMs,
     warn: (message) => options.log.warn(message),
   })
   try {
@@ -426,7 +457,7 @@ export function createHostResultProvider(options: HostResultProviderOptions): Ho
       openStore(options.limits === undefined ? undefined : { limits: options.limits }, files),
     )
     const opened = core(() => storeEpoch(store))
-    return new Results(store, opened.limits.sweepIntervalMs, files, options.log)
+    return new Results(index, store, opened.limits.sweepIntervalMs, files, options.log, nowMs)
   } catch (thrown) {
     // Nothing was registered, but the bridge may still hold the handles the failed
     // open created; releasing them here is what keeps a refused startup from

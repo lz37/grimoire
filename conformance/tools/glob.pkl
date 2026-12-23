@@ -8,13 +8,15 @@ tool = new Tool.Tool {
 
   parameters {
     ["target"] = Tool.nodeTarget
-    ["path"] = Tool.string("Directory to search: relative for a ws target, absolute otherwise")
+    ["path"] =
+      Tool.string(
+        "Directory to search. Omit for the workspace root or the node's safe default directory. Explicit paths are workspace-relative or node-absolute.",
+      )
     ["pattern"] = Tool.string("Glob pattern matched against paths under path")
     ["selector"] = Tool.selector
   }
 
   required {
-    "path"
     "pattern"
   }
 }

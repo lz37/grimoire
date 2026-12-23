@@ -3,7 +3,7 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "mcp_tool_call"
   description =
-    "Call one MCP tool. An isError response is a tool rejection. Read oversized output with `result_read` on the same target."
+    "Call one MCP tool. An isError response is a tool rejection. Read oversized output with `read` using {target: \"result\", path: \"<opaque-id>\", selector?}."
   adapter = "mcp.tool_call"
   resultable = true
 
@@ -12,14 +12,20 @@ tool = new Tool.Tool {
     ["server"] = Tool.string("MCP server name.")
     ["tool"] = Tool.string("Name of the tool to call.")
     ["arguments"] = Tool.object("Arguments passed directly to the MCP tool.")
-    ["timeout"] =
-      Tool.integer("Request budget in milliseconds; the node cancels the MCP call at it", 1)
+    ["timeout"] = (
+      Tool.boundedInteger(
+        "Request budget in milliseconds; defaults to 120000; the node cancels the MCP call at it",
+        1,
+        Tool.budgetMaxMs,
+      )
+    ) {
+      default = 120000
+    }
   }
 
   required {
     "server"
     "tool"
-    "timeout"
   }
 }
 

@@ -57,7 +57,12 @@ class IntegerParameter extends Parameter {
   type = "integer"
   minimum: Int? = null
   maximum: Int? = null
+  /// Applied by contract validation only when the caller omits this parameter.
+  default: Int? = null
 }
+
+/// Largest millisecond budget: the setTimeout limit minus five seconds of transport headroom.
+budgetMaxMs: Int = 2147478647
 
 class BooleanParameter extends Parameter {
   type = "boolean"

@@ -53,11 +53,12 @@ export interface AgentWorkspaceReleaser {
   /**
    * Observe one workspace a successful release removed.
    *
-   * The host workspace mirror is keyed by node identity; a release bypasses the
-   * mirroring RPC, so the core needs this fact to stop reporting a name the node
-   * already deleted.
+   * The host workspace mirror is keyed by node identity and fenced by the
+   * closed registration; a release bypasses the mirroring RPC, so the core
+   * needs this fact to stop reporting a name the node already deleted without
+   * erasing a reopened replacement.
    */
-  onReleased(listener: (nodeId: string, name: string) => void): void
+  onReleased(listener: (nodeId: string, name: string, registration: string) => void): void
   /**
    * Wait for every release attempt still on the wire and every storage write
    * still in flight. Safe to call repeatedly.
@@ -187,7 +188,7 @@ export function createAgentWorkspaceReleaser(options: {
   /** Every storage write started by this instance, for detach/settle. */
   const storageWrites = new Set<Promise<void>>()
   /** Hosts that drop a name once a release reports the workspace closed. */
-  const releaseListeners = new Set<(nodeId: string, name: string) => void>()
+  const releaseListeners = new Set<(nodeId: string, name: string, registration: string) => void>()
   /**
    * Opens this instance allowed while durable storage was not yet restored.
    * A persisted row for such a key is a generation conflict: the open may have
@@ -414,6 +415,7 @@ export function createAgentWorkspaceReleaser(options: {
     const rows: Array<{
       readonly name: string
       readonly outcome: 'closed' | 'released' | 'closing' | 'failed'
+      readonly registration?: string
       readonly reason?: string
     }> = []
     for (const raw of rawRows) {
@@ -425,6 +427,7 @@ export function createAgentWorkspaceReleaser(options: {
       }
       const name = Reflect.get(raw, 'name')
       const outcome = Reflect.get(raw, 'outcome')
+      const registration = Reflect.get(raw, 'registration')
       const reason = Reflect.get(raw, 'reason')
       if (
         typeof name !== 'string' ||
@@ -432,6 +435,7 @@ export function createAgentWorkspaceReleaser(options: {
           outcome !== 'released' &&
           outcome !== 'closing' &&
           outcome !== 'failed') ||
+        (registration !== undefined && typeof registration !== 'string') ||
         (reason !== undefined && typeof reason !== 'string')
       ) {
         options.log(
@@ -439,7 +443,12 @@ export function createAgentWorkspaceReleaser(options: {
         )
         return false
       }
-      rows.push({ name, outcome, ...(reason === undefined ? {} : { reason }) })
+      rows.push({
+        name,
+        outcome,
+        ...(registration === undefined ? {} : { registration }),
+        ...(reason === undefined ? {} : { reason }),
+      })
     }
     for (const row of rows) {
       if (row.outcome === 'failed') {
@@ -453,9 +462,18 @@ export function createAgentWorkspaceReleaser(options: {
       // `closed` is the only outcome whose binding is already gone; `released`
       // means another holder remains, `closing`/`failed` leave it addressable.
       if (row.outcome !== 'closed') continue
+      const registration = row.registration
+      if (registration === undefined) {
+        // Without the closed registration there is no fence against a reopened
+        // workspace under the same name: keep the mirror entry, fail safe.
+        options.log(
+          `sigil: workspace release for agent ${entry.agent} closed ${entry.node}/${row.name} without a registration; not updating the mirror`,
+        )
+        continue
+      }
       for (const listener of releaseListeners) {
         try {
-          listener(entry.nodeId, row.name)
+          listener(entry.nodeId, row.name, registration)
         } catch (error) {
           options.log(
             `sigil: workspace release mirror update failed for ${entry.node}/${row.name}: ${describeError(error)}`,
@@ -789,7 +807,9 @@ export function createAgentWorkspaceReleaser(options: {
     }
   }
 
-  const onReleased = (listener: (nodeId: string, name: string) => void): void => {
+  const onReleased = (
+    listener: (nodeId: string, name: string, registration: string) => void,
+  ): void => {
     releaseListeners.add(listener)
   }
 

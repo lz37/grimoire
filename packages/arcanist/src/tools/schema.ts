@@ -12,6 +12,7 @@ export type JsonSchema =
       readonly type: 'integer'
       readonly minimum?: number
       readonly maximum?: number
+      readonly default?: number
       readonly description?: string
     }
   | { readonly type: 'boolean'; readonly description?: string }

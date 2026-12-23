@@ -97,13 +97,17 @@ for (const contract of CONTRACTS) {
     advisories,
   } = contract
   const { timeout } = parameters.properties
+  const defaultValue =
+    timeout?.type === 'integer'
+      ? (timeout.default ?? (adapter === 'wait.settle' ? DEFAULT_WAIT_TIMEOUT_MS : undefined))
+      : undefined
   const budget =
     timeout?.type === 'integer'
       ? {
           unit: adapter.startsWith('lsp.') ? 's' : 'ms',
           min: timeout.minimum,
           max: timeout.maximum,
-          ...(adapter === 'wait.settle' ? { default: DEFAULT_WAIT_TIMEOUT_MS } : {}),
+          ...(defaultValue === undefined ? {} : { default: defaultValue }),
         }
       : undefined
   console.log(

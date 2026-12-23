@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
+import { CONTRACTS } from '#arcanist/contracts/catalog'
 import { CoreError } from '#arcanist/domain/errors'
 import {
   mcpList,
@@ -9,6 +10,7 @@ import {
   mcpToolCall,
   mcpToolDescribe,
 } from '#arcanist/operations/mcp'
+import { validateArguments } from '#arcanist/tools/pipeline'
 
 import { makeContext } from '../support/context.js'
 
@@ -311,7 +313,7 @@ describe('mcpToolCall', () => {
     )
   })
 
-  it('forwards the required timeout as the node request deadline', async () => {
+  it('forwards an explicit timeout as the node request deadline', async () => {
     const call = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ call }) })
 
@@ -361,7 +363,7 @@ describe('mcpToolCall', () => {
     )
   })
 
-  it('keeps a workspace target on the node plane with the required budget', async () => {
+  it('keeps a workspace target on the node plane with the explicit budget', async () => {
     const call = vi.fn(ok)
     const hostCall = vi.fn(ok)
     const ctx = context(project, {
@@ -382,7 +384,42 @@ describe('mcpToolCall', () => {
     expect(hostCall).not.toHaveBeenCalled()
   })
 
-  it('refuses to call without the contract timeout', async () => {
+  it('passes programBytes to the host only when the call context carries a program budget', async () => {
+    const hostCall = vi.fn(ok)
+    const ctx = context(host, {
+      mcp: mcpWith({ hostCall }),
+      program: { maxBytes: 4096 },
+    })
+
+    await mcpToolCall({ server: 'files', tool: 'ping', timeout: 1000 }, ctx)
+
+    expect(hostCall).toHaveBeenCalledWith(
+      'files',
+      'ping',
+      {},
+      {
+        timeout: 1000,
+        signal: ctx.signal,
+        agent: ctx.agentId,
+        programBytes: 4096,
+      },
+    )
+  })
+
+  it('applies the Pkl default only on omission and keeps an explicit MCP call budget', async () => {
+    const contract = CONTRACTS.find((entry) => entry.name === 'mcp_tool_call')
+    if (contract === undefined) throw new Error('missing mcp_tool_call contract')
+    const omitted = validateArguments(contract.parameters, { server: 'files', tool: 'ping' })
+    expect(omitted.timeout).toBe(120_000)
+    const explicit = validateArguments(contract.parameters, {
+      server: 'files',
+      tool: 'ping',
+      timeout: 5,
+    })
+    expect(explicit.timeout).toBe(5)
+  })
+
+  it('leaves an unvalidated omission to the contract boundary instead of inventing a budget', async () => {
     const hostCall = vi.fn(ok)
     const ctx = context(host, { mcp: mcpWith({ hostCall }) })
 
@@ -435,6 +472,23 @@ describe('mcpReload', () => {
 
     expect(hostReload).toHaveBeenCalledWith('files', 2500)
     expect(reload).not.toHaveBeenCalled()
+  })
+
+  it('applies the Pkl MCP reload default only when timeout is omitted', async () => {
+    const contract = CONTRACTS.find((entry) => entry.name === 'mcp_reload')
+    if (contract === undefined) throw new Error('missing mcp_reload contract')
+    const omitted = validateArguments(contract.parameters, {})
+    expect(omitted.timeout).toBe(60_000)
+    const reload = vi.fn(ok)
+    const ctx = context(dev, { mcp: mcpWith({ reload }) })
+
+    await mcpReload(omitted, ctx)
+
+    expect(reload).toHaveBeenCalledWith(
+      { node: 'dev', workspace: undefined, root: undefined },
+      undefined,
+      60_000,
+    )
   })
 })
 

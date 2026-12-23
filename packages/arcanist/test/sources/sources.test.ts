@@ -1,22 +1,21 @@
 import { describe, expect, it, vi } from 'vitest'
 
+import { MemoryAgentAccessStore } from '#arcanist/domain/access'
+import { createArcanist } from '#arcanist/runtime/compose'
 import { globalSource } from '#arcanist/sources/global'
 import { lspSource } from '#arcanist/sources/lsp'
 import { nodeSource } from '#arcanist/sources/node'
-import { resultSource } from '#arcanist/sources/result'
 import { workspaceSource } from '#arcanist/sources/workspace'
-
-import type { ResultListResult, ResultReadResult } from 'sigil'
 
 import type {
   BindingPort,
   GlobalStorePort,
-  HostResultPort,
   NodeInfo,
   NodeRegistryPort,
   RpcPort,
   WorkspaceSummary,
 } from '#arcanist/ports/types'
+import type { ResultEntry, ResultIndexStore } from '#arcanist/runtime/result-index'
 import type { Produced } from '#arcanist/tools/produced'
 
 /** The body every source answer here carries; a missing one is a test failure. */
@@ -700,167 +699,143 @@ describe('lsp source', () => {
   })
 })
 
-describe('result source', () => {
-  const listText =
-    '1:| Result | Status | Lines | Bytes |\n' +
-    '2:| --- | --- | --- | --- |\n' +
-    '3:| 3-1k | closed | 2 | 10 |'
-  const listResult: ResultListResult = {
-    results: [
-      {
-        id: '3-1k',
-        bytes: 10,
-        lines: 2,
-        created_s: 1,
-        last_read_s: 2,
-        closed: true,
-      },
-    ],
-    total: 1,
-    page: {
-      text: listText,
-      first_line: 1,
-      last_line: 3,
-      total_lines: 3,
-      truncated: true,
-      next_selector: ['4-4'],
-    },
-  }
-  const readResult: ResultReadResult = {
-    text: '1:ok',
-    first_line: 1,
-    last_line: 1,
-    total_lines: 2,
-    truncated: false,
-    closed: true,
-    next_selector: ['2-2'],
-    facts: {
-      bytes_seen: 10,
-      bytes_kept: 10,
-      total_lines: 2,
-      head_dropped: false,
-      partial_first_line: false,
-      source_complete: true,
-    },
-  }
-
-  it('lists and reads through the node with target continuations', async () => {
+describe('result target through the runtime', () => {
+  it('registers an authorized shell receipt, lists it, and reads its page', async () => {
+    const access = new MemoryAgentAccessStore()
+    access.registerRoot('agent')
     const requests: { node: string; method: string; params: unknown }[] = []
     const rpc: RpcPort = {
       async request<T>(node: string, method: string, params: unknown): Promise<T> {
         requests.push({ node, method, params })
-        return (method === 'result.list' ? listResult : readResult) as T
+        if (method === 'shell.run') {
+          return {
+            resolved_as: 'bash',
+            tail: { stdout: 'ok', stderr: '' },
+            id: 'local-1',
+            facts: {
+              bytes_seen: 10,
+              bytes_kept: 10,
+              total_lines: 2,
+              head_dropped: false,
+              partial_first_line: false,
+              source_complete: true,
+              exit_code: 0,
+            },
+          } as T
+        }
+        if (method === 'result.read') {
+          return {
+            text: '1:ok',
+            first_line: 1,
+            last_line: 1,
+            total_lines: 2,
+            truncated: true,
+            next_selector: ['2-2'],
+            closed: true,
+            facts: {
+              bytes_seen: 10,
+              bytes_kept: 10,
+              total_lines: 2,
+              head_dropped: false,
+              partial_first_line: false,
+              source_complete: true,
+            },
+          } as T
+        }
+        throw new Error(`unexpected rpc ${method}`)
       },
     }
-    const hostList = vi.fn<HostResultPort['list']>(async () => listResult)
-    const hostRead = vi.fn<HostResultPort['read']>(async () => readResult)
-    const source = resultSource(rpc, 'agent', { list: hostList, read: hostRead })
-
-    const listed = await source.list({ node: 'dev' })
-    expect(listed.value).toMatchObject({
-      results: [{ id: '3-1k' }],
-      total: 1,
-      page: { last_line: 3, total_lines: 3, truncated: true },
+    const registry: NodeRegistryPort = {
+      list: async () => [{ name: 'alpha', online: true, nodeId: 'alpha-id' }],
+      info: async (name) =>
+        name === 'alpha' ? { name, online: true, nodeId: 'alpha-id' } : undefined,
+      nodeId: (name) => (name === 'alpha' ? 'alpha-id' : undefined),
+      resultRetention: () => ({
+        store_id: 'a'.repeat(32),
+        idle_ttl_ms: 60_000,
+        max_lifetime_ms: 120_000,
+      }),
+    }
+    const rows = new Map<string, readonly ResultEntry[]>()
+    const resultIndex: ResultIndexStore = {
+      load: (agentId) => rows.get(agentId) ?? [],
+      save: (agentId, entries) => {
+        rows.set(agentId, entries)
+      },
+    }
+    const arcanist = createArcanist({
+      access,
+      rpc,
+      registry,
+      resultIndex,
+      global: {
+        list: async () => [],
+        read: async () => ({ body: '', updatedAt: 0 }),
+        write: async () => ({ updatedAt: 0 }),
+        delete: async () => {},
+      },
+      image: {
+        read: async () => {
+          throw new Error('image reads are not part of this test')
+        },
+      },
+      wait: {
+        settle: async () => ({
+          jobs: [],
+          subagents: [],
+          pendingJobs: [],
+          pendingSubagents: [],
+          outcome: 'ready',
+        }),
+      },
+      clock: { now: () => 1_000 },
+      metrics: { observe: () => {} },
     })
-    // The body is the shared renderer's page, byte for byte; only the envelope
-    // line is the source's.
-    expect(listed.text).toBe(
-      `${listText}\nnext: result_ls { target: "node:dev", selector: ["4-4"] }`,
-    )
+    const specs = new Map(arcanist.toolSpecs.map((spec) => [spec.name, spec]))
+    const call = (name: string, args: object) => {
+      const spec = specs.get(name)
+      if (spec === undefined) throw new Error(`missing spec ${name}`)
+      return spec.execute(
+        args,
+        arcanist.contextFor({
+          agentId: 'agent',
+          signal: new AbortController().signal,
+          log: () => {},
+        }),
+      )
+    }
 
-    const page = await source.read({ node: 'dev' }, '3-1k', { selector: ['1-1'] })
-    expect(page.text).toContain('1:ok')
-    expect(page.text).toContain(
-      'next: result_read { target: "node:dev", id: "3-1k", selector: ["2-2"] }',
-    )
+    const shell = await call('shell', {
+      target: 'node:alpha',
+      command: 'echo ok',
+      timeout: 20_000,
+    })
+    const stored = shell.execution?.stored
+    if (stored === undefined) throw new Error('the shell answer carried no result receipt')
+    expect(stored.target).toBe('result')
+    expect(stored.path).toMatch(/^[0-9a-f]{32}$/u)
+    expect(stored).not.toHaveProperty('id')
+    expect(rows.get('agent')).toHaveLength(1)
 
+    const listed = await call('read', { target: 'result', path: '.' })
+    expect(listed.value).toMatchObject({ total: 1 })
+    expect(listed.text).toContain(stored.path)
+
+    const page = await call('read', stored)
+    expect(page.text).toBe(
+      `1:ok\nnext: read { target: "result", path: ${JSON.stringify(stored.path)}, selector: ["2-2"] }`,
+    )
     expect(requests).toEqual([
-      { node: 'dev', method: 'result.list', params: {} },
-      { node: 'dev', method: 'result.read', params: { id: '3-1k', selector: ['1-1'] } },
+      {
+        node: 'alpha',
+        method: 'shell.run',
+        params: expect.objectContaining({ command: 'echo ok' }),
+      },
+      {
+        node: 'alpha',
+        method: 'result.read',
+        params: { id: 'local-1', selector: stored.selector },
+      },
     ])
-    expect(hostList).not.toHaveBeenCalled()
-    expect(hostRead).not.toHaveBeenCalled()
-  })
-
-  it('hands a workspace continuation back as ws:<name>', async () => {
-    const rpc: RpcPort = {
-      async request<T>(): Promise<T> {
-        return readResult as T
-      },
-    }
-    const source = resultSource(rpc, 'agent')
-
-    const page = await source.read({ node: 'dev', workspace: 'proj' }, '3-1k', {})
-
-    expect(page.text).toContain(
-      'next: result_read { target: "ws:proj", id: "3-1k", selector: ["2-2"] }',
-    )
-  })
-
-  it('reads the host store for the global place with the calling agent id', async () => {
-    const rpc: RpcPort = {
-      async request<T>(): Promise<T> {
-        throw new Error('the node provider must not answer a global result call')
-      },
-    }
-    const hostList = vi.fn<HostResultPort['list']>(async () => listResult)
-    const hostRead = vi.fn<HostResultPort['read']>(async () => readResult)
-    const source = resultSource(rpc, 'agent-7', { list: hostList, read: hostRead })
-
-    const listed = await source.list({ kind: 'global' }, ['-100'])
-    expect(listed.value).toMatchObject({
-      results: [{ id: '3-1k' }],
-      page: { next_selector: ['4-4'] },
-    })
-    expect(listed.text).toBe(`${listText}\nnext: result_ls { target: "global", selector: ["4-4"] }`)
-    expect(hostList.mock.calls).toEqual([['agent-7', ['-100']]])
-
-    const page = await source.read({ kind: 'global' }, '3-1k', { selector: ['1-1'] })
-    expect(page.text).toContain(
-      'next: result_read { target: "global", id: "3-1k", selector: ["2-2"] }',
-    )
-    expect(hostRead.mock.calls).toEqual([['agent-7', '3-1k', { selector: ['1-1'] }]])
-  })
-
-  it('answers only the page body when the listing has nothing left', async () => {
-    const terminal: ResultListResult = {
-      ...listResult,
-      page: {
-        text: listText,
-        first_line: 1,
-        last_line: 3,
-        total_lines: 3,
-        truncated: false,
-      },
-    }
-    const rpc: RpcPort = {
-      async request<T>(): Promise<T> {
-        return terminal as T
-      },
-    }
-    const source = resultSource(rpc, 'agent')
-
-    const listed = await source.list({ node: 'dev' }, ['3-3'])
-
-    expect(listed.value).toBe(terminal)
-    expect(listed.text).toBe(listText)
-  })
-
-  it('refuses the global place when no host provider is mounted', async () => {
-    const rpc: RpcPort = {
-      async request<T>(): Promise<T> {
-        throw new Error('the node provider must not answer a global result call')
-      },
-    }
-    const source = resultSource(rpc, 'agent')
-
-    await expect(source.list({ kind: 'global' })).rejects.toMatchObject({
-      code: 'gone',
-      data: { reason: 'result_unavailable' },
-    })
-    await expect(source.read({ kind: 'global' }, '3-1k', {})).rejects.toMatchObject({
-      code: 'gone',
-      data: { reason: 'result_unavailable' },
-    })
   })
 })

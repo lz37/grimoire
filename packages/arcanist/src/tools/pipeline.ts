@@ -9,6 +9,7 @@ import type { ContractParameters, ContractSchema, ToolContract } from '#arcanist
 import type { Json } from '#arcanist/domain/errors'
 import type { ResolvedTarget, Target } from '#arcanist/domain/target'
 import type { Advisory } from '#arcanist/tools/advisory'
+import type { Execution } from '#arcanist/tools/outcome'
 import type { Produced } from '#arcanist/tools/produced'
 import type { ToolContext } from '#arcanist/tools/spec'
 
@@ -75,7 +76,7 @@ function field(path: string, name: string): string {
 function invalid(at: string, problem: string, extra: Readonly<Record<string, Json>> = {}): never {
   throw new CoreError(
     'bad_frame',
-    `invalid arguments: ${at === '' ? 'arguments' : at} ${problem}`,
+    `invalid arguments: ${at === '' ? 'arguments' : at} ${problem}${typeof extra.minimum === 'number' ? `; example: ${at}=${extra.minimum}` : ''}`,
     {
       reason: 'invalid_arguments',
       field: at,
@@ -91,7 +92,7 @@ function invalid(at: string, problem: string, extra: Readonly<Record<string, Jso
  * The rules are the subset and nothing more: required properties must be
  * present, a closed object rejects names it does not declare, an array checks
  * each item, a string checks its enum, and a safe integer checks its bounds.
- * Nothing is coerced, an optional property that was not passed stays absent, and
+ * Nothing is coerced, only absent fields may receive declared defaults, and
  * values are copied into a fresh record through their property names — a
  * `__proto__` argument is data, never a prototype.
  */
@@ -108,19 +109,28 @@ function validateNode(schema: ContractSchema, value: unknown, path: string): Jso
     }
     case 'integer': {
       if (typeof value !== 'number') {
-        return invalid(path, 'type', { expected: 'integer', received: received(value) })
+        return invalid(path, 'type', {
+          expected: 'integer',
+          received: received(value),
+          ...(schema.minimum === undefined ? {} : { minimum: schema.minimum }),
+        })
       }
       if (!Number.isSafeInteger(value)) {
         return invalid(path, 'unsafe_integer', {
           expected: 'safe integer',
           received: received(value),
+          ...(schema.minimum === undefined ? {} : { minimum: schema.minimum }),
         })
       }
       if (schema.minimum !== undefined && value < schema.minimum) {
         return invalid(path, 'minimum', { minimum: schema.minimum, received: value })
       }
       if (schema.maximum !== undefined && value > schema.maximum) {
-        return invalid(path, 'maximum', { maximum: schema.maximum, received: value })
+        return invalid(path, 'maximum', {
+          ...(schema.minimum === undefined ? {} : { minimum: schema.minimum }),
+          maximum: schema.maximum,
+          received: value,
+        })
       }
       return value
     }
@@ -163,6 +173,8 @@ function validateObject(
       entries.push([name, validateNode(child, value[name], at)])
     } else if (schema.required.includes(name)) {
       invalid(at, 'missing', { expected: 'required property' })
+    } else if (child.type === 'integer' && child.default !== undefined) {
+      entries.push([name, child.default])
     }
   }
   const unknown = Object.keys(value).filter((name) => !Object.hasOwn(schema.properties, name))
@@ -254,6 +266,7 @@ function projectOutcome(contract: ToolContract, produced: Produced): Produced {
     produced.isError === true ? given : given.filter((advisory) => declared.has(advisory.kind))
   return {
     value: produced.value,
+    ...(produced.program === undefined ? {} : { program: produced.program }),
     ...(produced.execution === undefined ? {} : { execution: produced.execution }),
     ...(produced.text === undefined ? {} : { text: produced.text }),
     ...(produced.parts === undefined ? {} : { parts: produced.parts }),
@@ -284,6 +297,37 @@ function failureProduced(error: CoreError): Produced {
     ...(advice === undefined ? {} : { advisories: [advice] }),
     isError: true,
   }
+}
+
+const recoveryNotes = {
+  not_dispatched: 'The request was not dispatched.',
+  unknown: 'Completion is unknown. Inspect the original target before repeating this operation.',
+  in_progress: 'The reload was accepted. Inspect its status rather than restarting it.',
+  read_only: 'The operation ran. Recover only the result; do not repeat the operation.',
+} as const
+
+function recoveryFor(adapter: string, error: unknown, failure: CoreError): Execution['recovery'] {
+  if (isSigilError(error) && error.delivery === 'unsent') return 'not_dispatched'
+  if (isSigilError(error) && error.delivery === 'sent') return 'unknown'
+  const data = isRecord(failure.data) ? failure.data : undefined
+  if (
+    failure.code === 'gone' &&
+    adapter === 'mcp.tool_call' &&
+    data?.reason === 'result_unavailable'
+  ) {
+    if (data.execution_completed === true) return 'read_only'
+    if (error instanceof CoreError) return 'not_dispatched'
+  }
+  if (
+    failure.code === 'timeout' &&
+    (adapter === 'mcp.reload' || adapter === 'lsp.reload') &&
+    data?.reason === adapter.replace('.', '_') + '_in_progress'
+  )
+    return 'in_progress'
+  if (failure.code === 'timeout' || failure.code === 'cancelled') {
+    return data?.dispatched === false && error instanceof CoreError ? 'not_dispatched' : 'unknown'
+  }
+  return undefined
 }
 
 /** Expected local and node wire failures share one neutral outcome; defects do not. */
@@ -322,25 +366,40 @@ export async function executeContract(
   let resolved: ResolvedTarget | undefined
   try {
     args = validateArguments(contract.parameters, rawArgs)
-    const target = await stages.resolveTarget(contract, args, ctx)
-    resolved = await stages.authorizeTarget(contract, args, ctx, target)
-    return projectOutcome(contract, await operation(args, { ...ctx, target: resolved }))
+    const selected = stages.resolveTarget(contract, args, ctx)
+    const target = selected instanceof Promise ? await selected : selected
+    const permission = stages.authorizeTarget(contract, args, ctx, target)
+    resolved = permission instanceof Promise ? await permission : permission
+    const validated = args
+    const run = () => operation(validated, { ...ctx, target: resolved })
+    const outcome =
+      ctx.dispatch === undefined
+        ? await run()
+        : await ctx.dispatch.run(resolved, contract.adapter, args, run)
+    return projectOutcome(contract, outcome)
   } catch (error) {
     const failure = codedFailure(error)
     if (failure === undefined) throw error
     const produced = failureProduced(failure)
     // An authorized dispatch has an address, not necessarily a confirmed arrival.
     // Never take identity or a continuation from remote error data.
-    if (resolved === undefined || !contract.resultable) return projectOutcome(contract, produced)
+    if (resolved === undefined) return projectOutcome(contract, produced)
+    const recovery = recoveryFor(contract.adapter, error, failure)
+    if (!contract.resultable && recovery === undefined) return projectOutcome(contract, produced)
     const target = formatTarget(resolved)
     const method =
       contract.adapter === 'lsp.request' && typeof args?.query === 'string' ? args.query : undefined
-    const execution = {
+    const execution: Execution = {
       target,
+      ...(recovery === undefined ? {} : { recovery }),
       ...(typeof args?.server === 'string' ? { server: args.server } : {}),
       ...(typeof args?.tool === 'string' ? { tool: args.tool } : {}),
       ...(method === undefined ? {} : { method }),
     }
-    return projectOutcome(contract, { ...produced, execution })
+    return projectOutcome(contract, {
+      ...produced,
+      execution,
+      ...(recovery === undefined ? {} : { text: `${produced.text}\n${recoveryNotes[recovery]}` }),
+    })
   }
 }

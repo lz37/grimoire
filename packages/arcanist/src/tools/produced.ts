@@ -1,6 +1,39 @@
+import { MAX_PROGRAM_BYTES } from 'sigil'
+
 import type { Json } from '#arcanist/domain/errors'
 import type { Advisory } from '#arcanist/tools/advisory'
 import type { ContentPart, Execution } from '#arcanist/tools/outcome'
+
+/** Opted-in consumer data. `project` deliberately never forwards this field. */
+export interface ProgramData {
+  readonly status: 'complete' | 'partial' | 'limit'
+  readonly value?: Json
+  readonly reason?: string
+}
+
+/** Same measure as the node: bare UTF-8 for text and wire JSON for structured values. */
+export function programBytes(value: Json): number {
+  return Buffer.byteLength(typeof value === 'string' ? value : JSON.stringify(value))
+}
+
+export function programOf(value: Json, maxBytes: number | undefined): ProgramData | undefined {
+  if (maxBytes === undefined) return undefined
+  const limit = Math.min(maxBytes, MAX_PROGRAM_BYTES)
+  return limit > 0 && programBytes(value) <= limit
+    ? { status: 'complete', value }
+    : { status: 'limit', reason: 'program_bytes' }
+}
+
+/** Only call on a typed protocol envelope, never on the tool's business value. */
+export function withProgram<T extends object>(
+  result: T,
+  produce: (display: T, program: ProgramData | undefined) => Produced,
+): Produced {
+  if (!Object.hasOwn(result, 'program')) return produce(result, undefined)
+  const { program, ...display } = result as T & { readonly program?: ProgramData }
+  const output = produce(display as T, program)
+  return program === undefined ? output : { ...output, program }
+}
 
 /**
  * What a tool's `execute` hands back: the system value plus everything the model
@@ -17,6 +50,7 @@ import type { ContentPart, Execution } from '#arcanist/tools/outcome'
  * advice seam collects at the result exit; nothing here is folded into `text`.
  */
 export interface Produced {
+  readonly program?: ProgramData
   readonly execution?: Execution
   readonly value: Json
   readonly text?: string

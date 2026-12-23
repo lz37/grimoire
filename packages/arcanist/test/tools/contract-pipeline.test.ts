@@ -105,6 +105,16 @@ const bareAmbiguous: Operation = async () => {
 /** A value carrying the field a `resultable` contract declares. */
 const resultIdValue: Operation = async () => ({ value: { result_id: 'res_1' } })
 
+/** A stored-result receipt with the logical address and no provider-local id. */
+const storedPath = '8c3f2a91b4d74e6f9a0c1d2e3f4a5b6c'
+const storedReceipt: Operation = async () => ({
+  value: { ok: true },
+  execution: {
+    target: 'node:dev',
+    stored: { target: 'result', path: storedPath, selector: ['-200'] },
+  },
+})
+
 /** A value carrying the continuation a `next_selectable` contract declares. */
 const nextSelectorValue: Operation = async () => ({ value: { next_selector: ['3-4'] } })
 
@@ -332,6 +342,72 @@ describe('validateArguments', () => {
 })
 
 describe('failure projection', () => {
+  it.each(['fs.write', 'shell.run', 'mcp.tool_call', 'lsp.reload', 'mcp.reload'])(
+    'does not replay %s or trust a dispatch claim in the error body',
+    async (adapter) => {
+      for (const delivery of ['unsent', 'sent'] as const) {
+        let attempts = 0
+        const outcome = await executeContract(
+          contract(adapter),
+          async () => {
+            attempts++
+            throw new SigilError('node_offline', 'disconnected', {
+              delivery,
+              data: { dispatched: false, target: 'node:forged' },
+            })
+          },
+          {},
+          makeContext(),
+          stages,
+        )
+        expect(attempts).toBe(1)
+        expect(outcome.execution).toEqual({
+          target: 'global',
+          recovery: delivery === 'sent' ? 'unknown' : 'not_dispatched',
+        })
+        expect(outcome.text).toContain(
+          delivery === 'sent' ? 'Completion is unknown' : 'not dispatched',
+        )
+      }
+    },
+  )
+
+  it.each(['lsp', 'mcp'])(
+    'reports accepted %s reload even when waiting timed out',
+    async (family) => {
+      const outcome = await executeContract(
+        contract(`${family}.reload`),
+        async () => {
+          throw new CoreError('timeout', 'wait ended', { reason: `${family}_reload_in_progress` })
+        },
+        {},
+        makeContext(),
+        stages,
+      )
+      expect(outcome.execution?.recovery).toBe('in_progress')
+      expect(outcome.text).toContain('reload was accepted')
+    },
+  )
+
+  it('separates a missing provider before call from a storage failure after the answer', async () => {
+    for (const completed of [false, true]) {
+      const outcome = await executeContract(
+        contract('mcp.tool_call'),
+        async () => {
+          throw new CoreError('gone', 'result unavailable', {
+            reason: 'result_unavailable',
+            execution_completed: completed,
+          })
+        },
+        {},
+        makeContext(),
+        stages,
+      )
+      expect(outcome.execution?.recovery).toBe(completed ? 'read_only' : 'not_dispatched')
+      expect(outcome.execution?.stored).toBeUndefined()
+    }
+  })
+
   it('attributes a failed call to its authorized default, not to the error payload', async () => {
     const mcp = contract(
       'mcp_tool_call',
@@ -521,15 +597,20 @@ describe('failure projection', () => {
 })
 
 describe('result and next declarations', () => {
-  it('accepts a result_id the contract declares resultable', async () => {
+  it('accepts a stored receipt the contract declares resultable', async () => {
     const produced = await executeContract(
       contract('shell', {}, [], { resultable: true }),
-      resultIdValue,
+      storedReceipt,
       {},
       makeContext(),
       stages,
     )
-    expect(produced.value).toEqual({ result_id: 'res_1' })
+    expect(produced.value).toEqual({ ok: true })
+    expect(produced.execution).toEqual({
+      target: 'node:dev',
+      stored: { target: 'result', path: storedPath, selector: ['-200'] },
+    })
+    expect(produced.execution?.stored).not.toHaveProperty('id')
   })
 
   it('accepts a next_selector the contract declares next_selectable', async () => {
@@ -547,6 +628,12 @@ describe('result and next declarations', () => {
     await expect(
       executeContract(contract('read'), resultIdValue, {}, makeContext(), stages),
     ).rejects.toThrow('contract read: produced result_id but is not resultable')
+  })
+
+  it('refuses a stored receipt the contract never declared resultable', async () => {
+    await expect(
+      executeContract(contract('read'), storedReceipt, {}, makeContext(), stages),
+    ).rejects.toThrow('contract read: stored a result but is not resultable')
   })
 
   it('refuses a top-level next_selector the contract never declared', async () => {

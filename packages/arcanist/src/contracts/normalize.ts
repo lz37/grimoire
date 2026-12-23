@@ -222,7 +222,7 @@ function normalizeParameter(
     case 'integer': {
       expectKeys(
         raw,
-        ['type', 'description', 'minimum', 'maximum'],
+        ['type', 'description', 'minimum', 'maximum', 'default'],
         ['type', 'description', 'minimum', 'maximum'],
         where,
       )
@@ -237,11 +237,22 @@ function normalizeParameter(
       if (minimum !== undefined && maximum !== undefined && minimum > maximum) {
         fail(where, 'minimum is greater than maximum')
       }
+      const defaultValue =
+        raw.default === null || raw.default === undefined
+          ? undefined
+          : expectInteger(raw.default, `${where}.default`)
+      if (defaultValue !== undefined && minimum !== undefined && defaultValue < minimum) {
+        fail(`${where}.default`, 'default is below minimum')
+      }
+      if (defaultValue !== undefined && maximum !== undefined && defaultValue > maximum) {
+        fail(`${where}.default`, 'default is above maximum')
+      }
       return {
         type: 'integer',
         ...described,
         ...(minimum === undefined ? {} : { minimum }),
         ...(maximum === undefined ? {} : { maximum }),
+        ...(defaultValue === undefined ? {} : { default: defaultValue }),
       }
     }
     case 'boolean': {

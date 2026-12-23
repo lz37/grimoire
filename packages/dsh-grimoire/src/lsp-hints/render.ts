@@ -1,3 +1,4 @@
+import { reloadTimeoutMs } from 'arcanist'
 import { CONTINUATION_MARK as CONTINUATION } from 'sigil'
 
 import { CONFIG_FILE } from '#dsh-grimoire/lsp-hints/config'
@@ -139,7 +140,7 @@ export function renderHint(input: {
   }
   lines.push(
     '',
-    `After writing it, reload that workspace with \`lsp_reload\`: \`{target: ${JSON.stringify(`ws:${workspace}`)}, server: "*", timeout: 30}\` — nothing is started now, and servers start lazily on the next matching write, edit or LSP call.`,
+    `After writing it, reload that workspace with \`lsp_reload\`: \`{target: ${JSON.stringify(`ws:${workspace}`)}, server: "*", timeout: ${reloadTimeoutMs('lsp')}}\` — nothing is started now, and servers start lazily on the next matching write, edit or LSP call.`,
   )
   return lines.join('\n')
 }

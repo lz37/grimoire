@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import {
   CoreError,
   READ_CAPABILITIES,
+  programOf,
   readLinePage,
   readMcpCatalog,
   readMcpResource,
@@ -38,7 +39,7 @@ import type {
   McpReloadOutcome,
   McpTool,
 } from '#dsh-grimoire/mcp/runtime'
-import type { HostResultProvider } from '#dsh-grimoire/result/index'
+import type { ForegroundResultStream, HostResultProvider } from '#dsh-grimoire/result/index'
 
 /**
  * The host plane's MCP adapter.
@@ -186,6 +187,20 @@ const UTF8 = new TextEncoder()
 
 /** The newline byte a block separator writes. */
 const NEWLINE = 0x0a
+
+/**
+ * The upstream tool answered, but its answer could not be boxed or stored.
+ *
+ * This is not a pre-dispatch refusal: the tool may already have had its effect,
+ * so the message and `execution_completed` tell the caller not to replay it.
+ */
+function resultUnavailableAfterExecution(): CoreError {
+  return new CoreError(
+    'gone',
+    'the MCP tool call completed, but its result could not be stored; do not repeat the tool call',
+    { reason: 'result_unavailable', execution_completed: true },
+  )
+}
 
 /** One record view of a JSON value, for the fields a projection reads. */
 function recordOf(value: unknown): Record<string, unknown> | undefined {
@@ -592,12 +607,21 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
    * @param provider - the host result provider.
    * @param agentId - the calling Agent, which owns whatever is stored.
    * @param answer - the upstream's answer, untouched.
+   * @param programBytes - the caller's opted-in program budget, if any.
    * @returns the wire's own `McpResult`.
    */
-  function bounded(provider: HostResultProvider, agentId: string, answer: Json): McpResult {
-    const blocks = blocksOf(answer)
-    const stream = provider.foreground(agentId, inlineBytes)
+  function bounded(
+    provider: HostResultProvider,
+    agentId: string,
+    answer: Json,
+    programBytes: number | undefined,
+  ): McpResult {
+    let stream: ForegroundResultStream | undefined
     try {
+      const blocks = blocksOf(answer)
+      const program = programOf(answer, programBytes)
+      const extra = program === undefined ? {} : { program }
+      stream = provider.foreground(agentId, inlineBytes)
       for (const block of blocks) {
         const body = block.body
         if (body === undefined) continue
@@ -605,12 +629,19 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
         if (body.at(-1) !== NEWLINE) stream.write(UTF8.encode('\n'))
       }
       const finished = stream.finish()
+      // A failed append or seal reports facts instead of throwing when the host
+      // storage poisons the stream. It is still open and the answer is not
+      // readable, even if the core kept an id; the tool already answered, so
+      // this is an execution-completed storage failure, never inline success.
+      if (finished.facts.incomplete_reason === 'disconnect') {
+        throw resultUnavailableAfterExecution()
+      }
       const parts = partsOf(blocks, finished.id !== undefined)
       const facts: Facts = { ...finished.facts, parts }
       const id = finished.id
       // A fitting answer never left memory: it has no id and keeps the upstream
       // object as its value.
-      if (id === undefined) return { value: answer, facts }
+      if (id === undefined) return { value: answer, facts, ...extra }
       const isError = recordOf(answer)?.['isError']
       const summary: McpSummary = {
         ...(typeof isError === 'boolean' ? { isError } : {}),
@@ -622,9 +653,27 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
           facts.incomplete_reason === undefined && !facts.head_dropped && !facts.partial_first_line,
         parts,
       }
-      return { value: summary, id, facts }
+      return { value: summary, id, facts, ...extra }
+    } catch (error) {
+      // Preserve the one execution-completed failure a provider already raised;
+      // wrapping it again would duplicate the recovery signal.
+      if (error instanceof CoreError) {
+        const data = recordOf(error.data)
+        if (
+          error.code === 'gone' &&
+          data?.['reason'] === 'result_unavailable' &&
+          data['execution_completed'] === true
+        ) {
+          throw error
+        }
+      }
+      throw resultUnavailableAfterExecution()
     } finally {
-      stream.release()
+      try {
+        stream?.release()
+      } catch {
+        // `release` is documented never to throw; cleanup must not mask the answer.
+      }
     }
   }
 
@@ -757,7 +806,7 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
         timeout: callOptions.timeout,
         ...(callOptions.signal === undefined ? {} : { signal: callOptions.signal }),
       })
-      return bounded(results, agent, answer)
+      return bounded(results, agent, answer, callOptions.programBytes)
     },
 
     async reload(

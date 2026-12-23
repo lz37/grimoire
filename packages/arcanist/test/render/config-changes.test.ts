@@ -39,14 +39,14 @@ describe('config change rendering', () => {
     expect(text).toBe(
       [
         '[config changed] target=ws:proj',
-        'lsp modified: TypeScript Language Server (not applied). To apply: lsp_reload {"target":"ws:proj","server":"TypeScript Language Server","timeout":30}',
-        'lsp disabled: Rust Analyzer (not applied). To apply: lsp_reload {"target":"ws:proj","server":"Rust Analyzer","timeout":30}',
+        'lsp modified: TypeScript Language Server (not applied). To apply: lsp_reload {"target":"ws:proj","server":"TypeScript Language Server","timeout":60}',
+        'lsp disabled: Rust Analyzer (not applied). To apply: lsp_reload {"target":"ws:proj","server":"Rust Analyzer","timeout":60}',
       ].join('\n'),
     )
     expect(reloadArgs(text, 'lsp_reload')).toEqual({
       target: 'ws:proj',
       server: 'TypeScript Language Server',
-      timeout: 30,
+      timeout: 60,
     })
   })
 
@@ -59,7 +59,7 @@ describe('config change rendering', () => {
     ])
     expect(text).toBe(
       '[config changed] target=node:dev\n' +
-        'mcp modified: docs (not applied). To apply: mcp_reload {"target":"node:dev","server":"docs","timeout":30000}',
+        'mcp modified: docs (not applied). To apply: mcp_reload {"target":"node:dev","server":"docs","timeout":60000}',
     )
     expect(
       configChangesText('global', [{ family: 'lsp', kind: 'added', server: 'TypeScript' }]),
@@ -77,7 +77,7 @@ describe('config change rendering', () => {
     expect(reloadArgs(text, 'lsp_reload')).toEqual({
       target: 'ws:proj',
       server,
-      timeout: 30,
+      timeout: 60,
     })
   })
 
@@ -88,7 +88,7 @@ describe('config change rendering', () => {
       pending_config: [{ family: 'lsp', kind: 'added', server: 'TypeScript' }],
     }
     expect(withPendingConfig(document, 'ws:proj', result)).toBe(
-      `${document}\n\n[config changed] target=ws:proj\nlsp added: TypeScript (not applied). To apply: lsp_reload {"target":"ws:proj","server":"TypeScript","timeout":30}`,
+      `${document}\n\n[config changed] target=ws:proj\nlsp added: TypeScript (not applied). To apply: lsp_reload {"target":"ws:proj","server":"TypeScript","timeout":60}`,
     )
     expect(withPendingConfig('body', 'ws:proj', {})).toBe('body')
   })

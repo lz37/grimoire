@@ -149,8 +149,9 @@ export const workspaceOpen: Operation = async (args, ctx) =>
 export const workspaceClose: Operation = async (args, ctx) => {
   const scope = operationScope(ctx)
   if (scope.workspace === undefined) throw new Error('workspace target resolved without a name')
-  // The flat contract makes `timeout` required: it is the caller's own wait
-  // budget, and the node's refusal or timeout answer is returned unchanged.
+  // The contract supplies its default wait budget only on omission; an explicit
+  // value is the caller's own budget, and the node's refusal or timeout answer
+  // is returned unchanged.
   const agent = agentIdentity(ctx.agentId)
   return ctx.workspace.close(scope.node, scope.workspace, {
     timeoutMs: requiredNumber(args, 'timeout'),

@@ -17,9 +17,11 @@ import { CoreError } from '#arcanist/domain/errors'
 import { formatTarget } from '#arcanist/domain/target'
 import { withPendingConfig } from '#arcanist/render/config-changes'
 import { continuation, pageText, textProduced } from '#arcanist/render/text'
-import { placeTarget, storedHint, storedTail } from '#arcanist/sources/result'
+import { placeTarget, storedHint, storedReceipt } from '#arcanist/sources/result'
+import { withProgram } from '#arcanist/tools/produced'
 
 import type {
+  FactPart,
   Facts,
   McpDescribeResult,
   McpLifecycleResult,
@@ -34,6 +36,7 @@ import type {
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
 import type { HostMcpPort, RpcPort } from '#arcanist/ports/types'
+import type { RegisterResult } from '#arcanist/sources/result'
 import type { McpSource, ResultPlace } from '#arcanist/sources/types'
 import type { Execution } from '#arcanist/tools/outcome'
 import type { Produced } from '#arcanist/tools/produced'
@@ -45,11 +48,7 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
 }
 
 /** The read hint and the honesty notes a stored answer carries. */
-function factsNotes(
-  facts: Facts,
-  target: string,
-  stored: NonNullable<Execution['stored']>,
-): string[] {
+function factsNotes(facts: Facts, receipt: Pick<Execution, 'stored' | 'storageError'>): string[] {
   const notes: string[] = []
   if (facts.head_dropped) {
     notes.push('the head was dropped to stay within the retention budget')
@@ -63,7 +62,7 @@ function factsNotes(
   const extent = facts.head_dropped
     ? `through logical line ${facts.total_lines}`
     : `${facts.total_lines} lines stored`
-  notes.push(`${extent}; read with ${storedHint(target, stored)}`)
+  notes.push(`${extent}; ${storedHint(receipt)}`)
   return notes
 }
 
@@ -75,8 +74,123 @@ function callAnswer(value: Json, text: string, execution: Execution): Produced {
   return { value, execution, isError: true, text: JSON.stringify({ isError: true, content: text }) }
 }
 
+/**
+ * Model-facing MCP text stays under the host's 50 kB spill threshold.
+ *
+ * The notes are built first and always kept whole; only the tail gives up
+ * bytes. For a rejected answer the final text is JSON-encoded again, so the
+ * bound measures that exact wrapper rather than estimating per character.
+ */
+const MCP_TEXT_MAX_BYTES = 49_000
+
+/** Raw descriptor budget for the skipped-block note; the total count survives. */
+const SKIPPED_NOTE_MAX_BYTES = 1_000
+
+/** Prefix that marks a stored tail shortened for the final text bound. */
+const PREVIEW_SHORTENED = '[preview shortened]\n'
+
+function mcpTextBytes(text: string, isError: boolean): number {
+  return isError
+    ? Buffer.byteLength(JSON.stringify({ isError: true, content: text }), 'utf8')
+    : Buffer.byteLength(text, 'utf8')
+}
+
+/** Keep one note field bounded without splitting a code point. */
+function clipText(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  const suffix = '...'
+  const budget = Math.max(0, maxBytes - suffix.length)
+  let clipped = ''
+  let used = 0
+  for (const character of text) {
+    const bytes = Buffer.byteLength(character, 'utf8')
+    if (used + bytes > budget) break
+    clipped += character
+    used += bytes
+  }
+  return `${clipped}${suffix}`
+}
+
+/**
+ * The skipped-block note, bounded for answers carrying thousands of parts.
+ *
+ * The count is always exact. Descriptors stop at the budget and the rest are
+ * named as one trailing count, so the note cannot grow with the block list.
+ */
+function skippedNote(parts: readonly FactPart[]): string | undefined {
+  let count = 0
+  for (const part of parts) if (!part.stored) count += 1
+  if (count === 0) return undefined
+  const head = `${count} block(s) not stored: `
+  let described = ''
+  let shown = 0
+  for (const part of parts) {
+    if (part.stored) continue
+    const mime = part.mime === undefined ? '' : ` ${clipText(part.mime, 64)}`
+    const description = `${part.kind}${mime} (${part.bytes} B)`
+    const separator = shown === 0 ? '' : ', '
+    const remainingAfter = count - shown - 1
+    const suffix = remainingAfter > 0 ? `; +${remainingAfter} more` : ''
+    if (
+      shown > 0 &&
+      Buffer.byteLength(`${head}${described}${separator}${description}${suffix}`, 'utf8') >
+        SKIPPED_NOTE_MAX_BYTES
+    ) {
+      break
+    }
+    described += `${separator}${description}`
+    shown += 1
+  }
+  const remaining = count - shown
+  return `${head}${described}${remaining > 0 ? `${shown > 0 ? '; ' : ''}+${remaining} more` : ''}`
+}
+
+function composeText(preview: string, notes: readonly string[]): string {
+  return [preview, ...notes].filter((part) => part.length > 0).join('\n')
+}
+
+/**
+ * Fit one preview and its already-bounded notes under the final text budget.
+ *
+ * The suffix predicate is monotone over code-point boundaries, so binary search
+ * keeps the longest tail while the receipt and fact notes remain untouched.
+ */
+function boundedMcpText(tail: string, notes: readonly string[], isError: boolean): string {
+  const full = composeText(tail, notes)
+  if (mcpTextBytes(full, isError) < MCP_TEXT_MAX_BYTES) return full
+
+  const previewOf = (start: number): string =>
+    start >= tail.length ? '' : `${PREVIEW_SHORTENED}${tail.slice(start)}`
+  const validStart = (index: number): number => {
+    if (index < tail.length) {
+      const code = tail.charCodeAt(index)
+      if (code >= 0xdc00 && code <= 0xdfff) return index + 1
+    }
+    return index
+  }
+  const fits = (index: number): boolean =>
+    mcpTextBytes(composeText(previewOf(validStart(index)), notes), isError) < MCP_TEXT_MAX_BYTES
+
+  let low = 0
+  let high = tail.length
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2)
+    if (fits(mid)) high = mid
+    else low = mid + 1
+  }
+  let start = validStart(low)
+  while (start < tail.length && !fits(start)) start = validStart(start + 1)
+  return composeText(previewOf(start), notes)
+}
+
 /** One bounded dynamic answer: the upstream value when it fit, the summary when it did not. */
-function bounded(result: McpResult, place: ResultPlace, server: string, tool: string): Produced {
+function bounded(
+  result: McpResult,
+  place: ResultPlace,
+  server: string,
+  tool: string,
+  register?: RegisterResult,
+): Produced {
   const target = placeTarget(place)
   const {
     bytes_seen,
@@ -97,36 +211,36 @@ function bounded(result: McpResult, place: ResultPlace, server: string, tool: st
     ...(incomplete_reason === undefined ? {} : { incomplete_reason }),
   }
   if (result.id === undefined) {
-    return callAnswer(result.value as Json, renderContent(result.value), {
+    const rendered = renderContent(result.value)
+    const text = boundedMcpText(rendered, [], recordOf(result.value)?.isError === true)
+    return callAnswer(result.value as Json, text, {
       target,
       server,
       tool,
       facts,
     })
   }
-  const stored = storedTail(result.id, total_lines)
+  const receipt = storedReceipt(register, place, result.id, {
+    bytes: bytes_kept,
+    lines: total_lines,
+    closed: true,
+    createdMs: result.facts.created_s === undefined ? undefined : result.facts.created_s * 1000,
+  })
   const summary = result.value as McpSummary
   const notes: string[] = []
   if (!summary.complete) {
     notes.push('the stored result does not hold the whole answer')
   }
-  const skipped = summary.parts.filter((part) => !part.stored)
-  if (skipped.length > 0) {
-    const described = skipped
-      .map(
-        (part) => `${part.kind}${part.mime === undefined ? '' : ` ${part.mime}`} (${part.bytes} B)`,
-      )
-      .join(', ')
-    notes.push(`${skipped.length} block(s) not stored: ${described}`)
-  }
-  notes.push(...factsNotes(facts, target, stored))
+  const skipped = skippedNote(summary.parts)
+  if (skipped !== undefined) notes.push(skipped)
+  notes.push(...factsNotes(facts, receipt))
   const tail = summary.result.endsWith('\n') ? summary.result.slice(0, -1) : summary.result
-  return callAnswer(summary, [tail, ...notes].filter((part) => part.length > 0).join('\n'), {
+  return callAnswer(summary, boundedMcpText(tail, notes, summary.isError === true), {
     target,
     server,
     tool,
     facts,
-    stored,
+    ...receipt,
   })
 }
 
@@ -308,7 +422,7 @@ function catalogFailure(error: unknown, target: string): never {
 }
 
 /** MCP servers and tools over one node or workspace, plus the host plane when mounted. */
-export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
+export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterResult): McpSource {
   return {
     async list(scope, server, selector) {
       const current = targetOfScope(scope)
@@ -372,7 +486,7 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
         options === undefined
           ? await rpc.request<McpResult>(current.node, METHOD_MCP_CALL, params)
           : await rpc.request<McpResult>(current.node, METHOD_MCP_CALL, params, options)
-      return bounded(result, current, server, tool)
+      return withProgram(result, (display) => bounded(display, current, server, tool, register))
     },
 
     async resource(scope, server, uri, selector) {
@@ -495,7 +609,9 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
       const result = await hostOf(host).call(server, tool, args, options)
       // A host overflow is the same envelope: the tail, its block facts and a
       // result continuation owned by the host provider.
-      return bounded(result, { kind: 'global' }, server, tool)
+      return withProgram(result, (display) =>
+        bounded(display, { kind: 'global' }, server, tool, register),
+      )
     },
   }
 }

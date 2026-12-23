@@ -56,8 +56,6 @@ const SURFACE = [
   'node_info',
   'node_ls',
   'read',
-  'result_ls',
-  'result_read',
   'set_default_target',
   'shell',
   'subagent',
@@ -183,7 +181,7 @@ function ok(request: Request, result: unknown): WeavedToSigil {
  * fourth connects a fake node over the real transport.
  */
 describe('parameter conversion', () => {
-  it('carries a numeric bound as text instead of an unsupported keyword', () => {
+  it('carries a numeric bound as text and leaves defaulted timeouts optional', () => {
     const hover = CONTRACTS.find((contract) => contract.name === 'lsp_hover')
     expect(hover).toBeDefined()
     const parameters = toDshParameters(hover!.parameters)
@@ -194,15 +192,28 @@ describe('parameter conversion', () => {
       type: 'integer',
       description: expect.stringContaining('between 5 and 300'),
     })
+    expect(parameters.timeout).not.toHaveProperty('required')
     expect(JSON.stringify(parameters)).not.toContain('minimum')
+
+    const shell = CONTRACTS.find((contract) => contract.name === 'shell')
+    expect(shell).toBeDefined()
+    const shellParameters = toDshParameters(shell!.parameters)
+    expect(shellParameters.command).toMatchObject({ type: 'string', required: true })
+    expect(shellParameters.workdir).toMatchObject({ type: 'string' })
+    expect(shellParameters.timeout).toMatchObject({ type: 'integer' })
+    expect(shellParameters.workdir).not.toHaveProperty('required')
+    expect(shellParameters.timeout).not.toHaveProperty('required')
   })
 
-  it('declares the flat read without the window fields the grouped tool had', () => {
+  it('declares the flat read and its result target with a required path', () => {
     const read = CONTRACTS.find((contract) => contract.name === 'read')
     expect(read).toBeDefined()
     const parameters = toDshParameters(read!.parameters)
+    expect(parameters.target).toMatchObject({ type: 'string' })
+    expect(parameters.target).not.toHaveProperty('required')
     expect(parameters.path).toMatchObject({ type: 'string', required: true })
     expect(parameters.selector).toMatchObject({ type: 'array' })
+    expect(parameters.selector).not.toHaveProperty('required')
     expect(parameters.max_bytes).toBeUndefined()
     expect(parameters.offset).toBeUndefined()
     expect(parameters.limit).toBeUndefined()
@@ -213,7 +224,9 @@ describe('parameter conversion', () => {
 describe('surface registration', () => {
   it('registers exactly the flat contract tools, per Agent and never globally', async () => {
     const { host, agent } = await serve()
-    // The catalog and the installed literal surface are the same 42 names.
+    // The catalog and the installed literal surface are the same 40 names.
+    expect(CONTRACTS).toHaveLength(40)
+    expect(SURFACE).toHaveLength(40)
     expect(SPECS.map((spec) => spec.name)).toEqual(SURFACE.filter((name) => name !== 'subagent'))
     expect([...host.registry.global.keys()]).toEqual([])
     expect(host.registry.own(agent.id)).toEqual([...SURFACE].sort())
@@ -573,7 +586,7 @@ describe('cross-deployment discovery', () => {
 
     const listed = await call<{ lsp: readonly Record<string, unknown>[] }>(
       tool(host, agent, 'lsp_ls'),
-      { target: 'ws:proj', timeout: 5 },
+      { target: 'ws:proj' },
       execFor(agent),
     )
 
@@ -592,16 +605,14 @@ describe('cross-deployment discovery', () => {
     // A node-only default is a legal target generally, but LSP lives in a
     // workspace; the catalog declaration refuses the kind before any request.
     await tool(host, agent, 'set_default_target').execute({ target: 'node:alpha' }, execFor(agent))
-    expect(
-      await failure(tool(host, agent, 'lsp_ls'), { timeout: 5 }, execFor(agent)),
-    ).toMatchObject({
+    expect(await failure(tool(host, agent, 'lsp_ls'), {}, execFor(agent))).toMatchObject({
       code: 'target_invalid',
       data: { reason: 'kind_not_allowed', kind: 'node', allowed: ['workspace'] },
     })
     expect(
       await failure(
         tool(host, agent, 'lsp_hover'),
-        { path: 'x.rs', line: 1, column: 1, timeout: 5 },
+        { path: 'x.rs', line: 1, column: 1 },
         execFor(agent),
       ),
     ).toMatchObject({
@@ -785,7 +796,7 @@ describe('MCP result provenance over the plugin link', () => {
     const node = serveNode(host, (request) => ok(request, { value: upstream, facts }))
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
     const definition = tool(host, agent, 'mcp_tool_call')
-    const route = { target: 'node:alpha', server: 'self', timeout: 5000 }
+    const route = { target: 'node:alpha', server: 'self' }
     const business = {
       target: 'ws:other',
       selector: ['a.b', '汉字'],
@@ -875,7 +886,6 @@ describe('MCP result provenance over the plugin link', () => {
         target: 'node:alpha',
         server: 'self',
         tool: 'large',
-        timeout: 5000,
       },
       execFor(agent),
     )
@@ -886,26 +896,33 @@ describe('MCP result provenance over the plugin link', () => {
       server: 'self',
       tool: 'large',
       facts: retained,
-      stored: { id: '7-1k', selector: ['-200'] },
+      stored: {
+        target: 'result',
+        path: expect.stringMatching(/^[0-9a-f]{32}$/u),
+        selector: ['-200'],
+      },
     })
-    const { target, stored } = outcome.execution!
+    const { stored } = outcome.execution!
+    expect(stored).not.toHaveProperty('id')
     expect(JSON.stringify(outcome.content)).toContain('through logical line 3200')
     expect(outcome.content).toHaveLength(1)
     expect(JSON.parse(outcome.content[0].text)).toEqual({
       isError: true,
-      content: expect.stringContaining(`target: "${target}", id: "${stored!.id}"`),
+      content: expect.stringContaining(
+        `read with read { target: "result", path: "${stored!.path}", selector: ["-200"] }`,
+      ),
     })
     await call(tool(host, agent, 'set_default_target'), { target: 'global' }, execFor(agent))
-    const read = tool(host, agent, 'result_read')
+    const read = tool(host, agent, 'read')
     const first = await call<{ next_selector: string[] }>(
       read,
-      { target, id: stored!.id, selector: stored!.selector },
+      { target: 'result', path: stored!.path, selector: stored!.selector },
       execFor(agent),
     )
     expect(first.value).toMatchObject({ text: '3001:chunk', facts: retained, truncated: true })
     const last = await call(
       read,
-      { target, id: stored!.id, selector: first.value.next_selector },
+      { target: 'result', path: stored!.path, selector: first.value.next_selector },
       execFor(agent),
     )
     expect(last.value).toMatchObject({ text: '3200:end', facts: retained, truncated: false })

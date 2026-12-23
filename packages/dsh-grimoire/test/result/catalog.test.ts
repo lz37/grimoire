@@ -1,0 +1,370 @@
+/**
+ * The durable host result index.
+ *
+ * These tests prove the private storage half of U1: each Agent gets one small
+ * snapshot under `catalog/`, named only by a hash, that survives a restart and
+ * fails closed on corruption or an unsafe path. A rejected save or a failed
+ * replace must leave the previous snapshot readable.
+ */
+import { createHash } from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { afterEach, describe, expect, it } from 'vitest'
+
+import { openResultIndex } from '#dsh-grimoire/result/catalog'
+
+import type { ResultEntry } from 'arcanist'
+
+const temporary: string[] = []
+
+function fresh(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'grimoire-result-catalog-'))
+  temporary.push(dir)
+  return dir
+}
+
+function entry(overrides: Partial<ResultEntry> = {}): ResultEntry {
+  return {
+    path: 'a'.repeat(32),
+    source: '["global","shell","local-1"]',
+    target: 'global',
+    nodeId: 'node-1',
+    root: '/srv/private-project',
+    registration: 'registration-1',
+    localId: 'local-1',
+    createdMs: 1_000,
+    touchedMs: 2_000,
+    bytes: 42,
+    lines: 3,
+    closed: true,
+    ...overrides,
+  }
+}
+
+function agentHash(agentId: string): string {
+  return createHash('sha256').update(agentId, 'utf8').digest('hex')
+}
+
+function errorOf(run: () => unknown): Error {
+  try {
+    run()
+  } catch (error) {
+    return error instanceof Error ? error : new Error(String(error))
+  }
+  throw new Error('expected the call to fail')
+}
+
+/** Write a hand-built envelope with a valid checksum, for schema tests. */
+function writeEnvelope(path: string, agent: string, entries: unknown): void {
+  const payload = JSON.stringify(entries)
+  const digest = createHash('sha256').update(payload, 'utf8').digest('hex')
+  writeFileSync(
+    path,
+    JSON.stringify({ format: 'dsh-grimoire-result-index', version: 1, agent, digest, payload }),
+  )
+}
+
+afterEach(() => {
+  for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+describe('the durable result index', () => {
+  it('creates catalog 0700 and keeps Agent and metadata names out of file paths', () => {
+    const root = join(fresh(), 'results')
+    const index = openResultIndex(root)
+    const agentId = 'agent/../with sensitive name'
+    const saved = entry()
+    index.save(agentId, [saved])
+
+    const catalog = join(root, 'catalog')
+    expect(statSync(catalog).mode & 0o777).toBe(0o700)
+    const names = readdirSync(catalog)
+    expect(names).toHaveLength(1)
+    expect(names[0]).toMatch(/^[0-9a-f]{64}\.json$/u)
+    expect(names[0]).toBe(`${agentHash(agentId)}.json`)
+    expect(names[0]).not.toContain(agentId)
+    expect(names[0]).not.toContain(saved.source)
+    expect(names[0]).not.toContain(saved.root ?? '')
+    expect(names[0]).not.toContain(saved.localId)
+    expect(names[0]).not.toContain(saved.path)
+    expect(statSync(join(catalog, names[0] ?? '')).mode & 0o777).toBe(0o600)
+  })
+
+  it('persists entries across restart and scopes each Agent separately', () => {
+    const root = join(fresh(), 'results')
+    const first = entry()
+    const second = entry({
+      path: 'b'.repeat(32),
+      source: '["workspace","fs","ws-1"]',
+      target: 'workspace',
+      registration: undefined,
+      nodeId: undefined,
+      root: '/srv/workspace',
+      localId: 'local-2',
+      closed: false,
+      retired: true,
+      idleMs: 500,
+      lifetimeMs: 5_000,
+    })
+    const other = entry({ path: 'c'.repeat(32), source: '["node","shell","n-1"]', target: 'node' })
+
+    const index = openResultIndex(root)
+    index.save('agent-a', [first, second])
+    index.save('agent-b', [other])
+
+    const restarted = openResultIndex(root)
+    expect(restarted.load('agent-a')).toEqual([first, second])
+    expect(restarted.load('agent-b')).toEqual([other])
+    expect(restarted.load('agent-never-saved')).toEqual([])
+  })
+
+  it('accepts entries with the optional fields absent', () => {
+    const root = join(fresh(), 'results')
+    const minimal: ResultEntry = {
+      path: 'd'.repeat(32),
+      source: '["host","mcp"]',
+      target: 'global',
+      localId: 'local-min',
+      createdMs: 0,
+      touchedMs: 0,
+      bytes: 0,
+      lines: 0,
+      closed: true,
+    }
+    const index = openResultIndex(root)
+    index.save('agent-min', [minimal])
+    expect(openResultIndex(root).load('agent-min')).toEqual([minimal])
+  })
+
+  it('fails closed for corrupt, truncated, tampered, wrong-Agent and oversized files', () => {
+    const root = join(fresh(), 'results')
+    const index = openResultIndex(root)
+    const saved = entry()
+    index.save('agent-a', [saved])
+    index.save('agent-b', [entry({ path: 'e'.repeat(32), source: '["b"]' })])
+    const catalog = join(root, 'catalog')
+    const fileA = join(catalog, `${agentHash('agent-a')}.json`)
+    const fileB = join(catalog, `${agentHash('agent-b')}.json`)
+    const validA = readFileSync(fileA)
+    const validB = readFileSync(fileB)
+
+    writeFileSync(fileA, '{not json')
+    expect(errorOf(() => index.load('agent-a')).message).toContain('not valid JSON')
+
+    writeFileSync(fileA, validA.subarray(0, Math.floor(validA.length / 2)))
+    expect(() => index.load('agent-a')).toThrow()
+
+    const tampered = JSON.parse(validA.toString('utf8')) as { payload: string }
+    tampered.payload = tampered.payload.replace('local-1', 'local-x')
+    writeFileSync(fileA, JSON.stringify(tampered))
+    expect(errorOf(() => index.load('agent-a')).message).toContain('checksum')
+
+    writeFileSync(fileA, validB)
+    expect(errorOf(() => index.load('agent-a')).message).toContain('another Agent')
+
+    writeFileSync(fileB, JSON.stringify({ format: 'dsh-grimoire-result-index', version: 2 }))
+    expect(errorOf(() => index.load('agent-b')).message).toContain('envelope')
+
+    writeFileSync(fileA, Buffer.alloc(9 * 1024 * 1024, 0x20))
+    expect(errorOf(() => index.load('agent-a')).message).toContain('size limit')
+
+    // A corrupt file is a failure, never an empty listing.
+    expect(() => index.load('agent-a')).toThrow()
+  })
+
+  it('rejects a snapshot whose payload has invalid or duplicate entries', () => {
+    const root = join(fresh(), 'results')
+    const index = openResultIndex(root)
+    const catalog = join(root, 'catalog')
+    const file = join(catalog, `${agentHash('agent-bad')}.json`)
+
+    writeEnvelope(file, agentHash('agent-bad'), [{ ...entry(), path: 'short' }])
+    expect(errorOf(() => index.load('agent-bad')).message).toContain('entry is invalid')
+
+    writeEnvelope(file, agentHash('agent-bad'), [entry(), entry()])
+    expect(errorOf(() => index.load('agent-bad')).message).toContain('duplicate')
+
+    writeEnvelope(file, agentHash('agent-bad'), [
+      entry(),
+      entry({ path: 'f'.repeat(32), source: '["other"]' }),
+      entry({ path: 'f'.repeat(32), source: '["third"]' }),
+    ])
+    expect(errorOf(() => index.load('agent-bad')).message).toContain('duplicate')
+  })
+
+  it('refuses symlinked directories and files instead of following them', () => {
+    const base = fresh()
+    const real = join(base, 'real')
+    mkdirSync(real, { mode: 0o700 })
+    const linked = join(base, 'linked')
+    symlinkSync(real, linked)
+    expect(() => openResultIndex(linked)).toThrow()
+
+    const root = join(base, 'root')
+    const outside = join(base, 'outside')
+    mkdirSync(root, { mode: 0o700 })
+    mkdirSync(outside, { mode: 0o700 })
+    symlinkSync(outside, join(root, 'catalog'))
+    expect(() => openResultIndex(root)).toThrow()
+
+    const cleanRoot = join(base, 'clean-root')
+    const index = openResultIndex(cleanRoot)
+    index.save('agent-a', [entry()])
+    const catalog = join(cleanRoot, 'catalog')
+    const target = join(catalog, `${agentHash('agent-a')}.json`)
+    const relocated = join(outside, 'snapshot.json')
+    renameSync(target, relocated)
+    const foreign = join(outside, 'foreign.json')
+    writeFileSync(foreign, '{}', { mode: 0o600 })
+    symlinkSync(foreign, target)
+
+    expect(() => index.load('agent-a')).toThrow()
+    expect(() => index.save('agent-a', [entry()])).toThrow()
+    expect(readFileSync(foreign, 'utf8')).toBe('{}')
+  })
+
+  it('preserves the prior snapshot when a save is rejected or cannot publish', () => {
+    const root = join(fresh(), 'results')
+    const index = openResultIndex(root)
+    const saved = entry()
+    index.save('agent-a', [saved])
+
+    expect(() => index.save('agent-a', [{ ...entry(), path: 'bogus' }])).toThrow()
+    expect(index.load('agent-a')).toEqual([saved])
+
+    expect(() =>
+      index.save('agent-a', [saved, entry({ path: 'b'.repeat(32), source: saved.source })]),
+    ).toThrow()
+    expect(index.load('agent-a')).toEqual([saved])
+
+    // Make the catalog path unusable: publication fails before touching disk.
+    const catalog = join(root, 'catalog')
+    const parked = join(root, 'catalog-parked')
+    renameSync(catalog, parked)
+    writeFileSync(catalog, 'not a directory')
+    expect(() =>
+      index.save('agent-a', [entry({ path: 'c'.repeat(32), source: '["new"]' })]),
+    ).toThrow()
+    expect(() => index.load('agent-a')).toThrow()
+    rmSync(catalog)
+    renameSync(parked, catalog)
+    expect(index.load('agent-a')).toEqual([saved])
+    expect(readdirSync(catalog)).toEqual([`${agentHash('agent-a')}.json`])
+  })
+
+  it('leaves the old snapshot when the catalog became read-only', () => {
+    if (process.getuid?.() === 0) return
+    const root = join(fresh(), 'results')
+    const index = openResultIndex(root)
+    const saved = entry()
+    index.save('agent-a', [saved])
+    const catalog = join(root, 'catalog')
+    chmodSync(catalog, 0o500)
+    try {
+      expect(() =>
+        index.save('agent-a', [entry({ path: 'c'.repeat(32), source: '["new"]' })]),
+      ).toThrow()
+    } finally {
+      chmodSync(catalog, 0o700)
+    }
+    expect(index.load('agent-a')).toEqual([saved])
+    expect(readdirSync(catalog)).toEqual([`${agentHash('agent-a')}.json`])
+  })
+
+  it('validates every entry field before writing anything', () => {
+    const root = join(fresh(), 'results')
+    const index = openResultIndex(root)
+    const catalog = join(root, 'catalog')
+
+    expect(() => index.save('agent-a', [{ ...entry(), path: 'A'.repeat(32) }])).toThrow()
+    expect(() => index.save('agent-a', [{ ...entry(), path: 'A'.repeat(31) }])).toThrow()
+    expect(() => index.save('agent-a', [{ ...entry(), bytes: -1 }])).toThrow()
+    expect(() => index.save('agent-a', [{ ...entry(), lines: 1.5 }])).toThrow()
+    expect(() => index.save('agent-a', [{ ...entry(), idleMs: -1 }])).toThrow()
+    expect(() => index.save('agent-a', [{ ...entry(), lifetimeMs: 0.5 }])).toThrow()
+    expect(() =>
+      index.save('agent-a', [{ ...entry(), closed: 'yes' as unknown as boolean }]),
+    ).toThrow()
+    expect(() =>
+      index.save('agent-a', [{ ...entry(), extra: 'unknown' } as unknown as ResultEntry]),
+    ).toThrow()
+    expect(existsSync(join(catalog, `${agentHash('agent-a')}.json`))).toBe(false)
+    expect(readdirSync(catalog)).toEqual([])
+  })
+
+  it('reclaims expired closed entries and removes emptied or empty snapshots on sweep', () => {
+    const root = join(fresh(), 'results')
+    const index = openResultIndex(root)
+    const now = 100_000
+    const expiredClosed = entry({
+      path: '1'.repeat(32),
+      source: '["closed"]',
+      closed: true,
+      createdMs: 0,
+      touchedMs: 0,
+      idleMs: 1_000,
+      lifetimeMs: 10_000,
+    })
+    const expiredRetired = entry({
+      path: '2'.repeat(32),
+      source: '["retired"]',
+      closed: true,
+      retired: true,
+      createdMs: 0,
+      touchedMs: 0,
+      idleMs: 1_000,
+      lifetimeMs: 10_000,
+    })
+    const liveOpen = entry({
+      path: '3'.repeat(32),
+      source: '["open"]',
+      closed: false,
+      createdMs: 95_000,
+      touchedMs: 95_000,
+      idleMs: 1_000,
+      lifetimeMs: 50_000,
+    })
+    const liveClosed = entry({
+      path: '4'.repeat(32),
+      source: '["live"]',
+      closed: true,
+      createdMs: 95_000,
+      touchedMs: 95_000,
+      idleMs: 10_000,
+      lifetimeMs: 50_000,
+    })
+
+    index.save('agent-mixed', [expiredClosed, liveOpen, expiredRetired, liveClosed])
+    index.save('agent-abandoned', [expiredClosed, expiredRetired])
+    index.save('agent-live', [liveOpen, liveClosed])
+    index.save('agent-empty', [])
+    const catalog = join(root, 'catalog')
+    const liveFile = join(catalog, `${agentHash('agent-live')}.json`)
+    const liveBefore = readFileSync(liveFile)
+    const unrelated = join(catalog, 'unrelated')
+    writeFileSync(unrelated, 'keep')
+
+    index.sweep?.(now)
+
+    expect(index.load('agent-mixed')).toEqual([liveOpen, liveClosed])
+    expect(index.load('agent-abandoned')).toEqual([])
+    expect(existsSync(join(catalog, `${agentHash('agent-abandoned')}.json`))).toBe(false)
+    expect(existsSync(join(catalog, `${agentHash('agent-empty')}.json`))).toBe(false)
+    expect(readFileSync(liveFile)).toEqual(liveBefore)
+    expect(readFileSync(unrelated, 'utf8')).toBe('keep')
+  })
+})

@@ -9,17 +9,18 @@ tool = new Tool.Tool {
   parameters {
     ["target"] = Tool.workspaceTarget
     ["server"] = Tool.string("Language server name, or \"*\" for every server")
-    ["timeout"] =
+    ["timeout"] = (
       Tool.boundedInteger(
-        "Caller wait budget in seconds, between 5 and 300; expiry does not cancel the accepted reload",
+        "Caller wait budget in seconds, between 5 and 300; defaults to 60; expiry does not cancel the accepted reload",
         5,
         300,
       )
+    ) {
+      default = 60
+    }
   }
 
-  required {
-    "timeout"
-  }
+  required {}
 }
 
 output {

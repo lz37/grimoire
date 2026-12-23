@@ -6,6 +6,7 @@ import {
   optionalStrings,
   requiredString,
 } from '#arcanist/operations/args'
+import { readStored } from '#arcanist/operations/result'
 import { operationScope } from '#arcanist/operations/scope'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { parseImageSelector } from '#arcanist/selection/core'
@@ -33,6 +34,7 @@ function isGlobalDirectory(path: string): boolean {
 }
 
 export const fsRead: Operation = async (args, ctx) => {
+  if (args['target'] === 'result') return readStored(args, ctx)
   const selector = optionalStrings(args, 'selector')
   if (ctx.target?.kind === 'global') {
     const path = globalPath(args)
@@ -99,15 +101,22 @@ export const fsDelete: Operation = async (args, ctx) => {
   return ctx.fs.delete(scope, path, recursive)
 }
 
+function searchRoot(args: Parameters<Operation>[0], ctx: Parameters<Operation>[1]) {
+  const scope = operationScope(ctx)
+  const path = optionalString(args, 'path')
+  if (path !== undefined) assertPathShape(scope, path)
+  return { scope, path }
+}
+
 export const fsGlob: Operation = async (args, ctx) => {
-  const { scope, path } = pathFor(args, ctx)
+  const { scope, path } = searchRoot(args, ctx)
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES.glob, selector)
   return ctx.fs.glob(scope, path, requiredString(args, 'pattern'), selector)
 }
 
 export const fsGrep: Operation = async (args, ctx) => {
-  const { scope, path } = pathFor(args, ctx)
+  const { scope, path } = searchRoot(args, ctx)
   const requestedMode = optionalString(args, 'mode')
   if (requestedMode !== undefined && requestedMode !== 'content' && requestedMode !== 'count') {
     throw new CoreError('bad_frame', 'mode must be content or count', {

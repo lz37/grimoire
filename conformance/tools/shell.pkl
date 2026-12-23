@@ -3,7 +3,7 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "shell"
   description =
-    "Run one command in a fresh shell; workdir is relative for a ws target, absolute otherwise. run_in_background=true returns a job id and pushes a completion notice when done. Keep the original target and id for `result_read`. Use `wait` to block for jobs and subagents."
+    "Run one command in a fresh shell; workdir is relative for a ws target, absolute otherwise, and may be omitted for the target's default. run_in_background=true returns a job id and pushes a completion notice when done. To read output, use `read` with {target: \"result\", path: \"<opaque-id>\", selector?}. Keep the original target and id for job control. Use `wait` to block for jobs and subagents."
   adapter = "shell.run"
   execution = "by_parameter"
   execution_parameter = "run_in_background"
@@ -24,7 +24,10 @@ tool = new Tool.Tool {
 
   parameters {
     ["target"] = Tool.nodeTarget
-    ["workdir"] = Tool.string("Working directory: relative for a ws target, absolute otherwise")
+    ["workdir"] =
+      Tool.string(
+        "Working directory: relative for a ws target, absolute otherwise; omit for the target's default",
+      )
     ["command"] = Tool.string("Command line to run")
     ["description"] =
       Tool.string("Short human-readable command summary for tool cards and background job listings")
@@ -33,14 +36,19 @@ tool = new Tool.Tool {
       Tool.boolean(
         "Start a background job and return its id instead of waiting for foreground output",
       )
-    ["timeout"] =
-      Tool.integer("Foreground budget in milliseconds; the node kills the command at it", 1)
+    ["timeout"] = (
+      Tool.boundedInteger(
+        "Command budget in milliseconds; defaults to 120000; a foreground run is killed at it",
+        1,
+        Tool.budgetMaxMs,
+      )
+    ) {
+      default = 120000
+    }
   }
 
   required {
-    "workdir"
     "command"
-    "timeout"
   }
 }
 

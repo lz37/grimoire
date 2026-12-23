@@ -1,6 +1,7 @@
 import { SigilError } from 'sigil'
 import { describe, expect, it, vi } from 'vitest'
 
+import { CONTRACTS } from '#arcanist/contracts/catalog'
 import {
   workspaceClose,
   workspaceList,
@@ -8,6 +9,7 @@ import {
   workspaceStatus,
 } from '#arcanist/operations/workspace'
 import { workspaceSource } from '#arcanist/sources/workspace'
+import { validateArguments } from '#arcanist/tools/pipeline'
 
 import { makeContext } from '../support/context.js'
 
@@ -500,7 +502,26 @@ describe('flat workspace operations', () => {
     })
   })
 
-  it('refuses a flat close that omits the required millisecond timeout', async () => {
+  it('applies the Pkl close default only when timeout is omitted', async () => {
+    const contract = CONTRACTS.find((entry) => entry.name === 'ws_close')
+    if (contract === undefined) throw new Error('missing ws_close contract')
+    const close = vi.fn(async () => ok)
+    const ctx = context({ kind: 'workspace', node: 'dev', workspace: 'proj' }, { close })
+
+    const omitted = validateArguments(contract.parameters, {})
+    expect(omitted.timeout).toBe(10_000)
+    await workspaceClose(omitted, ctx)
+    expect(close).toHaveBeenCalledWith('dev', 'proj', {
+      timeoutMs: 10_000,
+      coordinateOpen: true,
+      agent: 'agent',
+    })
+
+    const explicit = validateArguments(contract.parameters, { timeout: 250 })
+    expect(explicit.timeout).toBe(250)
+  })
+
+  it('leaves an unvalidated omission to the contract boundary instead of inventing a budget', async () => {
     const close = vi.fn(async () => ok)
     const ctx = context({ kind: 'workspace', node: 'dev', workspace: 'proj' }, { close })
 

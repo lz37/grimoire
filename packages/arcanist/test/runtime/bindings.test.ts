@@ -3,8 +3,12 @@ import { describe, expect, it } from 'vitest'
 import { WorkspaceCatalog } from '#arcanist/runtime/bindings'
 
 /** One workspace descriptor as a caller would pass it. */
-function ws(name: string, path = `/srv/${name}`): { name: string; path: string } {
-  return { name, path }
+function ws(
+  name: string,
+  path = `/srv/${name}`,
+  registration?: string,
+): { name: string; path: string; registration?: string } {
+  return { name, path, ...(registration === undefined ? {} : { registration }) }
 }
 
 describe('WorkspaceCatalog', () => {
@@ -86,23 +90,26 @@ describe('WorkspaceCatalog', () => {
 
   it('removeByIdentity drops only the reported node identity, never an alias', () => {
     const catalog = new WorkspaceCatalog()
-    catalog.replace('alpha', 'node-a', [ws('proj'), ws('sandbox')])
+    catalog.replace('alpha', 'node-a', [ws('proj', '/srv/proj', 'reg-a'), ws('sandbox')])
     // The same identity can still be mirrored under an alias it no longer uses;
     // a late release answers for the identity, so both aliases lose the name.
-    catalog.replace('old-alpha', 'node-a', [ws('proj')])
-    catalog.replace('beta', 'node-b', [ws('proj')])
+    catalog.replace('old-alpha', 'node-a', [ws('proj', '/srv/proj', 'reg-a')])
+    catalog.replace('beta', 'node-b', [ws('proj', '/srv/proj', 'reg-b')])
 
-    catalog.removeByIdentity('node-missing', 'proj')
+    catalog.removeByIdentity('node-missing', 'proj', 'reg-a')
+    // Absent and stale tokens both fail safe and leave every entry in place.
+    catalog.removeByIdentity('node-a', 'proj')
+    catalog.removeByIdentity('node-a', 'proj', 'reg-old')
     expect(catalog.list()).toHaveLength(4)
 
-    catalog.removeByIdentity('node-a', 'proj')
+    catalog.removeByIdentity('node-a', 'proj', 'reg-a')
 
     expect(catalog.list()).toEqual([
       { node: 'alpha', nodeId: 'node-a', name: 'sandbox', path: '/srv/sandbox' },
-      { node: 'beta', nodeId: 'node-b', name: 'proj', path: '/srv/proj' },
+      { node: 'beta', nodeId: 'node-b', name: 'proj', path: '/srv/proj', registration: 'reg-b' },
     ])
 
-    catalog.removeByIdentity('node-b', 'proj')
+    catalog.removeByIdentity('node-b', 'proj', 'reg-b')
     expect(catalog.list('beta')).toEqual([])
   })
 

@@ -3,6 +3,8 @@ import type { AgentAccess } from '#arcanist/domain/access'
 import type { Target } from '#arcanist/domain/target'
 import type { BindingPort, Metrics } from '#arcanist/ports/types'
 import type { AdviceSeam } from '#arcanist/runtime/advice'
+import type { ProgramBudget } from '#arcanist/runtime/budget'
+import type { Dispatch } from '#arcanist/runtime/dispatch'
 import type {
   FsSource,
   GlobalSource,
@@ -37,6 +39,12 @@ export function agentIdentity(agentId: string): string | undefined {
 }
 
 export interface CallContext {
+  /** Host-only. No model argument or MCP payload can opt into this branch. */
+  readonly program?: {
+    readonly maxBytes: number
+    readonly version?: string | null
+    readonly budget?: ProgramBudget
+  }
   readonly agentId: string
   readonly signal: AbortSignal
   readonly deadlineMs?: number
@@ -70,6 +78,7 @@ export interface Runtime {
  * exactly the call it ran before the seam existed.
  */
 export interface ToolContext extends CallContext, Runtime {
+  readonly dispatch?: Dispatch
   /** Undefined means a managed Agent has no policy record and must fail closed. */
   readonly access: AgentAccess | undefined
   /** Persist a whole replacement, or clear when the target is omitted. */

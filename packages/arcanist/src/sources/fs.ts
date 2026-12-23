@@ -16,6 +16,8 @@ import { continuation, pageText, textProduced } from '#arcanist/render/text'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { imageTransform } from '#arcanist/selection/core'
 import { assertSelector } from '#arcanist/selection/schema'
+import { programVersion } from '#arcanist/sources/program-version'
+import { withProgram } from '#arcanist/tools/produced'
 
 import type { FsDeleteResult } from 'sigil'
 
@@ -24,7 +26,7 @@ import type { Scope } from '#arcanist/domain/scope'
 import type { Window } from '#arcanist/domain/window'
 import type { ImagePort, ObservationStore, Precondition, RpcPort } from '#arcanist/ports/types'
 import type { EditOp, FsSource } from '#arcanist/sources/types'
-import type { Produced } from '#arcanist/tools/produced'
+import type { ProgramData, Produced } from '#arcanist/tools/produced'
 import type { CallContext } from '#arcanist/tools/spec'
 
 /**
@@ -60,6 +62,7 @@ interface ReadResult extends ReadPage {
   readonly version: string
   readonly resolved_as: 'literal' | 'lines'
   readonly workspace?: string
+  readonly program?: ProgramData
 }
 
 interface ListEntry {
@@ -73,6 +76,7 @@ interface ListResult {
   readonly entries: readonly ListEntry[]
   readonly total: number
   readonly page: ReadPage
+  readonly program?: ProgramData
 }
 
 interface PathMatch {
@@ -86,6 +90,7 @@ interface GlobResult {
   readonly total: number
   readonly page: ReadPage
   readonly workspace?: string
+  readonly program?: ProgramData
 }
 
 interface LineMatch {
@@ -110,6 +115,7 @@ interface GrepResult {
   readonly total: number
   readonly page: ReadPage
   readonly workspace?: string
+  readonly program?: ProgramData
 }
 
 interface WriteResult {
@@ -165,8 +171,14 @@ function recordDeleted(
   if (removed.has(result.path)) observations.record(scope, requested, null)
 }
 
-function scopeParams(scope: Scope, path: string): { workspace?: string; path: string } {
-  return { path, ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }) }
+function scopeParams(
+  scope: Scope,
+  path: string | undefined,
+): { workspace?: string; path?: string } {
+  return {
+    ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }),
+    ...(path === undefined ? {} : { path }),
+  }
 }
 
 /** The public `target` spelling for one resolved scope. */
@@ -186,6 +198,17 @@ function targetOf(scope: Scope): string {
 function preconditionFor(observations: ObservationStore, scope: Scope, path: string): Precondition {
   const version = observations.get(scope, path)
   if (version === undefined) return { kind: 'observed' }
+  return version === null ? { kind: 'absent' } : { kind: 'version', version }
+}
+
+function mutationPrecondition(
+  observations: ObservationStore,
+  scope: Scope,
+  path: string,
+  call: CallContext | undefined,
+): Precondition {
+  const version = programVersion(observations, scope, path, call)
+  if (version === undefined) return preconditionFor(observations, scope, path)
   return version === null ? { kind: 'absent' } : { kind: 'version', version }
 }
 
@@ -231,7 +254,9 @@ export function fsSource(
                 ...callOptions,
                 ...(transform === undefined ? {} : { transform }),
               })
-        if (stored.version !== undefined) {
+        // An image stream carries no program data, so under a program call it
+        // cannot establish a complete observation.
+        if (stored.version !== undefined && call?.program === undefined) {
           recordVersion(observations, scope, path, stored.path, stored.version)
         }
         return imageProduced(stored)
@@ -248,30 +273,40 @@ export function fsSource(
           ...scopeParams(scope, path),
           ...(window.selector === undefined ? {} : { selector: window.selector }),
         })
-        const next = continuation(list.page, 'read', {
-          target: targetOf(scope),
-          path: list.path,
+        return withProgram(list, (display) => {
+          const next = continuation(display.page, 'read', {
+            target: targetOf(scope),
+            path: display.path,
+          })
+          return textProduced(display as unknown as Json, pageText(display.page, next))
         })
-        return textProduced(list as unknown as Json, pageText(list.page, next))
       }
 
       const page = await rpc.request<ReadResult>(scope.node, METHOD_FS_READ, {
         ...scopeParams(scope, path),
         ...(window.selector === undefined ? {} : { selector: window.selector }),
       })
-      recordVersion(observations, scope, path, page.path, page.version)
-      const next = continuation(page, 'read', {
-        target: targetOf(scope),
-        path: page.path,
+      return withProgram(page, (display, program) => {
+        // A program read establishes the observation only when the node's full
+        // program value came back complete. A limited or absent program value
+        // leaves any earlier observation untouched, so a paged display version
+        // never authorizes a later mutation.
+        if (call?.program === undefined || program?.status === 'complete') {
+          recordVersion(observations, scope, path, display.path, display.version)
+        }
+        const next = continuation(display, 'read', {
+          target: targetOf(scope),
+          path: display.path,
+        })
+        return textProduced(display as unknown as Json, pageText(display, next))
       })
-      return textProduced(page as unknown as Json, pageText(page, next))
     },
 
     async write(scope, path, content) {
       const result = await rpc.request<WriteResult>(scope.node, METHOD_FS_WRITE, {
         ...scopeParams(scope, path),
         content,
-        precondition: preconditionFor(observations, scope, path),
+        precondition: mutationPrecondition(observations, scope, path, call),
       })
       // The answer's version is what the next mutation must name, so the map
       // follows every successful write without a second read.
@@ -288,7 +323,7 @@ export function fsSource(
           old_string: op.oldString,
           new_string: op.newString,
           replace_all: op.replaceAll,
-          precondition: preconditionFor(observations, scope, path),
+          precondition: mutationPrecondition(observations, scope, path, call),
         },
       )
       recordVersion(observations, scope, path, result.path, result.version)
@@ -313,12 +348,14 @@ export function fsSource(
         pattern,
         ...(selector === undefined ? {} : { selector }),
       })
-      const next = continuation(result.page, 'glob', {
-        target: targetOf(scope),
-        path: result.path,
-        pattern,
+      return withProgram(result, (display) => {
+        const next = continuation(display.page, 'glob', {
+          target: targetOf(scope),
+          path: display.path,
+          pattern,
+        })
+        return textProduced(display as unknown as Json, pageText(display.page, next))
       })
-      return textProduced(result as unknown as Json, pageText(result.page, next))
     },
 
     async grep(scope, path, pattern, options) {
@@ -331,13 +368,15 @@ export function fsSource(
       })
       // The node counted the complete match set, so the document is the answer:
       // this side never re-aggregates a returned subset.
-      const next = continuation(result.page, 'grep', {
-        target: targetOf(scope),
-        path: result.path,
-        pattern,
-        ...(mode === 'count' ? { mode } : {}),
+      return withProgram(result, (display) => {
+        const next = continuation(display.page, 'grep', {
+          target: targetOf(scope),
+          path: display.path,
+          pattern,
+          ...(mode === 'count' ? { mode } : {}),
+        })
+        return textProduced(display as unknown as Json, pageText(display.page, next))
       })
-      return textProduced(result as unknown as Json, pageText(result.page, next))
     },
   }
 }

@@ -7,19 +7,25 @@ import { operationAccess } from '#arcanist/operations/access'
 import { optionalStrings, requiredString } from '#arcanist/operations/args'
 import { operationScope } from '#arcanist/operations/scope'
 import { textProduced } from '#arcanist/render/text'
+import { BudgetError } from '#arcanist/runtime/budget'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { readJobPage } from '#arcanist/selection/core'
 import { assertSelector } from '#arcanist/selection/schema'
 
-import type { JobInfo, ReadPage } from 'sigil'
+import type { JobInfo, ReadPage, RequestBinding } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Permissions } from '#arcanist/domain/permissions'
 import type { Scope } from '#arcanist/domain/scope'
+import type { ResolvedTarget } from '#arcanist/domain/target'
+import type { Dispatch } from '#arcanist/runtime/dispatch'
 import type { JobViewResult } from '#arcanist/sources/types'
 import type { Operation, OperationContext } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
 import type { OperationTable } from '#arcanist/tools/registry'
+
+/** A resolved target a job control may address: `global` is never a job target. */
+type JobResolvedTarget = Exclude<ResolvedTarget, { readonly kind: 'global' }>
 
 /** One target a job listing will query, after resolution and authorization. */
 interface JobTargetPlan {
@@ -29,6 +35,10 @@ interface JobTargetPlan {
   readonly node: string
   /** The scope the job port receives. */
   readonly scope: Scope
+  /** The authorized resolved reference this destination pins. */
+  readonly resolved: JobResolvedTarget
+  /** Captured dispatch authority; absent only in contexts without the runtime. */
+  readonly route?: Dispatch
 }
 
 /** One target the node could not answer for, kept visible instead of dropped. */
@@ -67,7 +77,7 @@ function dedupeTargets(plans: readonly JobTargetPlan[]): JobTargetPlan[] {
 /** The explicit targets, authorized before any node is asked anything. */
 function explicitTargets(targets: readonly string[], ctx: OperationContext): JobTargetPlan[] {
   const { permissions } = operationAccess(ctx)
-  const plans = targets.map((raw) => {
+  const plans: JobTargetPlan[] = targets.map((raw) => {
     const target = selectTarget(raw, undefined, ['node', 'workspace'])
     const resolved = authorizeTarget(permissions, target, ctx.bindings)
     if (resolved.kind === 'workspace') {
@@ -79,6 +89,7 @@ function explicitTargets(targets: readonly string[], ctx: OperationContext): Job
           workspace: resolved.workspace,
           root: ctx.bindings.root(resolved.node, resolved.workspace),
         },
+        resolved,
       }
     }
     if (resolved.kind === 'global') {
@@ -88,7 +99,12 @@ function explicitTargets(targets: readonly string[], ctx: OperationContext): Job
         allowed: ['node', 'workspace'],
       })
     }
-    return { target: `node:${resolved.node}`, node: resolved.node, scope: { node: resolved.node } }
+    return {
+      target: `node:${resolved.node}`,
+      node: resolved.node,
+      scope: { node: resolved.node },
+      resolved,
+    }
   })
   return dedupeTargets(plans)
 }
@@ -106,6 +122,7 @@ function workspaceNodes(
       target: `ws:${workspace}`,
       node,
       scope: { node, workspace, root: ctx.bindings.root(node, workspace) },
+      resolved: { kind: 'workspace', node, workspace },
     })
   }
   return plans
@@ -124,12 +141,66 @@ async function visibleTargets(ctx: OperationContext): Promise<JobTargetPlan[]> {
   const nodes = await ctx.node.names(
     (node) => evaluateTarget(permissions, { kind: 'node', node }, node) === 'allow',
   )
-  const plans = nodes.map((node) => ({ target: `node:${node}`, node, scope: { node } }))
+  const plans: JobTargetPlan[] = nodes.map((node) => ({
+    target: `node:${node}`,
+    node,
+    scope: { node },
+    resolved: { kind: 'node', node },
+  }))
   for (const rule of permissions.allow ?? []) {
     if (rule.kind !== 'workspace') continue
     plans.push(...workspaceNodes(permissions, rule.workspace, ctx))
   }
   return dedupeTargets(plans)
+}
+
+/**
+ * Capture one dispatch fork per planned destination before any budget or send.
+ *
+ * `fork` validates live access and pins the node identity and workspace
+ * registration synchronously, so a queued fan-out cannot keep using the
+ * policy snapshot its context started with.
+ */
+function captureRoutes(
+  plans: readonly JobTargetPlan[],
+  ctx: OperationContext,
+): readonly JobTargetPlan[] {
+  const dispatch = ctx.dispatch
+  if (dispatch === undefined) return plans
+  return plans.map((plan) => ({ ...plan, route: dispatch.fork(plan.resolved) }))
+}
+
+/** The budget service keyed to this destination, matching the main dispatch key. */
+export function destinationService(node: string, target: string, family: string): string {
+  return JSON.stringify([node, target, family, null])
+}
+
+/**
+ * Run one destination's send inside its captured dispatch slot.
+ *
+ * A context without a runtime dispatch keeps the direct send path. A budget
+ * refusal is mapped onto the same typed tool failure as the main dispatch
+ * path, so operations never leak a `BudgetError` past the contract boundary.
+ */
+export async function runInSlot<T>(
+  route: Dispatch | undefined,
+  service: string,
+  signal: AbortSignal,
+  send: (binding: RequestBinding | undefined, markDispatched?: () => void) => Promise<T>,
+): Promise<T> {
+  if (route === undefined) return send(undefined)
+  try {
+    return await route.withSlot(service, signal, send)
+  } catch (error) {
+    if (!(error instanceof BudgetError) || error.code === 'lease') throw error
+    const code =
+      error.code === 'timeout'
+        ? 'timeout'
+        : error.code === 'aborted' || error.code === 'closed'
+          ? 'cancelled'
+          : 'overloaded'
+    throw new CoreError(code, error.message, { reason: error.code, dispatched: false })
+  }
 }
 
 /** One failed target as a stable row, never a dropped answer. */
@@ -255,21 +326,32 @@ export const jobList: Operation = async (args, ctx) => {
       field: 'targets',
     })
   }
-  const plans = targets === undefined ? await visibleTargets(ctx) : explicitTargets(targets, ctx)
+  const planned = targets === undefined ? await visibleTargets(ctx) : explicitTargets(targets, ctx)
+  const plans = captureRoutes(planned, ctx)
 
   // One node, however it was spelled or found: its own document is the answer.
   // A failed read still has to keep the target visible, so it falls through to
   // the merged document that renders the failure row.
   if (plans.length === 1) {
     const plan = plans[0]
+    const input = { node: plan.node, target: plan.target, selector: selector ?? [] }
     let answer: JobViewResult
+    let sent = false
     try {
-      answer = await ctx.job.view({
-        node: plan.node,
-        target: plan.target,
-        selector: selector ?? [],
-      })
+      answer = await runInSlot(
+        plan.route,
+        destinationService(plan.node, plan.target, 'job'),
+        ctx.signal,
+        (bound, markDispatched) => {
+          markDispatched?.()
+          sent = true
+          return bound === undefined ? ctx.job.view(input) : ctx.job.view(input, bound)
+        },
+      )
     } catch (error) {
+      // Only a node answer becomes a per-target row; a refusal before send
+      // (revocation, rebind, registration change, budget) fails the call.
+      if (!sent) throw error
       return mergedDocument([], [failureOf(plan.target, error)], selector, targets)
     }
     return jobEnvelope(
@@ -285,9 +367,21 @@ export const jobList: Operation = async (args, ctx) => {
   // answer on their own, so one node's failure cannot hide another node's rows.
   const answers: JobAnswer[] = await Promise.all(
     plans.map(async (plan): Promise<JobAnswer> => {
+      let sent = false
       try {
-        return { plan, jobs: await ctx.job.list(plan.scope) }
+        const jobs = await runInSlot(
+          plan.route,
+          destinationService(plan.node, plan.target, 'job'),
+          ctx.signal,
+          (bound, markDispatched) => {
+            markDispatched?.()
+            sent = true
+            return bound === undefined ? ctx.job.list(plan.scope) : ctx.job.list(plan.scope, bound)
+          },
+        )
+        return { plan, jobs }
       } catch (error) {
+        if (!sent) throw error
         return { plan, failure: failureOf(plan.target, error) }
       }
     }),
@@ -313,7 +407,7 @@ export const jobList: Operation = async (args, ctx) => {
  *
  * Job ids live on the node, not in a workspace, so only the resolved node name
  * travels — the same input the flat `job_kill` contract names. The stored result survives the
- * kill and is read with `result_read`.
+ * kill and is read with the issued `read` address, never the control ID.
  */
 export const jobKill: Operation = async (args, ctx) => {
   const scope = operationScope(ctx)

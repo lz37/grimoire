@@ -16,11 +16,14 @@ tool = new Tool.Tool {
     ["query"] = Tool.string("Action title substring or index when applying")
     ["apply"] = Tool.boolean("Apply the selected action; defaults to false, which only lists")
     ["selector"] = Tool.selector
-    ["timeout"] = Tool.boundedInteger("Request timeout in seconds, between 5 and 300", 5, 300)
+    ["timeout"] = (
+      Tool.boundedInteger("Request timeout in seconds, between 5 and 300; defaults to 30", 5, 300)
+    ) {
+      default = 30
+    }
   }
 
   required {
-    "timeout"
     "path"
     "line"
   }

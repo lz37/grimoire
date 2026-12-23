@@ -37,7 +37,13 @@ const NAME = new RegExp(NODE_NAME_REGEX)
  * nodes reporting one name is a transient fault the caller must not paper over.
  */
 export type WorkspaceLocation =
-  | { readonly kind: 'unique'; readonly node: string; readonly path: string }
+  | {
+      readonly kind: 'unique'
+      readonly node: string
+      readonly path: string
+      readonly nodeId?: string
+      readonly registration?: string
+    }
   | { readonly kind: 'unknown' }
   | { readonly kind: 'ambiguous'; readonly nodes: readonly string[] }
 

@@ -13,6 +13,7 @@ type Parameter = {
   enum?: string[]
   minimum?: number | null
   maximum?: number | null
+  default?: number | null
   additionalProperties?: boolean
   properties?: Record<string, Parameter>
   required?: string[]
@@ -122,8 +123,6 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   node_info: ['node.info', GLOBAL_NODE_TARGETS, 'logical', true, false],
   node_ls: ['node.list', null, 'logical', true, false],
   read: ['fs.read', ALL_TARGETS, 'image', true, false],
-  result_ls: ['result.list', ALL_TARGETS, 'logical', true, false],
-  result_read: ['result.read', ALL_TARGETS, 'logical', true, false],
   set_default_target: ['default_target.set', ALL_TARGETS, null, false, false],
   shell: ['shell.run', NODE_WORKSPACE_TARGETS, null, false, true],
   subagent: ['subagent.start', null, null, false, false],
@@ -148,6 +147,49 @@ for (const [name, expected] of Object.entries(EXPECTED_TOOLS)) {
   if (target) EXPECTED_TARGET_KINDS[`${name}.target`] = target
   const selector = expected[2]
   if (selector) EXPECTED_SELECTOR_PROFILES[`${name}.selector`] = selector
+}
+
+const EXPECTED_REQUIRED_FIELDS: Record<string, readonly string[]> = {
+  delete: ['path'],
+  edit: ['new_string', 'old_string', 'path'],
+  get_default_target: [],
+  glob: ['pattern'],
+  grep: ['pattern'],
+  job_kill: ['id'],
+  job_ls: [],
+  lsp_capabilities: [],
+  lsp_code_actions: ['line', 'path'],
+  lsp_definition: ['line', 'path'],
+  lsp_diagnostics: ['path'],
+  lsp_hover: ['column', 'line', 'path'],
+  lsp_implementation: ['line', 'path'],
+  lsp_ls: [],
+  lsp_references: ['column', 'line', 'path'],
+  lsp_reload: [],
+  lsp_rename: ['line', 'new_name', 'path'],
+  lsp_rename_file: ['new_name', 'path'],
+  lsp_request: ['query'],
+  lsp_stat: [],
+  lsp_symbols: ['path'],
+  lsp_type_definition: ['line', 'path'],
+  mcp_ls: [],
+  mcp_reload: [],
+  mcp_res: ['server', 'uri'],
+  mcp_res_ls: ['server'],
+  mcp_tool_call: ['server', 'tool'],
+  mcp_tool_describe: ['server', 'tool'],
+  node_info: [],
+  node_ls: [],
+  read: ['path'],
+  set_default_target: [],
+  shell: ['command'],
+  subagent: ['description', 'permissions', 'prompt'],
+  wait: [],
+  write: ['content', 'path'],
+  ws_close: [],
+  ws_ls: [],
+  ws_open: ['path'],
+  ws_stat: [],
 }
 
 const toolsDirectory = fileURLToPath(new URL('./tools/', import.meta.url))
@@ -202,6 +244,7 @@ function validateParameter(parameter: Parameter, path: string) {
         'enum',
         'minimum',
         'maximum',
+        'default',
         'additionalProperties',
         'properties',
         'required',
@@ -216,6 +259,19 @@ function validateParameter(parameter: Parameter, path: string) {
   assert.ok(parameter.description == null || typeof parameter.description === 'string', path)
   if (parameter.type === 'integer' && parameter.minimum != null && parameter.maximum != null) {
     assert.ok(parameter.minimum <= parameter.maximum, `${path}: reversed integer bounds`)
+  }
+  if ('default' in parameter) {
+    assert.equal(parameter.type, 'integer', `${path}: defaults belong only to integers`)
+    if (parameter.default != null) {
+      assert.equal(typeof parameter.default, 'number', `${path}: default must be a number or null`)
+      assert.ok(Number.isSafeInteger(parameter.default), `${path}: default must be an integer`)
+      if (parameter.minimum != null) {
+        assert.ok(parameter.default >= parameter.minimum, `${path}: default is below minimum`)
+      }
+      if (parameter.maximum != null) {
+        assert.ok(parameter.default <= parameter.maximum, `${path}: default is above maximum`)
+      }
+    }
   }
   if (parameter.type === 'object') {
     assert.equal(typeof parameter.additionalProperties, 'boolean', path)
@@ -237,11 +293,13 @@ function validateParameter(parameter: Parameter, path: string) {
   }
 }
 
-void test('the Pkl catalog is a unique 42-tool contract with valid nested schemas', () => {
-  assert.equal(contracts.length, 42)
+void test('the Pkl catalog is a unique 40-tool contract with valid nested schemas', () => {
+  assert.equal(contracts.length, 40)
   assert.deepEqual([...byName.keys()].toSorted(), Object.keys(EXPECTED_TOOLS).toSorted())
-  assert.equal(new Set(contracts.map(({ name }) => name)).size, 42)
-  assert.equal(new Set(contracts.map(({ adapter }) => adapter)).size, 42)
+  assert.equal(new Set(contracts.map(({ name }) => name)).size, 40)
+  assert.equal(new Set(contracts.map(({ adapter }) => adapter)).size, 40)
+  assert.equal(byName.has('result_ls'), false)
+  assert.equal(byName.has('result_read'), false)
   assert.equal(byName.has('ws_reload'), false)
   assert.equal(byName.has('mcp_call'), false)
   assert.equal(byName.has('mcp_describe'), false)
@@ -308,7 +366,7 @@ void test('execution, result, next, and interruption sets match the frozen contr
     .filter(([, expected]) => expected[3])
     .map(([name]) => name)
     .toSorted()
-  assert.equal(expectedNext.length, 25)
+  assert.equal(expectedNext.length, 23)
   assert.deepEqual(
     contracts.filter(({ next_selectable }) => next_selectable).map(({ name }) => name),
     expectedNext,
@@ -437,25 +495,26 @@ void test('Code Mode declares stored output, not a selector that would rerun the
   assert.equal(byName.has(outer.name), false)
 })
 
-void test('only stored result reads keep paging; ordinary JS methods keep business arguments', () => {
+void test('target("result").read alone keeps the selector; execution methods keep business arguments', () => {
   const signatures = draftValue('methods')
   assertMap(signatures)
-  const excluded = new Set([
-    'read',
-    'write',
-    'edit',
-    'delete',
-    'get_default_target',
-    'glob',
-    'grep',
-    'set_default_target',
-  ])
+  assert.deepEqual(Object.keys(signatures).toSorted(), [...ALL_TARGETS, 'result'].toSorted())
+  const excluded: Record<string, true> = {
+    read: true,
+    write: true,
+    edit: true,
+    delete: true,
+    get_default_target: true,
+    glob: true,
+    grep: true,
+    set_default_target: true,
+  }
   for (const kind of ALL_TARGETS) {
     const methods: unknown = signatures[kind]
     assertMap(methods)
     assert.equal(Object.hasOwn(methods, 'get_default_target'), false, kind)
     const expected = contracts.filter(
-      ({ name, parameters }) => !excluded.has(name) && parameters.target?.kinds?.includes(kind),
+      ({ name, parameters }) => !excluded[name] && parameters.target?.kinds?.includes(kind),
     )
     assert.deepEqual(
       Object.keys(methods).toSorted(),
@@ -465,73 +524,133 @@ void test('only stored result reads keep paging; ordinary JS methods keep busine
     for (const direct of expected) {
       const method: unknown = methods[direct.name]
       assertMap(method)
-      const { target: _, ...properties } = direct.parameters
-      if (direct.name !== 'result_read') delete properties.selector
+      const properties = Object.fromEntries(
+        Object.entries(direct.parameters).filter(([key]) => key !== 'target' && key !== 'selector'),
+      )
       assert.equal(method.additionalProperties, false)
       assert.deepEqual(method.properties, properties, `${kind}.${direct.name}`)
       assert.deepEqual(
         method.required,
         direct.required.filter((key) => key !== 'target'),
+        `${kind}.${direct.name}`,
       )
+      assertMap(method.properties)
+      assert.equal(Object.hasOwn(method.properties, 'selector'), false, `${kind}.${direct.name}`)
     }
   }
+
+  const resultMethods: unknown = signatures.result
+  assertMap(resultMethods)
+  assert.deepEqual(Object.keys(resultMethods), ['read'])
+  assert.equal(Object.hasOwn(resultMethods, 'fs'), false)
+  const resultRead: unknown = resultMethods.read
+  assertMap(resultRead)
+  assertMap(resultRead.properties)
+  assert.equal(resultRead.additionalProperties, false)
+  assert.deepEqual(Object.keys(resultRead.properties).toSorted(), ['path', 'selector'])
+  assert.deepEqual(resultRead.required, ['path'])
+  const selector: unknown = resultRead.properties.selector
+  assertMap(selector)
+  assert.equal(selector.type, 'array')
+  assert.equal(selector.profile, 'logical')
+  const path: unknown = resultRead.properties.path
+  assertMap(path)
+  assert.equal(path.type, 'string')
 })
 
-void test('target.fs exposes file data without display selectors or global tree operations', () => {
+void test('target.fs exposes file data without display selectors, results, or global tree operations', () => {
   const signatures = draftValue('fs')
   assertMap(signatures)
+  assert.equal(Object.hasOwn(signatures, 'result'), false)
+  assert.deepEqual(Object.keys(signatures).toSorted(), [...ALL_TARGETS].toSorted())
   for (const kind of ALL_TARGETS) {
     const fsMethods: unknown = signatures[kind]
     assertMap(fsMethods)
-    const inputs: Record<string, string[]> = {
-      readFile: ['path'],
-      readdir: ['path'],
-      rm: ['path'],
-      writeFile: ['path', 'content'],
+    const inputs: Record<string, { required: readonly string[]; fields: readonly string[] }> = {
+      readFile: { required: ['path'], fields: ['path'] },
+      readdir: { required: ['path'], fields: ['path'] },
+      writeFile: { required: ['path', 'content'], fields: ['path', 'content'] },
+      rm: {
+        required: ['path'],
+        fields: kind === 'global' ? ['path'] : ['path', 'recursive'],
+      },
     }
     if (kind !== 'global') {
-      inputs.glob = ['path', 'pattern']
-      inputs.grep = ['path', 'pattern']
+      inputs.glob = { required: ['pattern'], fields: ['path', 'pattern'] }
+      inputs.grep = { required: ['pattern'], fields: ['path', 'pattern', 'mode'] }
     }
     assert.deepEqual(Object.keys(fsMethods).toSorted(), Object.keys(inputs).toSorted())
-    for (const [name, required] of Object.entries(inputs)) {
+    for (const [name, input] of Object.entries(inputs)) {
       const method: unknown = fsMethods[name]
       assertMap(method)
       assertMap(method.properties)
-      const fields = [...required]
-      if (name === 'rm' && kind !== 'global') fields.push('recursive')
-      if (name === 'grep') fields.push('mode')
       assert.equal(method.additionalProperties, false)
       assert.deepEqual(
         Object.keys(method.properties).toSorted(),
-        fields.toSorted(),
+        [...input.fields].toSorted(),
         `${kind}.fs.${name}`,
       )
-      assert.deepEqual(method.required, required)
+      assert.deepEqual(method.required, input.required, `${kind}.fs.${name}`)
+      assert.equal(Object.hasOwn(method.properties, 'selector'), false, `${kind}.fs.${name}`)
+      assert.equal(Object.hasOwn(method.properties, 'target'), false, `${kind}.fs.${name}`)
     }
   }
 })
 
-void test('all LSP tools are workspace-only and require a bounded second timeout', () => {
+void test('all LSP tools are workspace-only with bounded optional timeout defaults', () => {
   const lspTools = contracts.filter(({ name }) => name.startsWith('lsp_'))
   assert.equal(lspTools.length, 15)
   for (const item of lspTools) {
     assert.deepEqual(item.parameters.target?.kinds, ['workspace'], item.name)
-    assert.ok(item.required.includes('timeout'), `${item.name}: timeout must be required`)
+    assert.equal(item.required.includes('timeout'), false, `${item.name}: timeout must be optional`)
     const timeout = item.parameters.timeout
     assert.ok(timeout, item.name)
     assert.equal(timeout.type, 'integer', item.name)
     assert.equal(timeout.minimum, 5, item.name)
     assert.equal(timeout.maximum, 300, item.name)
+    const expected = item.name === 'lsp_diagnostics' || item.name === 'lsp_reload' ? 60 : 30
+    assert.equal(timeout.default, expected, `${item.name}: timeout default`)
   }
-  for (const name of ['mcp_reload', 'mcp_tool_call', 'shell', 'ws_close']) {
+})
+
+void test('optional timeouts keep their declared defaults and units', () => {
+  const expected: Record<
+    string,
+    { minimum: number; maximum: number | null; default: number | null }
+  > = {
+    mcp_reload: { minimum: 1, maximum: 2147478647, default: 60000 },
+    mcp_tool_call: { minimum: 1, maximum: 2147478647, default: 120000 },
+    shell: { minimum: 1, maximum: 2147478647, default: 120000 },
+    wait: { minimum: 1, maximum: 600000, default: null },
+    ws_close: { minimum: 1, maximum: 2147478647, default: 10000 },
+  }
+  for (const [name, spec] of Object.entries(expected)) {
     const item = getContract(name)
-    assert.ok(item.required.includes('timeout'), `${name}: timeout must be required`)
+    assert.equal(item.required.includes('timeout'), false, `${name}: timeout must be optional`)
     const timeout = item.parameters.timeout
     assert.ok(timeout, name)
     assert.equal(timeout.type, 'integer', name)
-    assert.equal(timeout.minimum, 1, name)
-    assert.equal(timeout.maximum ?? null, null, name)
+    assert.equal(timeout.minimum, spec.minimum, name)
+    assert.equal(timeout.maximum ?? null, spec.maximum, name)
+    assert.equal(timeout.default ?? null, spec.default, name)
+  }
+  assert.deepEqual(
+    contracts.filter(({ required }) => required.includes('timeout')).map(({ name }) => name),
+    [],
+  )
+})
+
+void test('remaining required fields stay exact after optional timeout, workdir, and path defaults', () => {
+  assert.deepEqual(
+    Object.keys(EXPECTED_REQUIRED_FIELDS).toSorted(),
+    Object.keys(EXPECTED_TOOLS).toSorted(),
+  )
+  for (const item of contracts) {
+    assert.deepEqual(
+      item.required.toSorted(),
+      [...EXPECTED_REQUIRED_FIELDS[item.name]].toSorted(),
+      item.name,
+    )
   }
 })
 

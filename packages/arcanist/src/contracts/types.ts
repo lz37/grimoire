@@ -55,6 +55,7 @@ export interface IntegerSchema {
   readonly description?: string
   readonly minimum?: number
   readonly maximum?: number
+  readonly default?: number
 }
 
 export interface BooleanSchema {

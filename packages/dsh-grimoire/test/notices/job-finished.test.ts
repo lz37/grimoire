@@ -5,9 +5,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   JOB_FINISHED_LABEL,
   asJobFinished,
+  createJobFinishedDedup,
   deliverJobFinished,
   jobFinishedText,
-  jobReadPlace,
 } from '#dsh-grimoire/notices/job-finished'
 
 import { startPlugin } from '../support/plugin.js'
@@ -51,6 +51,9 @@ function finished(agent: string | undefined, id: string, lines = 24): Record<str
 /** The job one test payload stands for. */
 const JOB: JobFinished = { id: '3-1k', status: 'completed', exitCode: 0, bytes: 288, lines: 24 }
 
+/** One system-issued opaque logical result path. */
+const RESULT_PATH = '0123456789abcdef0123456789abcdef'
+
 /** One notice audience member; the unit cases never open either message door. */
 function audience(id: string, status: 'idle' | 'running' = 'idle'): DeliverableAgent {
   return { id, status, followup: () => {}, inject: () => {} }
@@ -78,6 +81,50 @@ describe('reading a finished-job payload', () => {
       agent: 'agent-1',
       job: JOB,
     })
+  })
+
+  it('keeps the exact optional workspace binding the node reports', () => {
+    const registered = asJobFinished(
+      notice(NOTIFY_JOB_FINISHED, {
+        ...finished('agent-1', '3-1k'),
+        workspace: 'proj',
+        workspace_root: '/srv/project',
+        workspace_registration: 'registration-7',
+      }),
+    )
+    expect(registered).toEqual({
+      agent: 'agent-1',
+      workspace: { name: 'proj', root: '/srv/project', registration: 'registration-7' },
+      job: JOB,
+    })
+
+    const bare = asJobFinished(
+      notice(NOTIFY_JOB_FINISHED, {
+        ...finished('agent-1', '3-1k'),
+        workspace: 'proj',
+        workspace_root: '/srv/project',
+      }),
+    )
+    expect(bare?.workspace).toEqual({ name: 'proj', root: '/srv/project' })
+    expect(bare?.workspace !== undefined && 'registration' in bare.workspace).toBe(false)
+  })
+
+  it('keeps an optional completion timestamp without changing the absence case', () => {
+    const completed = 1_700_000_000_000
+    expect(
+      asJobFinished(
+        notice(NOTIFY_JOB_FINISHED, {
+          ...finished('agent-1', '3-1k'),
+          completed_ms: completed,
+        }),
+      ),
+    ).toEqual({
+      agent: 'agent-1',
+      job: { ...JOB, completed_ms: completed },
+    })
+    expect(
+      asJobFinished(notice(NOTIFY_JOB_FINISHED, finished('agent-1', '3-1k')))?.job.completed_ms,
+    ).toBeUndefined()
   })
 
   it('keeps a job that had no exit code and a request that named no Agent', () => {
@@ -113,6 +160,38 @@ describe('reading a finished-job payload', () => {
       { id: '3-1k', status: 'completed', bytes: 1, lines: 1, agent: '' },
       { id: '3-1k', status: 'completed', bytes: 1, lines: 1, agent: 7 },
       { id: '3-1k', status: 'completed', bytes: 1, lines: 1, exit_code: 'zero' },
+      { id: '3-1k', status: 'completed', bytes: 1, lines: 1, completed_ms: -1 },
+      { id: '3-1k', status: 'completed', bytes: 1, lines: 1, completed_ms: 1.5 },
+      { id: '3-1k', status: 'completed', bytes: 1, lines: 1, completed_ms: 'now' },
+      { id: '3-1k', status: 'completed', bytes: 1, lines: 1, completed_ms: null },
+      {
+        id: '3-1k',
+        status: 'completed',
+        bytes: 1,
+        lines: 1,
+        completed_ms: Number.POSITIVE_INFINITY,
+      },
+      { id: '3-1k', status: 'completed', bytes: 1, lines: 1, completed_ms: Number.NaN },
+      { id: '3-1k', status: 'completed', bytes: 1, lines: 1, workspace_registration: 'reg-1' },
+      {
+        id: '3-1k',
+        status: 'completed',
+        bytes: 1,
+        lines: 1,
+        workspace: 'proj',
+        workspace_root: '/srv/project',
+        workspace_registration: 7,
+      },
+      {
+        id: '3-1k',
+        status: 'completed',
+        bytes: 1,
+        lines: 1,
+        workspace: 'proj',
+        workspace_root: '/srv/project',
+        workspace_registration: '',
+      },
+      { id: '3-1k', status: 'completed', bytes: 1, lines: 1, workspace_root: '/srv/project' },
     ]) {
       expect(asJobFinished(notice(NOTIFY_JOB_FINISHED, data)), JSON.stringify(data)).toBeUndefined()
     }
@@ -120,68 +199,45 @@ describe('reading a finished-job payload', () => {
 })
 
 describe('the message one job becomes', () => {
-  it('names the job and the exact call that reads it', () => {
-    const text = jobFinishedText({ node: 'alpha' }, JOB)
+  it('names the job and the exact read call for a confirmed result path', () => {
+    const text = jobFinishedText(RESULT_PATH, JOB)
     expect(text.startsWith(`${JOB_FINISHED_LABEL} `)).toBe(true)
     expect(text).toContain('job 3-1k finished (completed, exit 0, 24 lines)')
-    expect(text).toContain('result_read { target: "node:alpha", id: "3-1k", selector: ["-200"] }')
+    expect(text).toContain(
+      `; read: read { target: "result", path: "${RESULT_PATH}", selector: ["-200"] }`,
+    )
+    expect(text).not.toContain('result_read')
+  })
+
+  it('keeps the completion without a dead link when no result path is confirmed', () => {
+    const text = jobFinishedText(undefined, JOB)
+    expect(text).toContain('job 3-1k finished (completed, exit 0, 24 lines)')
+    expect(text).toContain('no confirmed read target')
+    expect(text).toContain('read { target: "result", path: "." }')
+    expect(text).not.toContain('result_read')
+    expect(text).not.toContain('result_ls')
+    expect(text).not.toContain('target: "node:')
+    expect(text).not.toContain('path: "3-1k"')
   })
 
   it('does not mistake an exited leader for a completed job when pipes were killed', () => {
     const message = jobFinishedText(undefined, { ...JOB, status: 'killed' })
     expect(message).toContain('killed, exit 0')
-    expect(message).toContain('original shell target')
-    expect(message).toContain('result_ls')
+    expect(message).toContain('no confirmed read target')
+    expect(message).toContain('read { target: "result", path: "." }')
     expect(message).not.toContain('result_read')
   })
 
   it('names the status when the command had no exit code', () => {
     expect(
-      jobFinishedText({ node: 'alpha' }, { ...JOB, status: 'killed', exitCode: undefined }),
+      jobFinishedText(RESULT_PATH, { ...JOB, status: 'killed', exitCode: undefined }),
     ).toContain('job 3-1k finished (killed, 24 lines)')
   })
-})
 
-describe('authorized read addresses', () => {
-  const restricted = { allow: [{ kind: 'workspace', workspace: 'proj' }], deny: [] } as const
-  const binding = { kind: 'unique', node: 'dev', path: '/srv/project' } as const
-  const workspace = { name: 'proj', root: binding.path }
-
-  it('keeps the original workspace without requiring the containing node', () => {
-    const parsed = asJobFinished(
-      notice(NOTIFY_JOB_FINISHED, {
-        ...finished('child', '3-1k'),
-        workspace: 'proj',
-        workspace_root: binding.path,
-      }),
-    )
-    const place = jobReadPlace('dev', parsed?.workspace, restricted, () => binding)
-    expect(jobFinishedText(place, JOB)).toContain(
-      'result_read { target: "ws:proj", id: "3-1k", selector: ["-200"] }',
-    )
-    expect(jobReadPlace('dev', undefined, restricted, () => binding)).toBeUndefined()
-    expect(jobReadPlace('dev', workspace, undefined, () => binding)).toBeUndefined()
-    expect(
-      jobReadPlace('dev', { name: 'proj', root: undefined }, restricted, () => binding),
-    ).toBeUndefined()
-  })
-
-  it('never offers a node read for a result whose workspace is stale or denied', () => {
-    for (const location of [
-      { kind: 'unknown' },
-      { kind: 'ambiguous', nodes: ['dev', 'other'] },
-      { ...binding, node: 'other' },
-      { ...binding, path: '/srv/new-project' },
-    ] as const) {
-      const place = jobReadPlace('dev', workspace, restricted, () => location)
-      const message = jobFinishedText(place, JOB)
-      expect(message).toContain('job 3-1k finished (completed, exit 0, 24 lines)')
-      expect(message).not.toContain('result_read')
-      expect(jobReadPlace('dev', workspace, { deny: [] }, () => location)).toBeUndefined()
-    }
-    expect(
-      jobReadPlace('dev', workspace, { deny: restricted.allow }, () => binding),
-    ).toBeUndefined()
+  it('does not put the completion timestamp into the notice text', () => {
+    const text = jobFinishedText(RESULT_PATH, { ...JOB, completed_ms: 1_700_000_000_000 })
+    expect(text).not.toContain('1700000000000')
+    expect(text).not.toContain('completed_ms')
   })
 })
 
@@ -191,7 +247,7 @@ describe('choosing the audience', () => {
     const outcome = deliverJobFinished({
       agents: [audience('agent-1'), audience('agent-2')],
       agent: 'agent-2',
-      place: { node: 'alpha' },
+      path: RESULT_PATH,
       job: JOB,
       deliver: (target, text) => {
         received.push({ id: target.id, text })
@@ -199,7 +255,57 @@ describe('choosing the audience', () => {
       },
     })
     expect(outcome).toEqual({ delivered: true, agent: 'agent-2' })
-    expect(received).toEqual([{ id: 'agent-2', text: jobFinishedText({ node: 'alpha' }, JOB) }])
+    expect(received).toEqual([{ id: 'agent-2', text: jobFinishedText(RESULT_PATH, JOB) }])
+  })
+
+  it('suppresses a duplicate frame for the same node identity, Agent, and job', () => {
+    const received: string[] = []
+    const dedup = createJobFinishedDedup()
+    const delivery = {
+      agents: [audience('agent-1')],
+      agent: 'agent-1',
+      nodeId: 'node-1',
+      dedup,
+      path: RESULT_PATH,
+      job: JOB,
+      deliver: (_target: DeliverableAgent, text: string) => {
+        received.push(text)
+        return true
+      },
+    }
+    expect(deliverJobFinished(delivery)).toEqual({ delivered: true, agent: 'agent-1' })
+    expect(deliverJobFinished(delivery)).toEqual({ delivered: false, reason: 'duplicate' })
+    expect(received).toEqual([jobFinishedText(RESULT_PATH, JOB)])
+  })
+
+  it('scopes dedup identities by node, Agent, and job id and bounds retained entries', () => {
+    const dedup = createJobFinishedDedup(2)
+    expect(dedup.claim('node-1', 'agent-1', '3-1k')).toBe(true)
+    expect(dedup.claim('node-2', 'agent-1', '3-1k')).toBe(true)
+    expect(dedup.claim('node-2', 'agent-1', '3-1k')).toBe(false)
+    // A different Agent is a different identity; adding it evicts the oldest entry.
+    expect(dedup.claim('node-1', 'agent-2', '3-1k')).toBe(true)
+    // The evicted identity can be claimed again after the window moves on.
+    expect(dedup.claim('node-1', 'agent-1', '3-1k')).toBe(true)
+    // A different job id on the same node and Agent is a different identity.
+    expect(dedup.claim('node-1', 'agent-1', '4-2k')).toBe(true)
+  })
+
+  it('does not invent a result path when none was confirmed', () => {
+    const received: string[] = []
+    const outcome = deliverJobFinished({
+      agents: [audience('agent-1')],
+      agent: 'agent-1',
+      job: JOB,
+      deliver: (_target, text) => {
+        received.push(text)
+        return true
+      },
+    })
+    expect(outcome).toEqual({ delivered: true, agent: 'agent-1' })
+    expect(received).toEqual([jobFinishedText(undefined, JOB)])
+    expect(received[0]).toContain('no confirmed read target')
+    expect(received[0]).not.toContain('path: "3-1k"')
   })
 
   it('reports a drop instead of broadcasting', () => {
@@ -208,7 +314,12 @@ describe('choosing the audience', () => {
       received.push(target.id)
       return true
     }
-    const base = { agents: [audience('agent-1')], place: { node: 'alpha' }, job: JOB, deliver }
+    const base = {
+      agents: [audience('agent-1')],
+      path: RESULT_PATH,
+      job: JOB,
+      deliver,
+    }
     expect(deliverJobFinished({ ...base, agent: undefined })).toEqual({
       delivered: false,
       reason: 'agent_missing',
@@ -254,17 +365,18 @@ describe('a notice over a live link', () => {
 
     const firstText = textOf(first.wakes[0])
     const secondText = textOf(second.wakes[0])
-    // The node is the authenticated link's name, never the node's self-report
-    // and never a field inside the payload.
-    expect(firstText).toContain(
-      'result_read { target: "node:alpha", id: "3-1k", selector: ["-200"] }',
-    )
+    // No registration was confirmed for either job, so the notice teaches the
+    // list call without inventing a path from the job id or trusting the node's
+    // self-reported identity. The node alias is the authenticated link's name.
+    expect(firstText).toContain('job 3-1k finished (completed, exit 0, 24 lines)')
+    expect(firstText).toContain('no confirmed read target')
+    expect(firstText).toContain('read { target: "result", path: "." }')
     expect(firstText).not.toContain('spoofed')
     expect(firstText).not.toContain('self-reported')
     expect(firstText).not.toContain('4-2k')
-    expect(secondText).toContain(
-      'result_read { target: "node:alpha", id: "4-2k", selector: ["-200"] }',
-    )
+    expect(firstText).not.toContain('path: "3-1k"')
+    expect(secondText).toContain('job 4-2k finished (completed, exit 0, 7 lines)')
+    expect(secondText).toContain('read { target: "result", path: "." }')
     expect(secondText).not.toContain('3-1k')
 
     // Both Agents are idle, so the notice wakes each one with its own follow-up

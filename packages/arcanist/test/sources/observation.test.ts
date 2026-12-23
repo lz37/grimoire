@@ -4,6 +4,7 @@ import { MemoryObservationStore } from '#arcanist/ports/types'
 import { fsSource } from '#arcanist/sources/fs'
 
 import type { RpcPort } from '#arcanist/ports/types'
+import type { CallContext } from '#arcanist/tools/spec'
 
 const scope = { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' }
 
@@ -469,8 +470,9 @@ describe('read-before-write', () => {
     })
   })
 
-  it('shares one observation store across callers, matching the node link', async () => {
-    const store = new MemoryObservationStore()
+  it('keeps per-Agent observation stores independent for ordinary and program calls', async () => {
+    const firstStore = new MemoryObservationStore()
+    const secondStore = new MemoryObservationStore()
     const { port, request } = makeRpc((method) => {
       if (method === 'fs.stat') return { kind: 'file' }
       if (method === 'fs.read') {
@@ -487,22 +489,42 @@ describe('read-before-write', () => {
       }
       return { path: 'a.ts', version: 'v2' }
     })
-    const call = (agentId: string) => ({
+    const call = (agentId: string, program?: CallContext['program']): CallContext => ({
       agentId,
       signal: new AbortController().signal,
       log: () => {},
+      ...(program === undefined ? {} : { program }),
     })
-    const first = fsSource(port, undefined, store, call('agent-a'))
-    const second = fsSource(port, undefined, store, call('agent-b'))
+    const first = fsSource(port, undefined, firstStore, call('agent-a'))
+    const second = fsSource(port, undefined, secondStore, call('agent-b'))
+    const secondProgram = fsSource(
+      port,
+      undefined,
+      secondStore,
+      call('agent-b', { maxBytes: 1024, version: 'v1' }),
+    )
 
     await first.read(scope, 'a.ts', { mode: 'text' })
+    await expect(
+      secondProgram.edit(scope, 'a.ts', { oldString: 'one', newString: 'two', replaceAll: false }),
+    ).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'not_observed' },
+    })
     await second.edit(scope, 'a.ts', { oldString: 'one', newString: 'two', replaceAll: false })
 
-    // Observations are per process/link, not per Agent: the node's Watch is
-    // shared by every Agent on one connection and this store mirrors that.
+    // Ordinary model semantics are unchanged: another Agent's call has no
+    // local observation of its own, so the node decides via its own watch.
     expect(paramsOf(request, 'fs.edit')).toMatchObject({
-      precondition: { kind: 'version', version: 'v1' },
+      precondition: { kind: 'observed' },
     })
+    await expect(
+      secondProgram.edit(scope, 'a.ts', { oldString: 'one', newString: 'two', replaceAll: false }),
+    ).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version' },
+    })
+    expect(request.mock.calls.filter(([, method]) => method === 'fs.edit')).toHaveLength(1)
   })
 
   it('passes failed calls through without recording paths from error data', async () => {
@@ -527,5 +549,250 @@ describe('read-before-write', () => {
     expect(store.get(scope, '/tmp/link.ts')).toBeUndefined()
     expect(store.get(scope, '/tmp/canonical.ts')).toBeUndefined()
     expect(store.get(scope, 'a.ts')).toBeUndefined()
+  })
+})
+
+describe('program observations and mutations', () => {
+  function call(program?: CallContext['program'], agentId = 'agent-a'): CallContext {
+    return {
+      agentId,
+      signal: new AbortController().signal,
+      log: () => {},
+      ...(program === undefined ? {} : { program }),
+    }
+  }
+
+  function readPage(version: string, overrides: Record<string, unknown> = {}) {
+    return {
+      path: 'a.ts',
+      text: '1:raw display',
+      first_line: 1,
+      last_line: 1,
+      total_lines: 1,
+      truncated: false,
+      version,
+      resolved_as: 'literal',
+      ...overrides,
+    }
+  }
+
+  it('records an observation only for a complete program read', async () => {
+    const completeStore = new MemoryObservationStore()
+    const complete = fsSource(
+      makeRpc((method) =>
+        method === 'fs.stat'
+          ? { kind: 'file' }
+          : {
+              ...readPage('v1'),
+              program: { status: 'complete', value: 'raw\r\n中文 ending' },
+            },
+      ).port,
+      undefined,
+      completeStore,
+      call({ maxBytes: 1024 }),
+    )
+
+    const completeOutcome = await complete.read(scope, 'a.ts', { mode: 'text' })
+    expect(completeOutcome.program).toEqual({
+      status: 'complete',
+      value: 'raw\r\n中文 ending',
+    })
+    expect(completeOutcome.value).not.toHaveProperty('program')
+    expect(completeStore.get(scope, 'a.ts')).toBe('v1')
+
+    const limitedStore = new MemoryObservationStore()
+    const limited = fsSource(
+      makeRpc((method) =>
+        method === 'fs.stat'
+          ? { kind: 'file' }
+          : { ...readPage('v1'), program: { status: 'limit', reason: 'program_bytes' } },
+      ).port,
+      undefined,
+      limitedStore,
+      call({ maxBytes: 1 }),
+    )
+
+    const limitedOutcome = await limited.read(scope, 'a.ts', { mode: 'text' })
+    expect(limitedOutcome.program).toEqual({ status: 'limit', reason: 'program_bytes' })
+    expect(limitedOutcome.value).toMatchObject({ version: 'v1' })
+    expect(limitedStore.get(scope, 'a.ts')).toBeUndefined()
+  })
+
+  it('keeps the prior observation when a program read comes back limited', async () => {
+    const store = new MemoryObservationStore()
+    let program = false
+    const { port, request } = makeRpc((method) => {
+      if (method === 'fs.stat') return { kind: 'file' }
+      if (method === 'fs.read') {
+        return {
+          ...readPage(program ? 'v2' : 'v1'),
+          ...(program ? { program: { status: 'limit', reason: 'program_bytes' } } : {}),
+        }
+      }
+      return { path: 'a.ts', version: 'v3' }
+    })
+
+    await fsSource(port, undefined, store).read(scope, 'a.ts', { mode: 'text' })
+    program = true
+    await fsSource(port, undefined, store, call({ maxBytes: 2 })).read(scope, 'a.ts', {
+      mode: 'text',
+    })
+    expect(store.get(scope, 'a.ts')).toBe('v1')
+
+    await expect(
+      fsSource(port, undefined, store, call({ maxBytes: 1024, version: 'v2' })).write(
+        scope,
+        'a.ts',
+        'next',
+      ),
+    ).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version' },
+    })
+    expect(request.mock.calls.filter(([, method]) => method === 'fs.write')).toHaveLength(0)
+
+    await fsSource(port, undefined, store, call({ maxBytes: 1024, version: 'v1' })).write(
+      scope,
+      'a.ts',
+      'next',
+    )
+    expect(paramsOf(request, 'fs.write')).toMatchObject({
+      precondition: { kind: 'version', version: 'v1' },
+    })
+  })
+
+  it('requires a program mutation version to match the latest observation', async () => {
+    const store = new MemoryObservationStore()
+    const { port, request } = makeRpc((method) => {
+      if (method === 'fs.stat') return { kind: 'file' }
+      if (method === 'fs.read') {
+        return {
+          ...readPage('v1'),
+          program: { status: 'complete', value: 'raw' },
+        }
+      }
+      return { path: 'a.ts', version: 'v2' }
+    })
+    const source = (version?: string | null, observationStore = store) =>
+      fsSource(
+        port,
+        undefined,
+        observationStore,
+        call({ maxBytes: 1024, ...(version === undefined ? {} : { version }) }),
+      )
+
+    await source(undefined).read(scope, 'a.ts', { mode: 'text' })
+    await source('v1').write(scope, 'a.ts', 'next')
+    expect(paramsOf(request, 'fs.write')).toMatchObject({
+      precondition: { kind: 'version', version: 'v1' },
+    })
+    expect(store.get(scope, 'a.ts')).toBe('v2')
+
+    // Reusing the old version after the write's own observation is stale, and
+    // an omitted version never falls back to observed.
+    await expect(
+      source('v1').edit(scope, 'a.ts', { oldString: 'next', newString: 'x', replaceAll: false }),
+    ).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version' },
+    })
+    await expect(
+      source(undefined).edit(scope, 'a.ts', {
+        oldString: 'next',
+        newString: 'x',
+        replaceAll: false,
+      }),
+    ).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'not_observed' },
+    })
+    expect(request.mock.calls.filter(([, method]) => method === 'fs.edit')).toHaveLength(0)
+
+    // A fresh Agent has no observation to match a named version.
+    await expect(
+      source('v2', new MemoryObservationStore()).write(scope, 'a.ts', 'x'),
+    ).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'not_observed' },
+    })
+    // A null version stays a guarded create: allowed without a prior
+    // observation, refused if this Agent last observed a file version.
+    const created = source(null, new MemoryObservationStore())
+    await created.write(scope, 'new.ts', 'fresh')
+    expect(request.mock.calls.findLast(([, method]) => method === 'fs.write')?.[2]).toMatchObject({
+      path: 'new.ts',
+      precondition: { kind: 'absent' },
+    })
+    const existing = new MemoryObservationStore()
+    existing.record(scope, 'a.ts', 'v2')
+    await expect(source(null, existing).write(scope, 'a.ts', 'x')).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version' },
+    })
+    const removed = new MemoryObservationStore()
+    removed.record(scope, 'gone.ts', null)
+    await source(null, removed).write(scope, 'gone.ts', 'again')
+    expect(request.mock.calls.findLast(([, method]) => method === 'fs.write')?.[2]).toMatchObject({
+      path: 'gone.ts',
+      precondition: { kind: 'absent' },
+    })
+  })
+
+  it('does not let a later observation authorize an older program version', async () => {
+    const store = new MemoryObservationStore()
+    const { port, request } = makeRpc((method) => {
+      if (method === 'fs.stat') return { kind: 'file' }
+      if (method === 'fs.read') return readPage('v2')
+      return { path: 'a.ts', version: 'v3' }
+    })
+
+    // Program read of v1, then an ordinary later read of v2.
+    const first = fsSource(
+      makeRpc((method) => {
+        if (method === 'fs.stat') return { kind: 'file' }
+        return {
+          ...readPage('v1'),
+          program: { status: 'complete', value: 'raw' },
+        }
+      }).port,
+      undefined,
+      store,
+      call({ maxBytes: 1024 }),
+    )
+    await first.read(scope, 'a.ts', { mode: 'text' })
+    await fsSource(port, undefined, store).read(scope, 'a.ts', { mode: 'text' })
+    expect(store.get(scope, 'a.ts')).toBe('v2')
+
+    await expect(
+      fsSource(port, undefined, store, call({ maxBytes: 1024, version: 'v1' })).write(
+        scope,
+        'a.ts',
+        'next',
+      ),
+    ).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version' },
+    })
+    expect(request.mock.calls.filter(([, method]) => method === 'fs.write')).toHaveLength(0)
+  })
+
+  it('leaves delete unguarded even under a program call', async () => {
+    const { port, request } = makeRpc(() => ({
+      path: 'a.ts',
+      count: 1,
+      deleted: [{ path: 'a.ts', kind: 'file' }],
+      failed: [],
+    }))
+    const source = fsSource(
+      port,
+      undefined,
+      new MemoryObservationStore(),
+      call({ maxBytes: 1024, version: 'anything' }),
+    )
+
+    await source.delete(scope, 'a.ts', false)
+
+    const params = paramsOf(request, 'fs.delete')
+    expect(params).not.toHaveProperty('precondition')
   })
 })

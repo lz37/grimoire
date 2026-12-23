@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 
+import { CONTRACTS } from '#arcanist/contracts/catalog'
 import { shellRun } from '#arcanist/operations/shell'
+import { validateArguments } from '#arcanist/tools/pipeline'
 
 import { makeContext } from '../support/context.js'
 
@@ -125,6 +127,37 @@ describe('shell.run', () => {
         },
       ],
     ])
+  })
+
+  it('omits an absent workdir and applies the contract default only on omission', async () => {
+    const run = vi.fn<ShellSource['run']>(async () => ran)
+    const ctx: OperationContext = {
+      ...makeContext({ shell: { run } }),
+      target: nodeResolvedTarget,
+    }
+    const contract = CONTRACTS.find((entry) => entry.adapter === 'shell.run')
+    if (contract === undefined) throw new Error('missing shell contract')
+
+    const omitted = validateArguments(contract.parameters, { command: 'ls' })
+    expect(omitted).toEqual({ command: 'ls', timeout: 120_000 })
+    await shellRun(omitted, ctx)
+    expect(run.mock.calls[0]?.[1]).toEqual({
+      command: 'ls',
+      shell: undefined,
+      runInBackground: false,
+      timeoutMs: 120_000,
+    })
+
+    const explicit = validateArguments(contract.parameters, {
+      workdir: '/srv/app',
+      command: 'ls',
+      timeout: 250,
+    })
+    await shellRun(explicit, ctx)
+    expect(run.mock.calls[1]?.[1]).toMatchObject({
+      workdir: '/srv/app',
+      timeoutMs: 250,
+    })
   })
 
   it('refuses a relative workdir on a node target before the node runs anything', async () => {

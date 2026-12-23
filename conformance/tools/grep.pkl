@@ -8,7 +8,10 @@ tool = new Tool.Tool {
 
   parameters {
     ["target"] = Tool.nodeTarget
-    ["path"] = Tool.string("Directory to search: relative for a ws target, absolute otherwise")
+    ["path"] =
+      Tool.string(
+        "Directory to search. Omit for the workspace root or the node's safe default directory. Explicit paths are workspace-relative or node-absolute.",
+      )
     ["pattern"] = Tool.string("Regular expression matched against file contents")
     ["mode"] =
       Tool.enumeration("content returns matching lines; count returns match counts", new Listing {
@@ -19,7 +22,6 @@ tool = new Tool.Tool {
   }
 
   required {
-    "path"
     "pattern"
   }
 }

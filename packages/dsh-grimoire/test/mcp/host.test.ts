@@ -16,6 +16,7 @@ import { ENDPOINT, factoryOf, linkedFactoryOf, linkServer } from './support.js'
 
 import type { CallToolResult } from '@modelcontextprotocol/client'
 import type { McpServer } from '@modelcontextprotocol/server'
+import type { ResultLimitOverrides } from 'result-core-wasm'
 import type { McpResult } from 'sigil'
 import type { LogLine } from 'sigil/testing'
 
@@ -98,7 +99,12 @@ interface Hosted {
  */
 async function host(
   servers: readonly TestServer[],
-  options: { readonly results?: false; readonly mcp?: unknown } = {},
+  options: {
+    readonly results?: false
+    readonly mcp?: unknown
+    readonly limits?: ResultLimitOverrides
+    readonly inlineBytes?: number
+  } = {},
 ): Promise<Hosted> {
   const runtime = await createHostMcpRuntime(
     options.mcp ?? Object.fromEntries(servers.map((server) => [server.name, ENDPOINT])),
@@ -116,7 +122,11 @@ async function host(
   let results: HostResultProvider | undefined
   if (options.results !== false) {
     const root = await mkdtemp(join(tmpdir(), 'grimoire-host-results-'))
-    results = createHostResultProvider({ path: root, log: recordingLogger(lines) })
+    results = createHostResultProvider({
+      path: root,
+      log: recordingLogger(lines),
+      ...(options.limits === undefined ? {} : { limits: options.limits }),
+    })
     cleanups.push(async () => {
       results?.close()
       await rm(root, { recursive: true, force: true })
@@ -128,6 +138,7 @@ async function host(
   const port = createHostMcpPort({
     runtime,
     ...(results === undefined ? {} : { results }),
+    ...(options.inlineBytes === undefined ? {} : { inlineBytes: options.inlineBytes }),
   })
   return {
     port,
@@ -314,6 +325,108 @@ describe('createHostMcpPort calls', () => {
     expect(recordOf(page.facts)['source_complete']).toBe(true)
   })
 
+  it('bounds raw program data before storage without changing ordinary answers', async () => {
+    const body = 'x'.repeat(60 * 1024)
+    let runs = 0
+    const alpha = await linkServer('alpha', (server) => {
+      server.registerTool(
+        'business',
+        {
+          description: 'Reports an error, cursor and arguments',
+          inputSchema: z.object({
+            target: z.string(),
+            selector: z.array(z.string()),
+            uri: z.string(),
+            empty: z.null(),
+          }),
+        },
+        async (args) => {
+          runs += 1
+          return {
+            isError: true,
+            content: [
+              { type: 'text', text: body },
+              {
+                type: 'image',
+                data: Buffer.from('abcd').toString('base64'),
+                mimeType: 'image/png',
+              },
+            ],
+            structuredContent: {
+              cursor: 'upstream-cursor-1',
+              target: 'business-target',
+              selector: ['-200'],
+              uri: 'file:///business/uri',
+              empty: null,
+              echoed: args,
+            },
+          }
+        },
+      )
+    })
+    const { port } = await host([alpha])
+    const args = { target: 'result', selector: ['-200'], uri: 'file:///business/uri', empty: null }
+
+    const ordinary = await port.call('alpha', 'business', args, { timeout: 5000, agent: AGENT })
+    expect(ordinary.program).toBeUndefined()
+    expect(ordinary).not.toHaveProperty('program')
+    expect(recordOf(ordinary.value)['isError']).toBe(true)
+    expect(typeof ordinary.id).toBe('string')
+
+    const complete = await port.call('alpha', 'business', args, {
+      timeout: 5000,
+      agent: AGENT,
+      programBytes: 65_536,
+    })
+    const program = recordOf(complete.program)
+    expect(program['status']).toBe('complete')
+    expect(program).not.toHaveProperty('reason')
+    const raw = recordOf(program['value'])
+    expect(raw['isError']).toBe(true)
+    expect(contentOf(raw)).toEqual([
+      { type: 'text', text: body },
+      { type: 'image', data: Buffer.from('abcd').toString('base64'), mimeType: 'image/png' },
+    ])
+    expect(raw['structuredContent']).toEqual({
+      cursor: 'upstream-cursor-1',
+      target: 'business-target',
+      selector: ['-200'],
+      uri: 'file:///business/uri',
+      empty: null,
+      echoed: args,
+    })
+    expect(complete.value).toEqual(ordinary.value)
+    expect(complete.facts).toEqual(ordinary.facts)
+
+    const size = Buffer.byteLength(JSON.stringify(raw))
+    const exact = await port.call('alpha', 'business', args, {
+      timeout: 5000,
+      agent: AGENT,
+      programBytes: size,
+    })
+    expect(exact.program).toEqual({ status: 'complete', value: raw })
+
+    const over = await port.call('alpha', 'business', args, {
+      timeout: 5000,
+      agent: AGENT,
+      programBytes: size - 1,
+    })
+    expect(over.program).toEqual({ status: 'limit', reason: 'program_bytes' })
+    expect(over.program).not.toHaveProperty('value')
+    expect(over.value).toEqual(ordinary.value)
+    expect(over.facts).toEqual(ordinary.facts)
+
+    const zero = await port.call('alpha', 'business', args, {
+      timeout: 5000,
+      agent: AGENT,
+      programBytes: 0,
+    })
+    expect(zero.program).toEqual({ status: 'limit', reason: 'program_bytes' })
+    expect(zero.program).not.toHaveProperty('value')
+    expect(zero.value).toEqual(ordinary.value)
+    expect(runs).toBe(5)
+  })
+
   it('enforces the required timeout and forwards the caller’s cancellation', async () => {
     const alpha = await linkServer('alpha', registerHang)
     const { port } = await host([alpha])
@@ -357,10 +470,99 @@ describe('createHostMcpPort calls', () => {
     })
     const { port } = await host([alpha], { results: false })
 
-    await expect(
-      port.call('alpha', 'counted', {}, { timeout: 5000, agent: AGENT }),
-    ).rejects.toMatchObject({ code: 'gone', data: { reason: 'result_unavailable' } })
+    const refused = await port
+      .call('alpha', 'counted', {}, { timeout: 5000, agent: AGENT })
+      .catch((error: unknown) => error)
+    expect(refused).toMatchObject({ code: 'gone', data: { reason: 'result_unavailable' } })
+    expect(recordOf(recordOf(refused)['data'])).not.toHaveProperty('execution_completed')
     expect(ran).toBe(0)
+  })
+
+  it('keeps inline success and a sealed ceiling valid, running each tool once', async () => {
+    const runs = { small: 0, big: 0 }
+    const alpha = await linkServer('alpha', (server) => {
+      server.registerTool('small', { description: 'Small answer' }, async () => {
+        runs.small += 1
+        return { content: [{ type: 'text', text: 'ok' }] }
+      })
+      server.registerTool('big', { description: 'Crosses the ceiling' }, async () => {
+        runs.big += 1
+        return { content: [{ type: 'text', text: 'z'.repeat(30_000) }] }
+      })
+    })
+    const { port } = await host([alpha], {
+      limits: {
+        retain: 4_096,
+        compactAt: 8_192,
+        discard: 16_384,
+        idleTtlMs: 60_000,
+        maxLifetimeMs: 600_000,
+        quota: 32_768,
+        sweepIntervalMs: 60_000,
+      },
+      inlineBytes: 1_024,
+    })
+
+    const small = await port.call('alpha', 'small', {}, { timeout: 5000, agent: AGENT })
+    expect(small.id).toBeUndefined()
+    expect(contentOf(small.value)).toEqual([{ type: 'text', text: 'ok' }])
+    expect(small.facts).toMatchObject({ source_complete: true })
+    expect(small.facts.incomplete_reason).toBeUndefined()
+
+    const big = await port.call('alpha', 'big', {}, { timeout: 5000, agent: AGENT })
+    expect(typeof big.id).toBe('string')
+    expect(big.facts).toMatchObject({ source_complete: false, incomplete_reason: 'ceiling' })
+    expect(recordOf(big.value)['complete']).toBe(false)
+    expect(runs).toEqual({ small: 1, big: 1 })
+  })
+
+  it('reports completed execution when storage fails after the tool answered', async () => {
+    let runs = 0
+    const alpha = await linkServer('alpha', (server) => {
+      server.registerTool('counted', { description: 'Counts its runs' }, async () => {
+        runs += 1
+        return { content: [{ type: 'text', text: 'answered' }] }
+      })
+    })
+    const { port, results } = await host([alpha])
+    let failing: 'write' | 'finish' | 'disconnect' = 'write'
+    results!.foreground = () => ({
+      write() {
+        if (failing === 'write') throw new Error('disk full')
+      },
+      finish() {
+        if (failing === 'finish') throw new Error('close failed')
+        return {
+          ...(failing === 'disconnect' ? { id: '3-1k' } : {}),
+          facts: {
+            bytes_seen: 8,
+            bytes_kept: 8,
+            total_lines: 1,
+            head_dropped: false,
+            partial_first_line: false,
+            source_complete: failing !== 'disconnect',
+            ...(failing === 'disconnect' ? { incomplete_reason: 'disconnect' as const } : {}),
+          },
+          tail: { stdout: '', stderr: '', body: 'answered' },
+        }
+      },
+      release() {},
+    })
+
+    for (const mode of ['write', 'finish', 'disconnect'] as const) {
+      failing = mode
+      const refused = await port
+        .call('alpha', 'counted', {}, { timeout: 5000, agent: AGENT })
+        .catch((error: unknown) => error)
+      expect(refused).toMatchObject({
+        code: 'gone',
+        data: { reason: 'result_unavailable', execution_completed: true },
+      })
+      const message = refused instanceof Error ? refused.message : String(refused)
+      expect(message).toContain('do not repeat the tool call')
+    }
+    // Each failure ran the tool once: the caller is told not to replay it.
+    expect(runs).toBe(3)
   })
 
   it('refuses every verb once the runtime is closed', async () => {
@@ -491,6 +693,8 @@ describe('createHostMcpPort resources', () => {
     const first = await port.resource('alpha', 'doc:///big')
     // A resource is static: no id, so no continuation could ever be a `result`.
     expect(first.id).toBeUndefined()
+    expect(first.program).toBeUndefined()
+    expect(first).not.toHaveProperty('program')
     const answer = recordOf(first.value)
     expect(answer['server']).toBe('alpha')
     const page = recordOf(answer['page'])

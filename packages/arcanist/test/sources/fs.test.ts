@@ -431,6 +431,142 @@ describe('fs source', () => {
       '4:| b.ts | file | 12 B |\nnext: read { target: "ws:proj", path: ".", selector: ["5-5"] }',
     )
   })
+
+  it('omits path from searches when the caller leaves the root to the node', async () => {
+    const { port, request } = makeRpc((_node, method) =>
+      method === 'search.glob'
+        ? {
+            path: '.',
+            matches: [],
+            total: 0,
+            page: {
+              text: '1:| Path | Kind |',
+              first_line: 1,
+              last_line: 1,
+              total_lines: 1,
+              truncated: false,
+            },
+          }
+        : {
+            path: '.',
+            rows: { mode: 'content', matches: [] },
+            total: 0,
+            page: {
+              text: '',
+              first_line: 1,
+              last_line: 0,
+              total_lines: 0,
+              truncated: false,
+            },
+          },
+    )
+    const source = fsSource(port)
+
+    await source.glob(scope, undefined, '*.ts')
+    await source.grep({ node: 'dev' }, undefined, 'ok', { mode: 'content' })
+
+    expect(request.mock.calls[0]?.[2]).toEqual({ workspace: 'proj', pattern: '*.ts' })
+    expect(request.mock.calls[0]?.[2]).not.toHaveProperty('path')
+    expect(request.mock.calls[1]?.[2]).toEqual({ pattern: 'ok' })
+    expect(request.mock.calls[1]?.[2]).not.toHaveProperty('workspace')
+    expect(request.mock.calls[1]?.[2]).not.toHaveProperty('path')
+  })
+})
+
+describe('fs program data', () => {
+  it('keeps complete raw text in program while value and text stay the display page', async () => {
+    const raw = [
+      '第一行',
+      `${CONTINUATION_MARK}literal`,
+      '长'.repeat(300),
+      ...Array.from({ length: 2050 }, (_, index) => `line ${String(index)}`),
+    ].join('\r\n')
+    const display = page({ text: '1:display only', total_lines: 3 })
+    const program = { status: 'complete', value: raw }
+    const { port } = makeRpc((_node, method) =>
+      method === 'fs.stat' ? { kind: 'file' } : { ...display, program },
+    )
+
+    const outcome = await fsSource(port).read(scope, 'a.txt', { mode: 'text' })
+
+    expect(outcome.value).toEqual(display)
+    expect(outcome.value).not.toHaveProperty('program')
+    expect(outcome.text).toBe(display.text)
+    expect(outcome.program).toEqual(program)
+    expect(outcome.program?.value).toBe(raw)
+    expect(typeof outcome.program?.value).toBe('string')
+  })
+
+  it('keeps structured program objects off the directory, glob, and grep displays', async () => {
+    const pageShape = {
+      text: '1:display',
+      first_line: 1,
+      last_line: 1,
+      total_lines: 1,
+      truncated: false,
+    }
+    const listed = { path: '.', entries: [], total: 0, page: pageShape }
+    const listProgram = { status: 'complete', value: { path: '.', entries: [], total: 0 } }
+    const directory = await fsSource(
+      makeRpc((_node, method) =>
+        method === 'fs.stat' ? { kind: 'directory' } : { ...listed, program: listProgram },
+      ).port,
+    ).read(scope, '.', { mode: 'text' })
+    expect(directory.value).toEqual(listed)
+    expect(directory.program).toEqual(listProgram)
+
+    const glob = { path: '.', matches: [], total: 0, page: pageShape }
+    const globProgram = { status: 'complete', value: { path: '.', matches: [], total: 0 } }
+    const globbed = await fsSource(makeRpc(() => ({ ...glob, program: globProgram })).port).glob(
+      scope,
+      '.',
+      '*.ts',
+    )
+    expect(globbed.value).toEqual(glob)
+    expect(globbed.program).toEqual(globProgram)
+
+    const grep = { path: '.', rows: { mode: 'content', matches: [] }, total: 0, page: pageShape }
+    const grepProgram = { status: 'complete', value: { path: '.', matches: [], total: 0 } }
+    const grepped = await fsSource(makeRpc(() => ({ ...grep, program: grepProgram })).port).grep(
+      scope,
+      '.',
+      'x',
+      { mode: 'content' },
+    )
+    expect(grepped.value).toEqual(grep)
+    expect(grepped.program).toEqual(grepProgram)
+  })
+
+  it('carries an over-budget limit without a value and keeps display fields intact', async () => {
+    const display = page({ text: '1:display' })
+    const limit = { status: 'limit', reason: 'program_bytes' }
+    const { port } = makeRpc((_node, method) =>
+      method === 'fs.stat' ? { kind: 'file' } : { ...display, program: limit },
+    )
+
+    const outcome = await fsSource(port).read(scope, 'a.txt', { mode: 'text' })
+
+    expect(outcome.value).toEqual(display)
+    expect(outcome.value).not.toHaveProperty('program')
+    expect(outcome.text).toBe('1:display')
+    expect(outcome.program).toEqual(limit)
+    expect(outcome.program).not.toHaveProperty('value')
+  })
+
+  it('keeps an empty complete program string distinct from a missing value', async () => {
+    const display = page({ text: '', first_line: 1, last_line: 0, total_lines: 0 })
+    const program = { status: 'complete', value: '' }
+    const { port } = makeRpc((_node, method) =>
+      method === 'fs.stat' ? { kind: 'file' } : { ...display, program },
+    )
+
+    const outcome = await fsSource(port).read(scope, 'empty.txt', { mode: 'text' })
+
+    expect(outcome.program).toEqual(program)
+    expect(outcome.program).toHaveProperty('value', '')
+    expect(outcome.value).toEqual(display)
+    expect(outcome.text).toBe('')
+  })
 })
 
 describe('fs image reads', () => {

@@ -1,28 +1,29 @@
-import { CoreError } from 'arcanist'
+import { ANONYMOUS_AGENT_ID, CoreError } from 'arcanist'
 import { METHOD_JOB_WAIT } from 'sigil'
 
 /**
  * The host adapter behind the `wait` tool.
  *
- * The core resolved and authorized every reference before this port sees it.
- * This layer only decides *how* to wait: one `job.wait` per node, merged with the
- * subagent ledger, bounded by the caller's own budget, and interrupted by any
- * message this host delivers.
+ * The core resolved and authorized every reference before this port sees it,
+ * and supplies a per-destination slot for each actual node send. This layer
+ * decides *how* to wait: one `job.wait` per node, merged with the subagent
+ * ledger, bounded by the caller's own budget, and interrupted by any message
+ * this host delivers.
  *
  * Nothing here cancels work. A timeout, a cancellation, or an incoming message
  * stops watching; the jobs and children keep running, and the answer names what
  * was pending at that moment.
  */
 import type { WaitInput, WaitResult, WaitSource } from 'arcanist'
-import type { JobInfo, JobWaitResult, SigilHub } from 'sigil'
+import type { JobInfo, JobWaitResult, RequestBinding, SigilHub } from 'sigil'
 
 import type { ActivationLedgerView } from '#dsh-grimoire/host/activation'
 
 /** Extra transport headroom over the caller budget, so the node's own wait ends first. */
 const TRANSPORT_SLACK_MS = 5_000
 
-/** How long one stopped wait may take to answer with current snapshots. */
-const STOP_GRACE_MS = 1_000
+/** How long an already-sent wait may take to answer with its timeout or stop snapshot. */
+const DELIVERY_GRACE_MS = 1_000
 
 /** The statuses a closed job reports; anything else is still running. */
 const TERMINAL_JOB = new Set(['completed', 'killed', 'failed'])
@@ -35,8 +36,12 @@ interface NodeWait {
   answer?: JobWaitResult
   error?: unknown
   done: boolean
-  /** True once this port aborted the call itself; its rejection is not a failure. */
+  /** True once the request actually reached the hub, after any slot wait. */
+  sent: boolean
+  /** True once this port stopped watching the call itself; its rejection is not a failure. */
   stopped: boolean
+  /** Release a local wait's held slot normally, without cancelling the call. */
+  release?: () => void
 }
 
 /** Why the wait loop woke up. */
@@ -206,29 +211,110 @@ function satisfied(
   return jobTerminal.every(Boolean) && subagentTerminal.every(Boolean)
 }
 
+/** Await a held local slot until it is released or the wait is stopped. */
+function heldLocal(signal: AbortSignal, released: Promise<void>): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>()
+  if (signal.aborted) {
+    reject(
+      new CoreError('cancelled', 'local wait was stopped before dispatch', {
+        reason: 'cancelled',
+        dispatched: false,
+      }),
+    )
+    return promise
+  }
+  const onAbort = (): void => {
+    signal.removeEventListener('abort', onAbort)
+    reject(
+      new CoreError('cancelled', 'local wait was cancelled', {
+        reason: 'cancelled',
+        dispatched: false,
+      }),
+    )
+  }
+  signal.addEventListener('abort', onAbort, { once: true })
+  released.then(
+    () => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    },
+    (error: unknown) => {
+      signal.removeEventListener('abort', onAbort)
+      reject(error)
+    },
+  )
+  return promise
+}
+
+/** Stop one local budget-held wait: abort queued or cancelled, release completed. */
+async function stopLocal(
+  call: NodeWait | undefined,
+  disposition: 'release' | 'abort',
+): Promise<void> {
+  if (call === undefined || call.done) return
+  if (!call.sent) {
+    // Never dispatched: cancel its slot wait immediately, never grant grace.
+    call.stopped = true
+    call.controller.abort()
+    return
+  }
+  call.stopped = true
+  if (disposition === 'abort') call.controller.abort()
+  else if (call.release !== undefined) call.release()
+  else call.controller.abort()
+  const { promise: grace, resolve } = Promise.withResolvers<void>()
+  const timer = setTimeout(resolve, DELIVERY_GRACE_MS)
+  timer.unref?.()
+  try {
+    await Promise.race([call.settled, grace])
+  } finally {
+    clearTimeout(timer)
+  }
+  if (!call.done) call.controller.abort()
+}
+
 /**
  * Stop watching every call still in flight.
  *
- * Aborting the request stops the node's own wait loop; it never stops the job.
- * The answer already on the wire is still useful, so this waits a short, bounded
- * moment for it and then leaves the request to settle on its own.
+ * Queued calls never reached the hub, so aborting them is immediate and gets
+ * no delivery grace. Already-sent calls are the only ones that can still answer
+ * with a snapshot: `abort` requests that on the wire and waits a bounded moment
+ * for the answer, while `drain` lets the node's own budget expiry answer first
+ * and only aborts whatever remains after the bounded delivery grace.
  */
-async function stopCalls(calls: ReadonlyMap<string, NodeWait>): Promise<void> {
-  const inflight: Array<Promise<void>> = []
+async function stopCalls(
+  calls: ReadonlyMap<string, NodeWait>,
+  mode: 'abort' | 'drain',
+): Promise<void> {
+  const sent: NodeWait[] = []
   for (const call of calls.values()) {
     if (call.done) continue
-    call.stopped = true
-    call.controller.abort()
-    inflight.push(call.settled)
+    if (!call.sent) {
+      call.stopped = true
+      call.controller.abort()
+      continue
+    }
+    if (mode === 'abort') {
+      call.stopped = true
+      call.controller.abort()
+    }
+    sent.push(call)
   }
-  if (inflight.length === 0) return
+  if (sent.length === 0) return
   const { promise: grace, resolve } = Promise.withResolvers<void>()
-  const timer = setTimeout(resolve, STOP_GRACE_MS)
+  const timer = setTimeout(resolve, DELIVERY_GRACE_MS)
   timer.unref?.()
   try {
-    await Promise.race([Promise.all(inflight), grace])
+    await Promise.race([Promise.all(sent.map((call) => call.settled)), grace])
   } finally {
     clearTimeout(timer)
+  }
+  if (mode === 'drain') {
+    for (const call of sent) {
+      if (call.done) continue
+      call.stopped = true
+      call.controller.abort()
+    }
   }
 }
 
@@ -245,8 +331,10 @@ async function settleWait(options: WaitPortOptions, input: WaitInput): Promise<W
       id,
     })
   }
+  const agent = input.agentId === ANONYMOUS_AGENT_ID ? undefined : input.agentId
   const deadline = Date.now() + input.timeoutMs
   const calls = new Map<string, NodeWait>()
+  let local: NodeWait | undefined
   const waiter = new Waiter()
   const offLedger = options.ledger.onChange(() => waiter.push('ledger'))
   const offBroker = options.broker.onAnnounce(input.agentId, () => waiter.push('broker'))
@@ -266,7 +354,22 @@ async function settleWait(options: WaitPortOptions, input: WaitInput): Promise<W
     outcome,
   })
 
+  const failedCall = (): NodeWait | undefined => {
+    for (const call of calls.values()) {
+      if (call.done && call.error !== undefined && !call.stopped) return call
+    }
+    if (local !== undefined && local.done && local.error !== undefined && !local.stopped) {
+      return local
+    }
+    return undefined
+  }
+
   try {
+    // The budget is one absolute deadline for the whole call, covering any
+    // per-node or local slot queueing as well as the waits themselves.
+    timer = setTimeout(() => waiter.push('timer'), Math.max(0, deadline - Date.now()))
+    timer.unref?.()
+
     if (!input.signal.aborted && byNode.size > 0) {
       for (const [node, ids] of byNode) {
         const controller = new AbortController()
@@ -276,55 +379,149 @@ async function settleWait(options: WaitPortOptions, input: WaitInput): Promise<W
           settled,
           markSettled,
           done: false,
+          sent: false,
           stopped: false,
         }
         calls.set(node, call)
-        const remaining = Math.max(1, deadline - Date.now())
-        options.hub
-          .request<JobWaitResult>(
+        let request: Promise<JobWaitResult> | undefined
+        const send = (
+          binding: RequestBinding | undefined,
+          markDispatched?: () => void,
+        ): Promise<JobWaitResult> => {
+          // One node wait is one request: a repeated send reuses it and never
+          // issues a second job.wait.
+          if (request !== undefined) return request
+          // Compute the remaining budget at the actual send, after any slot
+          // wait, so queueing can never extend the wait's absolute deadline.
+          const remaining = deadline - Date.now()
+          if (remaining <= 0) {
+            call.stopped = true
+            controller.abort()
+            request = Promise.reject(
+              new CoreError('timeout', 'wait budget expired before dispatch', {
+                reason: 'budget_expired',
+              }),
+            )
+            return request
+          }
+          if (call.stopped || input.signal.aborted) {
+            request = Promise.reject(
+              new CoreError('cancelled', 'wait was stopped before dispatch', {
+                reason: 'cancelled',
+                dispatched: false,
+              }),
+            )
+            return request
+          }
+          // The node's own wait gets the full remaining caller budget; a timeout
+          // still has its pending snapshot delivered during the host's bounded
+          // delivery grace, while a job finishing before the deadline is never
+          // hidden behind an early node timeout.
+          call.sent = true
+          markDispatched?.()
+          request = options.hub.request<JobWaitResult>(
             node,
             METHOD_JOB_WAIT,
             { ids, mode: input.mode, timeout_ms: remaining },
             {
               deadlineMs: remaining + TRANSPORT_SLACK_MS,
               signal: controller.signal,
+              ...(agent === undefined ? {} : { agent }),
+              ...(binding === undefined ? {} : { binding }),
             },
           )
-          .then(
-            (result) => {
-              call.answer = result
-              call.done = true
-              markSettled()
-              waiter.push('node')
-            },
-            (error: unknown) => {
-              call.error = error
-              call.done = true
-              markSettled()
-              waiter.push('node')
-            },
-          )
+          return request
+        }
+        const pending =
+          input.run === undefined ? send(undefined) : input.run(node, controller.signal, send)
+        pending.then(
+          (result) => {
+            call.answer = result
+            call.done = true
+            markSettled()
+            waiter.push('node')
+          },
+          (error: unknown) => {
+            call.error = error
+            call.done = true
+            markSettled()
+            waiter.push('node')
+          },
+        )
       }
+    } else if (!input.signal.aborted && input.runLocal !== undefined) {
+      const runLocal = input.runLocal
+      const controller = new AbortController()
+      const slotSignal = AbortSignal.any([controller.signal, input.signal])
+      const { promise: settled, resolve: markSettled } = Promise.withResolvers<void>()
+      const hold = Promise.withResolvers<void>()
+      const call: NodeWait = {
+        controller,
+        settled,
+        markSettled,
+        done: false,
+        sent: false,
+        stopped: false,
+        release: () => hold.resolve(),
+      }
+      local = call
+      let request: Promise<void>
+      try {
+        request = runLocal(slotSignal, async (markDispatched) => {
+          const remaining = deadline - Date.now()
+          if (remaining <= 0) {
+            call.stopped = true
+            controller.abort()
+            throw new CoreError('timeout', 'wait budget expired before local dispatch', {
+              reason: 'budget_expired',
+            })
+          }
+          if (call.stopped || input.signal.aborted || slotSignal.aborted) {
+            throw new CoreError('cancelled', 'local wait was stopped before dispatch', {
+              reason: 'cancelled',
+              dispatched: false,
+            })
+          }
+          call.sent = true
+          markDispatched?.()
+          waiter.push('node')
+          await heldLocal(slotSignal, hold.promise)
+        })
+      } catch (error) {
+        request = Promise.reject(error)
+      }
+      request.then(
+        () => {
+          call.done = true
+          markSettled()
+          waiter.push('node')
+        },
+        (error: unknown) => {
+          call.error = error
+          call.done = true
+          markSettled()
+          waiter.push('node')
+        },
+      )
     }
 
-    // The budget is one absolute deadline for the whole call, not one per node.
-    timer = setTimeout(() => waiter.push('timer'), Math.max(0, deadline - Date.now()))
-    timer.unref?.()
-
     let outcome: WaitResult['outcome']
+    let alreadyStopped = false
     for (;;) {
       if (input.signal.aborted) {
         outcome = 'cancelled'
         break
       }
-      const failure = [...calls.values()].find(
-        (call) => call.done && call.error !== undefined && !call.stopped,
-      )
+      const failure = failedCall()
       if (failure !== undefined) {
-        await stopCalls(calls)
+        await stopCalls(calls, 'abort')
+        await stopLocal(local, 'abort')
         throw failure.error
       }
-      if (satisfied(input.mode, jobs, subagents, calls, options.ledger)) {
+      if (
+        satisfied(input.mode, jobs, subagents, calls, options.ledger) &&
+        (local === undefined || local.sent)
+      ) {
         outcome = 'ready'
         break
       }
@@ -336,17 +533,32 @@ async function settleWait(options: WaitPortOptions, input: WaitInput): Promise<W
       if (wake !== 'broker') continue
       // A message is not a promise about the references: stop watching, take the
       // snapshots that are already on the wire, and answer with what is left.
-      await stopCalls(calls)
-      const failed = [...calls.values()].find(
-        (call) => call.done && call.error !== undefined && !call.stopped,
-      )
-      if (failed !== undefined) throw failed.error
+      const failed = failedCall()
+      if (failed !== undefined) {
+        await stopCalls(calls, 'abort')
+        await stopLocal(local, 'abort')
+        throw failed.error
+      }
+      await stopCalls(calls, 'abort')
+      await stopLocal(local, 'release')
       outcome = satisfied(input.mode, jobs, subagents, calls, options.ledger) ? 'ready' : 'message'
+      alreadyStopped = true
       break
     }
 
-    // Every non-ready outcome stops watching; `ready` already observed enough.
-    await stopCalls(calls)
+    if (!alreadyStopped) {
+      await stopCalls(calls, outcome === 'timeout' ? 'drain' : 'abort')
+      await stopLocal(local, outcome === 'cancelled' ? 'abort' : 'release')
+    }
+    if (outcome === 'timeout') {
+      if (input.signal.aborted) outcome = 'cancelled'
+      else if (
+        (local === undefined || local.sent) &&
+        satisfied(input.mode, jobs, subagents, calls, options.ledger)
+      ) {
+        outcome = 'ready'
+      }
+    }
     return answer(outcome)
   } finally {
     clearTimeout(timer)

@@ -1,19 +1,22 @@
 import { describeError } from 'sigil'
 
 import { CONTRACTS } from '#arcanist/contracts/catalog'
+import { CoreError } from '#arcanist/domain/errors'
 import { isAbsolutePath } from '#arcanist/domain/path'
 import { evaluateTarget } from '#arcanist/domain/permissions'
 import { OPERATIONS } from '#arcanist/operations/index'
 import { MemoryObservationStore } from '#arcanist/ports/types'
 import { Bindings, NodeChains, WorkspaceCatalog } from '#arcanist/runtime/bindings'
+import { Dispatch } from '#arcanist/runtime/dispatch'
 import { DEFAULT_FANOUT, lspPort, mcpPort } from '#arcanist/runtime/fanout'
+import { ResultIndex } from '#arcanist/runtime/result-index'
 import { MirroringRpc } from '#arcanist/runtime/rpc'
 import { createTargetStages } from '#arcanist/runtime/target-stages'
 import { fsSource } from '#arcanist/sources/fs'
 import { globalSource } from '#arcanist/sources/global'
 import { jobSource } from '#arcanist/sources/job'
 import { nodeSource } from '#arcanist/sources/node'
-import { resultSource } from '#arcanist/sources/result'
+import { placeTarget, resultSource } from '#arcanist/sources/result'
 import { shellSource } from '#arcanist/sources/shell'
 import { workspaceSource } from '#arcanist/sources/workspace'
 import { createContractTools } from '#arcanist/tools/registry'
@@ -21,10 +24,10 @@ import { ANONYMOUS_AGENT_ID } from '#arcanist/tools/spec'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
-import type { ObservationStore } from '#arcanist/ports/types'
-import type { RpcPort } from '#arcanist/ports/types'
+import type { ObservationStore, RpcPort } from '#arcanist/ports/types'
 import type { AdviceDocumentSync, AdviceOffer } from '#arcanist/runtime/advice'
 import type { Arcanist, ArcanistOptions, ContextFor, RuntimePorts } from '#arcanist/runtime/types'
+import type { RegisterResult } from '#arcanist/sources/result'
 import type { FsSource, WorkspaceSource } from '#arcanist/sources/types'
 import type { CallContext } from '#arcanist/tools/spec'
 
@@ -113,8 +116,17 @@ function fsPort(
   observations: ObservationStore,
   call: CallContext,
   record: AdviceRecorder | undefined,
+  dispatch: Dispatch,
 ): FsSource {
-  const inner = fsSource(rpc, ports.image, observations, call)
+  const inner = fsSource(
+    rpc,
+    {
+      read: (scope, path, options) =>
+        ports.image.read(scope, path, { ...options, binding: dispatch.binding(scope.node) }),
+    },
+    observations,
+    call,
+  )
   if (record === undefined) return inner
   const advise = record
   /**
@@ -140,7 +152,7 @@ function fsPort(
     advise({
       tool,
       node: scope.node,
-      nodeId: nodeIdentity(ports, scope.node),
+      nodeId: dispatch.origin?.nodeId ?? nodeIdentity(ports, scope.node),
       workspace,
       path,
       ...(workspacePath === undefined ? {} : { workspacePath }),
@@ -173,11 +185,12 @@ function fsPort(
  * fail the call, and neither sees what the other produced.
  */
 function workspacePort(
-  rpc: RpcPort,
+  rpc: MirroringRpc,
   bindings: Bindings,
   ports: RuntimePorts,
   call: CallContext,
   record: AdviceRecorder | undefined,
+  dispatch: Dispatch,
 ): WorkspaceSource {
   const inner = workspaceSource(rpc, bindings)
   const agentId = call.agentId === ANONYMOUS_AGENT_ID ? undefined : call.agentId
@@ -190,6 +203,8 @@ function workspacePort(
       const opened = recordOf(outcome.value)
       const workspace = typeof opened?.name === 'string' ? opened.name : undefined
       if (workspace === undefined) return outcome
+      const binding = rpc.openedBinding(workspace)
+      if (binding !== undefined && binding.node_id !== nodeIdentity(ports, node)) return outcome
       record?.({
         tool: 'workspace',
         node,
@@ -200,7 +215,25 @@ function workspacePort(
       if (agentId === undefined || push === undefined) return outcome
       let block: string | undefined
       try {
-        block = await push.deliver({ agentId, node, workspace, signal: call.signal })
+        const beforeSend = () => {
+          dispatch.check()
+          const current = ports.access.get(agentId)
+          if (
+            !current ||
+            evaluateTarget(current.permissions, { kind: 'workspace', workspace }, node) !== 'allow'
+          ) {
+            throw new CoreError('target_required', 'workspace context is not authorized')
+          }
+        }
+        beforeSend()
+        block = await push.deliver({
+          agentId,
+          beforeSend,
+          node,
+          workspace,
+          signal: call.signal,
+          ...(binding === undefined ? {} : { binding }),
+        })
       } catch (error) {
         block = `[context push] unavailable — ${describeError(error)}`
       }
@@ -223,6 +256,7 @@ function workspacePort(
 export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {}): Arcanist {
   const observations = new MemoryObservationStore()
   const catalog = new WorkspaceCatalog()
+  const results = new ResultIndex(ports, catalog)
   const targetStages = createTargetStages(catalog)
   const toolSpecs = createContractTools(
     CONTRACTS.filter((contract) => contract.adapter !== 'subagent.start'),
@@ -233,8 +267,18 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
   const fanout = options.fanout ?? DEFAULT_FANOUT
   const identity = (node: string): string => nodeIdentity(ports, node)
 
-  const contextFor: ContextFor = (call) => {
-    const rpc = new MirroringRpc(ports.rpc, catalog, call, identity, options.deadlines)
+  const contextFor: ContextFor = (input) => {
+    const overall = input.program?.budget?.signal
+    const call =
+      overall === undefined ? input : { ...input, signal: AbortSignal.any([input.signal, overall]) }
+    const dispatch = new Dispatch(ports, catalog, call, results)
+    const versions = call.program === undefined ? observations : dispatch.observations(observations)
+    const register: RegisterResult = (place, id, facts) => {
+      const origin = dispatch.origin
+      if (origin === undefined || origin.target !== placeTarget(place)) return undefined
+      return results.register(call.agentId, origin, id, facts)
+    }
+    const rpc = new MirroringRpc(ports.rpc, catalog, call, identity, options.deadlines, dispatch)
     const bindings = new Bindings(ports.registry, catalog, rpc, chains)
     // An anonymous call has no conversation to advise, and a deployment that
     // mounted no provider has nothing to advise: both record nothing, so the
@@ -263,13 +307,13 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
       nodeId: (alias: string) => ports.registry.nodeId(alias),
       bindings,
       node: nodeSource(ports.registry),
-      workspace: workspacePort(rpc, bindings, ports, call, record),
-      fs: fsPort(rpc, bindings, ports, observations, call, record),
-      mcp: mcpPort(rpc, bindings, fanout, ports.hostMcp),
-      lsp: lspPort(rpc, bindings, fanout),
-      global: globalSource(ports.global),
-      results: resultSource(rpc, call.agentId, ports.hostResults),
-      shell: shellSource(rpc),
+      workspace: workspacePort(rpc, bindings, ports, call, record, dispatch),
+      fs: fsPort(rpc, bindings, ports, versions, call, record, dispatch),
+      mcp: mcpPort(rpc, bindings, fanout, ports.hostMcp, register),
+      lsp: lspPort(rpc, bindings, fanout, register),
+      global: globalSource(ports.global, call, versions),
+      results: resultSource(rpc, call.agentId, results, ports.hostResults, call.program?.maxBytes),
+      shell: shellSource(rpc, register),
       job: jobSource(rpc),
       wait: ports.wait,
       metrics: ports.metrics,
@@ -277,6 +321,7 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
     return {
       ...call,
       ...runtime,
+      dispatch,
       access,
       setDefaultTarget: (target) => ports.access.setDefaultTarget(call.agentId, target),
       ...(provider === undefined ? {} : { advice: { provider, offers } }),
@@ -289,8 +334,11 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
     observations,
     toolSpecs,
     contextFor,
+    finishJob: (agent, node, nodeId, job, workspace) =>
+      results.finishJob(agent, node, nodeId, job, workspace),
     forgetNodeId: (nodeId) => catalog.clearNodeId(nodeId),
-    forgetWorkspace: (nodeId, name) => catalog.removeByIdentity(nodeId, name),
+    forgetWorkspace: (nodeId, name, registration) =>
+      catalog.removeByIdentity(nodeId, name, registration),
     locateWorkspace: (name, expectedNodeId) => catalog.locate(name, expectedNodeId),
   }
 }

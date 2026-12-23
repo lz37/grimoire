@@ -4,6 +4,7 @@ import type {
   McpResourcesResult,
   McpResult,
   ReadPage,
+  RequestBinding,
   ResultListResult,
   ResultReadResult,
 } from 'sigil'
@@ -22,6 +23,9 @@ export interface RpcPort {
     options?: {
       readonly signal?: AbortSignal
       readonly deadlineMs?: number
+      readonly binding?: RequestBinding
+      /** A host release can delay a workspace open past revocation. */
+      readonly beforeSend?: () => void
       /** Audit label: the Agent whose call issued the request. */
       readonly agent?: string
       /** Streaming fragments for a request that answers with events. */
@@ -55,6 +59,7 @@ export type ImageTransform = FsImageTransform
 
 /** What one image read may carry beyond its scope and path. */
 export interface ImageReadOptions {
+  readonly binding?: RequestBinding
   /** Caller cancellation; a host that owns the call binds its own signal. */
   readonly signal?: AbortSignal
   /** Audit label: the Agent whose call issued the image read. */
@@ -104,12 +109,13 @@ export interface HostResultPort {
 /**
  * How one host MCP call is bounded.
  *
- * `timeout` is the contract's required millisecond budget and `signal` is the
+ * `timeout` is the validated millisecond budget and `signal` is the
  * caller's own cancellation: both cancel the upstream request itself, never only
  * the host's wait. A host that owns an MCP runtime therefore never leaves
  * unowned work behind when the caller stops waiting.
  */
 export interface HostMcpCallOptions {
+  readonly programBytes?: number
   /** The calling Agent, which also owns any result stored by this call. */
   readonly agent: string
   /** Required cancellation budget in milliseconds, at least 1. */
@@ -257,6 +263,13 @@ export interface NodeRegistryPort {
   info(name: string): Promise<NodeInfo | undefined>
   /** Identity behind one name, synchronously, for the workspace mirror fence. */
   nodeId(name: string): string | undefined
+  /** Current admission, independent of whether the node advertised a result store. */
+  onlineGeneration?(nodeId: string): number | undefined
+  resultRetention?(
+    nodeId: string,
+  ):
+    | { readonly idle_ttl_ms: number; readonly max_lifetime_ms: number; readonly store_id?: string }
+    | undefined
 }
 
 /** One global-layer entry. */
@@ -270,7 +283,11 @@ export interface GlobalEntry {
 export interface GlobalStorePort {
   list(): Promise<readonly GlobalEntry[]>
   read(file: string): Promise<{ readonly body: string; readonly updatedAt: number }>
-  write(file: string, body: string): Promise<{ readonly updatedAt: number }>
+  write(
+    file: string,
+    body: string,
+    expected?: string | null,
+  ): Promise<{ readonly updatedAt: number }>
   delete(file: string): Promise<void>
 }
 
