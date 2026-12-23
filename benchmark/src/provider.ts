@@ -8,6 +8,7 @@ import { readNdjson } from 'e2e/harness/events'
 import { createRequestMeasurement, measureRequest } from 'e2e/harness/metrics'
 import { waitPort } from 'e2e/harness/ports'
 import { start } from 'e2e/harness/process'
+import { messagesCompat } from 'e2e/harness/profile'
 import { waitLog } from 'e2e/harness/wait'
 
 import { impactSteps } from './impact.ts'
@@ -140,7 +141,7 @@ export async function provider(dir: string, task: Task, options: ProviderOptions
         api: ${api}
         baseURL: http://127.0.0.1:${port}${live ? '' : '/v1'}
         apiKeyEnv: BENCH_LOCAL_KEY
-        ${live ? '' : 'compat: { supportsUsageInStreaming: false, maxTokensField: max_tokens }'}
+        ${live ? messagesCompat(model) : 'compat: { supportsUsageInStreaming: false, maxTokensField: max_tokens }'}
         models:
           - id: ${JSON.stringify(model)}
             contextWindow: 65536

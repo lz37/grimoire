@@ -19,6 +19,11 @@ export const configOf = (node: Node): string => path.join(node.dir, 'weaved.toml
 
 export const sigilUrl = (port: number): string => `ws://127.0.0.1:${port}/sigil`
 
+// Keep unsigned Ollama thinking as a block: DeepSeek requires it after failover.
+export function messagesCompat(model: string): string {
+  return model.startsWith('deepseek-') ? 'compat: { allowEmptySignature: true }' : ''
+}
+
 /** Create a node identity on first use and return its public key. */
 export async function ensureIdentity(node: Node, weaved: string, url: string): Promise<string> {
   const state = stateOf(node)

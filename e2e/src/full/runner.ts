@@ -4,7 +4,13 @@ import path from 'node:path'
 import { readNdjson } from '../harness/events.ts'
 import { isListening, waitPort } from '../harness/ports.ts'
 import { start } from '../harness/process.ts'
-import { ensureIdentity, sigilUrl, writeNodeConfig, writeProfile } from '../harness/profile.ts'
+import {
+  ensureIdentity,
+  messagesCompat,
+  sigilUrl,
+  writeNodeConfig,
+  writeProfile,
+} from '../harness/profile.ts'
 import { waitLog } from '../harness/wait.ts'
 
 import { FULL_NOTES_CONTENT, fullChecks, toolNames, toolOutcomeStats } from './checks.ts'
@@ -54,6 +60,7 @@ function overlay(key: string): string {
         apiKeyEnv: LITELLM_API_KEY
         api: anthropic-messages
         baseURL: ${BASE_URL}
+        ${messagesCompat(MODEL)}
         models:
           - id: ${MODEL}
             contextWindow: 1000000
