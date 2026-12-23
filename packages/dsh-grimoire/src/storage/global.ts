@@ -172,9 +172,12 @@ export interface GlobalStore {
    * Store one complete body under a whitelisted path.
    * @param path - path inside the global layer; must pass the whitelist.
    * @param body - the file's complete new text.
+   * @param expected - version guard: a stored version string that must match,
+   *   `null` to create only when the path is absent, or omitted to write
+   *   unconditionally.
    * @returns the stored file, with the version this write produced.
    */
-  write(path: string, body: string): Promise<GlobalFile>
+  write(path: string, body: string, expected?: string | null): Promise<GlobalFile>
   /**
    * Remove one stored key.
    * @param path - path inside the global layer; must pass the whitelist.
@@ -367,6 +370,8 @@ export type WriteRefusal =
     }
   | { readonly kind: 'body_too_large'; readonly path: string; readonly bytes: number }
   | { readonly kind: 'unreadable_record'; readonly path: string }
+  | { readonly kind: 'already_exists'; readonly path: string }
+  | { readonly kind: 'stale_version'; readonly path: string; readonly expected: string }
 
 /** One write, decided: the key to store under and the record to store. */
 export interface WritePlan {
@@ -409,6 +414,17 @@ export function planWrite(input: {
    * derived here and nowhere else — no caller parses the path a second time.
    */
   readonly current: (key: string) => unknown
+  /**
+   * Highest stamp a prior incarnation of the key published, even if that
+   * incarnation was removed. Consulted only for a `monotonic` stamp, so a
+   * delete and recreate inside one clock tick cannot reuse a version.
+   */
+  readonly floor?: (key: string) => number
+  /**
+   * Version guard: omitted writes unconditionally, `null` requires the key to
+   * be absent, and a string must match `String(previous.updatedAt)` exactly.
+   */
+  readonly expected?: string | null
   /** How the stamp is chosen. A seed is exact; every write is monotonic. */
   readonly stamp: Stamp
   /** Wall clock; consulted only for a `monotonic` stamp. */
@@ -433,8 +449,21 @@ export function planWrite(input: {
   if (stored !== undefined && previous === undefined) {
     return { ok: false, error: { kind: 'unreadable_record', path } }
   }
+  const expected = input.expected
+  if (expected === null) {
+    if (stored !== undefined) {
+      return { ok: false, error: { kind: 'already_exists', path } }
+    }
+  } else if (expected !== undefined) {
+    if (previous === undefined || String(previous.updatedAt) !== expected) {
+      return { ok: false, error: { kind: 'stale_version', path, expected } }
+    }
+  }
+  const floor = stamp.kind === 'monotonic' ? (input.floor?.(key) ?? 0) : 0
   const updatedAt =
-    stamp.kind === 'exact' ? stamp.updatedAt : Math.max(now(), (previous?.updatedAt ?? 0) + 1)
+    stamp.kind === 'exact'
+      ? stamp.updatedAt
+      : Math.max(now(), (previous?.updatedAt ?? 0) + 1, floor + 1)
   return { ok: true, value: { key, record: { body, updatedAt } } }
 }
 
@@ -498,6 +527,18 @@ export function refuseWrite(refusal: WriteRefusal): never {
         'upstream_error',
         `the stored record for ${GLOBAL_ROOT}/${refusal.path} is not a { body, updatedAt } value; refusing to overwrite ${GLOBAL_FILES_DOMAIN} state this layer cannot read`,
       )
+    case 'already_exists':
+      throw new SigilError(
+        'precondition_failed',
+        `${GLOBAL_ROOT}/${refusal.path} already exists; a create-only write requires an absent file`,
+        { data: { reason: 'already_exists' } },
+      )
+    case 'stale_version':
+      throw new SigilError(
+        'precondition_failed',
+        `${GLOBAL_ROOT}/${refusal.path} does not match expected version ${JSON.stringify(refusal.expected)}; the stored file changed or was removed`,
+        { data: { reason: 'stale_version' } },
+      )
   }
 }
 
@@ -552,16 +593,64 @@ function fileUnder(path: string, raw: unknown): GlobalFile | undefined {
 }
 
 /**
+ * Serialization chain and version watermark of one table, shared by every store
+ * attached to it.
+ *
+ * A version guard is a read of one record followed by its write, and a KV handle
+ * offers no compare-and-set of its own. The table — not one store instance — is
+ * therefore the unit of serialization: `storageGlobalStore` builds a fresh
+ * `DomainGlobalStore` on every lookup, and two handles over the same table must
+ * still take turns so a guard cannot interleave with another handle's write or
+ * removal. The chain is keyed by the table object, so it disappears with the
+ * table and needs no teardown.
+ *
+ * The floor remembers the highest stamp a key ever published, including a
+ * deleted incarnation. Without it, removing and recreating a key inside one
+ * clock tick could hand the new record the old version and let a stale guarded
+ * write match the wrong incarnation.
+ */
+const TABLE_CHAINS = new WeakMap<GlobalTableLike, Promise<unknown>>()
+const TABLE_FLOORS = new WeakMap<GlobalTableLike, Map<string, number>>()
+
+/** Run one read-check-write step after every earlier step on the same table. */
+function serializeOnTable<Outcome>(
+  table: GlobalTableLike,
+  work: () => Promise<Outcome>,
+): Promise<Outcome> {
+  const tail = TABLE_CHAINS.get(table) ?? Promise.resolve()
+  const next = tail.then(work, work)
+  // The chain must never stay rejected: the next writer has to run.
+  TABLE_CHAINS.set(
+    table,
+    next.then(
+      () => undefined,
+      () => undefined,
+    ),
+  )
+  return next
+}
+
+/** Remember one published stamp so a later incarnation of the key cannot reuse it. */
+function rememberFloor(table: GlobalTableLike, key: string, updatedAt: number): void {
+  let floors = TABLE_FLOORS.get(table)
+  if (floors === undefined) {
+    floors = new Map()
+    TABLE_FLOORS.set(table, floors)
+  }
+  if (updatedAt > (floors.get(key) ?? 0)) floors.set(key, updatedAt)
+}
+
+/**
  * The global layer over an already-open `grimoire_files` table.
  *
- * Writes are unconditional: the store owns the atomic publication, and no
- * caller binds a change to a version it showed somebody first. The `put` runs on
- * one promise chain, because a KV handle offers no compare-and-set of its own.
+ * Writes run on the table's shared chain, because a version guard and the
+ * monotonic stamp both read the stored record before publishing its replacement
+ * and a KV handle offers no compare-and-set of its own. Removals share that
+ * chain so a guarded write cannot overlap the delete that makes its expectation
+ * stale.
  */
 export class DomainGlobalStore implements GlobalStore {
   readonly #table: GlobalTableLike
-  /** Tail of the read-check-write chain; a KV handle has no compare-and-set. */
-  #chain: Promise<unknown> = Promise.resolve()
 
   /**
    * @param table - the domain's `files` table handle.
@@ -580,19 +669,22 @@ export class DomainGlobalStore implements GlobalStore {
     return fileUnder(key, this.#table.get(key))
   }
 
-  async write(path: string, body: string): Promise<GlobalFile> {
-    // The decision runs on the chain: it reads the record it overwrites, and a
-    // KV handle offers no compare-and-set to read and publish atomically.
-    return this.#serialized(async () => {
+  async write(path: string, body: string, expected?: string | null): Promise<GlobalFile> {
+    // The decision runs on the table's shared chain: it reads the record it
+    // overwrites, and a KV handle offers no compare-and-set to publish atomically.
+    return serializeOnTable(this.#table, async () => {
       const plan = planWrite({
         path,
         body,
+        expected,
         current: (key) => this.#table.get(key),
+        floor: (key) => TABLE_FLOORS.get(this.#table)?.get(key) ?? 0,
         stamp: { kind: 'monotonic' },
         now: Date.now,
       })
       if (!plan.ok) refuseWrite(plan.error)
       await this.#table.put(plan.value.key, plan.value.record)
+      rememberFloor(this.#table, plan.value.key, plan.value.record.updatedAt)
       return toGlobalFile(plan.value.record)
     })
   }
@@ -601,18 +693,13 @@ export class DomainGlobalStore implements GlobalStore {
     const plan = planRemove(path)
     if (!plan.ok) refuseWrite(plan.error)
     const key = plan.value
-    return this.#serialized(() => this.#table.delete(key))
-  }
-
-  /** Run one read-check-write on the store's single chain. */
-  #serialized<Outcome>(work: () => Promise<Outcome>): Promise<Outcome> {
-    const next = this.#chain.then(work, work)
-    // The chain must never stay rejected: the next writer has to run.
-    this.#chain = next.then(
-      () => undefined,
-      () => undefined,
-    )
-    return next
+    return serializeOnTable(this.#table, async () => {
+      const raw = this.#table.get(key)
+      const record = raw === undefined ? undefined : globalRecord(raw)
+      const removed = await this.#table.delete(key)
+      if (removed && record !== undefined) rememberFloor(this.#table, key, record.updatedAt)
+      return removed
+    })
   }
 }
 
@@ -636,6 +723,8 @@ export interface MemoryGlobalSeed {
  */
 export class MemoryGlobalStore implements GlobalStore {
   readonly #files = new Map<string, GlobalRecord>()
+  /** Highest stamp each key ever published, including deleted incarnations. */
+  readonly #floors = new Map<string, number>()
 
   /**
    * @param seeds - initial files; every path must pass the whitelist.
@@ -665,6 +754,7 @@ export class MemoryGlobalStore implements GlobalStore {
     })
     if (!plan.ok) refuseWrite(plan.error)
     this.#files.set(plan.value.key, plan.value.record)
+    this.#remember(plan.value.key, plan.value.record.updatedAt)
   }
 
   async list(prefix: string): Promise<readonly GlobalEntry[]> {
@@ -677,23 +767,36 @@ export class MemoryGlobalStore implements GlobalStore {
     return fileUnder(key, this.#files.get(key))
   }
 
-  async write(path: string, body: string): Promise<GlobalFile> {
+  async write(path: string, body: string, expected?: string | null): Promise<GlobalFile> {
     const plan = planWrite({
       path,
       body,
+      expected,
       current: (key) => this.#files.get(key),
+      floor: (key) => this.#floors.get(key) ?? 0,
       stamp: { kind: 'monotonic' },
       now: Date.now,
     })
     if (!plan.ok) refuseWrite(plan.error)
     this.#files.set(plan.value.key, plan.value.record)
+    this.#remember(plan.value.key, plan.value.record.updatedAt)
     return toGlobalFile(plan.value.record)
   }
 
   async remove(path: string): Promise<boolean> {
     const plan = planRemove(path)
     if (!plan.ok) refuseWrite(plan.error)
-    return this.#files.delete(plan.value)
+    const key = plan.value
+    const raw = this.#files.get(key)
+    const record = raw === undefined ? undefined : globalRecord(raw)
+    const removed = this.#files.delete(key)
+    if (removed && record !== undefined) this.#remember(key, record.updatedAt)
+    return removed
+  }
+
+  /** Remember one published stamp so a later incarnation cannot reuse it. */
+  #remember(key: string, updatedAt: number): void {
+    if (updatedAt > (this.#floors.get(key) ?? 0)) this.#floors.set(key, updatedAt)
   }
 }
 

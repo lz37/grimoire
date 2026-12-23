@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { SigilError } from 'sigil'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
   DomainGlobalStore,
@@ -14,9 +15,7 @@ import {
   storageGlobalStore,
 } from '#dsh-grimoire/storage/global'
 
-import type { SigilError } from 'sigil'
-
-import type { GlobalTableLike } from '#dsh-grimoire/storage/global'
+import type { GlobalStore, GlobalTableLike } from '#dsh-grimoire/storage/global'
 
 /** One table over a plain record map, shaped like the domain's KV handle. */
 function tableOf(records: Map<string, unknown>): GlobalTableLike {
@@ -51,6 +50,23 @@ function thrown(run: () => unknown): unknown {
     return error
   }
   throw new Error('expected the call to fail')
+}
+
+/** Open the domain-backed store over one table as the runtime seam does. */
+function openGlobalStore(table: GlobalTableLike): GlobalStore {
+  const store = storageGlobalStore(contextWith(table))
+  if (store === undefined) throw new Error('expected an open global store')
+  return store
+}
+
+/** Await a write that must fail and return its error for inspection. */
+async function failureOf(write: Promise<unknown>): Promise<unknown> {
+  return write.then(
+    () => {
+      throw new Error('expected the write to fail')
+    },
+    (error: unknown) => error,
+  )
 }
 
 /**
@@ -270,6 +286,145 @@ describe('global writes', () => {
     ])
     expect(results.every((result) => result.status === 'fulfilled')).toBe(true)
     expect(await store.read(GLOBAL_AGENTS_PATH)).toMatchObject({ body: 'b\n' })
+  })
+})
+
+describe('global version guards', () => {
+  const freshStores: readonly [string, () => GlobalStore][] = [
+    ['memory', () => new MemoryGlobalStore()],
+    ['domain', () => new DomainGlobalStore(tableOf(new Map()))],
+  ]
+  for (const [name, makeStore] of freshStores) {
+    it(`enforces create-only and expected-version guards on the ${name} store`, async () => {
+      const store = makeStore()
+      const created = await store.write(GLOBAL_AGENTS_PATH, 'first\n', null)
+      expect(await store.read(GLOBAL_AGENTS_PATH)).toEqual(created)
+
+      const already = await failureOf(store.write(GLOBAL_AGENTS_PATH, 'again\n', null))
+      expect(already).toBeInstanceOf(SigilError)
+      expect(already).toMatchObject({
+        code: 'precondition_failed',
+        data: { reason: 'already_exists' },
+      })
+      expect((await store.read(GLOBAL_AGENTS_PATH))?.body).toBe('first\n')
+
+      const updated = await store.write(GLOBAL_AGENTS_PATH, 'second\n', created.version)
+      expect(updated.body).toBe('second\n')
+      expect(updated.version).not.toBe(created.version)
+
+      const stale = await failureOf(store.write(GLOBAL_AGENTS_PATH, 'third\n', created.version))
+      expect(stale).toBeInstanceOf(SigilError)
+      expect(stale).toMatchObject({
+        code: 'precondition_failed',
+        data: { reason: 'stale_version' },
+      })
+      expect((await store.read(GLOBAL_AGENTS_PATH))?.body).toBe('second\n')
+
+      const absent = await failureOf(
+        store.write('skills/report/SKILL.md', 'body\n', created.version),
+      )
+      expect(absent).toMatchObject({
+        code: 'precondition_failed',
+        data: { reason: 'stale_version' },
+      })
+      expect(await store.read('skills/report/SKILL.md')).toBeUndefined()
+
+      const unconditional = await store.write(GLOBAL_AGENTS_PATH, 'fourth\n')
+      expect(unconditional.body).toBe('fourth\n')
+    })
+  }
+
+  it('lets only one concurrent guarded writer win on the memory store', async () => {
+    const store = new MemoryGlobalStore([
+      { path: GLOBAL_AGENTS_PATH, body: 'seed\n', updatedAt: 5 },
+    ])
+    const results = await Promise.allSettled([
+      store.write(GLOBAL_AGENTS_PATH, 'a\n', '5'),
+      store.write(GLOBAL_AGENTS_PATH, 'b\n', '5'),
+    ])
+    expect(results.map((result) => result.status)).toEqual(['fulfilled', 'rejected'])
+    const loser = results[1]
+    expect(loser?.status === 'rejected' ? loser.reason : undefined).toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version' },
+    })
+    expect(await store.read(GLOBAL_AGENTS_PATH)).toMatchObject({ body: 'a\n' })
+  })
+
+  it('shares one chain across stores opened over the same domain table', async () => {
+    const records = new Map<string, unknown>([
+      [GLOBAL_AGENTS_PATH, { body: 'seed\n', updatedAt: 5 }],
+    ])
+    const table = tableOf(records)
+    const first = openGlobalStore(table)
+    const second = openGlobalStore(table)
+    expect(first).not.toBe(second)
+    const results = await Promise.allSettled([
+      first.write(GLOBAL_AGENTS_PATH, 'a\n', '5'),
+      second.write(GLOBAL_AGENTS_PATH, 'b\n', '5'),
+    ])
+    expect(results.map((result) => result.status)).toEqual(['fulfilled', 'rejected'])
+    const loser = results[1]
+    expect(loser?.status === 'rejected' ? loser.reason : undefined).toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version' },
+    })
+    expect(records.get(GLOBAL_AGENTS_PATH)).toMatchObject({ body: 'a\n' })
+    expect(await second.read(GLOBAL_AGENTS_PATH)).toMatchObject({ body: 'a\n' })
+  })
+
+  it('blocks ABA after delete and recreate under a frozen clock on the memory store', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(500)
+    try {
+      const store = new MemoryGlobalStore()
+      const created = await store.write(GLOBAL_AGENTS_PATH, 'one\n')
+      expect(created.version).toBe('500')
+      const next = await store.write(GLOBAL_AGENTS_PATH, 'two\n')
+      expect(next.version).toBe('501')
+      expect(await store.remove(GLOBAL_AGENTS_PATH)).toBe(true)
+
+      const recreated = await store.write(GLOBAL_AGENTS_PATH, 'three\n')
+      expect(recreated.version).toBe('502')
+      const stale = await failureOf(store.write(GLOBAL_AGENTS_PATH, 'four\n', created.version))
+      expect(stale).toMatchObject({
+        code: 'precondition_failed',
+        data: { reason: 'stale_version' },
+      })
+      expect(await store.read(GLOBAL_AGENTS_PATH)).toEqual(recreated)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it('advances versions under a frozen clock and blocks ABA across domain handles', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000)
+    try {
+      const records = new Map<string, unknown>()
+      const table = tableOf(records)
+      const first = openGlobalStore(table)
+      const created = await first.write(GLOBAL_AGENTS_PATH, 'one\n')
+      expect(created.version).toBe('1000')
+      const next = await first.write(GLOBAL_AGENTS_PATH, 'two\n')
+      expect(next.version).toBe('1001')
+      expect(await first.remove(GLOBAL_AGENTS_PATH)).toBe(true)
+
+      const second = openGlobalStore(table)
+      const recreated = await second.write(GLOBAL_AGENTS_PATH, 'three\n')
+      expect(recreated.version).toBe('1002')
+      // The version token stays String(updatedAt).
+      expect(records.get(GLOBAL_AGENTS_PATH)).toEqual({ body: 'three\n', updatedAt: 1002 })
+
+      for (const oldVersion of [created.version, next.version]) {
+        const stale = await failureOf(second.write(GLOBAL_AGENTS_PATH, 'four\n', oldVersion))
+        expect(stale).toMatchObject({
+          code: 'precondition_failed',
+          data: { reason: 'stale_version' },
+        })
+      }
+      expect(await second.read(GLOBAL_AGENTS_PATH)).toEqual(recreated)
+    } finally {
+      clock.mockRestore()
+    }
   })
 })
 
