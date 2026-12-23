@@ -192,13 +192,15 @@ describe('fs source', () => {
     const methods: string[] = []
     const { port } = makeRpc((_node, method) => {
       methods.push(method)
-      return { path: '/x', version: 'v1', replacements: 1, count: 2 }
+      if (method === 'fs.delete')
+        return { path: 'a.ts', count: 1, deleted: [{ path: 'a.ts', kind: 'file' }], failed: [] }
+      return { path: 'a.ts', version: 'v1', replacements: 1 }
     })
     const source = fsSource(port)
 
     await source.write(scope, 'a.ts', 'x')
     await source.edit(scope, 'a.ts', { oldString: 'x', newString: 'y', replaceAll: false })
-    await source.delete(scope, '.', true)
+    await source.delete(scope, 'a.ts', false)
 
     expect(methods).toEqual(['fs.write', 'fs.edit', 'fs.delete'])
   })
@@ -308,6 +310,126 @@ describe('fs source', () => {
       mode: 'count',
       selector: ['2-2'],
     })
+  })
+
+  it('keeps the served glob rows and page facts from one answer', async () => {
+    const result = {
+      path: '.',
+      matches: [{ path: 'src/同名.txt', kind: 'file' }],
+      total: 5,
+      page: {
+        text: '3:| src/同名.txt | file |',
+        first_line: 3,
+        last_line: 3,
+        total_lines: 7,
+        truncated: true,
+        next_selector: ['4-4'],
+      },
+    }
+    const { port, request } = makeRpc(() => result)
+    const source = fsSource(port)
+    const outcome = await source.glob(scope, '.', '*.txt', ['3-3'])
+
+    expect(outcome.value).toEqual(result)
+    expect(outcome.text).toBe(
+      '3:| src/同名.txt | file |\nnext: glob { target: "ws:proj", path: ".", pattern: "*.txt", selector: ["4-4"] }',
+    )
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps grep selected rows separate from the complete total and empty pages without a continuation', async () => {
+    const selected = {
+      path: '.',
+      rows: {
+        mode: 'content',
+        matches: [{ path: 'src/a.ts', line: 2, text: 'needle' }],
+      },
+      total: 4,
+      page: {
+        text: '2:    src/a.ts:2: needle',
+        first_line: 2,
+        last_line: 2,
+        total_lines: 4,
+        truncated: true,
+        next_selector: ['3-3'],
+      },
+    }
+    const { port } = makeRpc(() => selected)
+    const outcome = await fsSource(port).grep(scope, '.', 'needle', {
+      mode: 'content',
+      selector: ['2-2'],
+    })
+    expect(outcome.value).toEqual(selected)
+    expect(outcome.text).toBe(
+      '2:    src/a.ts:2: needle\nnext: grep { target: "ws:proj", path: ".", pattern: "needle", selector: ["3-3"] }',
+    )
+
+    const empty = {
+      path: '.',
+      rows: { mode: 'content', matches: [] },
+      total: 4,
+      page: {
+        text: '',
+        first_line: 9,
+        last_line: 0,
+        total_lines: 4,
+        truncated: false,
+      },
+    }
+    const outcomeEmpty = await fsSource(makeRpc(() => empty).port).grep(scope, '.', 'needle', {
+      selector: ['9-9'],
+    })
+    expect(outcomeEmpty).toEqual({ value: empty, text: '' })
+  })
+
+  it('forwards raw folded text and CRLF-stripped lines without inventing bytes', async () => {
+    const text = `first\n${CONTINUATION_MARK}literal\nlong-${'x'.repeat(240)}\n${CONTINUATION_MARK}${'x'.repeat(10)}`
+    const result = page({
+      text,
+      first_line: 1,
+      last_line: 3,
+      total_lines: 3,
+      truncated: false,
+    })
+    const { port } = makeRpc((_node, method) => (method === 'fs.stat' ? { kind: 'file' } : result))
+    const outcome = await fsSource(port).read(scope, 'edges.txt', {
+      selector: ['1-3', 'raw'],
+      mode: 'text',
+    })
+
+    expect(outcome.text).toBe(text)
+    expect(outcome.value).toEqual(result)
+    // No structured raw-line or byte field is fabricated from the rendered page.
+    expect(outcome.value).not.toHaveProperty('lines')
+    expect(outcome.value).not.toHaveProperty('bytes')
+  })
+
+  it('keeps directory entries served and total separate from unrequested rows', async () => {
+    const listed = {
+      path: '.',
+      entries: [{ name: 'b.ts', kind: 'file', size: 12 }],
+      total: 3,
+      page: {
+        text: '4:| b.ts | file | 12 B |',
+        first_line: 4,
+        last_line: 4,
+        total_lines: 5,
+        truncated: true,
+        next_selector: ['5-5'],
+      },
+    }
+    const { port } = makeRpc((_node, method) =>
+      method === 'fs.stat' ? { kind: 'directory' } : listed,
+    )
+    const outcome = await fsSource(port).read(scope, '.', {
+      selector: ['4-4'],
+      mode: 'text',
+    })
+
+    expect(outcome.value).toEqual(listed)
+    expect(outcome.text).toBe(
+      '4:| b.ts | file | 12 B |\nnext: read { target: "ws:proj", path: ".", selector: ["5-5"] }',
+    )
   })
 })
 

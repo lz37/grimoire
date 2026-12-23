@@ -15,6 +15,34 @@ export const PIXEL_PNG = Buffer.from(
 /** The child servers this package ships, spawned by dsh out of a workspace. */
 const SERVERS = path.join(PACKAGE_ROOT, 'src', 'servers')
 
+/** A long line that folds at 240 graphemes, with the last 15 past that cut. */
+export const LONG_LINE = `long-${'x'.repeat(250)}`
+
+/** The mixed-ending, no-final-newline, literal-marker document s3 reads. */
+export const EDGE_LINES = ['first-crlf', '↳literal', LONG_LINE] as const
+export const EDGE_CONTENT = `${EDGE_LINES[0]}\r\n${EDGE_LINES[1]}\r\n${EDGE_LINES[2]}`
+
+/** A document longer than the default 2000-folded-line page. */
+export const MANY_LINES = Array.from(
+  { length: 2005 },
+  (_, index) => `row-${String(index + 1).padStart(4, '0')}`,
+)
+export const MANY_CONTENT = `${MANY_LINES.join('\n')}\n`
+
+/** Same basename twice plus a punctuation-bearing path for search/read/edit. */
+export const PUNCT_FILE = 'notes/中文 空:星*|.txt'
+export const SAME_NOTE = 'notes/同名.txt'
+export const SAME_SOURCE = 'src/同名.txt'
+
+/** Observation and cross-Agent fixtures used by s1. */
+export const BLIND_FILE = 'blind.txt'
+export const RECREATE_FILE = 'recreate.txt'
+export const CROSS_FILE = 'cross.txt'
+export const SHARED_FILE = 'shared.txt'
+export const SYMLINK_TARGET_A = 'alias-target-a.txt'
+export const SYMLINK_TARGET_B = 'alias-target-b.txt'
+export const SYMLINK_LINK = 'alias-link.txt'
+
 /** Write one file, creating its directory. */
 export function put(file: string, body: string | Buffer): void {
   fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -49,6 +77,18 @@ export function seedRoots(traceDir: string): void {
   put(path.join(a, 'sub', 'nested.txt'), 'nested\n')
   put(path.join(a, 'src', 'sample.rs'), '// 😀漢 target\nfn main() {}\n')
   put(path.join(a, 'src', 'lib.rs'), '// 😀x\n')
+  put(path.join(a, 'edges.txt'), EDGE_CONTENT)
+  put(path.join(a, 'many.txt'), MANY_CONTENT)
+  put(path.join(a, PUNCT_FILE), 'needle: 中文 alpha\r\nsecond needle\r\n')
+  put(path.join(a, SAME_NOTE), 'needle notes\n')
+  put(path.join(a, SAME_SOURCE), 'needle src\n')
+  put(path.join(a, BLIND_FILE), 'blind-v1\n')
+  put(path.join(a, RECREATE_FILE), 'recreate-v1\n')
+  put(path.join(a, CROSS_FILE), 'cross-v1\n')
+  put(path.join(a, SHARED_FILE), 'shared-v1\n')
+  put(path.join(a, SYMLINK_TARGET_A), 'alias-a-v1\n')
+  put(path.join(a, SYMLINK_TARGET_B), 'alias-b-v1\n')
+  fs.symlinkSync(SYMLINK_TARGET_A, path.join(a, SYMLINK_LINK), 'file')
   put(
     path.join(a, '.mcp.json'),
     `${JSON.stringify(

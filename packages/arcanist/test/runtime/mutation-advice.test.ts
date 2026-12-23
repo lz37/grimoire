@@ -303,7 +303,7 @@ describe('mutation advice offers', () => {
 
   it('never offers diagnostics for a delete', async () => {
     const { context } = arcanistAnswering({
-      'fs.delete': { path: `${ROOT}/${FILE}`, count: 1 },
+      'fs.delete': { path: FILE, count: 1, deleted: [{ path: FILE, kind: 'file' }], failed: [] },
     })
     const ctx = context()
 

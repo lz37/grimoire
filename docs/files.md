@@ -53,7 +53,7 @@ The text selector is a list of tokens; `raw` is accepted only for text:
 | `"img:rect=X,Y,W,H"` | A crop in display pixels.                 |
 | `"img:scale=R"`      | A scaled image, aspect ratio preserved.   |
 
-Logical tokens form one union, sorted and merged: `["1-20", "100-120"]`; folded tokens form a separate union. Do not mix the two coordinate systems. A long line is folded at 240 graphemes; continuation segments after the first start with `↳` and carry no number. `first_line`, `last_line`, and `total_lines` remain logical line addresses even for a folded page. This is the only unit: a directory entry, a search match, a listing row, and an LSP result are each one logical line of the rendered document, and `raw` is accepted on every text page. Because the provider decides whether a path is a file or a directory by `stat`, a directory answers a generated Markdown listing rather than the file's own bytes. An empty page keeps `first_line = 1` and `last_line = 0`; the next call copies `next_selector` unchanged instead of guessing an offset.
+Logical tokens form one union, sorted and merged: `["1-20", "100-120"]`; folded tokens form a separate union. Do not mix the two coordinate systems. `raw` belongs to logical tokens only; combining it with a `folded:` token fails with `bad_frame` (`selector_unsupported` / `raw_folded`). A long line is folded at 240 graphemes; continuation segments after the first start with `↳` and carry no number. `first_line`, `last_line`, and `total_lines` remain logical line addresses even for a folded page. This is the only unit: a directory entry, a search match, a listing row, and an LSP result are each one logical line of the rendered document, and `raw` is accepted on every text page. Because the provider decides whether a path is a file or a directory by `stat`, a directory answers a generated Markdown listing rather than the file's own bytes. An empty page keeps `first_line = 1` and returns `text: ""` with no `next_selector`. The next call copies `next_selector` unchanged instead of guessing an offset.
 
 The provider stats the path once before reading and once after:
 
@@ -74,6 +74,8 @@ The provider stats the path once before reading and once after:
 
   `text` is the page as the model reads it: `N:` prefixes unless the selector had `raw`, and `↳` on folded continuations after a line's first segment. `first_line`, `last_line`, and `total_lines` are logical lines, not folded segments. A page with more text after its last selected line or segment sets `truncated` and returns `next_selector` in the same coordinate. An explicit range past EOF is an empty page. The omitted selector asks for the first 2000 folded lines, and no byte budget shortens a page.
 
+  This is a model-facing page, not the file's original bytes. Each line loses its terminator: the `\r` of a CRLF pair is dropped and a missing final newline is not represented. `raw` removes `N:` prefixes only; it still folds at 240 graphemes, still prefixes continuation segments with `↳`, and still paginates. A content line that itself starts with `↳` therefore renders the same as a folded continuation, and folded text cannot be unfolded losslessly from `text`. The structured fields (`first_line`, `last_line`, `total_lines`, `truncated`, `next_selector`, `version`, `resolved_as`) come from the same node answer, but this surface has no raw-lines or original-bytes field; a program file layer is not implemented.
+
 - **A directory** answers a generated Markdown page. This request uses `selector: ["folded:1-3"]`:
 
   ```json
@@ -92,7 +94,7 @@ The provider stats the path once before reading and once after:
   }
   ```
 
-  The body is `page.text`; `entries` are the rows that page served, in the same order, and `total` counts every entry in the directory, so nothing is hidden by a cap. Rows are ordered by name in code-point order and each is `name`, `kind`, and `size` (regular files only). `kind` is `file`, `dir`, or `link`; a symlink is never followed, so a link's kind is the link itself. An empty directory renders `No entries.`.
+  The body is `page.text`; `entries` are the rows that page served, in the same order, and `total` counts every entry in the directory, so nothing is hidden by a cap. Rows are ordered by name in code-point order and each is `name`, `kind`, and `size` (regular files only). `kind` is `file`, `dir`, or `link`; a symlink is never followed, so a link's kind is the link itself. An empty directory renders one line, `No entries.` (prefixed `1:` unless `raw`).
 
 - `version` is an opaque observation token for the bytes that were read. It is data, not an argument: you never pass it to another call, and the plugin carries the observation into your next `write` or `edit`. A file that changed between the two stats answers `upstream_error` with `data.reason: "file_changed"` instead of a version for bytes that are already stale.
 - A path that exists but is not regular text answers `path_invalid` with `data.reason: "illegal_on_target"` and a `detail` of `not_a_regular_file` or `not_utf8`. Reading never starts a language server.
@@ -152,11 +154,16 @@ Prefer `write` for whole files and `edit` for one change.
 
 No file tool takes a `version`, a `reason`, or a preview argument.
 
-The plugin records the files you read and supplies the precondition itself:
+A text `read` of a file and an image read record the node-resolved path and the opaque `version` of those bytes; a successful `write` or `edit` records the new version, so a chain of mutations needs no reread. A directory read and the `glob`/`grep` searches do not observe a file: a search hit is not proof that the file was read, and editing that file without a read is refused by the node. A read that fails records nothing.
 
-- Writing or editing an existing file you have not read is refused before the call reaches the node. Read it first.
+The guard itself lives on the node, per connection link: one entry per canonical path for 10 minutes, capped at 4096 entries. The plugin only remembers versions to hand back and never stats or refuses locally; its in-memory record is shared by every call and Agent in this process, mirroring that link:
+
+- A `write` or `edit` for an existing path this connection has not read is not refused before the call; the node answers `precondition_failed` with `data.reason: "not_observed"`. A create at an absent path is allowed and guarded `absent`.
 - A file that changed since your read answers `precondition_failed` with `data.reason: "stale_version"`; nothing is overwritten. A file that disappeared is the same failure with the same reason.
+- A read older than the node's 10-minute window answers `precondition_failed` with `data.reason: "watch_expired"`. Reconnecting to a node starts that link with nothing observed on the node, so a remembered version answers `not_observed`.
 - A create that expected an absent path and found one answers `precondition_failed` with `data.reason: "already_exists"`.
+- Observations are shared per node link, not isolated per Agent: on the same link one Agent's read authorizes another Agent's mutation, and any mutation refreshes the version all callers see. A caller whose own read is older can therefore use another Agent's newer version instead of receiving `stale_version`.
+- A successful `delete` forgets the recorded versions of every removed path in that target scope (including every entry in `deleted` of a recursive delete); a following `write` to the same scope is a guarded create, not a stale-version edit against bytes that are gone. Entries reported in `failed` are still on disk and keep their observations. A separate scope that still holds a pre-delete version (for example the same file read through `node:` and deleted through `ws:`) is not rewritten by that delete.
 
 The guard is checked on disk immediately before the rename, so a change that lands while the node is writing also fails the mutation instead of being silently replaced.
 
@@ -204,16 +211,16 @@ When the deployment enables format-on-write, a `write` or `edit` inside a worksp
 
 ## Common errors
 
-| Code                               | Meaning                                                                                    |
-| ---------------------------------- | ------------------------------------------------------------------------------------------ |
-| `target_invalid`                   | Malformed target, wrong kind, or no target and no default.                                 |
-| `target_denied`                    | The target is outside this Agent's permissions.                                            |
-| `path_invalid`                     | Shape, traversal, `not_found`, `not_empty`, `too_many_entries`, `illegal_on_target`.       |
-| `precondition_failed`              | `stale_version` or `already_exists`; nothing was written.                                  |
-| `edit_no_match` / `edit_ambiguous` | Literal replacement found nothing, or several matches without `replace_all`.               |
-| `bad_frame`                        | A selector mixes coordinate systems or combines image and text tokens.                     |
-| `upstream_error`                   | The node or global provider failed, including `data.reason: "file_changed"` during a read. |
-| `timeout` / `cancelled`            | The call's deadline elapsed, or it was cancelled.                                          |
+| Code                               | Meaning                                                                                     |
+| ---------------------------------- | ------------------------------------------------------------------------------------------- |
+| `target_invalid`                   | Malformed target, wrong kind, or no target and no default.                                  |
+| `target_denied`                    | The target is outside this Agent's permissions.                                             |
+| `path_invalid`                     | Shape, traversal, `not_found`, `not_empty`, `too_many_entries`, `illegal_on_target`.        |
+| `precondition_failed`              | `not_observed`, `watch_expired`, `stale_version`, or `already_exists`; nothing was written. |
+| `edit_no_match` / `edit_ambiguous` | Literal replacement found nothing, or several matches without `replace_all`.                |
+| `bad_frame`                        | A selector mixes coordinate systems or combines image and text tokens.                      |
+| `upstream_error`                   | The node or global provider failed, including `data.reason: "file_changed"` during a read.  |
+| `timeout` / `cancelled`            | The call's deadline elapsed, or it was cancelled.                                           |
 
 ## Limits
 

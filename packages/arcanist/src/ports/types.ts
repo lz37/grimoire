@@ -298,18 +298,12 @@ export type Precondition =
   | { readonly kind: 'observed' }
 
 /**
- * Read-before-write state: the version each target was last read at.
- *
- * There is no clock and no window here. The node decides whether a remembered
- * version still authorizes a mutation, so the plugin's only job is to remember
- * what it saw and to hand it back unchanged; a target this process never read
- * has no entry, and the caller then sends `{kind: 'observed'}` instead.
+ * The node owns version validity. A confirmed removal (null) requires a
+ * guarded create, unlike an unknown path (undefined) which uses its watch.
  */
 export interface ObservationStore {
-  /** The version this scope last read at `path`, or undefined when it never did. */
-  get(scope: Scope, path: string): string | undefined
-  /** Remember the version one read produced. */
-  record(scope: Scope, path: string, version: string): void
+  get(scope: Scope, path: string): string | null | undefined
+  record(scope: Scope, path: string, version: string | null): void
   /** Forget everything; the adapter calls this on plugin unload. */
   clear(): void
 }
@@ -320,13 +314,13 @@ function observationKey(scope: Scope, path: string): string {
 
 /** In-memory versions, keyed by node, workspace, and path. */
 export class MemoryObservationStore implements ObservationStore {
-  readonly #versions = new Map<string, string>()
+  readonly #versions = new Map<string, string | null>()
 
-  get(scope: Scope, path: string): string | undefined {
+  get(scope: Scope, path: string): string | null | undefined {
     return this.#versions.get(observationKey(scope, path))
   }
 
-  record(scope: Scope, path: string, version: string): void {
+  record(scope: Scope, path: string, version: string | null): void {
     this.#versions.set(observationKey(scope, path), version)
   }
 

@@ -30,7 +30,7 @@ Use `glob` when you want names, `grep` when you want text.
   ],
   "total": 2,
   "page": {
-    "text": "| Path | Kind |\n| --- | --- |\n| src/a.ts | file |\n| src/lib | dir |",
+    "text": "1:| Path | Kind |\n2:| --- | --- |\n3:| src/a.ts | file |\n4:| src/lib | dir |",
     "first_line": 1,
     "last_line": 4,
     "total_lines": 4,
@@ -41,7 +41,8 @@ Use `glob` when you want names, `grep` when you want text.
 
 - `pattern` is a glob over the **root-relative** path, spelled with `/` on every target. A pattern with no `/` matches the basename at any depth, so `*.ts` means the same as `**/*.ts`.
 - An absolute pattern, a NUL byte, or a `..` segment is a broken request: each of those is a way to mean something outside the root.
-- The document is a `Path`/`Kind` table ordered by path. `matches` are the rows that page served; `total` counts every match in the walk, so a short page is the selector's doing, not a hidden cap. `kind` is `file`, `dir`, or `link`; links are entries, never followed. With no rows the body is `No matches.`.
+- The document is a `Path`/`Kind` table ordered by path. `matches` are the rows that page served; `total` counts every match in the walk, so a short page is the selector's doing, not a hidden cap. `kind` is `file`, `dir`, or `link`; links are entries, never followed. With no rows the body is one line, `No matches.` (prefixed `1:` unless `raw`).
+- `matches[].path` is the literal model path. In the Markdown table cell a `|` is escaped as `&#124;` (and CR/LF as `&#13;`/`<br>`), so a pipe-bearing path in `page.text` is not byte-for-byte the structured path. Long table rows fold at 240 graphemes in `page.text` like any other page line.
 
 ## grep
 
@@ -58,7 +59,7 @@ Use `glob` when you want names, `grep` when you want text.
   },
   "total": 1,
   "page": {
-    "text": "    src/a.ts:12:   // TODO: retry",
+    "text": "1:    src/a.ts:12:   // TODO: retry",
     "first_line": 1,
     "last_line": 1,
     "total_lines": 1,
@@ -69,8 +70,8 @@ Use `glob` when you want names, `grep` when you want text.
 
 - `pattern` is a Rust regular expression matched one line at a time, case-sensitively. An empty pattern or one that does not compile is a broken request.
 - `path` may name one file or a directory. A file named explicitly is read even when it is hidden or matches an ignore rule: you asked for that file, not for a tree it happens to live in.
-- The content document is one row per matching line, `<path>:<line>: <text>`, ordered by path then line. `line` is 1-based, and `text` is the file's own line without its terminator, so a CRLF file's `\r` is not part of it; the excerpt is never escaped.
-- `mode: "count"` replaces the matching lines with one row per file that matched, `<path>: <count>`. The default mode is `content`. Either way `total` counts the rows of the complete document, and `rows` carries the served subset.
+- The content document is one row per matching line, `    <path>:<line>: <text>`, ordered by path then line. `line` is 1-based, and `text` is the file's own line without its terminator, so a CRLF file's `\r` is not part of it; the excerpt is never escaped. In the rendered path label only CR/LF are escaped (`\r`, `\n`), so a pipe or Markdown punctuation in the path stays literal.
+- `mode: "count"` replaces the matching lines with one row per file that matched, `- <path>: <count>`. The default mode is `content`. Either way `total` counts the rows of the complete document, and `rows` carries the served subset.
 
 ## What the walk skips
 
@@ -83,8 +84,11 @@ Use `glob` when you want names, `grep` when you want text.
 ## Results and budgets
 
 - `glob` answers `{ path, matches, total, page, workspace? }`; `grep` answers `{ path, rows, total, page, workspace? }` with `rows.mode` naming the document. `path` is the root the walk started at, in the model spelling; `workspace` is present when the node tied the root to one.
-- The document holds every match; the selector alone decides the page. `truncated: true` means the selector left rows unread, and `next_selector` is the range to pass back. Narrow the `path` or the pattern, or continue with `next_selector` instead of guessing an offset. `raw` drops the `N:` prefixes.
+- The document holds every match; the selector alone decides the page. `truncated: true` means the selector left rows unread, and `next_selector` is the range to pass back. Narrow the `path` or the pattern, or continue with `next_selector` instead of guessing an offset. `raw` drops the `N:` prefixes only; it does not disable 240-grapheme folding or continuation markers in `page.text`.
+- `matches` and `rows` are the same served subset as the page's rows, not the complete match set: `total` is the complete count, and a continuation call is how you read further pages. A selector past EOF returns an empty completed page (`text: ""`, `truncated: false`, no `next_selector`).
+- The structured rows carry unfolded values from the same node answer: a grep `text` is the complete terminator-free line even when `page.text` folds it with `↳`, and a glob `path` is literal even when the table escapes it. `page.text` remains the rendered Markdown/code-block page; there is no separate all-matches machine field beyond the served `matches`/`rows` and `total`.
 - `grep mode: "count"` counts matching lines per file across the complete walk before taking a page.
+- `glob` and `grep` are searches, not file reads: a hit does not record a file observation, so editing a hit's file still needs a `read` (`docs/files.md`).
 - There is no size, mtime, or kind filter on `glob`, and no include-file filter on `grep`.
 - Cancelling the underlying request stops the walk.
 

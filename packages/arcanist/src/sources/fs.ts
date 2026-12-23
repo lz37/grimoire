@@ -17,6 +17,8 @@ import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { imageTransform } from '#arcanist/selection/core'
 import { assertSelector } from '#arcanist/selection/schema'
 
+import type { FsDeleteResult } from 'sigil'
+
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
 import type { Window } from '#arcanist/domain/window'
@@ -115,6 +117,54 @@ interface WriteResult {
   readonly version: string
 }
 
+/**
+ * Record one successful observation under the requested spelling and the
+ * node-resolved path it named.
+ *
+ * The requested spelling's version is the guard for a later mutation through
+ * that same spelling: if a symlink or alias points somewhere else by then, the
+ * node compares this version against the new target and refuses instead of
+ * borrowing another path's observation. The resolved path lets a call that
+ * copies the node's answer back keep its chain without a reread. Neither path
+ * is resolved here; an empty resolved spelling is ignored rather than invented.
+ */
+function recordVersion(
+  observations: ObservationStore,
+  scope: Scope,
+  requested: string,
+  resolved: string | undefined,
+  version: string,
+): void {
+  observations.record(scope, requested, version)
+  if (resolved !== undefined && resolved.length > 0 && resolved !== requested) {
+    observations.record(scope, resolved, version)
+  }
+}
+
+/**
+ * Turn a successful delete into absent guards for the entries the node says it
+ * removed.
+ *
+ * Failed entries are still on disk and keep their observations. The requested
+ * spelling is cleared only when the node reports that entry itself removed, so
+ * a partial recursive delete leaves the requested directory's guard alone and
+ * deleting a symlink never clears its target's observation.
+ */
+function recordDeleted(
+  observations: ObservationStore,
+  scope: Scope,
+  requested: string,
+  result: FsDeleteResult,
+): void {
+  const removed = new Set<string>()
+  for (const entry of result.deleted) {
+    if (entry.path.length === 0) continue
+    removed.add(entry.path)
+    observations.record(scope, entry.path, null)
+  }
+  if (removed.has(result.path)) observations.record(scope, requested, null)
+}
+
 function scopeParams(scope: Scope, path: string): { workspace?: string; path: string } {
   return { path, ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }) }
 }
@@ -135,7 +185,8 @@ function targetOf(scope: Scope): string {
  */
 function preconditionFor(observations: ObservationStore, scope: Scope, path: string): Precondition {
   const version = observations.get(scope, path)
-  return version === undefined ? { kind: 'observed' } : { kind: 'version', version }
+  if (version === undefined) return { kind: 'observed' }
+  return version === null ? { kind: 'absent' } : { kind: 'version', version }
 }
 
 /**
@@ -181,7 +232,7 @@ export function fsSource(
                 ...(transform === undefined ? {} : { transform }),
               })
         if (stored.version !== undefined) {
-          observations.record(scope, path, stored.version)
+          recordVersion(observations, scope, path, stored.path, stored.version)
         }
         return imageProduced(stored)
       }
@@ -208,7 +259,7 @@ export function fsSource(
         ...scopeParams(scope, path),
         ...(window.selector === undefined ? {} : { selector: window.selector }),
       })
-      observations.record(scope, path, page.version)
+      recordVersion(observations, scope, path, page.path, page.version)
       const next = continuation(page, 'read', {
         target: targetOf(scope),
         path: page.path,
@@ -224,7 +275,7 @@ export function fsSource(
       })
       // The answer's version is what the next mutation must name, so the map
       // follows every successful write without a second read.
-      observations.record(scope, path, result.version)
+      recordVersion(observations, scope, path, result.path, result.version)
       return textProduced(result as unknown as Json, `wrote ${result.path}`)
     },
 
@@ -240,7 +291,7 @@ export function fsSource(
           precondition: preconditionFor(observations, scope, path),
         },
       )
-      observations.record(scope, path, result.version)
+      recordVersion(observations, scope, path, result.path, result.version)
       return textProduced(
         result as unknown as Json,
         `edited ${result.path} (${result.replacements} replacements)`,
@@ -248,14 +299,11 @@ export function fsSource(
     },
 
     async delete(scope, path, recursive) {
-      const result = await rpc.request<{ path: string; count: number }>(
-        scope.node,
-        METHOD_FS_DELETE,
-        {
-          ...scopeParams(scope, path),
-          recursive,
-        },
-      )
+      const result = await rpc.request<FsDeleteResult>(scope.node, METHOD_FS_DELETE, {
+        ...scopeParams(scope, path),
+        recursive,
+      })
+      recordDeleted(observations, scope, path, result)
       return textProduced(result, `deleted ${result.count} entries under ${result.path}`)
     },
 
