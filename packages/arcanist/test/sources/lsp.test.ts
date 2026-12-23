@@ -436,6 +436,12 @@ describe('lsp source', () => {
     })
 
     expect(answer.value).toBe(reply)
+    expect(answer.execution).toEqual({
+      target: 'ws:proj',
+      server: 'ra',
+      method: reply.method,
+      stored: { id: 'epoch-9', selector: ['folded:2001-4000'] },
+    })
     expect(answer.text).toBe(
       '1:preview\nnext: result_read { target: "ws:proj", id: "epoch-9", selector: ["folded:2001-4000"] }',
     )

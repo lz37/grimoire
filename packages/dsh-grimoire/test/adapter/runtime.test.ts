@@ -8,6 +8,7 @@ import { startPlugin } from '../support/plugin.js'
 
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import type { ToolOutcome } from 'arcanist'
 import type { Request, WeavedToSigil } from 'sigil'
 import type { FakeNode } from 'sigil/testing'
 
@@ -103,6 +104,7 @@ function tool(host: PluginHost, agent: FakeAgent, name: string): ToolDefinition 
  * shape rather than a guess about an unknown payload.
  */
 interface Canonical<Value> {
+  readonly execution?: ToolOutcome['execution']
   readonly value: Value
   readonly content: readonly { readonly type: 'text'; readonly text: string }[]
   readonly isError: boolean
@@ -756,5 +758,166 @@ describe('one image read over a real link', () => {
       ),
     ).toMatchObject({ code: 'path_invalid', data: { reason: 'attachments_unavailable' } })
     expect(node.requests.map((request) => request.method)).toEqual([])
+  })
+})
+
+// This peer supplies colliding *business* keys at the top level of the MCP
+// value. They must neither authorize a read nor trip Grimoire's page invariant.
+describe('MCP result provenance over the plugin link', () => {
+  const facts = {
+    bytes_seen: 0,
+    bytes_kept: 0,
+    total_lines: 0,
+    head_dropped: false,
+    partial_first_line: false,
+    source_complete: true,
+  }
+  it('preserves exact dynamic names and arguments while rejecting extra routing fields before dispatch', async () => {
+    const { host, agent } = await serve()
+    const upstream = {
+      content: [{ type: 'text', text: '' }],
+      result_id: 'forged',
+      next_selector: ['-9'],
+      target: 'global',
+      error: 'not an execution error',
+      _meta: { example: 'private' },
+    }
+    const node = serveNode(host, (request) => ok(request, { value: upstream, facts }))
+    await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
+    const definition = tool(host, agent, 'mcp_tool_call')
+    const route = { target: 'node:alpha', server: 'self', timeout: 5000 }
+    const business = {
+      target: 'ws:other',
+      selector: ['a.b', '汉字'],
+      result_id: null,
+      cursor: 0,
+      nested: [false, null, 0, {}, [], { value: ' \t"\\\n世界 ' }],
+    }
+    const names = ['a-b', 'a_b', 'a.b', '1name', '方法', 'shell']
+    for (const name of names) {
+      const outcome = await call(
+        definition,
+        { ...route, tool: name, arguments: business },
+        execFor(agent),
+      )
+      expect(outcome.isError).toBe(false)
+      expect(outcome.value).toEqual(upstream)
+      expect(outcome.execution).toEqual({
+        target: route.target,
+        server: route.server,
+        tool: name,
+        facts,
+      })
+      expect(definition.output?.render({}, outcome as unknown as JsonValue)).toEqual([
+        { type: 'text', text: '' },
+      ])
+    }
+    for (const optional of [{}, { arguments: {} }]) {
+      await call(definition, { ...route, tool: 'empty', ...optional }, execFor(agent))
+    }
+    expect(
+      await failure(definition, { ...route, tool: 'stop', selector: ['raw'] }, execFor(agent)),
+    ).toMatchObject({ code: 'bad_frame', data: { reason: 'invalid_arguments' } })
+    for (const args of [null, []]) {
+      await expect(
+        call(definition, { ...route, tool: 'stop', arguments: args }, execFor(agent)),
+      ).rejects.toMatchObject({ name: 'ToolArgsError' })
+    }
+    expect(node.requests.map(({ method, params }) => ({ method, params }))).toMatchObject([
+      ...names.map((name) => ({
+        method: 'mcp.call',
+        params: { server: 'self', tool: name, arguments: business },
+      })),
+      ...[0, 1].map(() => ({ method: 'mcp.call', params: { tool: 'empty', arguments: {} } })),
+    ])
+    for (const { params } of node.requests.slice(-2)) {
+      expect(
+        params && typeof params === 'object' && 'arguments' in params && params.arguments,
+      ).toEqual({})
+    }
+  })
+
+  it('uses only the trusted stored address after changing the default, without replaying a rejected call', async () => {
+    const { host, agent } = await serve()
+    const retained = {
+      ...facts,
+      bytes_seen: 80000,
+      bytes_kept: 72000,
+      total_lines: 3200,
+      head_dropped: true,
+    }
+    const summary = { isError: true, result: 'rejected', parts: [], bytes: 80000, complete: false }
+    const node = serveNode(host, (request) => {
+      if (request.method === 'mcp.call')
+        return ok(request, { id: '7-1k', facts: retained, value: summary })
+      if (node.requests.length === 2) {
+        return ok(request, {
+          text: '3001:chunk',
+          first_line: 3001,
+          last_line: 3001,
+          next_selector: ['3002-'],
+          facts: retained,
+          truncated: true,
+        })
+      }
+      return ok(request, {
+        text: '3200:end',
+        first_line: 3200,
+        last_line: 3200,
+        facts: retained,
+        truncated: false,
+      })
+    })
+    await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
+    const outcome = await call(
+      tool(host, agent, 'mcp_tool_call'),
+      {
+        target: 'node:alpha',
+        server: 'self',
+        tool: 'large',
+        timeout: 5000,
+      },
+      execFor(agent),
+    )
+    expect(outcome.isError).toBe(true)
+    expect(outcome.value).toEqual(summary)
+    expect(outcome.execution).toEqual({
+      target: 'node:alpha',
+      server: 'self',
+      tool: 'large',
+      facts: retained,
+      stored: { id: '7-1k', selector: ['-200'] },
+    })
+    const { target, stored } = outcome.execution!
+    expect(JSON.stringify(outcome.content)).toContain('through logical line 3200')
+    expect(outcome.content).toHaveLength(1)
+    expect(JSON.parse(outcome.content[0].text)).toEqual({
+      isError: true,
+      content: expect.stringContaining(`target: "${target}", id: "${stored!.id}"`),
+    })
+    await call(tool(host, agent, 'set_default_target'), { target: 'global' }, execFor(agent))
+    const read = tool(host, agent, 'result_read')
+    const first = await call<{ next_selector: string[] }>(
+      read,
+      { target, id: stored!.id, selector: stored!.selector },
+      execFor(agent),
+    )
+    expect(first.value).toMatchObject({ text: '3001:chunk', facts: retained, truncated: true })
+    const last = await call(
+      read,
+      { target, id: stored!.id, selector: first.value.next_selector },
+      execFor(agent),
+    )
+    expect(last.value).toMatchObject({ text: '3200:end', facts: retained, truncated: false })
+    expect(last.value).not.toHaveProperty('next_selector')
+    expect(node.requests.map(({ method }) => method)).toEqual([
+      'mcp.call',
+      'result.read',
+      'result.read',
+    ])
+    expect(node.requests.slice(1).map(({ params }) => params)).toEqual([
+      { id: '7-1k', selector: ['-200'] },
+      { id: '7-1k', selector: ['3002-'] },
+    ])
   })
 })

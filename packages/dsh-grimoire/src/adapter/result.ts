@@ -5,6 +5,7 @@ import type { ContentPart, Json, ToolOutcome } from 'arcanist'
  * The canonical value one adapter tool returns.
  */
 export interface CanonicalOutcome {
+  readonly execution?: ToolOutcome['execution']
   readonly value: Json
   readonly content: readonly ContentPart[]
   readonly advisories: readonly { readonly kind: string; readonly fields: Json }[]
@@ -42,6 +43,7 @@ export function toCanonical(outcome: ToolOutcome): CanonicalOutcome {
   }
   return {
     value: outcome.value,
+    ...(outcome.execution === undefined ? {} : { execution: outcome.execution }),
     content,
     advisories: ordered.map((advisory) => ({ kind: advisory.kind, fields: advisory.fields() })),
     isError: outcome.isError ?? false,

@@ -2,6 +2,7 @@ import { isSigilError } from 'sigil'
 
 import { CoreError } from '#arcanist/domain/errors'
 import { isJson, isRecord } from '#arcanist/domain/json'
+import { formatTarget } from '#arcanist/domain/target'
 import { adviceFor } from '#arcanist/tools/advisory'
 
 import type { ContractParameters, ContractSchema, ToolContract } from '#arcanist/contracts/types'
@@ -241,13 +242,19 @@ function assertSelection(contract: ToolContract, value: Json): void {
  * on the failure, and dropping it would leave only text.
  */
 function projectOutcome(contract: ToolContract, produced: Produced): Produced {
-  assertSelection(contract, produced.value)
+  if (produced.execution?.stored !== undefined && !contract.resultable) {
+    throw new Error(`contract ${contract.name}: stored a result but is not resultable`)
+  }
+  // Only Grimoire's own envelopes reserve result_id / next_selector. MCP
+  // applications can legitimately return both, without creating a handle.
+  if (contract.adapter !== 'mcp.tool_call') assertSelection(contract, produced.value)
   const declared = syncKinds(contract)
   const given = produced.advisories ?? []
   const advisories: readonly Advisory[] =
     produced.isError === true ? given : given.filter((advisory) => declared.has(advisory.kind))
   return {
     value: produced.value,
+    ...(produced.execution === undefined ? {} : { execution: produced.execution }),
     ...(produced.text === undefined ? {} : { text: produced.text }),
     ...(produced.parts === undefined ? {} : { parts: produced.parts }),
     ...(produced.isError === undefined ? {} : { isError: produced.isError }),
@@ -311,14 +318,29 @@ export async function executeContract(
   ctx: ToolContext,
   stages: ContractStages,
 ): Promise<Produced> {
+  let args: ValidatedArgs | undefined
+  let resolved: ResolvedTarget | undefined
   try {
-    const args = validateArguments(contract.parameters, rawArgs)
+    args = validateArguments(contract.parameters, rawArgs)
     const target = await stages.resolveTarget(contract, args, ctx)
-    const resolved = await stages.authorizeTarget(contract, args, ctx, target)
+    resolved = await stages.authorizeTarget(contract, args, ctx, target)
     return projectOutcome(contract, await operation(args, { ...ctx, target: resolved }))
   } catch (error) {
     const failure = codedFailure(error)
     if (failure === undefined) throw error
-    return projectOutcome(contract, failureProduced(failure))
+    const produced = failureProduced(failure)
+    // An authorized dispatch has an address, not necessarily a confirmed arrival.
+    // Never take identity or a continuation from remote error data.
+    if (resolved === undefined || !contract.resultable) return projectOutcome(contract, produced)
+    const target = formatTarget(resolved)
+    const method =
+      contract.adapter === 'lsp.request' && typeof args?.query === 'string' ? args.query : undefined
+    const execution = {
+      target,
+      ...(typeof args?.server === 'string' ? { server: args.server } : {}),
+      ...(typeof args?.tool === 'string' ? { tool: args.tool } : {}),
+      ...(method === undefined ? {} : { method }),
+    }
+    return projectOutcome(contract, { ...produced, execution })
   }
 }

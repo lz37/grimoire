@@ -547,6 +547,13 @@ describe('mcp source', () => {
     }))
     const call = await mcpSource(port).call(scope, 'files', 'read_file', {})
     expect(call.isError).toBe(true)
+    expect(call.execution).toEqual({
+      target: 'ws:proj',
+      server: 'files',
+      tool: 'read_file',
+      facts: mcpFacts,
+      stored: { id: '3-1k', selector: ['1-1'] },
+    })
     expect(JSON.parse(call.text!)).toEqual({
       isError: true,
       content: expect.stringMatching(/invalid input[\s\S]+result_read .*ws:proj.*3-1k/u),
@@ -838,7 +845,14 @@ describe('host MCP plane', () => {
 
   it('keeps the host answer intact but flags tool rejection without rendering private metadata', async () => {
     const upstream = {
-      content: [{ type: 'text', text: 'bad arguments' }],
+      content: [
+        { type: 'text', text: 'bad arguments' },
+        {
+          type: 'resource',
+          resource: { uri: 'file:///test', text: 'detail', _meta: { trace: 'private' } },
+          _meta: { internal: 'private' },
+        },
+      ],
       isError: true,
       _meta: { internal: 'private' },
     }
@@ -854,7 +868,12 @@ describe('host MCP plane', () => {
 
     expect(outcome.value).toBe(upstream)
     expect(outcome.isError).toBe(true)
-    expect(JSON.parse(outcome.text!)).toEqual({ isError: true, content: 'bad arguments' })
+    expect(JSON.parse(outcome.text!)).toEqual({
+      isError: true,
+      content:
+        'bad arguments\n{"type":"resource","resource":{"uri":"file:///test","text":"detail"}}',
+    })
+    expect(upstream.content[1]?.resource?._meta.trace).toBe('private')
   })
 
   it('renders a host overflow as the node summary and a global continuation', async () => {
@@ -879,6 +898,13 @@ describe('host MCP plane', () => {
     )
 
     expect(outcome.value).toBe(summary)
+    expect(outcome.execution).toEqual({
+      target: 'global',
+      server: 'files',
+      tool: 'read_file',
+      facts,
+      stored: { id: '9-1k', selector: ['-200'] },
+    })
     expect(outcome.text).toContain('tail line')
     expect(outcome.text).toContain('1 block(s) not stored: image image/png (16 B)')
     expect(outcome.text).toContain(
@@ -1030,6 +1056,8 @@ describe('shell source', () => {
     // The id is the job's stored result: one name for `job`, `result` and the
     // `job_finished` notice.
     expect(bg.value).toMatchObject({ id: '3-1k', resolved_as: 'bash' })
+    expect(bg.execution).toEqual({ target: 'ws:proj', stored: { id: '3-1k', selector: ['-200'] } })
+    expect(run.execution).toEqual({ target: 'ws:proj' })
 
     // A description is job metadata: the background start carries it, while a
     // foreground run has no job to attach it to and its wire params stay as

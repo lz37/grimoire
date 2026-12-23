@@ -156,6 +156,11 @@ A foreground `shell` past its inline budget, a background job, an oversized `mcp
 
 ## Big MCP responses
 
+For programmatic callers, `execution` records the actual target separately from
+the service's own value. Only a provider-issued storage reference authorizes a
+continuation attempt; a field named `result_id` in a tool's business data does
+not. Reading still requires the original owner and target.
+
 The host and node providers share one result core, so ids, ownership, JSONL bytes, pages, retention, and continuation behave the same:
 
 - `mcp_tool_call` is dynamic execution. A response within the 50 KiB inline budget keeps the tool's structured value untouched. A larger one becomes a stored result on the selected provider: a node for `node:`/`ws:` targets, or the host for `global`. The answer carries the tail, an `id`, `facts.parts` (one entry per content block: index, kind, mime, bytes, stored) and a summary value `{ result, bytes, complete, parts, isError? }`; read the body with `result_read { target, id, selector }`.

@@ -1,3 +1,5 @@
+import type { Facts } from 'sigil'
+
 import type { Json } from '#arcanist/domain/errors'
 import type { ImageAttachment } from '#arcanist/domain/image'
 import type { Advisory } from '#arcanist/tools/advisory'
@@ -15,8 +17,29 @@ export type ContentPart =
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'attachment'; readonly attachment: ImageAttachment }
 
+/** Only the producer may issue a continuation. An MCP value is opaque application data. */
+export interface Execution {
+  readonly target: string
+  readonly server?: string
+  readonly tool?: string
+  readonly method?: string
+  readonly stored?: { readonly id: string; readonly selector: readonly string[] }
+  /** MCP retention, without duplicating block descriptions already in the value. */
+  readonly facts?: Pick<
+    Facts,
+    | 'bytes_seen'
+    | 'bytes_kept'
+    | 'total_lines'
+    | 'head_dropped'
+    | 'partial_first_line'
+    | 'source_complete'
+    | 'incomplete_reason'
+  >
+}
+
 /** What the projector hands to the host: a system value plus its model-visible projection. */
 export interface ToolOutcome {
+  readonly execution?: Execution
   readonly value: Json
   readonly content: readonly ContentPart[]
   readonly advisories: readonly Advisory[]

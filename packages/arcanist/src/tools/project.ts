@@ -26,6 +26,7 @@ export function project(produced: Produced): ToolOutcome {
   const advisories: Advisory[] = produced.advisories === undefined ? [] : [...produced.advisories]
   return {
     value: produced.value,
+    ...(produced.execution === undefined ? {} : { execution: produced.execution }),
     content,
     advisories,
     ...(produced.isError === undefined ? {} : { isError: produced.isError }),

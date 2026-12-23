@@ -17,7 +17,7 @@ import { CoreError } from '#arcanist/domain/errors'
 import { formatTarget } from '#arcanist/domain/target'
 import { withPendingConfig } from '#arcanist/render/config-changes'
 import { continuation, pageText, textProduced } from '#arcanist/render/text'
-import { resultReadContinuation } from '#arcanist/sources/result'
+import { placeTarget, storedHint, storedTail } from '#arcanist/sources/result'
 
 import type {
   Facts,
@@ -35,6 +35,7 @@ import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
 import type { HostMcpPort, RpcPort } from '#arcanist/ports/types'
 import type { McpSource, ResultPlace } from '#arcanist/sources/types'
+import type { Execution } from '#arcanist/tools/outcome'
 import type { Produced } from '#arcanist/tools/produced'
 
 function recordOf(value: unknown): Record<string, unknown> | undefined {
@@ -44,7 +45,11 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
 }
 
 /** The read hint and the honesty notes a stored answer carries. */
-function factsNotes(facts: Facts, place: ResultPlace, id: string): string[] {
+function factsNotes(
+  facts: Facts,
+  target: string,
+  stored: NonNullable<Execution['stored']>,
+): string[] {
   const notes: string[] = []
   if (facts.head_dropped) {
     notes.push('the head was dropped to stay within the retention budget')
@@ -55,27 +60,51 @@ function factsNotes(facts: Facts, place: ResultPlace, id: string): string[] {
   if (facts.incomplete_reason !== undefined) {
     notes.push(`incomplete (${facts.incomplete_reason})`)
   }
-  const selector = facts.total_lines > 200 ? '-200' : `1-${Math.max(facts.total_lines, 1)}`
-  notes.push(
-    `${facts.total_lines} lines stored; read with ${resultReadContinuation(place, id, [selector])}`,
-  )
+  const extent = facts.head_dropped
+    ? `through logical line ${facts.total_lines}`
+    : `${facts.total_lines} lines stored`
+  notes.push(`${extent}; read with ${storedHint(target, stored)}`)
   return notes
 }
 
 // A successful RPC may still be a tool rejection. Session events keep the
 // rendered content, not the canonical value. Preserve the bit there too,
 // without exposing private upstream metadata or changing successful text.
-function callAnswer(value: Json, text: string): Produced {
-  if (recordOf(value)?.isError !== true) return textProduced(value, text)
-  return { value, isError: true, text: JSON.stringify({ isError: true, content: text }) }
+function callAnswer(value: Json, text: string, execution: Execution): Produced {
+  if (recordOf(value)?.isError !== true) return { value, text, execution }
+  return { value, execution, isError: true, text: JSON.stringify({ isError: true, content: text }) }
 }
 
 /** One bounded dynamic answer: the upstream value when it fit, the summary when it did not. */
-function bounded(result: McpResult, place: ResultPlace): Produced {
-  if (result.id === undefined) {
-    return callAnswer(result.value as Json, renderContent(result.value))
+function bounded(result: McpResult, place: ResultPlace, server: string, tool: string): Produced {
+  const target = placeTarget(place)
+  const {
+    bytes_seen,
+    bytes_kept,
+    total_lines,
+    head_dropped,
+    partial_first_line,
+    source_complete,
+    incomplete_reason,
+  } = result.facts
+  const facts = {
+    bytes_seen,
+    bytes_kept,
+    total_lines,
+    head_dropped,
+    partial_first_line,
+    source_complete,
+    ...(incomplete_reason === undefined ? {} : { incomplete_reason }),
   }
-  const id = result.id
+  if (result.id === undefined) {
+    return callAnswer(result.value as Json, renderContent(result.value), {
+      target,
+      server,
+      tool,
+      facts,
+    })
+  }
+  const stored = storedTail(result.id, total_lines)
   const summary = result.value as McpSummary
   const notes: string[] = []
   if (!summary.complete) {
@@ -90,9 +119,15 @@ function bounded(result: McpResult, place: ResultPlace): Produced {
       .join(', ')
     notes.push(`${skipped.length} block(s) not stored: ${described}`)
   }
-  notes.push(...factsNotes(result.facts, place, id))
+  notes.push(...factsNotes(facts, target, stored))
   const tail = summary.result.endsWith('\n') ? summary.result.slice(0, -1) : summary.result
-  return callAnswer(summary, [tail, ...notes].filter((part) => part.length > 0).join('\n'))
+  return callAnswer(summary, [tail, ...notes].filter((part) => part.length > 0).join('\n'), {
+    target,
+    server,
+    tool,
+    facts,
+    stored,
+  })
 }
 
 /**
@@ -153,16 +188,24 @@ function targetOf(scope: Scope): string {
     : formatTarget({ kind: 'workspace', workspace: scope.workspace })
 }
 
+// This is the display projection only. Keep the opaque value, including nested
+// application data, intact for programmatic consumers.
+function omitPrivate(key: string, value: unknown): unknown {
+  return key === '_meta' ? undefined : value
+}
+
 function renderContent(result: unknown): string {
   const envelope = recordOf(result)
   if (envelope === undefined || !Array.isArray(envelope.content)) {
-    return JSON.stringify(result)
+    return JSON.stringify(result, omitPrivate)
   }
   return envelope.content
     .map((part) => {
       const block = recordOf(part)
       const text = block?.text
-      return block?.type === 'text' && typeof text === 'string' ? text : JSON.stringify(part)
+      return block?.type === 'text' && typeof text === 'string'
+        ? text
+        : JSON.stringify(part, omitPrivate)
     })
     .join('\n')
 }
@@ -329,7 +372,7 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
         options === undefined
           ? await rpc.request<McpResult>(current.node, METHOD_MCP_CALL, params)
           : await rpc.request<McpResult>(current.node, METHOD_MCP_CALL, params, options)
-      return bounded(result, current)
+      return bounded(result, current, server, tool)
     },
 
     async resource(scope, server, uri, selector) {
@@ -452,7 +495,7 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort): McpSource {
       const result = await hostOf(host).call(server, tool, args, options)
       // A host overflow is the same envelope: the tail, its block facts and a
       // result continuation owned by the host provider.
-      return bounded(result, { kind: 'global' })
+      return bounded(result, { kind: 'global' }, server, tool)
     },
   }
 }

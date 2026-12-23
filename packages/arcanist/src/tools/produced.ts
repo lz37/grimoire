@@ -1,6 +1,6 @@
 import type { Json } from '#arcanist/domain/errors'
 import type { Advisory } from '#arcanist/tools/advisory'
-import type { ContentPart } from '#arcanist/tools/outcome'
+import type { ContentPart, Execution } from '#arcanist/tools/outcome'
 
 /**
  * What a tool's `execute` hands back: the system value plus everything the model
@@ -17,6 +17,7 @@ import type { ContentPart } from '#arcanist/tools/outcome'
  * advice seam collects at the result exit; nothing here is folded into `text`.
  */
 export interface Produced {
+  readonly execution?: Execution
   readonly value: Json
   readonly text?: string
   readonly parts?: readonly ContentPart[]

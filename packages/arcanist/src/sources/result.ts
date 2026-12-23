@@ -22,7 +22,7 @@ function isHostPlace(place: ResultPlace): place is HostResultPlace {
  * workspace (`ws:<name>`) even though its node answered, and the host store
  * stays `global`.
  */
-function placeTarget(place: ResultPlace): string {
+export function placeTarget(place: ResultPlace): string {
   if (isHostPlace(place)) return formatTarget({ kind: 'global' })
   if (place.workspace === undefined) return formatTarget({ kind: 'node', node: place.node })
   return formatTarget({ kind: 'workspace', workspace: place.workspace })
@@ -33,13 +33,26 @@ export function continuationAddress(place: ResultPlace): string {
   return `target: ${JSON.stringify(placeTarget(place))}`
 }
 
+/** The initial window for command output and dynamic MCP answers. */
+export function storedTail(id: string, lines: number) {
+  return { id, selector: [lines > 200 ? '-200' : `1-${Math.max(lines, 1)}`] }
+}
+
+/** Format exactly the read address handed to programmatic callers. */
+export function storedHint(
+  target: string,
+  stored: { id: string; selector: readonly string[] },
+): string {
+  return `result_read { target: ${JSON.stringify(target)}, id: ${JSON.stringify(stored.id)}, selector: ${JSON.stringify(stored.selector)} }`
+}
+
 /** One `result_read` continuation for the same place. */
 export function resultReadContinuation(
   place: ResultPlace,
   id: string,
   selector: readonly string[],
 ): string {
-  return `result_read { ${continuationAddress(place)}, id: ${JSON.stringify(id)}, selector: ${JSON.stringify(selector)} }`
+  return storedHint(placeTarget(place), { id, selector })
 }
 
 /** The page plus the facts a caller needs to decide whether to read on. */

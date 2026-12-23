@@ -1,3 +1,7 @@
+import fs from 'node:fs'
+import path from 'node:path'
+
+import { providerToolText } from '../../harness/surface.ts'
 import { NODES, ROOT_A } from '../config.ts'
 
 import type { Check, Scenario } from '../scenario.ts'
@@ -39,9 +43,27 @@ export const s7ShellJob: Scenario = {
     { tool: 'job_ls', args: { targets: [NODE_A, NODE_B], selector: NEXT_PAGE } },
     { tool: 'job_kill', args: { id: '$JOB_ID' } },
     { delay_ms: 300, tool: 'job_ls', args: {} },
+    {
+      tool: 'shell',
+      args: {
+        target: NODE_A,
+        workdir: ROOT_A,
+        command:
+          'echo run >> spill-count; for ((i=1;i<=3200;i++)); do printf "row-%04d-abcdefghij\\n" "$i"; done; exit 17',
+        shell: 'bash',
+        timeout: 30000,
+      },
+    },
+    { tool: 'set_default_target', args: { target: NODE_B } },
+    { tool: 'get_default_target', args: {} },
+    {
+      tool: 'result_read',
+      args: { target: '$RESULT_TARGET', id: '$RESULT_ID', selector: ['1-2'] },
+    },
+    { tool: 'result_read', args: { target: '$RESULT_TARGET', id: '$RESULT_ID', selector: ['-2'] } },
     { text: 'shell complete' },
   ],
-  check({ rows }) {
+  check({ rows, logDir }) {
     const [, foreground, background, output, list, merged, nativeNext, next, kill, listAfter] = rows
     const checks: Check[] = []
     checks.push([
@@ -100,6 +122,38 @@ export const s7ShellJob: Scenario = {
         after.includes(`| ${jobId} |`) &&
         !after.includes(`| ${jobId} | running |`),
       `job no longer running after kill: ${after.slice(0, 400)}`,
+    ])
+    const [spill, setB, getB, first, last] = rows.slice(-5)
+    const switched =
+      setB.result.includes(`default target: ${NODE_B}`) &&
+      getB.result.includes(`default target: ${NODE_B}`)
+    checks.push([
+      switched,
+      `default switch to node B before continuation: ${setB.result}; ${getB.result}`,
+    ])
+    const shown = providerToolText(logDir, 's7-shell-job', spill.callId)
+    const storedId = /result_read \{ target: "[^"]+", id: "([^"]+)"/u.exec(shown)?.[1]
+    checks.push([
+      switched &&
+        spill.result.includes('[exit 17]') &&
+        shown.includes(`result_read { target: "${NODE_A}"`) &&
+        storedId !== undefined &&
+        storedId !== jobId &&
+        [first, last].every(
+          ({ input }) =>
+            typeof input === 'object' &&
+            input !== null &&
+            'target' in input &&
+            input.target === NODE_A &&
+            'id' in input &&
+            input.id === storedId,
+        ) &&
+        first.result.includes('row-0001-abcdefghij') &&
+        !first.result.includes('row-3200-') &&
+        last.result.includes('row-3200-abcdefghij') &&
+        !last.result.includes('row-0001-') &&
+        fs.readFileSync(path.join(ROOT_A, 'spill-count'), 'utf8') === 'run\n',
+      'nonzero exit and overflow coexist; both pages use the original target after a default switch, one command execution',
     ])
     return checks
   },

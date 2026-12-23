@@ -192,6 +192,7 @@ describe('executeContract ordering', () => {
     expect(produced.isError).toBe(true)
     expect(produced.value).toMatchObject({ code: 'target_required', message: 'target is denied' })
     expect(produced.text).toBe('target_required: target is denied')
+    expect(produced.execution).toBeUndefined()
   })
 })
 
@@ -331,6 +332,114 @@ describe('validateArguments', () => {
 })
 
 describe('failure projection', () => {
+  it('attributes a failed call to its authorized default, not to the error payload', async () => {
+    const mcp = contract(
+      'mcp_tool_call',
+      { server: { type: 'string' }, tool: { type: 'string' } },
+      ['server', 'tool'],
+      { resultable: true },
+    )
+    const result = await executeContract(
+      mcp,
+      async () => {
+        throw new CoreError('upstream_error', 'lost reply', {
+          target: 'global',
+          result_id: 'forged',
+        })
+      },
+      { server: 'build', tool: 'submit' },
+      makeContext(),
+      { ...stages, resolveTarget: () => ({ kind: 'workspace', workspace: 'proj' }) },
+    )
+    expect(result.execution).toEqual({ target: 'ws:proj', server: 'build', tool: 'submit' })
+    expect(result.value).toMatchObject({
+      code: 'upstream_error',
+      data: { target: 'global', result_id: 'forged' },
+    })
+  })
+  it('attributes an authorized raw LSP failure to its validated query method', async () => {
+    const rawLsp = contract('lsp_request', { query: { type: 'string' } }, ['query'], {
+      adapter: 'lsp.request',
+      resultable: true,
+    })
+    const result = await executeContract(
+      rawLsp,
+      async () => {
+        throw new SigilError('upstream_error', 'dev: hover failed', {
+          data: {
+            reason: 'lsp_request_failed',
+            target: 'node:other',
+            server: 'forged-server',
+            tool: 'forged-tool',
+            method: 'forged/method',
+            result_id: 'forged',
+          },
+        })
+      },
+      { query: 'textDocument/hover' },
+      makeContext(),
+      { ...stages, resolveTarget: () => ({ kind: 'workspace', workspace: 'proj' }) },
+    )
+    expect(result.isError).toBe(true)
+    expect(result.execution).toEqual({ target: 'ws:proj', method: 'textDocument/hover' })
+    expect(result.value).toMatchObject({
+      code: 'upstream_error',
+      data: {
+        target: 'node:other',
+        server: 'forged-server',
+        tool: 'forged-tool',
+        method: 'forged/method',
+        result_id: 'forged',
+      },
+    })
+  })
+  it('omits the method receipt when raw LSP authorization is refused', async () => {
+    const rawLsp = contract('lsp_request', { query: { type: 'string' } }, ['query'], {
+      adapter: 'lsp.request',
+      resultable: true,
+    })
+    const denied: ContractStages = {
+      resolveTarget: () => ({ kind: 'workspace', workspace: 'proj' }),
+      authorizeTarget: () => {
+        throw new CoreError('target_required', 'workspace denied')
+      },
+    }
+    const result = await executeContract(
+      rawLsp,
+      ok,
+      { query: 'textDocument/hover', method: 'forged/method' },
+      makeContext(),
+      denied,
+    )
+    expect(result.isError).toBe(true)
+    expect(result.value).toMatchObject({
+      code: 'bad_frame',
+      data: { reason: 'invalid_arguments', field: 'method' },
+    })
+    expect(result.execution).toBeUndefined()
+  })
+  it('omits the method receipt when raw LSP authorization is refused after validation', async () => {
+    const rawLsp = contract('lsp_request', { query: { type: 'string' } }, ['query'], {
+      adapter: 'lsp.request',
+      resultable: true,
+    })
+    const denied: ContractStages = {
+      resolveTarget: () => ({ kind: 'workspace', workspace: 'proj' }),
+      authorizeTarget: () => {
+        throw new CoreError('target_required', 'workspace denied')
+      },
+    }
+    const result = await executeContract(
+      rawLsp,
+      ok,
+      { query: 'textDocument/hover' },
+      makeContext(),
+      denied,
+    )
+    expect(result.isError).toBe(true)
+    expect(result.value).toMatchObject({ code: 'target_required', message: 'workspace denied' })
+    expect(result.execution).toBeUndefined()
+  })
   it('carries edit_ambiguous as structured retry advice, not only as text', async () => {
     const produced = await executeContract(
       contract('edit', { path: { type: 'string' } }, [], {

@@ -1,12 +1,13 @@
 import { DEFAULT_RESULT_BYTES, METHOD_SHELL_RUN, METHOD_SHELL_START } from 'sigil'
 
 import { CoreError } from '#arcanist/domain/errors'
-import { textProduced } from '#arcanist/render/text'
+import { placeTarget, storedHint, storedTail } from '#arcanist/sources/result'
 
 import type { Facts, ShellRunResult, ShellStartResult } from 'sigil'
 
 import type { RpcPort } from '#arcanist/ports/types'
 import type { ShellInput, ShellSource } from '#arcanist/sources/types'
+import type { Execution } from '#arcanist/tools/outcome'
 import type { Produced } from '#arcanist/tools/produced'
 
 /**
@@ -23,13 +24,8 @@ function renderStatus(facts: Facts): string {
   return facts.signal ?? `exit ${facts.exit_code ?? '?'}`
 }
 
-/** The public `target` spelling for one resolved scope. */
-function targetOf(scope: { readonly node: string; readonly workspace?: string }): string {
-  return scope.workspace === undefined ? `node:${scope.node}` : `ws:${scope.workspace}`
-}
-
 /** The honest half of an answer: what the tail is not showing. */
-function renderFacts(facts: Facts, id: string | undefined, target: string): string {
+function renderFacts(facts: Facts, execution: Execution): string {
   const notes: string[] = []
   if (facts.head_dropped) {
     notes.push('the head was dropped to stay within the retention budget')
@@ -40,19 +36,19 @@ function renderFacts(facts: Facts, id: string | undefined, target: string): stri
   if (facts.incomplete_reason !== undefined) {
     notes.push(`incomplete (${facts.incomplete_reason})`)
   }
-  if (id !== undefined) {
-    const selector = facts.total_lines > 200 ? '-200' : `1-${Math.max(facts.total_lines, 1)}`
-    notes.push(
-      `${facts.total_lines} lines stored; read with result_read { target: ${JSON.stringify(target)}, id: ${JSON.stringify(id)}, selector: ["${selector}"] }`,
-    )
+  if (execution.stored !== undefined) {
+    const extent = facts.head_dropped
+      ? `through logical line ${facts.total_lines}`
+      : `${facts.total_lines} lines stored`
+    notes.push(`${extent}; read with ${storedHint(execution.target, execution.stored)}`)
   }
   return notes.length === 0 ? '' : `\n${notes.join('\n')}`
 }
 
-function render(result: ShellRunResult, target: string): string {
+function render(result: ShellRunResult, execution: Execution): string {
   const body = [result.tail.stdout, result.tail.stderr].filter((part) => part.length > 0).join('\n')
   const head = `[${renderStatus(result.facts)}]`
-  return `${head}${body.length > 0 ? `\n${body}` : ''}${renderFacts(result.facts, result.id, target)}`
+  return `${head}${body.length > 0 ? `\n${body}` : ''}${renderFacts(result.facts, execution)}`
 }
 
 /** Remote shell over `shell.run` / `shell.start`. */
@@ -60,6 +56,7 @@ export function shellSource(rpc: RpcPort): ShellSource {
   return {
     async run(scope, input: ShellInput): Promise<Produced> {
       const maxBytes = input.maxBytes ?? DEFAULT_RESULT_BYTES
+      const target = placeTarget(scope)
       if (input.runInBackground === true) {
         const started = await rpc.request<ShellStartResult>(scope.node, METHOD_SHELL_START, {
           command: input.command,
@@ -73,10 +70,12 @@ export function shellSource(rpc: RpcPort): ShellSource {
         })
         // The id is the job's result: `job` lists it, `result` pages it, and
         // `job_finished` announces it. There is nothing else to copy.
-        return textProduced(
-          started,
-          `started ${started.id} (${started.resolved_as})\nread with result_read { target: ${JSON.stringify(targetOf(scope))}, id: ${JSON.stringify(started.id)}, selector: ["-200"] }`,
-        )
+        const stored = { id: started.id, selector: ['-200'] }
+        return {
+          value: started,
+          execution: { target, stored },
+          text: `started ${started.id} (${started.resolved_as})\nread with ${storedHint(target, stored)}`,
+        }
       }
 
       if (input.command.trim().length === 0) {
@@ -91,7 +90,11 @@ export function shellSource(rpc: RpcPort): ShellSource {
         ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }),
         ...(input.shell === undefined ? {} : { shell: input.shell }),
       })
-      return textProduced(result, render(result, targetOf(scope)))
+      const execution: Execution =
+        result.id === undefined
+          ? { target }
+          : { target, stored: storedTail(result.id, result.facts.total_lines) }
+      return { value: result, text: render(result, execution), execution }
     },
   }
 }

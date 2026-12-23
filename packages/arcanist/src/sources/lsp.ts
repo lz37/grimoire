@@ -19,7 +19,7 @@ import {
 import { CoreError } from '#arcanist/domain/errors'
 import { withPendingConfig } from '#arcanist/render/config-changes'
 import { pageText, textProduced } from '#arcanist/render/text'
-import { resultReadContinuation } from '#arcanist/sources/result'
+import { placeTarget, storedHint } from '#arcanist/sources/result'
 
 import type { LspRequestResult, WorkspaceStatusResult } from 'sigil'
 
@@ -333,11 +333,18 @@ export function lspSource(rpc: RpcPort): LspSource {
               deadlineMs: input.deadlineMs,
             })
       if (op === 'request') {
-        const { page, result_id: id } = result as LspRequestResult
-        if (id === undefined) return textProduced(result as Json, page.text)
+        const { page, result_id: id, server, method: requested } = result as LspRequestResult
+        const target = placeTarget(scope)
+        const value = result as Json
+        if (id === undefined)
+          return { value, text: page.text, execution: { target, server, method: requested } }
         const label = page.next_selector === undefined ? 'stored' : 'next'
-        const address = resultReadContinuation(scope, id, page.next_selector ?? [])
-        return textProduced(result as Json, pageText(page, `${label}: ${address}`))
+        const stored = { id, selector: page.next_selector ?? [] }
+        return {
+          value,
+          text: pageText(page, `${label}: ${storedHint(target, stored)}`),
+          execution: { target, server, method: requested, stored },
+        }
       }
 
       const body = renderResult(result, op)
