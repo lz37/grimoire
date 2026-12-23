@@ -8,11 +8,13 @@ import { start } from 'e2e/harness/process'
 import { ensureIdentity, sigilUrl, writeNodeConfig } from 'e2e/harness/profile'
 import { sleep } from 'e2e/harness/wait'
 
+import { driftInventories } from './drift.ts'
+
 import type { ChildProcess } from 'node:child_process'
 
 export const questions = path.resolve(import.meta.dirname, '..', 'questions')
-export type Task = 'code' | 'cli' | 'computer' | 'repair'
-export const tasks: Task[] = ['code', 'cli', 'computer', 'repair']
+export type Task = 'code' | 'cli' | 'computer' | 'repair' | 'drift' | 'impact'
+export const tasks: Task[] = ['code', 'cli', 'computer', 'repair', 'drift', 'impact']
 
 // Mount dependency closures, not /nix/store: it can contain unrelated private sources.
 function sandbox(runtime: string, weaved: string): string[] {
@@ -86,17 +88,36 @@ export async function stop(child: ChildProcess): Promise<void> {
   await closed
 }
 
-export async function lab(base: string, dir: string, task: Task, runtime: string, port: number) {
+export async function lab(
+  base: string,
+  dir: string,
+  task: Task,
+  runtime: string,
+  port: number,
+  options: { seed?: number } = {},
+) {
+  const dual = task === 'drift'
   const work = path.join(dir, 'work')
+  const workB = path.join(dir, 'work-b')
   const source = path.join(questions, task)
   const weaved = path.join(base, 'target/debug/weaved')
   const box = sandbox(runtime, weaved)
   const node = { dir: path.join(dir, 'node'), alias: 'bench' }
+  const peerNode = { dir: path.join(dir, 'node-b'), alias: 'peer' }
   const url = sigilUrl(43800)
+  const peerUrl = sigilUrl(43801)
   const key = await ensureIdentity(node, weaved, url)
   writeNodeConfig(node, { url, description: 'Project: /work', machine: 'lab' })
+  const peerKey = dual ? await ensureIdentity(peerNode, weaved, peerUrl) : undefined
+  if (dual)
+    writeNodeConfig(peerNode, {
+      url: peerUrl,
+      description: 'Project: /work',
+      machine: 'lab-b',
+    })
   for (const folder of ['work', 'bus', 'submit', 'grading', 'feedback'])
     fs.mkdirSync(path.join(dir, folder))
+  if (dual) for (const folder of ['work-b', 'bus-b']) fs.mkdirSync(path.join(dir, folder))
   fs.chmodSync(path.join(dir, 'feedback'), 0o700)
   const children: ChildProcess[] = []
   function launch(args: string[], log: string) {
@@ -113,14 +134,19 @@ export async function lab(base: string, dir: string, task: Task, runtime: string
       fs.closeSync(fd)
     }
   }
-  const link = relay(port)
+  const links = [relay(port)]
+  if (dual) links.push(relay(port))
   async function close() {
     await Promise.all(children.map(stop))
-    link.close()
+    for (const link of links) if (link.listening) link.close()
   }
   try {
-    link.listen(`${dir}/bus/sigil`)
-    await once(link, 'listening')
+    links[0].listen(`${dir}/bus/sigil`)
+    await once(links[0], 'listening')
+    if (dual) {
+      links[1].listen(`${dir}/bus-b/sigil`)
+      await once(links[1], 'listening')
+    }
     if (task === 'computer') {
       const gui = launch(
         [
@@ -157,41 +183,113 @@ export async function lab(base: string, dir: string, task: Task, runtime: string
           },
         }),
       )
-    } else if (task === 'repair') {
+    } else if (task === 'repair' || task === 'impact') {
       fs.cpSync(`${source}/project`, work, { recursive: true })
+      if (task === 'impact') {
+        // A second sandbox owns the answer map and the same-query LSP log.
+        // The solver sees only three stdio endpoints, never either file.
+        const services = launch(
+          [
+            '--bind',
+            `${dir}/bus`,
+            '/bus',
+            '--ro-bind',
+            work,
+            '/work',
+            '--ro-bind',
+            path.resolve(questions, '../../e2e/src/semantic/fixtures'),
+            '/fixtures',
+            '--ro-bind',
+            `${source}/owners.json`,
+            '/owners.json',
+            '--chdir',
+            '/work',
+            '/bin/bash',
+            '-ec',
+            `source /runtime/paths
+          for server in semantic broken; do
+            socat UNIX-LISTEN:/bus/$server,fork EXEC:"/bin/node /fixtures/lsp-server.mjs $server /work /dev/null /tmp/observations" &
+          done
+          exec socat UNIX-LISTEN:/bus/owner,fork EXEC:"/bin/node /fixtures/mcp-server.mjs /owners.json /dev/null /tmp/observations"`,
+          ],
+          'semantic.log',
+        )
+        const deadline = Date.now() + 10000
+        while (
+          !['semantic', 'broken', 'owner'].every((name) =>
+            fs.existsSync(path.join(dir, 'bus', name)),
+          )
+        ) {
+          if (services.exitCode !== null || Date.now() >= deadline)
+            throw new Error('Semantic service startup failed')
+          await sleep(40)
+        }
+      }
+    } else if (task === 'drift') {
+      if (!dual || workB === undefined) throw new Error('Drift requires two nodes')
+      const seed = options.seed ?? 1
+      const inventories = driftInventories(seed)
+      fs.writeFileSync(`${work}/inventory.jsonl`, inventories.a)
+      fs.writeFileSync(`${workB}/inventory.jsonl`, inventories.b)
+      // Protected originals live in the host-only grading directory, never mounted.
+      fs.writeFileSync(`${dir}/grading/drift-a.jsonl`, inventories.a, { mode: 0o600 })
+      fs.writeFileSync(`${dir}/grading/drift-b.jsonl`, inventories.b, { mode: 0o600 })
     } else {
       const seed = task === 'code' ? 'price.mjs' : 'access.log'
       fs.copyFileSync(`${source}/${seed}`, `${work}/${seed}`)
     }
     // No host environment, other projects, desktop sockets, or gateway credentials.
-    const worker = launch(
-      [
-        '--bind',
-        work,
-        '/work',
-        '--ro-bind',
-        `${dir}/bus`,
-        '/bus',
-        '--bind',
-        node.dir,
-        '/state',
-        '--ro-bind',
-        `${dir}/feedback`,
-        '/feedback',
-        '--ro-bind',
-        weaved,
-        '/weaved',
-        '--chdir',
-        '/work',
-        '/bin/bash',
-        '-ec',
-        `source /runtime/paths
-       socat TCP4-LISTEN:43800,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/bus/sigil &
+    const launchNode = (
+      nodeDir: { dir: string },
+      nodeWork: string,
+      bus: string,
+      sigilPort: number,
+      log: string,
+    ) =>
+      launch(
+        [
+          '--bind',
+          nodeWork,
+          '/work',
+          '--ro-bind',
+          bus,
+          '/bus',
+          '--bind',
+          nodeDir.dir,
+          '/state',
+          ...(nodeDir === node ? ['--ro-bind', `${dir}/feedback`, '/feedback'] : []),
+          '--ro-bind',
+          weaved,
+          '/weaved',
+          '--chdir',
+          '/work',
+          '/bin/bash',
+          '-ec',
+          `source /runtime/paths
+       socat TCP4-LISTEN:${sigilPort},bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/bus/sigil &
        exec /weaved --config /state/weaved.toml --state-dir /state/state`,
-      ],
-      'node.log',
-    )
-    return { work, key, dir, worker, close, box }
+        ],
+        log,
+      )
+    const worker = launchNode(node, work, `${dir}/bus`, 43800, 'node.log')
+    const peerWorker = dual
+      ? launchNode(peerNode, workB, `${dir}/bus-b`, 43801, 'node-b.log')
+      : undefined
+    const benchNode = { alias: node.alias, key, worker, work, dir: node.dir }
+    const peer = peerWorker
+      ? { alias: peerNode.alias, key: peerKey!, worker: peerWorker, work: workB, dir: peerNode.dir }
+      : undefined
+    return {
+      work,
+      workB: dual ? workB : undefined,
+      key,
+      dir,
+      worker,
+      close,
+      box,
+      nodes: peer ? { bench: benchNode, peer } : { bench: benchNode },
+      seed: dual ? (options.seed ?? 1) : undefined,
+    }
   } catch (error) {
     await close()
     throw error

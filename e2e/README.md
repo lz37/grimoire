@@ -89,8 +89,10 @@ event parsing, and the stub provider server) for paired baseline-versus-working
 runs. Use only the root pnpm commands, from the repo root:
 
 ```bash
-pnpm benchmark [code|cli|computer|repair] ...
-pnpm benchmark:live [code|cli|computer|repair] ...
+pnpm benchmark [code|cli|computer|repair|drift|impact] ...
+pnpm benchmark drift --seed=17 --calls=both
+pnpm benchmark impact
+pnpm benchmark:live [code|cli|computer|repair|drift|impact] ...
 ```
 
 `pnpm benchmark` is offline calibration with an in-process MCP reload probe, not
@@ -109,7 +111,23 @@ Bash/sh (`E2E_BASH`, `E2E_SH`), and a built working tree:
 pnpm --filter 'dsh-grimoire...' run build && cargo build --locked -p weaved
 ```
 
-`BENCH_REV` selects the baseline revision (default `59f42cb`), exported with
+`drift` compares independent component inventories on two isolated nodes.
+Scripted-only `--calls=both` calibrates serial reads and two flat tool calls in one assistant
+message against the same inputs and judge. A shared message is not evidence of
+concurrent node execution. Compare the SDK intervals with the separate endpoint
+receipts in `r1-overlap`. Request bytes count repeated history, not tokens.
+In scripted runs, `driftWrite` computes its answer from the two actual `read`
+results, independently of the grader.
+
+`impact` checks the reference, file and owner call chain separately from output
+content. Its LSP and MCP run in a separate sandbox. Scripted runs count one
+extra `owner.observed_references` call to read the same reference replies
+without a second LSP query. Live runs can use the ordinary LSP replies. The companion
+`pnpm --filter e2e e2e:mode s15-semantic` checks typed locations directly, not
+positions extracted from the model's rendering.
+
+`BENCH_REV` selects the baseline revision (default `59f42cb`, or `d7f410cf`
+for `drift` and `impact`), exported with
 `git archive`; `BENCH_BEFORE` instead points at an existing prebuilt baseline
 directory (relative paths resolve from the repo root). The baseline and working
 builds must each contain `target/debug/weaved` and
@@ -131,6 +149,17 @@ prompt. The report separates workspace continuity, change hints, reload, first
 attempt, retries and confirmed delivery. Run `node benchmark/src/rescore.ts <run-directory>`
 to re-score stored attempts without inference. Missing evidence stays unknown;
 a legacy receipt does not establish what the model originally sent.
+
+`summary.json` reports raw solves by variant in `solveTotals`. Failed inference
+and incomplete attempts stay in the denominator; review does not change the
+solve verdict. `diagnosis.solve` and `diagnosis.review` identify the observed
+failure boundary, not which component is to blame. Request indices are
+zero-based. A closed provider tool block without a matching SDK event is a
+handoff gap, not proof of a node rejection. Protected traces retain error codes,
+known missing parameter names and shell exit codes, not the command or error body.
+Replay preserves the recorded `pass` and `independentPass`. For Computer it
+also reports `computerRegrade` when the independent locker choice was saved,
+so corrected desktop observation rules can be checked without model calls.
 
 ## Layout
 

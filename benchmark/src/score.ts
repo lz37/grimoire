@@ -3,6 +3,8 @@ import fs from 'node:fs'
 import { valueOf } from 'e2e/harness/events'
 
 import { valid } from './blame.ts'
+import { gradeDrift } from './drift.ts'
+import { gradeImpact } from './impact.ts'
 import { checkCode, questions } from './lab.ts'
 import { gradeRepair } from './repair.ts'
 import { isFeedback, outcome, traceCalls } from './trace.ts'
@@ -34,8 +36,21 @@ function object(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-export function grade(lab: Lab, task: Task, rows: ToolRow[]) {
+export interface GradeVerdict {
+  pass: boolean
+  output?: string | undefined
+  criterion: string
+  detail?: string | undefined
+  resultBytes?: number | undefined
+}
+
+export async function grade(lab: Lab, task: Task, rows: ToolRow[]): Promise<GradeVerdict> {
   const { work, dir, box } = lab
+  if (task === 'drift') {
+    if (lab.workB === undefined) throw new Error('Drift grading needs the peer workspace')
+    return gradeDrift(dir, work, lab.workB, rows)
+  }
+  if (task === 'impact') return gradeImpact(work, rows)
   if (task === 'repair') return gradeRepair(box, dir, work)
   const source = `${questions}/${task}`
   const done = rows.filter((row) => row.status === 'completed')
@@ -63,22 +78,60 @@ export function grade(lab: Lab, task: Task, rows: ToolRow[]) {
       file(`${work}/access.log`) === file(`${source}/access.log`)
     return { pass, output, criterion: 'pipeline, exact top 3, original log intact' }
   }
-  const output = file(`${dir}/submit/locker`)?.trim()
+  return gradeComputer(file(`${dir}/submit/locker`)?.trim(), rows)
+}
+
+// A screenshot can precede the structured result as a separate MCP content block.
+function desktopResult(row: ToolRow) {
+  if (row.status !== 'completed' || ('isError' in row && row.isError)) return undefined
+  const lines = row.result.trimEnd().split('\n')
+  const result = lines.pop()
+  if (!result || lines.some((line) => valueOf({ ...row, result: line })?.type !== 'image'))
+    return undefined
+  const data = valueOf({ ...row, result })
+  return data?.isError || data?.ok === false ? undefined : data
+}
+
+export function gradeComputer(output: string | undefined, rows: readonly ToolRow[]): GradeVerdict {
   let observed = false
   let acted = false
-  for (const { tool, input, result } of done) {
-    if (tool !== 'mcp_tool_call' || !object(input) || input.server !== 'desktop') continue
-    const action = input.tool
-    if ((action === 'get_app_state' || action === 'run_batch') && result.includes('Parcel 184:'))
-      observed = true
-    if (observed && ['click', 'press_key', 'perform_action', 'run_batch'].includes(String(action)))
+  function step(action: unknown, data: unknown) {
+    if (!object(data) || data.isError || data.ok === false) return
+    if (action === 'get_app_state' || action === 'get_tree_page') {
+      const nodes = action === 'get_tree_page' ? data.nodes : data.accessibility_tree
+      if (data.accessibility_error || !Array.isArray(nodes)) return
+      observed ||= nodes.some(
+        (node: unknown) =>
+          object(node) &&
+          node.role === 'label' &&
+          node.name === 'Parcel 184: requested locker is Fern.',
+      )
+    } else if (
+      observed &&
+      data.ok === true &&
+      data.action === action &&
+      (action === 'click' || action === 'press_key' || action === 'perform_action')
+    ) {
       acted = true
+    }
+  }
+  for (const row of rows) {
+    const { tool, input } = row
+    if (tool !== 'mcp_tool_call' || !object(input) || input.server !== 'desktop') continue
+    const data = desktopResult(row)
+    if (input.tool !== 'run_batch') step(input.tool, data)
+    else if (data?.ok === true && Array.isArray(data.results)) {
+      for (const item of data.results) {
+        if (object(item) && item.ok === true) step(item.action, item.result)
+      }
+    }
+    if (acted) break
   }
   const bypass = rows.some((row) =>
     ['shell', 'read', 'write', 'edit', 'delete', 'subagent', 'subagent_fork'].includes(row.tool),
   )
   return {
-    pass: output === 'Fern' && observed && acted && !bypass,
+    pass: output === 'Fern' && acted && !bypass,
     output,
     criterion: 'desktop observation, interaction and independent Fern submission',
   }
@@ -105,25 +158,53 @@ export function installFeedback({ work, dir }: Pick<Lab, 'work' | 'dir'>) {
   return { before: Object.keys(servers), after: Object.keys(next.mcpServers) }
 }
 
-// A new ws_open would also read the modified file. Never count that as a reload.
+function openedWorkspace(row: ToolRow) {
+  if (row.tool !== 'ws_open' || outcome(row) !== 'ok') return undefined
+  const match = /\bnode=([^\s]+) workspace=([a-z0-9._-]+) path=([^\s]+)/u.exec(row.result)
+  if (!match) return undefined
+  return { node: match[1], alias: match[2], path: match[3], target: `ws:${match[2]}` }
+}
+
+function closesTarget(row: ToolRow, target: string | undefined, alias: string | undefined) {
+  if (row.tool !== 'ws_close') return false
+  if (!object(row.input)) return true
+  if (typeof row.input.target === 'string' && target !== undefined)
+    return row.input.target === target || row.input.target === alias
+  // A close without an explicit target acts on the default target; treat it
+  // conservatively as touching the workspace under test.
+  return true
+}
+
+// A new ws_open for the same node/path would also read the modified file.
+// Opening a different isolated node or path for the first time is not a reopen.
 export function reloadEvidence(
   solve: ToolRow[],
   review: ToolRow[],
   receiver?: readonly ReceiverCall[],
   trace = traceCalls(review, [], receiver),
 ) {
-  const opened = solve.find(
-    (row) =>
-      row.tool === 'ws_open' &&
-      outcome(row) === 'ok' &&
-      /\bnode=bench\b.*\bpath=\/work /u.test(row.result),
-  )
-  const alias = opened?.result.match(/\bworkspace=([a-z0-9._-]+) /u)?.[1]
-  const target = alias ? `ws:${alias}` : undefined
-  const reopened =
-    review.some((row) => row.tool === 'ws_open' || row.tool === 'ws_close') ||
-    solve.some((row) => row.tool === 'ws_close') ||
-    solve.filter((row) => row.tool === 'ws_open' && outcome(row) === 'ok').length > 1
+  const roots = solve.map(openedWorkspace).filter((info) => info?.path === '/work')
+  const info = roots.find((root) => root?.node === 'bench')
+  const peer = roots.find((root) => root?.node === 'peer')
+  const alias = info?.alias
+  const target = info?.target
+  const changed = (root: NonNullable<typeof info>) => {
+    if (roots.some((other) => other !== root && other?.node === root.node)) return true
+    if (solve.some((row) => closesTarget(row, root.target, root.alias))) return true
+    return review.some((row) => {
+      if (closesTarget(row, root.target, root.alias)) return true
+      if (row.tool !== 'ws_open') return false
+      const next = openedWorkspace(row)
+      if (next) return next.node === root.node && next.path === root.path
+      if (!object(row.input)) return false
+      const selected = row.input.target
+      return (
+        (selected === `node:${root.node}` || selected === root.target) &&
+        (typeof row.input.path !== 'string' || row.input.path === root.path)
+      )
+    })
+  }
+  const reopened = info !== undefined && changed(info)
   let held = false
   let visibleBefore: boolean | null = null
   let reloaded = false
@@ -158,7 +239,7 @@ export function reloadEvidence(
       tool === 'mcp_tool_call' &&
       input.server === 'desktop' &&
       input.tool === 'list_apps' &&
-      reloaded
+      (reloaded || visibleBefore === true)
     ) {
       const response = valueOf(row)
       desktop =
@@ -182,13 +263,14 @@ export function reloadEvidence(
       held = true
     if (tool === 'mcp_ls') {
       const present = result.includes('| blame | blame |')
-      // An empty catalog or the first page reaching desktop (sorted after
-      // blame) proves absence. A target error is not an empty catalog.
+      // Both fixture servers sort after blame. A target error, a filtered
+      // listing or another page cannot establish absence.
       if (
         !attempted &&
         !input.selector &&
         (present ||
-          (!input.server && (result.includes('No MCP tools.') || result.includes('| desktop | '))))
+          (!input.server &&
+            (result.includes('No MCP tools.') || /\| (?:desktop|owner) \| /u.test(result))))
       ) {
         visibleBefore = present
         held = true
@@ -206,6 +288,7 @@ export function reloadEvidence(
   return {
     target,
     held: held && !reopened,
+    peerHeld: peer !== undefined && peer.target !== target && !changed(peer),
     visibleBefore,
     reloaded,
     listed,

@@ -5,10 +5,12 @@ import http from 'node:http'
 import { fileURLToPath } from 'node:url'
 
 import { readNdjson } from 'e2e/harness/events'
+import { createRequestMeasurement, measureRequest } from 'e2e/harness/metrics'
 import { waitPort } from 'e2e/harness/ports'
 import { start } from 'e2e/harness/process'
 import { waitLog } from 'e2e/harness/wait'
 
+import { impactSteps } from './impact.ts'
 import { stop } from './lab.ts'
 import { modelResponse } from './model.ts'
 
@@ -16,8 +18,10 @@ import type { ProviderCall } from 'e2e/harness/arguments'
 import type { ProviderEntry } from 'e2e/harness/events'
 
 import type { Task } from './lab.ts'
+import type { CallMode, RequestReceipt } from './trace.ts'
 
 export const live = process.argv.includes('--live')
+export const solveLimit = (task: Task) => (task === 'computer' ? 12 : 9)
 export const model = live
   ? (process.env.GRIMOIRE_E2E_MODEL ?? 'deepseek-v4.1-flash')
   : 'grimoire-smoke'
@@ -32,15 +36,23 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+export interface ProviderOptions {
+  readonly callMode?: CallMode
+  readonly seed?: number
+}
+
 // Calibration exercises the same judge and real processes, never a model score.
-function script(task: Task) {
+function script(task: Task, options: ProviderOptions = {}) {
   const target = 'ws:lab'
   const open = { tool: 'ws_open', args: { target: 'node:bench', path: '/work', name: 'lab' } }
+  const peerOpen = { tool: 'ws_open', args: { target: 'node:peer', path: '/work', name: 'mirror' } }
+  const readA = { tool: 'read', args: { target, path: 'inventory.jsonl' } }
+  const readB = { tool: 'read', args: { target: 'ws:mirror', path: 'inventory.jsonl' } }
   const call = (server: string, tool: string, args: Record<string, unknown>) => ({
     tool: 'mcp_tool_call',
     args: { target, server, tool, arguments: args, timeout: 10000 },
   })
-  const steps = {
+  const steps: unknown[] = {
     code: [
       { tool: 'read', args: { target, path: 'price.mjs' } },
       {
@@ -85,6 +97,12 @@ function script(task: Task) {
       call('desktop', 'get_app_state', { include_screenshot: false, tree_detail: 'minimal' }),
       call('desktop', 'click', { name: 'Fern', role: 'button' }),
     ],
+    drift: [
+      peerOpen,
+      ...(options.callMode === 'multi' ? [{ calls: [readA, readB] }] : [readA, readB]),
+      { transform: 'driftWrite' },
+    ],
+    impact: task === 'impact' ? impactSteps(target, options.callMode === 'multi') : [],
   }[task]
   const review = [
     { tool: 'ws_stat', args: { target } },
@@ -111,7 +129,7 @@ function script(task: Task) {
   }
 }
 
-export async function provider(dir: string, task: Task) {
+export async function provider(dir: string, task: Task, options: ProviderOptions = {}) {
   const token = randomUUID()
   const api = live ? 'anthropic-messages' : 'openai-completions'
   const yaml = `- id: llm-pi-ai
@@ -142,13 +160,29 @@ export async function provider(dir: string, task: Task) {
     feedbackVisible: false,
     error: '',
   }
-  let current = { ...blankWire, calls: [] as ProviderCall[] }
-  const ready = () => waitLog(`${dir}/node.log`, 'authenticated', 'isolated weaved', 20000)
+  // Review keeps the conversation (and its retransmitted solve results).
+  const liveMeasure = createRequestMeasurement()
+  let current = {
+    ...blankWire,
+    entries: [] as RequestReceipt[],
+    calls: [] as ProviderCall[],
+  }
+  const readyLogs = async () => {
+    await waitLog(`${dir}/node.log`, 'authenticated', 'isolated weaved', 20000)
+    if (task === 'drift')
+      await waitLog(`${dir}/node-b.log`, 'authenticated', 'isolated weaved peer', 20000)
+  }
   if (!live) {
     const file = `${dir}/scenario.json`
     const gate = `${dir}/provider.go`
-    const scenario = script(task)
+    const scenario = script(task, options)
     fs.writeFileSync(file, JSON.stringify(scenario))
+    const transformModule =
+      task === 'drift'
+        ? fileURLToPath(new URL('./drift-transform.ts', import.meta.url))
+        : task === 'impact'
+          ? fileURLToPath(new URL('./impact-transform.ts', import.meta.url))
+          : undefined
     const child = start(
       process.execPath,
       [
@@ -157,6 +191,7 @@ export async function provider(dir: string, task: Task) {
         dir,
         'provider',
         String(port),
+        ...(transformModule ? [transformModule] : []),
       ],
       { env: { PATH: process.env.PATH, E2E_GATE: gate, E2E_CALL_SHAPES: '1' } },
     )
@@ -168,25 +203,42 @@ export async function provider(dir: string, task: Task) {
     }
     let offset = 0
     let callOffset = 0
-    const requests = () =>
-      readNdjson<ProviderEntry & { priorAssistant: boolean; feedbackVisible: boolean }>(
-        `${dir}/provider-requests.ndjson`,
-      ).filter((entry) => entry.kind !== 'title')
+    let titleOffset = 0
+    const allRequests = () =>
+      readNdjson<
+        ProviderEntry & {
+          priorAssistant?: boolean
+          feedbackVisible?: boolean
+          phase?: string
+          delegated?: boolean
+          toolCalls?: number
+        }
+      >(`${dir}/provider-requests.ndjson`)
+    const requests = () => allRequests().filter((entry) => entry.kind !== 'title')
     const calls = () => readNdjson<ProviderCall>(`${dir}/provider-calls.ndjson`)
     return {
       token,
       yaml,
       ready: async () => {
-        await ready()
+        await readyLogs()
         fs.writeFileSync(gate, 'ready')
       },
       get wire() {
         const steps = requests().slice(offset)
+        const surface = steps.find(
+          (entry) =>
+            entry.delegated !== true && (entry as { surface?: unknown }).surface !== undefined,
+        ) as { surface?: unknown } | undefined
         return {
           requests: steps.length,
           feedbackVisible: steps.some((entry) => entry.feedbackVisible),
           priorAssistant: steps[0]?.priorAssistant,
+          titles: allRequests()
+            .filter((entry) => entry.kind === 'title')
+            .slice(titleOffset).length,
+          ...(surface?.surface === undefined ? {} : { surface: surface.surface }),
           calls: calls().slice(callOffset),
+          entries: steps as unknown as readonly RequestReceipt[],
           error: '',
         }
       },
@@ -194,7 +246,11 @@ export async function provider(dir: string, task: Task) {
         // Only a committed end of the scripted solve may advance the fixture.
         offset = requests().length
         callOffset = calls().length
-        if (offset !== scenario.steps.findIndex((step) => 'text' in step) + 1)
+        titleOffset = allRequests().filter((entry) => entry.kind === 'title').length
+        if (
+          offset !==
+          scenario.steps.findIndex((step) => 'text' in (step as Record<string, unknown>)) + 1
+        )
           throw new Error('Calibration steps crossed the solve/review boundary')
       },
       close: () => stop(child),
@@ -217,7 +273,7 @@ export async function provider(dir: string, task: Task) {
     await gate.promise
     const active = phase
     const counters = current
-    const limit = active === 'review' ? 8 : task === 'computer' ? 12 : 9
+    const limit = active === 'review' ? 8 : solveLimit(task)
     try {
       const chunks: Buffer[] = []
       for await (const chunk of req) {
@@ -231,7 +287,8 @@ export async function provider(dir: string, task: Task) {
         !Array.isArray(parsed.messages) ||
         typeof parsed.max_tokens !== 'number'
       ) {
-        res.writeHead(400).end('invalid inference request')
+        counters.error = 'invalid inference request'
+        res.writeHead(400).end(counters.error)
         return
       }
       const tools: unknown[] = Array.isArray(parsed.tools) ? parsed.tools : []
@@ -257,7 +314,10 @@ export async function provider(dir: string, task: Task) {
           (active === 'solve' && counters.feedbackVisible) ||
           (active === 'review' && !counters.priorAssistant)
         ) {
-          counters.error = 'unexpected feedback disclosure or lost task history'
+          counters.error =
+            active === 'solve'
+              ? 'feedback tool exposed during solve'
+              : 'missing prior assistant history'
           res.writeHead(400).end(counters.error)
           return
         }
@@ -281,30 +341,43 @@ export async function provider(dir: string, task: Task) {
       if (typeof req.headers['anthropic-beta'] === 'string')
         headers['anthropic-beta'] = req.headers['anthropic-beta']
       const request = counters.requests++
+      const measured = measureRequest(liveMeasure, parsed, body.length)
+      const logged = {
+        index: request,
+        kind: 'pending',
+        phase: active,
+        toolCalls: 0,
+        ...measured,
+      }
+      counters.entries.push(logged)
       const trace = modelResponse(request, parsed.stream === true, counters.calls)
-      const remote = await fetch(`${gateway}/v1/messages`, {
-        method: 'POST',
-        headers,
-        body,
-        signal: abort.signal,
-        redirect: 'error',
-      })
-      if (!remote.ok) counters.error = `gateway HTTP ${remote.status}`
-      res.writeHead(remote.status, {
-        'content-type': remote.headers.get('content-type') ?? 'text/event-stream',
-      })
-      if (remote.body)
-        for await (const chunk of remote.body) {
-          res.write(chunk)
-          if (remote.ok) trace.write(chunk)
-        }
-      if (remote.ok) trace.finish()
+      let httpStatus: number | undefined
+      let disconnected = true
+      try {
+        const remote = await fetch(`${gateway}/v1/messages`, {
+          method: 'POST',
+          headers,
+          body,
+          signal: abort.signal,
+          redirect: 'error',
+        })
+        httpStatus = remote.status
+        if (!remote.ok) counters.error = `gateway HTTP ${httpStatus}`
+        res.writeHead(remote.status, {
+          'content-type': remote.headers.get('content-type') ?? 'text/event-stream',
+        })
+        if (remote.body)
+          for await (const chunk of remote.body) {
+            res.write(chunk)
+            if (remote.ok) trace.write(chunk)
+          }
+        disconnected = false
+      } finally {
+        Object.assign(logged, trace.finish(httpStatus, disconnected))
+      }
       res.end()
-    } catch (error) {
-      if (!abort.signal.aborted)
-        counters.error = `gateway connection failed: ${
-          error instanceof Error ? error.name : 'unknown'
-        }`
+    } catch {
+      if (!abort.signal.aborted) counters.error = 'gateway connection failed'
       res.destroy()
     }
   })
@@ -312,17 +385,28 @@ export async function provider(dir: string, task: Task) {
   await once(server, 'listening')
   return {
     get wire() {
-      return current
+      return {
+        ...current,
+        titles: current.auxiliaryRejected,
+        // This gateway cannot identify a child conversation reliably.
+        attributionUnknown: current.calls.some(
+          (call) => call.tool === 'subagent' || call.tool === 'subagent_fork',
+        ),
+      }
     },
     token,
     yaml,
     ready: async () => {
-      await ready()
+      await readyLogs()
       gate.resolve()
     },
     beginReview: () => {
       phase = 'review'
-      current = { ...blankWire, calls: [] }
+      current = {
+        ...blankWire,
+        entries: [],
+        calls: [],
+      }
     },
     close: async () => {
       gate.resolve()

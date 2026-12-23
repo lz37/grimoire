@@ -4,13 +4,15 @@ import { createInterface } from 'node:readline'
 
 import { toolOutcomes } from 'e2e/harness/events'
 import { start } from 'e2e/harness/process'
+import { publicTool } from 'e2e/harness/surface'
 
+import { sdkFailure } from './inference.ts'
 import { stop } from './lab.ts'
 import { live, model } from './provider.ts'
-import { failures } from './trace.ts'
 
 import type { DshEvent } from 'e2e/harness/events'
 
+import type { SdkEvidence } from './inference.ts'
 import type { ObservedRow } from './trace.ts'
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -39,6 +41,7 @@ function args(raw: unknown): unknown {
 // and historical (non-append) results; none belongs in the benchmark report.
 export function capture() {
   const events: DshEvent[] = []
+  const sdk: SdkEvidence = { attempts: [], committed: [] }
   const started = new Map<string, number>()
   const settled = new Map<string, number>()
   const ambiguous = new Set<string>()
@@ -88,7 +91,7 @@ export function capture() {
     ) {
       const began = started.get(msg.toolCallId)
       if (began === undefined || settled.has(msg.toolCallId)) ambiguous.add(msg.toolCallId)
-      else settled.set(msg.toolCallId, performance.now() - began)
+      else settled.set(msg.toolCallId, performance.now())
       events.push({
         type: 'tool_result',
         callId: msg.toolCallId,
@@ -97,8 +100,38 @@ export function capture() {
       })
     }
     if (type !== 'assistant/attempt' && type !== 'assistant/message') return
-    if (type === 'assistant/message' && surfaceOp === 'append' && record(msg))
+    if (type === 'assistant/message' && surfaceOp === 'append' && record(msg)) {
       final = text(msg.content)
+      if (Array.isArray(msg.content)) {
+        for (const block of msg.content) {
+          if (
+            record(block) &&
+            block.type === 'tool-call' &&
+            typeof block.id === 'string' &&
+            typeof block.name === 'string'
+          )
+            sdk.committed.push({ callId: block.id, tool: publicTool(block.name) })
+        }
+      }
+    }
+    if (type === 'assistant/attempt') {
+      const last: unknown =
+        Array.isArray(data.stream) &&
+        data.stream.findLast(
+          (item: unknown) => record(item) && record(item.chunk) && item.chunk.type === 'finish',
+        )
+      const attemptEnd: unknown = record(last) && record(last.chunk) && last.chunk.reason
+      const kind = record(attemptEnd) ? attemptEnd.kind : undefined
+      sdk.attempts.push({
+        step: typeof data.step === 'number' ? data.step : undefined,
+        finish:
+          typeof kind === 'string' &&
+          ['error', 'aborted', 'stop', 'tool-calls', 'max-tokens'].includes(kind)
+            ? kind
+            : 'unknown',
+        failure: record(attemptEnd) ? sdkFailure(attemptEnd.failure) : undefined,
+      })
+    }
     let usage = data.usage
     if (!usage && Array.isArray(data.stream)) {
       const last: unknown = data.stream.findLast(
@@ -130,22 +163,41 @@ export function capture() {
         row.ambiguous = true
         row.status = 'unknown'
       }
-      row.elapsedMs = row.ambiguous ? null : (settled.get(row.callId) ?? null)
+      // An SDK interval is pending work as observed by this session, not
+      // evidence of concurrent execution inside a remote server.
+      row.startedMs = row.ambiguous ? null : (started.get(row.callId) ?? null)
+      row.endedMs = row.ambiguous ? null : (settled.get(row.callId) ?? null)
+      row.elapsedMs =
+        row.startedMs === null || row.endedMs === null ? null : row.endedMs - row.startedMs
       if (row.status === 'error') row.isError = true
     }
+    if (reason.kind === 'error') sdk.failure = sdkFailure(reason.error)
     const ok =
-      reason.kind === 'completed' && final.length > 0 && !rows.some((r) => r.status === 'pending')
+      reason.kind === 'completed' &&
+      final.length > 0 &&
+      ambiguous.size === 0 &&
+      !rows.some((r) => r.status === 'pending')
     return {
       messageId,
       turn,
       endSeq,
       ok,
-      reason: reason.kind,
+      reason: [
+        'completed',
+        'aborted',
+        'blocked',
+        'error',
+        'max-tokens',
+        'interrupted',
+        'forked',
+      ].includes(reason.kind)
+        ? reason.kind
+        : 'unknown',
+      sdk,
       tokens: samples ? tokens : null,
       cache: samples ? cache : null,
       output: samples ? output : null,
       calls: rows.length,
-      ...failures(rows),
       rows,
       final,
     }
@@ -175,10 +227,8 @@ export function session(dir: string, token: string) {
   if (!child.stdin || !child.stdout) throw new Error('SDK needs stdio pipes')
   const input = child.stdin
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
-  let diagnostics = ''
-  child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
-    diagnostics = (diagnostics + chunk).slice(-800)
-  })
+  // Drain stderr but never put raw SDK/provider messages in a benchmark error.
+  child.stderr?.resume()
   const closed = once(child, 'close')
   let sequence = 0
   let initialized = false
@@ -205,9 +255,12 @@ export function session(dir: string, token: string) {
     const id = ++sequence
     input.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
     const { done, value: frame } = await replies.next()
-    if (done) throw new Error(`SDK ended during ${method}: ${diagnostics}`)
+    if (done) throw new Error(`SDK ended during ${method}`)
     if (frame.id !== id) throw new Error(`Unexpected SDK response during ${method}`)
-    if (record(frame.error)) throw new Error(`SDK ${method}: ${String(frame.error.message)}`)
+    if (record(frame.error)) {
+      const code = Number.isSafeInteger(frame.error.code) ? frame.error.code : 'unknown'
+      throw new Error(`SDK ${method}: RPC error ${String(code)}`)
+    }
     if (!record(frame.result)) throw new Error(`SDK ${method}: missing acknowledgement`)
     return frame.result
   }

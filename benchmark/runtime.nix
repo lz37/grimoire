@@ -1,6 +1,13 @@
 # Evaluated separately from the devshell: no GUI dependencies in ordinary builds.
 let
-  pkgs = (builtins.getFlake (toString ../.)).inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
+  # Only the pinned nixpkgs is needed. The local checkout may contain live sockets.
+  lock = builtins.fromJSON (builtins.readFile ../flake.lock);
+  pinned = lock.nodes.${lock.nodes.${lock.root}.inputs.nixpkgs}.locked;
+  pkgs = import (builtins.fetchTree pinned) {
+    system = builtins.currentSystem;
+    config = {};
+    overlays = [];
+  };
   mcp = builtins.fetchurl {
     name = "computer-use-linux-0.7.73";
     url = "https://github.com/agent-sh/computer-use-linux/releases/download/v0.7.73/computer-use-linux-x86_64-unknown-linux-musl";
