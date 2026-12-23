@@ -16,7 +16,7 @@ A workspace is not a filesystem boundary. With `target: "node:<node>"`, an absol
 | ---------- | ----------------------------- | --------------- | -------------------------------------------------------- |
 | `ws_ls`    | optional `node:` filter       | `selector?`     | List permitted workspace aliases.                        |
 | `ws_open`  | `node:<node>`                 | `path`, `name?` | Bind an absolute directory to an alias; acquire a lease. |
-| `ws_close` | `ws:<workspace>` (or default) | `timeout`       | Close when no other Agent holds it.                      |
+| `ws_close` | `ws:<workspace>` (or default) | `timeout?`      | Close when no other Agent holds it.                      |
 | `ws_stat`  | `ws:<workspace>` (or default) | `selector?`     | Ask the node for the live lifecycle and services.        |
 
 ### ws_ls
@@ -147,7 +147,7 @@ Identity, path, overall status, environment, and lease state stay complete; unre
 { "target": "ws:proj", "timeout": 30000 }
 ```
 
-`timeout` is the required graceful-shutdown budget in milliseconds.
+`timeout` is the optional graceful-shutdown wait budget in milliseconds; omitting it uses `10000`. An explicit invalid value is rejected rather than converted or replaced by the default.
 
 - Opening acquires a lease for the calling Agent. Disconnecting or reloading the plugin does not release a live Agent's lease. After disposal, release follows the node identity, not its alias. Reopening under the same Agent ID waits for that node's earlier release and its acknowledgement to be recorded.
 - With storage available, a recorded disposal survives a host restart. The host resumes delivery when the same node reconnects, independently of other nodes. If a new holder opened before storage was attached, a conflicting old release stays paused until that Agent is actually disposed. Storage failures are reported, not interpreted as a successful release.
@@ -265,7 +265,7 @@ Use `mcp_res_ls` with one `server` for the resource catalog. It answers one `| S
 { "target": "ws:proj", "server": "files", "tool": "read_file" }
 ```
 
-`mcp_tool_describe` returns the tool's model-facing Markdown document: a generated TypeScript type, an `mcp_tool_call({ ... })` fragment with its required millisecond `timeout`, and the raw `inputSchema` in a JSON fence. Its selector is a line range over that document: omitting it asks for `folded:1-2000`, and a partial page carries `next_selector`. The wire envelope also carries the original tool object, but the model only receives the document. Large schemas are never inlined into a listing. Global descriptions are rendered by the same schema code compiled to WASM, so the same catalog produces the same text on either plane.
+`mcp_tool_describe` returns the tool's model-facing Markdown document: a generated TypeScript type, an `mcp_tool_call({ ... })` fragment with its optional millisecond `timeout` (default `120000`), and the raw `inputSchema` in a JSON fence. Its selector is a line range over that document: omitting it asks for `folded:1-2000`, and a partial page carries `next_selector`. The wire envelope also carries the original tool object, but the model only receives the document. Large schemas are never inlined into a listing. Global descriptions are rendered by the same schema code compiled to WASM, so the same catalog produces the same text on either plane.
 
 ```json
 {
@@ -277,7 +277,7 @@ Use `mcp_res_ls` with one `server` for the resource catalog. It answers one `| S
 }
 ```
 
-`arguments` is the tool's own argument object; omitting it means `{}`. `timeout` is required and is the request budget in milliseconds; the node cancels the MCP call at it. The result is the server's native `CallToolResult`, including `content`, optional `structuredContent`, `isError`, and `_meta`. A tool rejection is shown as `{ "isError": true, "content": "…" }` even when its output is stored. It is not a transport failure.
+`arguments` is the tool's own argument object; omitting it means `{}`. `timeout` is optional, defaults to `120000` ms, and is the request budget; the node cancels the MCP call at it. Explicit `null`, zero, negative, fractional, or overflowing values are rejected rather than converted. The result is the server's native `CallToolResult`, including `content`, optional `structuredContent`, `isError`, and `_meta`. A tool rejection is shown as `{ "isError": true, "content": "…" }` even when its output is stored. It is not a transport failure.
 
 ```json
 { "target": "ws:proj", "server": "files", "uri": "file:///notes.md" }
@@ -285,7 +285,7 @@ Use `mcp_res_ls` with one `server` for the resource catalog. It answers one `| S
 
 `mcp_res` answers `{ "server": ..., "contents": [{ "uri", "mimeType?", "text?" }], "page": { text, first_line, last_line, total_lines, truncated, next_selector? } }`. The page's text is the resource's own text: every text part is preserved byte for byte and starts on its own line, so all parts form one document in response order. A part with empty `text` adds no line rather than an invented blank. A binary part is never returned as base64: its placeholder line is `[Binary content: <mime>, <n> base64 chars]`. Templates are listed, never expanded.
 
-The selector is a line range over that document with the default `folded:1-2000`; `raw` drops the numbering. Unread text carries `next_selector`, and the continuation reuses the original request URI. Resource reads never create a stored result or return an `id`; only `mcp_tool_call`, `shell`, and `lsp_request` execution output can cross the inline budget and become a stored result on the selected provider.
+The selector is a line range over that document with the default `folded:1-2000`; `raw` drops the numbering. Unread text carries `next_selector`, and the continuation reuses the original request URI. Resource reads never create a stored result or return a result reference; only `mcp_tool_call`, `shell`, and `lsp_request` execution output can cross the inline budget and become a stored result on the selected provider, read through `read` with `target: "result"`.
 
 `ws_open` performs the initial start for configured workspace servers. Ordinary MCP calls never implicitly restart a stopped or idle-reclaimed server; they answer `mcp_unavailable`, and `mcp_reload` is the recovery entrypoint. Releasing a network server closes the connection, not the remote process. If a call loses its response, check its effects before retrying; it is not automatically replayed. Prompts, MCP tasks, and sampling are not exposed.
 
@@ -296,7 +296,7 @@ The selector is a line range over that document with the default `folded:1-2000`
 { "target": "node:dev", "timeout": 30000 }
 ```
 
-`mcp_reload` re-reads the target's MCP configuration and reconciles changed, added, removed, and disabled entries: a stopped server starts, a running server restarts. `server` is optional; omitting it acts on every configured server of that target. The required `timeout` is the caller's wait budget in milliseconds, not a cancellation token: an accepted reload continues after expiry, which answers `timeout` with `data.reason: "mcp_reload_in_progress"`.
+`mcp_reload` re-reads the target's MCP configuration and reconciles changed, added, removed, and disabled entries: a stopped server starts, a running server restarts. `server` is optional; omitting it acts on every configured server of that target. `timeout` is optional and defaults to `60000` ms; an explicit invalid value is rejected. It is the caller's wait budget, not a cancellation token: an accepted reload continues after expiry, which answers `timeout` with `data.reason: "mcp_reload_in_progress"`.
 
 Reload is single-flight per target and server. A concurrent call that reads the same configuration waits for the accepted attempt instead of starting a second restart. A differing newer configuration read while an attempt is in flight is accepted as a follow-up; it is never recorded as applied while only the older attempt runs. After a timeout, observe with `mcp_ls` or `ws_stat` rather than sending another reload.
 
@@ -327,6 +327,6 @@ Calls that change one node's workspace catalog (`ws_open`, `ws_close`) are seria
 
 - One alias in the host-wide workspace catalog; one canonical path per node. There are no workspace globs and no wildcards in `name`.
 - `ws_open` takes an absolute path; the other tools take an alias or a node filter.
-- `ws_close` names exactly one workspace and requires its millisecond `timeout`.
+- `ws_close` names exactly one workspace and accepts an optional millisecond `timeout` (default `10000`).
 - A workspace-relative path never escapes its root: a parent segment or an absolute path is refused with `path_invalid`.
 - There is no `ws_reload`; `lsp_reload` and `mcp_reload` are the two configuration reloads.

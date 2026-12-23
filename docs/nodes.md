@@ -24,7 +24,7 @@ The `Target` cell is the exact string later calls pass as `target` (`node:<name>
 
 Listing is a registry read: it contacts no node and works while every node is offline. Its selector is a line range over that table with the default `folded:1-2000`; a page with more carries `next_selector`.
 
-`node_info` renders one document: one generated line per present fact (`Node`, `Status`, `Machine`, `Node ID`, `Version`, `Agents root`, `Capabilities`), then `## Description` and the operator's own lines. Omitting the selector asks for the default `folded:1-2000` page; `raw` suppresses line numbers. Identity and metadata are always complete, and a partial description carries `next_selector`. Selection happens over the host registry's retained full text, so offline info pages the same way and no node RPC is reintroduced. The `global` target answers from what the host really has: with no description the document has no description section rather than invented prose.
+`node_info` renders one document: one generated line per present fact (`Node`, `Status`, `Machine`, `Node ID`, `Version`, `Agents root`, `Capabilities`, and, when the node provides a valid one, a resolved default working directory), then `## Description` and the operator's own lines. If shown, the default directory is visible only to an authorized caller and exposes no added environment. Omitting the selector asks for the default `folded:1-2000` page; `raw` suppresses line numbers. Identity and metadata are always complete, and a partial description carries `next_selector`. Selection happens over the host registry's retained full text, so offline info pages the same way and no node RPC is reintroduced. The `global` target answers from what the host really has: with no description the document has no description section rather than invented prose.
 
 A `node_ls` row carries the registry projection:
 
@@ -88,11 +88,13 @@ direnv_timeout_ms = 30000
 [shells]
 bash = "/bin/bash"
 sh = "/bin/sh"
+default_workdir = "/home/dev/proj"
 ```
 
 - `node_id`, `name`, `sigil`, `description`, and `machine` are the identity and display fields. `description` is capped at 4 KiB; `machine` is display-only.
-- `global_shell` is the execution policy for `shell`: when it is `false` (the default), `workdir` must lie inside an open workspace. A node that allows global shells sets it to `true`.
-- `[shells]` declares the families this node can run and their absolute paths. A family that is missing or not executable is advertised as unavailable rather than replaced.
+- `[shells] default_workdir` is an optional absolute directory a node uses when `shell.workdir` or `glob.path`/`grep.path` is omitted. It must name an existing directory; an explicitly configured `/` is allowed, while an invalid configured value or non-directory fails without fallback. If it is absent, a node resolves the executing user's effective HOME or system user directory, then a trusted non-root startup directory; it never reads the dsh host's HOME and never automatically falls back to `/`. When no valid directory exists, the caller must pass a workdir/path explicitly.
+- `global_shell` is the execution policy for `shell`: when it is `false` (the default), the resolved `workdir` must lie inside an open workspace, including when `workdir` was omitted and resolved by the node. A node that allows global shells sets it to `true`.
+- `[shells]` declares the families this node can run and their absolute paths, plus the optional `default_workdir`. A family that is missing or not executable is advertised as unavailable rather than replaced.
 - `[environment]` controls direnv for the node: whether it runs when a workspace opens, which binary to use, and its budget.
 - `[mcp] idle_ms` applies only to workspace `.mcp.json` servers: it is how long an unused server may stay running before the node reclaims it, defaults to `900000`, and `0` never reclaims.
 - `[mcp.servers.<name>]` declares a node-resident MCP server. For stdio, use a non-empty `command` with optional `type = "stdio"`, `args`, `env` and `cwd`. Environment values expand `${VAR}` at start; a relative `cwd` resolves from the `weaved.toml` directory. For network endpoints, set `type = "http"` or `type = "sse"` and an absolute `url` instead; see `docs/workspaces.md` for header and transport rules. `enabled` defaults to `true`.
@@ -118,7 +120,7 @@ A node has two filesystem roots, and weaved writes only one of them:
 - One weaved process binds one node identity. A reconnect with the same `node_id` replaces the old connection.
 - A different `node_id` that claims an alias still held by a live node is refused as `name_conflict` (close code `4007`).
 - Heartbeat: a ping every 20 seconds; 45 seconds without a pong marks the node offline, and requests still in flight fail with `node_offline`.
-- A version mismatch closes the connection with `version_mismatch` and is never retried automatically.
+- A version mismatch closes the connection with `version_mismatch` and is never retried automatically. The current wire version is `"4"`: a `"3"` host or node is refused at the handshake. Upgrade `weaved` and the host plugin together; mixed protocol versions are not supported.
 - A node restart drops its workspaces, language servers, MCP servers, and jobs. Workspace names must be reopened, and old job ids answer `gone`.
 
 ## Devcontainers
@@ -153,3 +155,4 @@ A devcontainer is a provisioning layer, not a weaved backend: weaved is installe
 - A `node_ls` row carries the node's description and `target` in `value`; the table body keeps only target, alias, status, and machine. `node_ls` never advertises `node:global`, because `global` is the virtual host target.
 - A description is at most 4096 bytes and must not contain NUL.
 - `node_ls` has no target; `node_info` accepts only `global` or `node:<name>`.
+- `default_workdir`, when present, must be an absolute existing directory; it is used only as the safe default resolution described above, never as an automatic fallback across errors.

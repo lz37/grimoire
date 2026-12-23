@@ -4,25 +4,25 @@ Fifteen flat tools talk to language servers running on the selected node, inside
 
 ## The fifteen tools
 
-Every `lsp_*` tool accepts only a workspace target, `ws:<workspace>`; omitting `target` is allowed only when this Agent's default target is a workspace. A `global` or `node:` target is refused as `target_invalid` (`kind_not_allowed`) before any request is sent. Every call also requires `timeout` in **seconds**, between 5 and 300.
+Every `lsp_*` tool accepts only a workspace target, `ws:<workspace>`; omitting `target` is allowed only when this Agent's default target is a workspace. A `global` or `node:` target is refused as `target_invalid` (`kind_not_allowed`) before any request is sent. Every call accepts an optional `timeout` in **seconds**, between 5 and 300 when supplied. The default is 30 seconds for ordinary calls and 60 seconds for `lsp_diagnostics` and `lsp_reload`. An explicit `null`, zero, negative, fractional, out-of-range, or overflowing value is rejected, not converted or replaced.
 
 | Tool                  | Arguments                                                                                      | Does                                                                    |
 | --------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `lsp_ls`              | `target?`, `selector?`, `timeout`                                                              | List the workspace's servers and their lifecycle status.                |
-| `lsp_stat`            | `target?`, `selector?`, `timeout`                                                              | Report lifecycle and indexing status for every server.                  |
-| `lsp_capabilities`    | `target?`, `path?`, `selector?`, `timeout`                                                     | Describe the capabilities of matching servers, or all servers.          |
-| `lsp_diagnostics`     | `target?`, `path`, `selector?`, `timeout`                                                      | Return each matching server's diagnostics for that document.            |
-| `lsp_definition`      | `target?`, `path`, `line`, `column?` or `symbol?`, `selector?`, `timeout`                      | Return where the symbol is defined, per server.                         |
-| `lsp_implementation`  | `target?`, `path`, `line`, `column?` or `symbol?`, `selector?`, `timeout`                      | Return implementations, per server.                                     |
-| `lsp_type_definition` | `target?`, `server?`, `path`, `line`, `column?` or `symbol?`, `selector?`, `timeout`           | Return type definitions, per server.                                    |
-| `lsp_references`      | `target?`, `server?`, `path`, `line`, `column`, `include_declaration?`, `selector?`, `timeout` | Return references, per server. `include_declaration` defaults true.     |
-| `lsp_hover`           | `target?`, `path`, `line`, `column`, `selector?`, `timeout`                                    | Return hover text, per server.                                          |
-| `lsp_symbols`         | `target?`, `server?`, `path`, `query?`, `selector?`, `timeout`                                 | List symbols in one file, or search workspace symbols with `path: "*"`. |
-| `lsp_code_actions`    | `target?`, `path`, `line`, `column?` or `symbol?`, `query?`, `apply?`, `selector?`, `timeout`  | List code actions, or apply one with `apply: true`.                     |
-| `lsp_rename`          | `target?`, `path`, `line`, `column?` or `symbol?`, `new_name`, `apply?`, `timeout`             | Rename a symbol and its references; `apply: false` previews.            |
-| `lsp_rename_file`     | `target?`, `path`, `new_name`, `apply?`, `timeout`                                             | Move a file and rewrite imports; `apply: false` previews.               |
-| `lsp_request`         | `target?`, `query`, `payload?`, `path?`, `line?`, `column?`, `symbol?`, `timeout`              | Send one raw LSP method with a JSON payload.                            |
-| `lsp_reload`          | `target?`, `server?`, `timeout`                                                                | Re-read LSP configuration and restart one server, or every server.      |
+| `lsp_ls`              | `target?`, `selector?`, `timeout?`                                                             | List the workspace's servers and their lifecycle status.                |
+| `lsp_stat`            | `target?`, `selector?`, `timeout?`                                                             | Report lifecycle and indexing status for every server.                  |
+| `lsp_capabilities`    | `target?`, `path?`, `selector?`, `timeout?`                                                    | Describe the capabilities of matching servers, or all servers.          |
+| `lsp_diagnostics`     | `target?`, `path`, `selector?`, `timeout?`                                                     | Return each matching server's diagnostics for that document.            |
+| `lsp_definition`      | `target?`, `path`, `line`, `column?` or `symbol?`, `selector?`, `timeout?`                     | Return where the symbol is defined, per server.                         |
+| `lsp_implementation`  | `target?`, `path`, `line`, `column?` or `symbol?`, `selector?`, `timeout?`                     | Return implementations, per server.                                     |
+| `lsp_type_definition` | `target?`, `server?`, `path`, `line`, `column?` or `symbol?`, `selector?`, `timeout?`          | Return type definitions, per server.                                    |
+| `lsp_references`      | `target?`, `server?`, `path`, `line`, `column`, `include_declaration?`, `selector?`, `timeout?` | Return references, per server. `include_declaration` defaults true.     |
+| `lsp_hover`           | `target?`, `path`, `line`, `column`, `selector?`, `timeout?`                                   | Return hover text, per server.                                          |
+| `lsp_symbols`         | `target?`, `server?`, `path`, `query?`, `selector?`, `timeout?`                                | List symbols in one file, or search workspace symbols with `path: "*"`. |
+| `lsp_code_actions`    | `target?`, `path`, `line`, `column?` or `symbol?`, `query?`, `apply?`, `selector?`, `timeout?` | List code actions, or apply one with `apply: true`.                     |
+| `lsp_rename`          | `target?`, `path`, `line`, `column?` or `symbol?`, `new_name`, `apply?`, `timeout?`            | Rename a symbol and its references; `apply: false` previews.            |
+| `lsp_rename_file`     | `target?`, `path`, `new_name`, `apply?`, `timeout?`                                            | Move a file and rewrite imports; `apply: false` previews.               |
+| `lsp_request`         | `target?`, `query`, `payload?`, `path?`, `line?`, `column?`, `symbol?`, `timeout?`             | Send one raw LSP method with a JSON payload.                            |
+| `lsp_reload`          | `target?`, `server?`, `timeout?`                                                               | Re-read LSP configuration and restart one server, or every server.      |
 
 `path` follows the file rules: relative for a `ws:` target (the only target these tools accept). `server` is optional where it appears and narrows the call to one configured server; omitting it lets the node choose among the servers that match the path, or act on all servers for `lsp_reload`.
 
@@ -36,9 +36,9 @@ Every tool that answers with a document takes the same line selector over the Ma
 
 `lsp_ls`, `lsp_stat`, `lsp_capabilities`, `lsp_diagnostics`, `lsp_definition`, `lsp_implementation`, `lsp_type_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, and `lsp_code_actions` all page the rendered answer as text. A location, diagnostic, symbol, code-action, or server-table row is one logical document line and may fold into several display lines; `folded:` counts those display lines. No tool carries a separate item-count field; a section heading states its own count. A page that leaves lines unread carries `next_selector`, and the continuation names the same flat tool with the request to repeat.
 
-Each tool's structured value is the RPC result object, whose `page` carries the rendered document shown as text; `lsp_ls` returns the workspace status result with its `page`. `lsp_request` has no selector. It runs its method once; when the reply crosses the inline budget the whole document is sealed in the caller's result store, and the answer names the id plus a `result_read` selector for later pages. `lsp_rename`, `lsp_rename_file`, and `lsp_reload` return receipts and take no selector.
+Each tool's structured value is the RPC result object, whose `page` carries the rendered document shown as text; `lsp_ls` returns the workspace status result with its `page`. `lsp_request` has no selector. It runs its method once; when the reply crosses the inline budget the whole document is sealed in the caller's result store, and the answer carries a trusted read receipt for later pages. `lsp_rename`, `lsp_rename_file`, and `lsp_reload` return receipts and take no selector.
 
-`lsp_stat` and `lsp_capabilities` page the current live state, so their document can change between calls; a sealed `lsp_request` reply is immutable. Neither kind of page ever allocates a result id.
+`lsp_stat` and `lsp_capabilities` page the current live state, so their document can change between calls; a sealed `lsp_request` reply is immutable. Neither kind of page ever creates a stored result.
 
 `line` and `column` are **1-based and counted in characters**, not bytes and not UTF-16 code units. The node converts the pair to the position LSP speaks by reading the document, so a line with non-ASCII text before the column still addresses the character you meant. Where the declaration offers `symbol`, it is a substring of the symbol name; `#N` selects the Nth match on that line, and the node resolves it without the host inventing a column.
 
@@ -56,7 +56,7 @@ Every answering flat tool returns the RPC result object itself as its structured
 }
 ```
 
-`text` is the rendered Markdown the model reads (with line numbers unless `raw`). `first_line`, `last_line`, `total_lines`, `truncated`, and optional `next_selector` describe the page, not a second answer. `lsp_request` is the exception: its `page` may also be sealed in the result store and name a `result_id`. `lsp_ls` returns `workspace.status` with `view: "lsp"`, so its result is the workspace status object with a `page`; `lsp_stat` and `lsp_capabilities` add their own structured fields beside `page` (below). `lsp_rename`, `lsp_rename_file`, and `lsp_reload` return receipts and have no page or selector.
+`text` is the rendered Markdown the model reads (with line numbers unless `raw`). `first_line`, `last_line`, `total_lines`, `truncated`, and optional `next_selector` describe the page, not a second answer. `lsp_request` is the exception: its `page` may also be sealed in the result store with a trusted read receipt. `lsp_ls` returns `workspace.status` with `view: "lsp"`, so its result is the workspace status object with a `page`; `lsp_stat` and `lsp_capabilities` add their own structured fields beside `page` (below). `lsp_rename`, `lsp_rename_file`, and `lsp_reload` return receipts and have no page or selector.
 
 ### list and stat
 
@@ -385,7 +385,7 @@ With `apply: true`, `query` (title substring or 1-based index) selects one actio
 
 `lsp_request` sends one raw LSP method and its JSON parameters to one server — the RPC `server` field when named, otherwise the first startable entry the workspace declares (the flat contract exposes `query` and a JSON-string `payload`, parsed before sending). With `payload` omitted, the node builds parameters from `path`, `line`, `column`, `symbol`, and `query` when present; an explicit `payload: null` is sent as `null`, not treated as absent. It is the escape hatch for methods the flat tools do not cover.
 
-The call runs the method exactly once and answers `{ workspace, server, method, result, page, result_id? }`:
+The call runs the method exactly once and answers `{ workspace, server, method, result, page }`, plus a trusted read receipt when the page is sealed:
 
 ````json
 {
@@ -405,8 +405,8 @@ The call runs the method exactly once and answers `{ workspace, server, method, 
 
 - `result` is the server's answer unchanged.
 - A string answer is supplied line for line, exactly as the server wrote it; every other JSON value, `null` included, becomes one deterministic fenced JSON block with two-space layout and sorted object keys, so a real `null` answer stays distinguishable from a failed call.
-- When the document fits the fixed 50 KiB inline budget, `page` holds it whole and there is no `result_id`. A larger reply is sealed in the caller's result store and `result_id` names it; the body then carries a `next:` hint with the `result_read` call and selector for the rest of that same document.
-- Later pages read the sealed copy. The method is never replayed for a page, so a call count does not increase and a stateful method does not run twice.
+- When the document fits the fixed 50 KiB inline budget, `page` holds it whole and there is no stored-result receipt. A larger reply is sealed in the caller's result store and the trusted receipt gives the `read` arguments (`target: "result"`, `path`, `selector`); the answer then carries a `stored: read ...` or `next: read ...` hint for the rest of that same document.
+- Later pages call `read` with `target: "result"` using the receipt; the method is never replayed for a page, so a call count does not increase and a stateful method does not run twice. Calls continue to recheck the original Agent, current permissions, and ownership.
 - A reply that cannot be stored whole — past the result store's retention — is `overloaded` with `data.reason: "result_too_large"`; it is never saved truncated. A protocol error stays an error rather than becoming a successful page.
 
 ### reload
@@ -432,7 +432,7 @@ The call runs the method exactly once and answers `{ workspace, server, method, 
 }
 ```
 
-The required `timeout` is the caller's wait budget in seconds, not a cancellation token: an accepted reload continues after expiry, which answers `timeout` with `data.reason: "lsp_reload_in_progress"`. A concurrent reload of the same server joins the accepted attempt instead of starting a second one. After a timeout, observe with `lsp_stat` rather than sending another reload.
+- `timeout` is optional and defaults to 60 seconds. It is the caller's wait budget in seconds, not a cancellation token: an accepted reload continues after expiry, which answers `timeout` with `data.reason: "lsp_reload_in_progress"`. A concurrent reload of the same server joins the accepted attempt instead of starting a second one. After a timeout, observe with `lsp_stat` rather than sending another reload.
 
 ## Configuration: `.lsp.json`
 
@@ -531,7 +531,7 @@ When an enabled provider finds a new LSP configuration example, a workspace `ws_
 ## Limits
 
 - Every LSP operation is workspace-only; `global` and bare `node:` targets have no language servers.
-- Every call requires a timeout in seconds between 5 and 300.
+- Every call accepts an optional timeout in seconds between 5 and 300 when supplied: 30 seconds by default for ordinary calls, 60 seconds for `lsp_diagnostics` and `lsp_reload`.
 - Diagnostics waits at most 1000 ms for its version; the call's own deadline still applies.
 - `lsp_ls` and `lsp_stat` start nothing. Navigation and hover ask only servers already tracking the document; every other answering call, including `lsp_request`, may start a matching server.
 - `lsp_request` executes once; pages after the inline window read the sealed result and never re-run the method.

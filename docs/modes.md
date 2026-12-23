@@ -7,7 +7,7 @@ Grimoire is a dsh **agent preset**, not a replacement for dsh's default tools.
 | preset     | local tools                  | remote tools                                                                                       | `grimoire-workflow` |
 | ---------- | ---------------------------- | -------------------------------------------------------------------------------------------------- | ------------------- |
 | `standard` | dsh defaults                 | none                                                                                               | no                  |
-| `grimoire` | masked by the mode installer | 42 flat tools: `node_ls`, `ws_open`, `read`, `shell`, `mcp_tool_call`, `lsp_definition`, `wait`, … | yes                 |
+| `grimoire` | masked by the mode installer | 40 flat tools: `node_ls`, `ws_open`, `read`, `shell`, `mcp_tool_call`, `lsp_definition`, `wait`, … | yes                 |
 
 The declaration ships with the plugin: `dsh-grimoire` registers the `grimoire`
 preset through `agentPresets` as soon as the composition provides that service,
@@ -43,7 +43,7 @@ session mounts or removes the remote tools, masks, and workflow prompt before
 the next turn. Standard Agents receive no Grimoire notices and keep their
 local read/shell.
 
-The 42 contract tools include 41 core tools and one host-owned `subagent`. The
+The 40 contract tools include 39 core tools and one host-owned `subagent`. The
 `subagent` wrapper takes the built-in name because the policy table masks the
 built-in first; it accepts only `description`, `prompt`, `default_target`, and
 `permissions`, starts the same activation provider, and owns the single completion
@@ -74,19 +74,50 @@ must also set `preset.enabled: false`.
 
 ## Where results live
 
-A node or workspace `shell` result that is too large to inline, a background job, an oversized `mcp_tool_call` answer, and an oversized `lsp_request` reply are written by the selected node to its own `streams` directory (one append-only JSONL per result) and answered with an id;
-`result_read { target, id, selector }` pages it on its original target. A `ws:` result
-is not visible via a `node:` alias. The dsh host keeps no copy or index
-of those node results. A `global` `mcp_tool_call` instead uses a dedicated host
-result directory, by default `grimoire/results` under dsh home with mode 0700. A
-trusted plugin setting may move that directory; model calls and global files
-cannot. The host provider runs the same Rust `result-core` through WASM, so ids,
-ownership, JSONL bytes, pages, retention, and continuation are identical to the
-node provider. Global files never become results.
+A node or workspace `shell` result that is too large to inline, a background job,
+an oversized `mcp_tool_call` answer, and an oversized `lsp_request` reply are
+**stored results**. The captured body stays with the original execution provider:
+a node/workspace provider for node work, or the host provider for global MCP
+work. `read` lists and pages them through the read-only resource target
+`result`:
 
-On either provider, reopening after its owner's restart seals files left open by
-the previous process as incomplete; closed files remain subject to the same idle
-TTL, absolute lifetime, and quota rules.
+```text
+read({ target: "result", path: "." }) // this Agent's visible results
+read({ target: "result", path: "<opaque-id>", selector: ["-200"] })
+```
+
+- The old public `result_read` and `result_ls` tools are retired; there are no
+  aliases or URI entry points. `result` is only a read-only resource target for
+  `read`, never an execution target or a saved default.
+- The host keeps the recoverable logical addressing needed to resolve and list
+  results; it does not move the body away from its provider or preload full
+  bodies for a page. A logical ID is deployment-unique, non-reusable, and
+  opaque: it is not a provider-local id, job id, target alias, path, storage
+  path, or URI. Provider-local ids may collide without making one result
+  readable through another's address.
+- Every read rechecks the original Agent, current tool permissions, and original
+  execution ownership, and the source provider rechecks ownership. Reading files
+  does not grant access to arbitrary results, and knowing an ID does not grant
+  access. Unauthorized, unknown, and expired results are indistinguishable as
+  `gone` with `data.reason: "result_unavailable"`; only the authorized original
+  owner may be told the
+  provider is temporarily offline. Workspace results stay bound to the original
+  Agent, alias, and canonical root; reopening the alias on another directory does
+  not transfer access, and a `node:` alias cannot substitute for workspace
+  ownership. Restoring the original identity and binding permits continuation of
+  unexpired results.
+- Listing returns only records currently visible to this Agent with stable
+  pagination and does not fetch bodies or renew leases. Registration succeeds
+  before a logical ID is published: background admission, repeat delivery,
+  restart recovery, and completion notices use the same reference. If
+  registration fails, the execution fact remains without a dead link and is not
+  replayed. A late notice after reclamation cannot revive a result. Global files
+  never become results.
+
+Results remain subject to the provider's idle TTL, absolute lifetime, and quota
+rules. Reopening after the provider's restart seals files left open by the
+previous process as incomplete; closed results remain subject to the same
+limits.
 
 Global MCP servers are declared only in the trusted `dsh-grimoire` plugin `mcp` map. Each entry must use `type: "http"` (Streamable HTTP) or `type: "sse"` (legacy HTTP+SSE). Replace old host commands with network endpoints, or configure them explicitly on a node or workspace. A command, even in an otherwise valid network entry, is refused rather than run or forwarded.
 
@@ -102,25 +133,29 @@ Global MCP servers are declared only in the trusted `dsh-grimoire` plugin `mcp` 
 }
 ```
 
-The host connects at plugin start and keeps its connections without an idle TTL, even with no node online. An update to just this map delivered by the plugin host reports pending changes; use `mcp_reload` with `target: "global"`, `server` and a timeout in milliseconds to apply one. It uses the latest trusted map, not a reread of a file. Restarting the plugin is a new startup. The model-writable global files and any host `.mcp.json` are never configuration sources. See `docs/workspaces.md` for endpoint and credential rules.
+The host connects at plugin start and keeps its connections without an idle TTL, even with no node online. An update to just this map delivered by the plugin host reports pending changes; use `mcp_reload` with `target: "global"`, `server` and an optional timeout in milliseconds (default `60000`) to apply one. It uses the latest trusted map, not a reread of a file. Restarting the plugin is a new startup. The model-writable global files and any host `.mcp.json` are never configuration sources. See `docs/workspaces.md` for endpoint and credential rules.
 
 ## Selectors
 
 Every paged reading tool takes one shared `selector`; the mode plane forwards it
-unchanged. Remote file, result, MCP, and shell-result reads parse and page on the
-node. Host-local collections, host MCP text, and global results use the shared
-Rust cores through their native or WASM providers. The dsh-grimoire mode plane
-never parses a selector, computes a page, or rewrites a continuation.
+unchanged. File and MCP text reads page on the selected provider, and stored
+result reads through `read` with `target: "result"` page on the result's
+original provider. The dsh-grimoire mode plane never parses a selector, computes
+a page, or rewrites a continuation.
 
-Each declaration uses one line profile: logical lines with the `folded:` overlay, so `folded:1-2000` is the default page for every document — file text, results, MCP text, node and workspace catalogs, LSP answers, and search listings. `raw` means only "drop the `N:` prefix" and is accepted wherever text is read; `img` is an exclusive mode of `read`. Item and real-line profiles are retired, not aliases kept for compatibility.
+Each declaration uses one line profile: logical lines with the `folded:` overlay, so `folded:1-2000` is the default page for every document — file text, results, MCP text, node and workspace catalogs, LSP answers, and search listings. `raw` means only "drop the `N:` prefix" and is accepted wherever text is read; `img` is an exclusive mode of file `read`, never accepted on the `result` target. Item and real-line profiles are retired, not aliases kept for compatibility.
 
 ## Retired surface
 
 The virtual `res://` tool surface is gone, and so is the old model of one
 default-setting tool plus grouped listing/calling tools for nodes, workspaces,
-global files, results, MCP, LSP, and jobs. Every call names one `target` —
-`global`, `node:<node>`, or `ws:<workspace>` — and a `path` whose form follows
-that target.
-Lists return fields and the model copies them. Protocol `"3"` matches exactly: a
-`"2"` peer is rejected at the handshake, so there is no old-peer selector path.
+global files, results, MCP, LSP, and jobs. Every call that runs work names one
+execution target — `global`, `node:<node>`, or `ws:<workspace>` — and a `path`
+whose form follows that target. `read` alone also accepts the read-only resource
+target `result`; `result_read` and `result_ls` are retired with no aliases, old
+parameters, or URI entry points.
+Lists return fields and the model copies them. Protocol `"4"` matches exactly: a
+`"3"` peer is rejected at the handshake, so there is no old-peer selector path
+and no mixed-version deployment. Upgrade the host plugin and every `weaved` node
+together.
 The global storage label `grimoire:global` is diagnostic text, not a route.

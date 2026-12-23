@@ -9,11 +9,18 @@ Use `glob` when you want names, `grep` when you want text.
 | Field      | Notes                                                                                  |
 | ---------- | -------------------------------------------------------------------------------------- |
 | `target`   | `node:<node>` or `ws:<workspace>`. Omit to use this Agent's default target.            |
-| `path`     | Required. The root to walk: relative for `ws:`, absolute for `node:`.                  |
+| `path`     | Optional. The root to walk: relative for `ws:`, absolute for `node:`. Omitting it uses the target's safe default directory. |
 | `pattern`  | Required. A glob for `glob`; a Rust regular expression for `grep`.                     |
 | `selector` | Line ranges over the rendered document. Default `["folded:1-2000"]`; `raw` drops `N:`. |
 
 `path` follows the file path rules (`docs/files.md`): relative and inside the workspace root for a `ws:` target, absolute for a `node:` target. The root must exist. A wildcard in `path` is a literal path character, and a path that contains one is usually just not found. Every path in a result uses the same spelling: the node's native absolute path for `node:`, and the path relative to the workspace root for `ws:` — not relative to the searched subdirectory. The `global` target is not accepted, because the global layer is not a filesystem to walk.
+
+When `path` is omitted, the search reuses the target's safe default root:
+
+- For `ws:`, that is the workspace root `.`.
+- For `node:`, the node resolves, in order, an explicitly configured `[shells] default_workdir`, the executing user's effective HOME or system user directory, and a trusted non-root startup directory. It never reads the dsh host's HOME and never automatically falls back to `/`. If no valid directory is available, the caller must supply `path`.
+- An explicitly configured `/` is allowed only as an explicit node default. Invalid configuration, an explicit empty or `null` path, an out-of-bounds path, or a non-directory fails without fallback.
+- Omitting `path` never creates a full-disk or `global` search; the same path shape, permissions, and target checks apply as for an explicit path. Search results use the same page and selector rules as before.
 
 ## glob
 
@@ -106,6 +113,7 @@ Use `glob` when you want names, `grep` when you want text.
 
 - One root per call on one node or workspace.
 - One pattern per call.
+- `path` is optional and defaults only to the target's safe root; it never defaults to `/`, host HOME, or a whole filesystem.
 - No fixed match cap: the selector serves the requested lines of the complete result set.
 - Ignore rules and hidden-entry rules apply; there is no flag to include them.
 - No node-wide or cross-node search, and no global search.

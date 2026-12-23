@@ -1,8 +1,8 @@
 # Files
 
-Four tools: `read`, `write`, `edit`, and `delete`. Every one runs on the target the call resolves: a node, a workspace on a node, or the host's global storage layer. There is no fallback to the dsh host for a node or workspace call, and no local file layer.
+Four tools: `read`, `write`, `edit`, and `delete`. Every filesystem call runs on the target it resolves: a node, a workspace on a node, or the host's global storage layer. There is no fallback to the dsh host for a node or workspace call, and no local file layer. `read` alone also accepts the read-only resource target `result` for stored execution results; it never reads a file through that target, changes a default target, or accepts `img` there.
 
-`read` answers a file window or a directory listing, decided by the target provider. An image is a `read` whose selector carries exactly one image token; there is no separate image tool, no `mode` argument, and no image suffix on a path.
+`read` answers a file window or a directory listing, decided by the target provider. An image is a file `read` whose selector carries exactly one image token; there is no separate image tool, no `mode` argument, and no image suffix on a path.
 
 ## Targets and paths
 
@@ -11,6 +11,7 @@ Four tools: `read`, `write`, `edit`, and `delete`. Every one runs on the target 
 | `ws:<workspace>` | Relative to that workspace root.                                                                         |
 | `node:<node>`    | Absolute.                                                                                                |
 | `global`         | A path in the global virtual layer: `.` is the root, `AGENTS.md` and `skills/<name>/SKILL.md` are files. |
+| `result`         | `read` only: exact `.` lists this Agent's visible stored results; otherwise a system-issued opaque 32-character lowercase hexadecimal logical result ID. Not a filesystem path. |
 
 ```json
 { "target": "node:dev", "path": "/home/dev/proj/src/a.ts" }
@@ -24,6 +25,9 @@ Four tools: `read`, `write`, `edit`, and `delete`. Every one runs on the target 
 | `ws:`    | `..` segment → `path_invalid` (`traversal`)                    |
 | `node:`  | relative path → `path_invalid` (`not_absolute`)                |
 | any      | empty → `path_invalid` (`empty`), NUL → `path_invalid` (`nul`) |
+| `result` | accepted only by `read`; exact `.` lists, and any other path must be a system-issued opaque logical result ID. Missing, `null`, empty/whitespace, `./`, multi-segment, traversal, and URI forms are rejected with `bad_frame` (`data.reason: "invalid_params"`, field `path`) without normalization. |
+
+`result` is a read-only resource target, not an execution location. It cannot be set as a default, and `shell`, MCP, LSP, `glob`, `grep`, writes, edits, deletes, workspace tools, and job control refuse it before dispatch. Explicit `target: "result"` neither reads nor changes this Agent's default and does not require `global` permission. A same-named file under a normal file target reads normally; the target, not the path spelling, decides whether this is a file read or a result read.
 
 The core checks the shape only. The node canonicalizes the path and decides the target filesystem's own rules: case sensitivity, drive letters, UNC paths, symlinks. An absolute path is recognized in POSIX form (`/`, `//`) and Windows form (`\\`, `C:\`).
 
@@ -35,9 +39,9 @@ The core checks the shape only. The node canonicalizes the path and decides the 
 
 | Field      | Notes                                                                                                                                                     |
 | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `target`   | `global`, `node:<node>`, or `ws:<workspace>`; omit to use this Agent's default target.                                                                    |
-| `path`     | Required. Follows the table above.                                                                                                                        |
-| `selector` | Logical ranges (`"100-200"`, `"-100"`, `"100+20"`), folded ranges (`"folded:1-2000"`), `"raw"`, or one image token. Omitting it asks for `folded:1-2000`. |
+| `target`   | `global`, `node:<node>`, or `ws:<workspace>`; omit to use this Agent's default target. `result` is accepted only here and is a read-only resource target, never a default. |
+| `path`     | Required. For filesystem and global targets follows the table above; for `result` it is exact `.` or an opaque logical result ID. |
+| `selector` | Logical ranges (`"100-200"`, `"-100"`, `"100+20"`), folded ranges (`"folded:1-2000"`), `"raw"`, or one image token for file targets. Omitting it asks for `folded:1-2000`. The `result` target accepts text selectors only, never image tokens. |
 
 The text selector is a list of tokens; `raw` is accepted only for text:
 
@@ -99,6 +103,25 @@ The provider stats the path once before reading and once after:
 - `version` is an opaque observation token for the bytes that were read. It is data, not an argument: you never pass it to another call, and the plugin carries the observation into your next `write` or `edit`. A file that changed between the two stats answers `upstream_error` with `data.reason: "file_changed"` instead of a version for bytes that are already stale.
 - A path that exists but is not regular text answers `path_invalid` with `data.reason: "illegal_on_target"` and a `detail` of `not_a_regular_file` or `not_utf8`. Reading never starts a language server.
 
+### Stored results
+
+With `target: "result"`, `read` lists this Agent's visible stored results when `path` is exactly `.`, or pages one captured result when `path` is an opaque logical result ID:
+
+```json
+{ "target": "result", "path": "." }
+{ "target": "result", "path": "8c3f2a91b4d74e6f9a0c1d2e3f4a5b6c", "selector": ["-200"] }
+```
+
+- List and content pages use the same logical-line, folding, `raw`, and `next_selector` rules as other reading tools, but never accept `img`. A continuation keeps `target: "result"` and the same `path`; only `selector` changes. Open streams, missing heads, truncation, and incomplete facts remain visible, and continuation never reruns the producing command or RPC.
+- The list contains only records currently visible to this Agent, with the logical ID in the `Result` column. Listing does not fetch bodies, broadcast to other providers, or renew a result lease. A read fetches only the requested page from the original provider.
+- To recover earlier output, inspect the original target with `node_info` (global or node) or `ws_stat` (workspace). The host checks up to 64 metadata entries for this Agent per target and store, once per node connection or global host session. After a node reconnects, inspect it again to pick up streams closed while disconnected. Inspection neither copies the output nor extends its lifetime. Node results without a verifiable producing identity, including untagged pre-v4 files, are not imported. An online node must identify the original store before its receipts become visible or readable again.
+- A trusted receipt supplies directly reusable arguments of the form `{ "target": "result", "path": "...", "selector": [...] }`; these exact arguments can be passed to `read`. Programmatic callers see the same reference at `execution.stored` with no `.id`; model-facing hints print it as `read with read { ... }`, `stored: read { ... }`, `next: read { ... }`, or `; read: read { ... }`. A business payload field with a similar name is not a trusted reference.
+- The logical ID is not a physical locator: it is not a provider-local id, job id, node/workspace alias, filesystem path, storage path, or URI, and it does not reveal where the provider stores the result.
+- Every read rechecks the original Agent, current tool permissions, and original execution ownership; the source provider rechecks ownership. File-read permission does not grant access to arbitrary results, and knowing an ID does not grant access. Unauthorized, unknown, and expired results are indistinguishable as `gone` with `data.reason: "result_unavailable"`; only the authorized original owner may learn that the provider is temporarily offline.
+- The body stays with the original provider. Logical addressing is registered before an ID is published and is stable for the result's lifetime; a provider-local id collision never makes one result readable through another's address. Workspace results remain bound to the original Agent, alias, and canonical root: reopening the same alias on another directory does not transfer access, and a sibling workspace or enclosing `node:` target cannot read them. Restoring the original identity and binding permits reading unexpired results. Registration failure leaves the execution fact without a dead link and never replays the producer. A late notice cannot revive an expired result.
+- Reading a result never observes a file. It does not establish an observation for a same-named file and cannot authorize a later `write` or `edit` of that file.
+- A program reading a result receives one structured page, including its continuation when present. The page counts toward its byte budget, and a remote read uses the original provider's node concurrency limit, regardless of the current default target.
+
 ## write
 
 ```json
@@ -154,7 +177,7 @@ Prefer `write` for whole files and `edit` for one change.
 
 No file tool takes a `version`, a `reason`, or a preview argument.
 
-A text `read` of a file and an image read record the node-resolved path and the opaque `version` of those bytes; a successful `write` or `edit` records the new version, so a chain of mutations needs no reread. A directory read and the `glob`/`grep` searches do not observe a file: a search hit is not proof that the file was read, and editing that file without a read is refused by the node. A read that fails records nothing.
+- A text `read` of a file and an image read record the node-resolved path and the opaque `version` of those bytes; a successful `write` or `edit` records the new version, so a chain of mutations needs no reread. A directory read, a `read` of `target: "result"`, and the `glob`/`grep` searches do not observe a file: a search hit or result read is not proof that the file was read, and editing that file without a file read is refused by the node. A read that fails records nothing.
 
 The guard itself lives on the node, per connection link: one entry per canonical path for 10 minutes, capped at 4096 entries. The plugin only remembers versions to hand back and never stats or refuses locally; its in-memory record is shared by every call and Agent in this process, mirroring that link:
 
@@ -162,7 +185,8 @@ The guard itself lives on the node, per connection link: one entry per canonical
 - A file that changed since your read answers `precondition_failed` with `data.reason: "stale_version"`; nothing is overwritten. A file that disappeared is the same failure with the same reason.
 - A read older than the node's 10-minute window answers `precondition_failed` with `data.reason: "watch_expired"`. Reconnecting to a node starts that link with nothing observed on the node, so a remembered version answers `not_observed`.
 - A create that expected an absent path and found one answers `precondition_failed` with `data.reason: "already_exists"`.
-- Observations are shared per node link, not isolated per Agent: on the same link one Agent's read authorizes another Agent's mutation, and any mutation refreshes the version all callers see. A caller whose own read is older can therefore use another Agent's newer version instead of receiving `stale_version`.
+- Ordinary observations are shared per node link, not isolated per Agent: on the same link one Agent's ordinary read authorizes another Agent's mutation, and any mutation refreshes the version all callers see. A caller whose own read is older can therefore use another Agent's newer version instead of receiving `stale_version`.
+- Program reads do not authorize ordinary writes. A program can use the version of a complete read only within its own Agent and registration. A refused, partial or over-budget read supplies no new write authority.
 - A successful `delete` forgets the recorded versions of every removed path in that target scope (including every entry in `deleted` of a recursive delete); a following `write` to the same scope is a guarded create, not a stale-version edit against bytes that are gone. Entries reported in `failed` are still on disk and keep their observations. A separate scope that still holds a pre-delete version (for example the same file read through `node:` and deleted through `ws:`) is not rewritten by that delete.
 
 The guard is checked on disk immediately before the rename, so a change that lands while the node is writing also fails the mutation instead of being silently replaced.
@@ -218,8 +242,9 @@ When the deployment enables format-on-write, a `write` or `edit` inside a worksp
 | `path_invalid`                     | Shape, traversal, `not_found`, `not_empty`, `too_many_entries`, `illegal_on_target`.        |
 | `precondition_failed`              | `not_observed`, `watch_expired`, `stale_version`, or `already_exists`; nothing was written. |
 | `edit_no_match` / `edit_ambiguous` | Literal replacement found nothing, or several matches without `replace_all`.                |
-| `bad_frame`                        | A selector mixes coordinate systems or combines image and text tokens.                      |
+| `bad_frame`                        | A result path is malformed, or a selector mixes coordinate systems or combines image and text tokens. |
 | `upstream_error`                   | The node or global provider failed, including `data.reason: "file_changed"` during a read.  |
+| `gone`                             | Unknown, unauthorized, or expired stored result on `target: "result"` (`data.reason: "result_unavailable"`). |
 | `timeout` / `cancelled`            | The call's deadline elapsed, or it was cancelled.                                           |
 
 ## Limits
@@ -229,3 +254,4 @@ When the deployment enables format-on-write, a `write` or `edit` inside a worksp
 - `write` replaces the whole file; `edit` is a literal replacement, not a regex or a patch.
 - `delete` removes one entry, or one tree when `recursive` is true, capped at 10 000 entries.
 - Global files are text only; the global target has no image, shell, search, LSP, or job surface.
+- The `result` target is a read-only resource target, not a filesystem target: it supports listing and page reads only, never image tokens, writes, search, execution, or file observations.
