@@ -3,13 +3,16 @@ import path from 'node:path'
 
 import { object } from 'e2e/harness/arguments'
 
-import { providerError } from './inference.ts'
-import { gradeComputer, reloadEvidence } from './score.ts'
-import { callGaps, failures, traceCalls } from './trace.ts'
+import { failures } from './metrics/activity.ts'
+import { reloadEvidence } from './review/handoff.ts'
+import { gradeComputer } from './tasks/computer.ts'
+import { callGaps, traceCalls } from './trace/calls.ts'
+import { providerError } from './trace/inference.ts'
 
-import type { ReceiverCall } from './blame.ts'
-import type { SdkEvidence } from './inference.ts'
-import type { ObservedRow, TurnWire } from './trace.ts'
+import type { ReceiverCall } from './review/blame.ts'
+import type { TurnWire } from './runtime/wire.ts'
+import type { SdkEvidence } from './trace/inference.ts'
+import type { ObservedRow } from './trace/rows.ts'
 
 interface Phase {
   mode: string
