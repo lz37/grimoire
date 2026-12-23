@@ -41,7 +41,7 @@ impl<T: BufRead + Seek + Send> Source for T {}
 pub trait Storage: Send + Sync {
   /// Namespace of the adapter's owner encoding. Changing this keeps old files
   /// visible to cleanup, but not to lookups under a different ownership rule.
-  fn owner_namespace(&self) -> &'static str {
+  fn owner_namespace(&self) -> &str {
     ""
   }
 
@@ -72,6 +72,23 @@ pub trait Storage: Send + Sync {
 pub trait Host: Send + Sync {
   /// Milliseconds since the Unix epoch.
   fn now_ms(&self) -> i64;
+  /// First epoch a fresh namespace uses when it has no epoch record.
+  ///
+  /// Native providers override this with unpredictable bits so a fresh
+  /// storage directory under the same node identity cannot reuse old result
+  /// addresses. The default keeps deterministic test and WASM harnesses.
+  fn initial_epoch(&self) -> io::Result<u64> {
+    Ok(1)
+  }
+  /// A native provider can rebase counters from an older, predictable namespace.
+  fn next_epoch(&self, previous: u64) -> io::Result<u64> {
+    previous.checked_add(1).ok_or_else(|| {
+      io::Error::new(
+        io::ErrorKind::InvalidData,
+        "result epoch cannot be incremented; refusing to reuse an address",
+      )
+    })
+  }
   /// Report a failed write, rewrite or close that the caller cannot see.
   fn warn(&self, message: &str);
 }

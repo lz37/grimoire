@@ -8,7 +8,7 @@
  * crate the node's native provider calls. The loader only:
  *
  * 1. passes the host's synchronous storage adapter (`bridge`) across the boundary
- *    once, at `openStore`;
+ *    once, at `openStore`, including its optional fresh-epoch seed;
  * 2. decodes the small JSON answers; and
  * 3. splits the `[u32 LE header length][header JSON][body]` frames the page and
  *    tail calls return, so a body is never re-encoded as JSON.
@@ -103,6 +103,11 @@ export interface ResultHostBridge {
   host: {
     /** Milliseconds since the Unix epoch. */
     nowMs(): number
+    /**
+     * Decimal u64 string for a fresh namespace's first epoch. Optional: an
+     * absent method keeps the deterministic default of 1 for test harnesses.
+     */
+    initialEpoch?(): string
     /** Report a failed write, rewrite or close the caller cannot see. */
     warn(message: string): void
   }
@@ -130,6 +135,7 @@ export type ResultEndReason = 'source-end' | 'ceiling' | 'disconnect' | 'decode'
  * spelling: the bridge converts no names and recomputes no number.
  */
 export interface ResultFacts {
+  created_s?: number
   /** Folded bytes the producer wrote, whether or not they are still stored. */
   bytes_seen: number
   /** Bytes the result still holds. */
@@ -206,7 +212,8 @@ export interface ResultStreamState {
 
 /** What `openStore` and `storeEpoch` report. */
 export interface OpenStoreResult {
-  epoch: number
+  /** Exact decimal u64 string: a full 64-bit epoch never crosses as a JS number. */
+  epoch: string
   limits: ResultLimits
 }
 

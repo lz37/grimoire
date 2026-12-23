@@ -22,6 +22,7 @@ import {
   storeSweep,
   streamCreate,
   streamFinish,
+  streamId,
   streamPage,
   streamRelease,
   streamWrite,
@@ -43,7 +44,7 @@ const LIMITS = {
 void test('opening a store writes the epoch through replace, sync and rename', () => {
   const fixture = createMemoryBridge({ startMs: 1_000 })
   const store = openStore({ limits: LIMITS }, fixture.bridge)
-  assert.equal(storeEpoch(store).epoch, 1)
+  assert.equal(storeEpoch(store).epoch, '1')
   assert.ok(
     fixture.calls.includes('storage.replace'),
     'the epoch is staged under its temporary key',
@@ -54,8 +55,25 @@ void test('opening a store writes the epoch through replace, sync and rename', (
 
   // A second open is a second process: the epoch moves and nothing is reused.
   const reopened = openStore({ limits: LIMITS }, fixture.bridge)
-  assert.equal(storeEpoch(reopened).epoch, 2)
+  assert.equal(storeEpoch(reopened).epoch, '2')
   assert.equal(fixture.namespace.text('epoch'), '2\n')
+})
+
+void test('an optional host initialEpoch seeds a fresh namespace and restarts increment it', () => {
+  const initial = (1n << 63n) | 0x12345678n
+  const fixture = createMemoryBridge({
+    startMs: 1_000,
+    initialEpoch: initial.toString(),
+  })
+  const store = openStore({ limits: LIMITS }, fixture.bridge)
+  assert.equal(storeEpoch(store).epoch, initial.toString())
+  const stream = streamCreate(store, undefined, 1_200)
+  assert.equal(streamId(stream).id, `${initial.toString(36)}-1`)
+
+  const reopened = openStore({ limits: LIMITS }, fixture.bridge)
+  const next = (initial + 1n).toString()
+  assert.equal(storeEpoch(reopened).epoch, next)
+  assert.equal(fixture.namespace.text('epoch'), `${(initial + 1n).toString(36)}\n`)
 })
 
 void test('a host failure crosses as a structured error with its own message and payload', () => {
@@ -81,13 +99,13 @@ void test('a host failure crosses as a structured error with its own message and
       return true
     },
   )
-  // A lookup that cannot read one file still looks like "no such result": the core
-  // decides that, not the bridge.
+  // Transient storage failures must not tell the index to retire a live address.
   assert.throws(
     () => storeResolve(store, undefined, '1-1'),
     (error: unknown) => {
       assert.ok(error instanceof ResultCoreError)
-      assert.equal(error.code, 'gone')
+      assert.equal(error.code, 'upstream_error')
+      assert.deepEqual(error.data, { reason: 'acl' })
       return true
     },
   )
@@ -152,7 +170,7 @@ void test('releasing a stream drops its handle and leaves the store usable', () 
     },
   )
   // The store still lists what the released stream wrote.
-  assert.equal(storeEpoch(store).epoch, 1)
+  assert.equal(storeEpoch(store).epoch, '1')
 })
 
 void test('disposing a store releases its host handles and deletes nothing', () => {
@@ -204,7 +222,7 @@ void test('a dispose leaves the open file for the next open to seal', () => {
   storeRelease(store)
   // A new process over the same namespace seals what the last one left open.
   const restarted = openStore({ limits: LIMITS }, fixture.bridge)
-  assert.equal(storeEpoch(restarted).epoch, 2)
+  assert.equal(storeEpoch(restarted).epoch, '2')
   const sealed = fixture.namespace.text(key)
   assert.ok(sealed.includes('"reason":"node-shutdown"'), sealed)
   const page = storePage(restarted, undefined, '1-1', ['1-'])

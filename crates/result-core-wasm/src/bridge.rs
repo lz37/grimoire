@@ -97,6 +97,10 @@ pub(crate) trait HostCalls {
   fn source_close(&self, file: u32);
   /// Milliseconds since the Unix epoch.
   fn now_ms(&self) -> i64;
+  /// The host's initial epoch for a fresh namespace, when it provides one.
+  fn initial_epoch(&self) -> Result<Option<u64>, HostFailure> {
+    Ok(None)
+  }
   /// Report a failed write the caller cannot see.
   fn warn(&self, message: &str);
 }
@@ -201,7 +205,8 @@ impl Drop for Bridge {
 ///     read(file, max) -> Uint8Array,             seek(file, offset, whence) -> number,
 ///     close(file) -> void,
 ///   },
-///   host: { nowMs() -> number, warn(message) -> void },
+///   host: { nowMs() -> number, warn(message) -> void,
+///           initialEpoch?() -> decimal string },
 /// }
 /// ```
 ///
@@ -229,6 +234,7 @@ pub(crate) struct JsCalls {
   source_seek: js_sys::Function,
   source_close: js_sys::Function,
   now_ms: js_sys::Function,
+  initial_epoch: Option<js_sys::Function>,
   warn: js_sys::Function,
 }
 
@@ -257,6 +263,7 @@ impl JsCalls {
       source_seek: method(&source, "seek")?,
       source_close: method(&source, "close")?,
       now_ms: method(&host, "nowMs")?,
+      initial_epoch: optional_method(&host, "initialEpoch")?,
       warn: method(&host, "warn")?,
       storage,
       append,
@@ -441,6 +448,26 @@ impl HostCalls for JsCalls {
       .unwrap_or(0.0) as i64
   }
 
+  fn initial_epoch(&self) -> Result<Option<u64>, HostFailure> {
+    let Some(initial_epoch) = &self.initial_epoch else {
+      return Ok(None);
+    };
+    let value = initial_epoch.call0(&self.host).map_err(thrown)?;
+    let text = value.as_string().ok_or_else(|| {
+      HostFailure::new(
+        "upstream_error",
+        "host initialEpoch() did not return a decimal string",
+      )
+    })?;
+    let epoch = text.parse::<u64>().map_err(|_| {
+      HostFailure::new(
+        "upstream_error",
+        "host initialEpoch() did not return a decimal u64 string",
+      )
+    })?;
+    Ok(Some(epoch))
+  }
+
   fn warn(&self, message: &str) {
     let _ = self.warn.call1(&self.host, &JsValue::from_str(message));
   }
@@ -465,6 +492,25 @@ fn method(object: &JsValue, name: &str) -> Result<js_sys::Function, HostFailure>
     )
   })?;
   value.dyn_into().map_err(|_| {
+    HostFailure::new(
+      "bad_frame",
+      format!("the host bridge's `{name}` is not a function"),
+    )
+  })
+}
+
+/// One method a bridge object may omit; absence keeps the core's default.
+fn optional_method(object: &JsValue, name: &str) -> Result<Option<js_sys::Function>, HostFailure> {
+  let value = Reflect::get(object, &JsValue::from_str(name)).map_err(|_| {
+    HostFailure::new(
+      "bad_frame",
+      format!("the host bridge's `{name}` could not be read"),
+    )
+  })?;
+  if value.is_undefined() || value.is_null() {
+    return Ok(None);
+  }
+  value.dyn_into().map(Some).map_err(|_| {
     HostFailure::new(
       "bad_frame",
       format!("the host bridge's `{name}` is not a function"),

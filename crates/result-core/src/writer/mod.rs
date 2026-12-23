@@ -148,9 +148,20 @@ impl<S: Storage> Stream<S> {
 
   /// A background result: the file exists before the first byte does.
   pub fn attach(store: Arc<Store<S>>, handle: Handle, max_bytes: u64) -> io::Result<Arc<Self>> {
+    let created_s = store.meta_time(&handle.key);
+    Self::attach_with_created(store, handle, max_bytes, created_s)
+  }
+
+  /// Attach a stream whose persisted `meta` timestamp is already known.
+  fn attach_with_created(
+    store: Arc<Store<S>>,
+    handle: Handle,
+    max_bytes: u64,
+    created_s: Option<i64>,
+  ) -> io::Result<Arc<Self>> {
     let retention = Retention::for_request(max_bytes, store.limits());
     let agent = handle.agent.clone();
-    let parts = Parts::attached(store.as_ref(), handle, retention)?;
+    let parts = Parts::attached(store.as_ref(), handle, retention, created_s)?;
     Ok(Arc::new(Self {
       parts: Mutex::new(parts),
       store,
@@ -166,8 +177,8 @@ impl<S: Storage> Stream<S> {
     agent: Option<String>,
     max_bytes: u64,
   ) -> io::Result<Arc<Self>> {
-    let handle = store.create(agent.as_deref())?;
-    Self::attach(store, handle, max_bytes)
+    let (handle, created_s) = store.create_at(agent.as_deref())?;
+    Self::attach_with_created(store, handle, max_bytes, Some(created_s))
   }
 
   /// The model-visible id, once this result has a file.
@@ -184,6 +195,15 @@ impl<S: Storage> Stream<S> {
       .sink
       .handle()
       .map(|handle| handle.key.clone())
+  }
+
+  /// Seconds since the Unix epoch from this result's persisted `meta` record.
+  ///
+  /// `None` while a foreground result is still confined to memory: nothing was
+  /// persisted, so there is no timestamp to report. A background result reports
+  /// the timestamp written when its file was created, not when it finishes.
+  pub fn created_s(&self) -> Option<i64> {
+    lock(&self.parts).sink.created_s()
   }
 
   /// The store a spill allocates from and a compaction rewrites into.

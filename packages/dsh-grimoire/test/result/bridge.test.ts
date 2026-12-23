@@ -102,6 +102,18 @@ describe('the result namespace', () => {
     expect(statSync(root).mode & 0o777).toBe(0o700)
   })
 
+  it('offers a fresh 62-bit initial epoch as an exact decimal string', () => {
+    const root = join(fresh(), 'results')
+    const { bridge } = bridgeAt(root)
+    const first = bridge.host.initialEpoch?.()
+    expect(first).toMatch(/^\d+$/u)
+    const value = BigInt(first ?? '0')
+    expect(value >= 1n << 63n).toBe(true)
+    expect(value < 1n << 64n).toBe(true)
+    expect(value).not.toBe((1n << 64n) - 1n)
+    expect(bridge.host.initialEpoch?.()).not.toBe(first)
+  })
+
   it('refuses every key that is not one flat segment', () => {
     const root = join(fresh(), 'results')
     const { bridge } = bridgeAt(root)

@@ -29,6 +29,7 @@ struct File {
 struct State {
   files: RefCell<BTreeMap<String, File>>,
   clock: Cell<i64>,
+  initial_epoch: Cell<Option<u64>>,
   warnings: RefCell<Vec<String>>,
   appends: RefCell<BTreeMap<u32, String>>,
   sources: RefCell<BTreeMap<u32, (String, u64)>>,
@@ -89,6 +90,11 @@ impl MemCalls {
   /// Refuse every call on one key with the given failure.
   pub(crate) fn refuse(&self, key: &str, failure: HostFailure) {
     *self.state.refuse.borrow_mut() = Some((key.to_string(), failure));
+  }
+
+  /// The host's initial epoch, when this fixture provides one.
+  pub(crate) fn set_initial_epoch(&self, epoch: Option<u64>) {
+    self.state.initial_epoch.set(epoch);
   }
 
   fn handle(&self) -> u32 {
@@ -353,6 +359,10 @@ impl HostCalls for MemCalls {
 
   fn now_ms(&self) -> i64 {
     self.state.clock.get()
+  }
+
+  fn initial_epoch(&self) -> Result<Option<u64>, HostFailure> {
+    Ok(self.state.initial_epoch.get())
   }
 
   fn warn(&self, message: &str) {

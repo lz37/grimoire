@@ -200,6 +200,17 @@ impl Host for BridgeHost {
     self.bridge.calls().map_or(0, |calls| calls.now_ms())
   }
 
+  fn initial_epoch(&self) -> io::Result<u64> {
+    let Some(calls) = self.bridge.calls() else {
+      return Ok(1);
+    };
+    match calls.initial_epoch() {
+      Ok(Some(epoch)) => Ok(epoch),
+      Ok(None) => Ok(1),
+      Err(error) => Err(failure(error)),
+    }
+  }
+
   fn warn(&self, message: &str) {
     if let Some(calls) = self.bridge.calls() {
       calls.warn(message);

@@ -93,6 +93,10 @@ pub struct FactPart {
 /// model reading either one knows whether it saw everything.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Facts {
+  /// Timestamp from the stored stream's meta record, not the command exit time.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub created_s: Option<i64>,
   /// Folded bytes the producer wrote, whether or not they are still stored.
   ///
   /// A page read from storage reports what the file holds here, because the

@@ -124,7 +124,7 @@ pub fn open_store(config_json: &str, bridge: JsValue) -> Result<u32, String> {
 pub fn store_epoch(store: u32) -> Result<String, String> {
   let store = store_of(store)?;
   encoded(&EpochView {
-    epoch: store.epoch(),
+    epoch: store.epoch().to_string(),
     limits: LimitsView::from(store.limits()),
   })
 }

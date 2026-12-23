@@ -3,7 +3,9 @@
 //! The layout is flat on purpose: one key per result inside the namespace the
 //! adapter owns, named `<agent32>-<epoch>-<n>.jsonl`, plus one `epoch` record. A
 //! result's model-visible name is `<epoch>-<n>`, so two agents that both hold a
-//! result called `3-1k` have two keys and neither can read the other's.
+//! result called `3-1k` have two keys and neither can read the other's. A fresh
+//! namespace asks the host for its first epoch; every restart increments the
+//! recorded one and refuses to wrap past the top of the range.
 //!
 //! Nothing here reads or writes through a page token, and there is no side index:
 //! a first read of a file scans it and remembers a checkpoint every
@@ -15,7 +17,7 @@
 //! a syscall per group rather than a thread hop.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
 
 use crate::key::{
@@ -24,7 +26,7 @@ use crate::key::{
 use crate::limits::Limits;
 use crate::port::{Append, Host, Source, Storage};
 use crate::read::{self, Page};
-use crate::record::{EndReason, Record, write_record};
+use crate::record::{EndReason, Record, parse_record, write_record};
 use crate::{janitor, lock};
 
 /// One stored stream, as the store hands it out.
@@ -112,15 +114,18 @@ impl<S> std::fmt::Debug for Store<S> {
 }
 
 impl<S: Storage> Store<S> {
-  /// Prepare the namespace: read the epoch, bump it, and seal whatever a previous
-  /// process left open.
+  /// Prepare the namespace: read the epoch, bump it (or take the host's initial
+  /// epoch for a fresh namespace), and seal whatever a previous process left open.
   ///
   /// A file with no `end` record is a result whose producer died. It is sealed
   /// with `node-shutdown` here, at the one moment nothing can still be writing it,
   /// so a reader never sees an open file from a previous life.
   pub fn open(storage: S, host: Arc<dyn Host>, limits: Limits) -> io::Result<Arc<Self>> {
     limits.check()?;
-    let epoch = read_epoch(&storage)?.map_or(1, |epoch| epoch.saturating_add(1));
+    let epoch = match read_epoch(&storage)? {
+      Some(epoch) => host.next_epoch(epoch)?,
+      None => host.initial_epoch()?,
+    };
     write_epoch(&storage, epoch)?;
     let store = Arc::new(Self {
       storage,
@@ -170,6 +175,14 @@ impl<S: Storage> Store<S> {
   /// runs and a foreground result that crosses its inline budget has somewhere to
   /// go. A start that is refused afterwards removes the file again.
   pub fn create(&self, agent: Option<&str>) -> io::Result<Handle> {
+    Ok(self.create_at(agent)?.0)
+  }
+
+  /// Allocate one result and report the `meta` timestamp it persisted.
+  ///
+  /// A stream needs the exact timestamp the file carries so a foreground result
+  /// can report its persisted creation time without reading the file back.
+  pub(crate) fn create_at(&self, agent: Option<&str>) -> io::Result<(Handle, i64)> {
     let counter = {
       let mut state = lock(&self.state);
       state.counter += 1;
@@ -178,21 +191,31 @@ impl<S: Storage> Store<S> {
     let id = format!("{}-{}", base36(self.epoch), base36(counter));
     let key = self.key_of(agent, &id);
     let mut file = self.storage.create(&key)?;
+    let t = self.now_s();
     let meta = Record::Meta {
       v: crate::record::FORMAT_VERSION,
-      t: self.now_s(),
+      t,
     };
     write_record(&mut file, &meta)?;
-    Ok(Handle {
-      id,
-      agent: agent.map(str::to_string),
-      key,
-    })
+    Ok((
+      Handle {
+        id,
+        agent: agent.map(str::to_string),
+        key,
+      },
+      t,
+    ))
   }
 
   /// The key one `<agent, id>` pair names.
   pub fn key_of(&self, agent: Option<&str>, id: &str) -> Key {
     file_key(self.storage.owner_namespace(), agent, id)
+  }
+
+  /// The timestamp in one file's persisted `meta` record, when it has one.
+  pub(crate) fn meta_time(&self, key: &Key) -> Option<i64> {
+    let mut reader = self.storage.open(key).ok()?;
+    read_meta_time(&mut reader)
   }
 
   /// Resolve a model-visible id against one agent's files.
@@ -209,10 +232,11 @@ impl<S: Storage> Store<S> {
     let key = self.key_of(agent, id);
     match self.storage.len(&key) {
       Ok(_) => Ok(key),
-      Err(_) => Err(io::Error::new(
+      Err(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
         io::ErrorKind::NotFound,
         format!("no result {id} on this node"),
       )),
+      Err(error) => Err(error),
     }
   }
 
@@ -278,9 +302,25 @@ impl<S: Storage> Store<S> {
 
   /// Every stream file, with the facts the janitor and a listing need.
   pub fn scan(&self) -> io::Result<Vec<FileInfo>> {
+    self.files(None)
+  }
+
+  /// This agent's results, oldest first.
+  pub fn list(&self, agent: Option<&str>) -> io::Result<Vec<FileInfo>> {
+    let prefix = owner_prefix(self.storage.owner_namespace(), agent);
+    self.files(Some(&prefix))
+  }
+
+  /// Stream files, selecting by owner prefix before any file is opened.
+  fn files(&self, prefix: Option<&str>) -> io::Result<Vec<FileInfo>> {
     let mut files = Vec::new();
     for entry in self.storage.scan()? {
       let name = entry.key.as_str();
+      if let Some(prefix) = prefix
+        && !name.starts_with(prefix)
+      {
+        continue;
+      }
       let Some(id) = id_of(name) else {
         continue;
       };
@@ -299,18 +339,6 @@ impl<S: Storage> Store<S> {
     }
     files.sort_by_key(|file| (file.created_s, file.id.clone()));
     Ok(files)
-  }
-
-  /// This agent's results, oldest first.
-  pub fn list(&self, agent: Option<&str>) -> io::Result<Vec<FileInfo>> {
-    let prefix = owner_prefix(self.storage.owner_namespace(), agent);
-    Ok(
-      self
-        .scan()?
-        .into_iter()
-        .filter(|file| file.key.as_str().starts_with(&prefix))
-        .collect(),
-    )
   }
 
   /// The size of one file in bytes.
@@ -344,36 +372,93 @@ struct Inspected {
   reason: Option<EndReason>,
 }
 
-/// Read one file and report its meta time, whether it is closed, and its last
-/// line number.
+/// Bytes read from the head of one file to recover its `meta` record.
+const META_READ_LIMIT: u64 = 4 * 1024;
+
+/// Bytes read from the tail of one file to recover its closure and last line.
+const TAIL_READ_LIMIT: u64 = 16 * 1024;
+
+/// Recover one file's metadata without reading its body.
 ///
-/// The whole file is read rather than its tail: the last record of an open file
-/// can be a partial write, and a `lines` count from the tail would be a guess. A
-/// stream file is bounded by the compaction threshold, so this is one buffered
-/// pass over at most `Yp` bytes.
+/// The `meta` record is the first line and the highest line number and closure
+/// are at the end of the file, so a bounded header read and a bounded tail read
+/// are enough. A large stream body is skipped by seeking instead of deserializing
+/// every record it holds.
 fn inspect<S: Storage>(storage: &S, key: &Key) -> Option<Inspected> {
   let mut reader = storage.open(key).ok()?;
-  let mut created_s = 0;
+  let created_s = read_meta_time(&mut reader).unwrap_or(0);
+  let (closed, lines, reason) = read_tail_state(&mut reader);
+  Some(Inspected {
+    created_s,
+    closed,
+    lines,
+    reason,
+  })
+}
+
+/// Read the first line only, bounded, and return the `meta` timestamp.
+fn read_meta_time(reader: &mut Box<dyn Source>) -> Option<i64> {
+  let mut line = String::new();
+  let mut limited = (&mut **reader).take(META_READ_LIMIT);
+  limited.read_line(&mut line).ok()?;
+  match parse_record(line.trim_end_matches(['\n', '\r'])) {
+    Some(Record::Meta { t, .. }) => Some(t),
+    _ => None,
+  }
+}
+
+/// Read a bounded tail and recover closure and the highest line it holds.
+///
+/// The writer appends whole lines in order, so the last complete `r` record
+/// carries the highest line number and a closed file's `end` record is last. A
+/// trailing partial write fails to parse and is skipped, matching a full scan.
+fn read_tail_state(reader: &mut Box<dyn Source>) -> (bool, u64, Option<EndReason>) {
   let mut closed = false;
   let mut lines = 0u64;
   let mut reason = None;
-  let mut line = String::new();
-  loop {
-    line.clear();
-    match reader.read_line(&mut line) {
-      Ok(0) => break,
-      Ok(_) => {}
-      Err(_) => break,
+  let Ok(len) = reader.seek(SeekFrom::End(0)) else {
+    return (closed, lines, reason);
+  };
+  let start = len.saturating_sub(TAIL_READ_LIMIT);
+  if reader.seek(SeekFrom::Start(start)).is_err() {
+    return (closed, lines, reason);
+  }
+  let capacity = usize::try_from(len.min(TAIL_READ_LIMIT)).unwrap_or(0);
+  let mut tail = Vec::with_capacity(capacity);
+  if (&mut **reader)
+    .take(TAIL_READ_LIMIT)
+    .read_to_end(&mut tail)
+    .is_err()
+  {
+    return (closed, lines, reason);
+  }
+  // When the window starts mid-file its first line is cut; start after the next
+  // newline so only whole records are parsed.
+  let body = if start > 0 {
+    match tail.iter().position(|byte| *byte == b'\n') {
+      Some(end) => &tail[end + 1..],
+      None => &tail[tail.len()..],
     }
-    let trimmed = line.trim_end_matches(['\n', '\r']);
-    if trimmed.is_empty() {
+  } else {
+    tail.as_slice()
+  };
+  for raw in body.split(|byte| *byte == b'\n') {
+    let raw = if raw.last() == Some(&b'\r') {
+      &raw[..raw.len() - 1]
+    } else {
+      raw
+    };
+    if raw.is_empty() {
       continue;
     }
-    let Ok(record) = serde_json::from_str::<Record>(trimmed) else {
+    let Ok(text) = std::str::from_utf8(raw) else {
+      continue;
+    };
+    let Ok(record) = serde_json::from_str::<Record>(text) else {
       continue;
     };
     match record {
-      Record::Meta { t, .. } => created_s = t,
+      Record::Meta { .. } => {}
       Record::R { l, .. } => lines = lines.max(l),
       Record::End { reason: ended, .. } => {
         closed = true;
@@ -381,12 +466,7 @@ fn inspect<S: Storage>(storage: &S, key: &Key) -> Option<Inspected> {
       }
     }
   }
-  Some(Inspected {
-    created_s,
-    closed,
-    lines,
-    reason,
-  })
+  (closed, lines, reason)
 }
 
 fn read_epoch<S: Storage>(storage: &S) -> io::Result<Option<u64>> {

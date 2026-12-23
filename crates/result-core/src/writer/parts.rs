@@ -38,9 +38,10 @@ impl Parts {
     store: &Store<S>,
     handle: Handle,
     retention: Retention,
+    created_s: Option<i64>,
   ) -> io::Result<Self> {
     Ok(Self {
-      sink: ResultSink::attached(store, handle)?,
+      sink: ResultSink::attached(store, handle, created_s)?,
       ..Self::new(retention)
     })
   }
@@ -226,6 +227,7 @@ impl Parts {
       })
     };
     Facts {
+      created_s: self.sink.created_s(),
       bytes_seen: self.folders.seen(),
       bytes_kept: sink.bytes_kept,
       total_lines: self.sequencer.last_line(),

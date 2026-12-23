@@ -8,7 +8,7 @@
 //! adapter is exercised by weaved's own tests.
 
 use std::collections::BTreeMap;
-use std::io::{self, Cursor, Write};
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
 
 use crate::port::{Append, Entry, Host, Source, Storage};
@@ -49,7 +49,14 @@ struct File {
   modified_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ReadStats {
+  opens: u64,
+  bytes: u64,
+}
+
 type Files = Arc<Mutex<BTreeMap<String, File>>>;
+type Reads = Arc<Mutex<BTreeMap<String, ReadStats>>>;
 
 /// One in-memory namespace.
 #[derive(Debug, Clone)]
@@ -58,6 +65,7 @@ pub struct MemStorage {
   clock: TestClock,
   deny_removal: Arc<Mutex<bool>>,
   deny_write: Arc<Mutex<bool>>,
+  reads: Reads,
 }
 
 impl MemStorage {
@@ -76,7 +84,33 @@ impl MemStorage {
       clock,
       deny_removal: Arc::new(Mutex::new(false)),
       deny_write: Arc::new(Mutex::new(false)),
+      reads: Arc::new(Mutex::new(BTreeMap::new())),
     }
+  }
+
+  /// Clear the read counters a test uses to prove a body was never touched.
+  pub fn reset_read_counts(&self) {
+    self.reads.lock().expect("reads").clear();
+  }
+
+  /// How many times one key was opened for reading.
+  pub fn open_count(&self, key: &Key) -> u64 {
+    self
+      .reads
+      .lock()
+      .expect("reads")
+      .get(key.as_str())
+      .map_or(0, |stats| stats.opens)
+  }
+
+  /// Bytes delivered from one key's reader.
+  pub fn read_bytes(&self, key: &Key) -> u64 {
+    self
+      .reads
+      .lock()
+      .expect("reads")
+      .get(key.as_str())
+      .map_or(0, |stats| stats.bytes)
   }
 
   /// Make every removal fail, the way a read-only directory would.
@@ -120,6 +154,52 @@ struct MemAppend {
   key: String,
   clock: TestClock,
   deny_write: Arc<Mutex<bool>>,
+}
+
+struct TrackedSource {
+  inner: Cursor<Vec<u8>>,
+  key: String,
+  reads: Reads,
+}
+
+impl TrackedSource {
+  fn record(&self, bytes: usize) {
+    if bytes == 0 {
+      return;
+    }
+    self
+      .reads
+      .lock()
+      .expect("reads")
+      .entry(self.key.clone())
+      .or_default()
+      .bytes += bytes as u64;
+  }
+}
+
+impl Read for TrackedSource {
+  fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    let read = self.inner.read(buf)?;
+    self.record(read);
+    Ok(read)
+  }
+}
+
+impl BufRead for TrackedSource {
+  fn fill_buf(&mut self) -> io::Result<&[u8]> {
+    self.inner.fill_buf()
+  }
+
+  fn consume(&mut self, amount: usize) {
+    self.record(amount);
+    self.inner.consume(amount);
+  }
+}
+
+impl Seek for TrackedSource {
+  fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+    self.inner.seek(position)
+  }
 }
 
 impl Write for MemAppend {
@@ -189,11 +269,25 @@ impl Storage for MemStorage {
   }
 
   fn open(&self, key: &Key) -> io::Result<Box<dyn Source>> {
-    let files = self.files.lock().expect("files");
-    let Some(file) = files.get(key.as_str()) else {
-      return Err(not_found(key.as_str()));
+    let bytes = {
+      let files = self.files.lock().expect("files");
+      let Some(file) = files.get(key.as_str()) else {
+        return Err(not_found(key.as_str()));
+      };
+      file.bytes.clone()
     };
-    Ok(Box::new(Cursor::new(file.bytes.clone())))
+    self
+      .reads
+      .lock()
+      .expect("reads")
+      .entry(key.as_str().to_string())
+      .or_default()
+      .opens += 1;
+    Ok(Box::new(TrackedSource {
+      inner: Cursor::new(bytes),
+      key: key.as_str().to_string(),
+      reads: Arc::clone(&self.reads),
+    }))
   }
 
   fn len(&self, key: &Key) -> io::Result<u64> {
@@ -256,17 +350,26 @@ impl Storage for MemStorage {
 struct TestHost {
   clock: TestClock,
   warnings: Arc<Mutex<Vec<String>>>,
+  initial_epoch: u64,
 }
 
 impl TestHost {
-  fn new(clock: TestClock, warnings: Arc<Mutex<Vec<String>>>) -> Self {
-    Self { clock, warnings }
+  fn new(clock: TestClock, warnings: Arc<Mutex<Vec<String>>>, initial_epoch: u64) -> Self {
+    Self {
+      clock,
+      warnings,
+      initial_epoch,
+    }
   }
 }
 
 impl Host for TestHost {
   fn now_ms(&self) -> i64 {
     self.clock.now_ms()
+  }
+
+  fn initial_epoch(&self) -> io::Result<u64> {
+    Ok(self.initial_epoch)
   }
 
   fn warn(&self, message: &str) {
@@ -284,17 +387,28 @@ pub struct Harness {
   pub storage: MemStorage,
   pub clock: TestClock,
   pub limits: Limits,
+  initial_epoch: u64,
   warnings: Arc<Mutex<Vec<String>>>,
 }
 
 impl Harness {
   pub fn open(limits: Limits) -> Self {
+    Self::open_with_initial_epoch(limits, 1)
+  }
+
+  /// A fresh namespace whose host supplies `initial_epoch` when no epoch record
+  /// exists yet.
+  pub fn open_with_initial_epoch(limits: Limits, initial_epoch: u64) -> Self {
     let clock = TestClock::new();
     let storage = MemStorage::new(clock.clone());
     let warnings = Arc::new(Mutex::new(Vec::new()));
     let store = Store::open(
       storage.clone(),
-      Arc::new(TestHost::new(clock.clone(), Arc::clone(&warnings))),
+      Arc::new(TestHost::new(
+        clock.clone(),
+        Arc::clone(&warnings),
+        initial_epoch,
+      )),
       limits.clone(),
     )
     .expect("open store");
@@ -303,6 +417,7 @@ impl Harness {
       storage,
       clock,
       limits,
+      initial_epoch,
       warnings,
     }
   }
@@ -310,15 +425,20 @@ impl Harness {
   /// The same namespace as a new process would see it: epoch bumped, files
   /// sealed.
   pub fn reopen(&self) -> Arc<Store<MemStorage>> {
+    self.reopen_result().expect("reopen store")
+  }
+
+  /// Reopen without panicking, for the epoch ceiling check.
+  pub fn reopen_result(&self) -> io::Result<Arc<Store<MemStorage>>> {
     Store::open(
       self.storage.clone(),
       Arc::new(TestHost::new(
         self.clock.clone(),
         Arc::clone(&self.warnings),
+        self.initial_epoch,
       )),
       self.limits.clone(),
     )
-    .expect("reopen store")
   }
 
   /// Every diagnostic the core reported through the injected host.

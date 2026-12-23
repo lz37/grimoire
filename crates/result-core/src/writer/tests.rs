@@ -641,6 +641,7 @@ fn a_buffered_result_is_one_exact_sequence_of_records() {
   assert_eq!(
     facts,
     Facts {
+      created_s: None,
       bytes_seen: 10,
       bytes_kept: golden.len() as u64,
       total_lines: 3,
@@ -693,6 +694,102 @@ fn a_spilled_result_is_exact_jsonl_from_meta_to_end() {
   assert!(facts.source_complete);
   assert!(!facts.head_dropped);
   assert!(!facts.partial_first_line);
+}
+
+#[test]
+fn a_foreground_result_reports_the_meta_time_when_it_spills_not_finish() {
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
+  let stream = Stream::foreground(Arc::clone(&store), None, 961);
+  assert_eq!(stream.created_s(), None, "nothing is persisted yet");
+  stream.write(Channel::Stdout, b"before\n");
+  assert_eq!(stream.created_s(), None, "still only in memory");
+  harness.advance(5_000);
+  let spilled_at = harness.store.now_s();
+  let line = format!("{}\n", "x".repeat(200));
+  for _ in 0..8 {
+    stream.write(Channel::Stdout, line.as_bytes());
+  }
+  assert_eq!(
+    stream.created_s(),
+    Some(spilled_at),
+    "the persisted meta timestamp"
+  );
+  harness.advance(7_000);
+  let facts = stream.finish(EndReason::SourceEnd);
+  assert_eq!(
+    stream.created_s(),
+    Some(spilled_at),
+    "finish does not move creation time"
+  );
+  assert_eq!(facts.created_s, Some(spilled_at));
+  let listed = store.list(None).expect("list");
+  assert_eq!(listed.len(), 1);
+  assert_eq!(listed[0].created_s, spilled_at);
+}
+
+#[test]
+fn a_created_result_reports_its_persisted_creation_time_before_and_after_finish() {
+  let harness = Harness::open(Limits::default());
+  let store = Arc::clone(&harness.store);
+  let created_at = harness.store.now_s();
+  let stream = Stream::create(Arc::clone(&store), Some("a".to_string()), 4096).expect("create");
+  assert_eq!(stream.created_s(), Some(created_at));
+  harness.advance(3_000);
+  stream.write(Channel::Stdout, b"one\n");
+  harness.advance(3_000);
+  let facts = stream.finish(EndReason::SourceEnd);
+  assert_eq!(
+    facts.created_s,
+    Some(created_at),
+    "creation time is not the finish time"
+  );
+  assert_eq!(stream.created_s(), Some(created_at));
+  let key = stream.key().expect("key");
+  match harness.storage.records(&key).first() {
+    Some(Record::Meta { t, .. }) => assert_eq!(*t, created_at),
+    other => panic!("unexpected first record: {other:?}"),
+  }
+
+  // Reattaching to the persisted file recovers the same meta timestamp.
+  let id = stream.id().expect("id");
+  let reopened = harness.reopen();
+  let resolved = reopened.resolve(Some("a"), &id).expect("resolve");
+  let attached = Stream::attach(
+    Arc::clone(&reopened),
+    crate::Handle {
+      id,
+      agent: Some("a".to_string()),
+      key: resolved,
+    },
+    4096,
+  )
+  .expect("attach");
+  assert_eq!(attached.created_s(), Some(created_at));
+}
+
+#[test]
+fn a_compacted_result_lists_its_creation_time_and_highest_line() {
+  let harness = narrow();
+  let store = Arc::clone(&harness.store);
+  let created_at = harness.store.now_s();
+  let stream = Stream::create(Arc::clone(&store), Some("a".to_string()), 2048).expect("create");
+  for index in 0..1200 {
+    stream.write(Channel::Stdout, format!("line {index}\n").as_bytes());
+  }
+  harness.advance(11_000);
+  stream.finish(EndReason::SourceEnd);
+  let key = stream.key().expect("key");
+  let bytes = harness.storage.bytes(&key).len() as u64;
+  let listed = store.list(Some("a")).expect("list");
+  assert_eq!(listed.len(), 1);
+  assert_eq!(listed[0].created_s, created_at, "compaction keeps meta");
+  assert_eq!(
+    listed[0].lines, 1200,
+    "the highest line survives the head drop"
+  );
+  assert_eq!(listed[0].bytes, bytes);
+  assert!(listed[0].closed);
 }
 
 /// Two channels writing at once still produce one monotonic sequence of whole

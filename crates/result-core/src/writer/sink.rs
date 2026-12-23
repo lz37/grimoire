@@ -47,6 +47,8 @@ pub(crate) struct ResultSink {
   partial_first_line: bool,
   /// A write failed: the file is no longer trustworthy.
   failed: bool,
+  /// The timestamp in the persisted `meta` record, once this result has a file.
+  created_s: Option<i64>,
 }
 
 impl ResultSink {
@@ -61,19 +63,30 @@ impl ResultSink {
       head_dropped: false,
       partial_first_line: false,
       failed: false,
+      created_s: None,
     }
   }
 
   /// A background result: the file exists before the first byte does.
-  pub(crate) fn attached<S: Storage>(store: &Store<S>, handle: Handle) -> io::Result<Self> {
+  pub(crate) fn attached<S: Storage>(
+    store: &Store<S>,
+    handle: Handle,
+    created_s: Option<i64>,
+  ) -> io::Result<Self> {
     let written = store.len(&handle.key).unwrap_or(0);
     let file = Some(store.open_append(&handle.key)?);
     Ok(Self {
       file,
       handle: Some(handle),
       written,
+      created_s,
       ..Self::new()
     })
+  }
+
+  /// The timestamp persisted in this result's `meta` record, once it has a file.
+  pub(crate) fn created_s(&self) -> Option<i64> {
+    self.created_s
   }
 
   /// The file's identity, once this result has one.
@@ -98,7 +111,7 @@ impl ResultSink {
 
   /// No file yet and still writable: the only state a spill may start from.
   pub(crate) fn memory_only(&self) -> bool {
-    self.file.is_none()
+    self.file.is_none() && !self.failed
   }
 
   /// A write failed: nothing more may be written or announced.
@@ -160,8 +173,9 @@ impl ResultSink {
     let handle = match self.handle.clone() {
       Some(handle) => handle,
       None => {
-        let handle = store.create(agent.as_deref())?;
+        let (handle, created_s) = store.create_at(agent.as_deref())?;
         self.handle = Some(handle.clone());
+        self.created_s = Some(created_s);
         handle
       }
     };

@@ -1,5 +1,6 @@
 use super::*;
-use crate::key::{agent_prefix, parse_base36};
+use crate::Stream;
+use crate::key::{agent_prefix, base36, parse_base36};
 use crate::limits::DEFAULT_MAX_LIFETIME_MS;
 use crate::record::{Channel, parse_record};
 use crate::test_support::Harness;
@@ -26,6 +27,42 @@ fn the_epoch_starts_at_one_and_only_grows() {
   assert_eq!(harness.store.epoch(), 1);
   let second = harness.reopen();
   assert_eq!(second.epoch(), 2);
+}
+
+#[test]
+fn a_fresh_store_takes_the_hosts_initial_epoch_and_a_restart_moves_past_old_ids() {
+  let initial = (1u64 << 63) | 0x1234_5678;
+  let harness = Harness::open_with_initial_epoch(Limits::default(), initial);
+  assert_eq!(harness.store.epoch(), initial);
+  let first = harness.store.create(Some("a")).expect("first");
+  assert_eq!(first.id, format!("{}-1", base36(initial)));
+
+  let reopened = harness.reopen();
+  assert_eq!(reopened.epoch(), initial + 1);
+  let next = reopened.create(Some("a")).expect("next");
+  assert_eq!(next.id, format!("{}-1", base36(initial + 1)));
+  assert_ne!(next.id, first.id, "a restart never reuses an old result id");
+  assert_eq!(
+    reopened.resolve(Some("a"), &first.id).expect("old id"),
+    first.key
+  );
+}
+
+#[test]
+fn an_epoch_at_the_ceiling_refuses_to_reuse_the_namespace() {
+  let harness = harness();
+  {
+    let mut file = harness
+      .storage
+      .replace(&epoch_key())
+      .expect("replace epoch record");
+    file.write_all(base36(u64::MAX).as_bytes()).expect("write");
+    file.write_all(b"\n").expect("newline");
+  }
+  let error = harness
+    .reopen_result()
+    .expect_err("the epoch cannot move past the top of the range");
+  assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]
@@ -85,6 +122,132 @@ fn a_listing_sees_only_this_agents_files() {
   assert_eq!(listed[0].id, mine.id);
   assert_eq!(listed[0].lines, 0);
   assert!(!listed[0].closed);
+}
+
+#[test]
+fn an_owner_list_reads_only_bounded_metadata_and_never_unrelated_bodies() {
+  let harness = harness();
+  let store = Arc::clone(&harness.store);
+
+  let other = Stream::create(Arc::clone(&store), Some("agent-other".to_string()), 4096)
+    .expect("other stream");
+  let other_line = format!("{}\n", "o".repeat(200));
+  for _ in 0..400 {
+    let _ = other.write(Channel::Stderr, other_line.as_bytes());
+  }
+  other.finish(EndReason::SourceEnd);
+  let other_key = other.key().expect("other key");
+  let other_bytes = harness.storage.bytes(&other_key).len() as u64;
+  assert!(
+    other_bytes > (super::META_READ_LIMIT + super::TAIL_READ_LIMIT) * 4,
+    "substantial unrelated body: {other_bytes} bytes"
+  );
+
+  harness.advance(5_000);
+  let created_at = harness.store.now_s();
+  let mine =
+    Stream::create(Arc::clone(&store), Some("agent-mine".to_string()), 4096).expect("mine stream");
+  assert_eq!(mine.created_s(), Some(created_at));
+  let mine_line = format!("{}\n", "m".repeat(120));
+  for _ in 0..300 {
+    let _ = mine.write(Channel::Stdout, mine_line.as_bytes());
+  }
+  harness.advance(9_000);
+  mine.finish(EndReason::SourceEnd);
+  let mine_key = mine.key().expect("mine key");
+  let mine_id = mine.id().expect("mine id");
+  let mine_bytes = harness.storage.bytes(&mine_key).len() as u64;
+  assert!(
+    mine_bytes > super::META_READ_LIMIT + super::TAIL_READ_LIMIT,
+    "own body is big enough that a full scan would be visible: {mine_bytes} bytes"
+  );
+
+  harness.storage.reset_read_counts();
+  let listed = store.list(Some("agent-mine")).expect("list mine");
+  assert_eq!(listed.len(), 1);
+  let file = &listed[0];
+  assert_eq!(file.id, mine_id);
+  assert_eq!(file.key, mine_key);
+  assert_eq!(
+    file.created_s, created_at,
+    "creation time comes from meta, not finish"
+  );
+  assert_eq!(file.modified_ms, harness.clock.now_ms());
+  assert_eq!(file.bytes, mine_bytes);
+  assert!(file.closed);
+  assert_eq!(file.lines, 300);
+
+  assert_eq!(
+    harness.storage.open_count(&other_key),
+    0,
+    "an unrelated owner's body was never opened"
+  );
+  assert_eq!(
+    harness.storage.read_bytes(&other_key),
+    0,
+    "an unrelated owner's body was never read"
+  );
+  let read = harness.storage.read_bytes(&mine_key);
+  assert!(read > 0, "the owner's file was probed");
+  assert!(
+    read <= super::META_READ_LIMIT + super::TAIL_READ_LIMIT,
+    "the metadata probe stayed bounded: {read} bytes"
+  );
+  assert!(
+    read < mine_bytes,
+    "the owner's body was not scanned: {read} of {mine_bytes} bytes"
+  );
+}
+
+#[test]
+fn a_trailing_partial_record_does_not_inflate_lines_or_close_the_file() {
+  let harness = harness();
+  let handle = harness.store.create(Some("a")).expect("create");
+  {
+    let mut file = harness.store.open_append(&handle.key).expect("append");
+    write_record(&mut file, &segment(1, "one")).expect("one");
+    write_record(&mut file, &segment(2, "two")).expect("two");
+    file.write_all(b"{\"k\":\"r\",\"l\":3").expect("partial");
+  }
+  let files = harness.store.scan().expect("scan");
+  assert_eq!(files.len(), 1);
+  assert_eq!(files[0].lines, 2);
+  assert!(!files[0].closed);
+  let listed = harness.store.list(Some("a")).expect("list");
+  assert_eq!(listed.len(), 1);
+  assert_eq!(listed[0].lines, 2);
+  assert!(!listed[0].closed);
+}
+
+#[test]
+fn a_listing_reflects_live_lines_closure_and_touch_without_moving_creation() {
+  let harness = harness();
+  let store = Arc::clone(&harness.store);
+  let stream = Stream::create(Arc::clone(&store), Some("a".to_string()), 4096).expect("create");
+  let _ = stream.write(Channel::Stdout, b"one\ntwo\n");
+  let open = store.list(Some("a")).expect("list open");
+  assert_eq!(open.len(), 1);
+  assert_eq!(open[0].lines, 2);
+  assert!(!open[0].closed);
+  assert_eq!(open[0].created_s, stream.created_s().expect("meta time"));
+
+  stream.finish(EndReason::SourceEnd);
+  let closed = store.list(Some("a")).expect("list closed");
+  assert!(closed[0].closed);
+  assert_eq!(closed[0].lines, 2);
+  let key = stream.key().expect("key");
+  assert_eq!(closed[0].bytes, harness.storage.bytes(&key).len() as u64);
+
+  let before = closed[0].modified_ms;
+  harness.advance(2_500);
+  store.touch(&key);
+  let touched = store.list(Some("a")).expect("list touched");
+  assert_eq!(touched[0].modified_ms, harness.clock.now_ms());
+  assert!(touched[0].modified_ms > before);
+  assert_eq!(
+    touched[0].created_s, closed[0].created_s,
+    "a touch slides idle time without moving creation"
+  );
 }
 
 #[test]

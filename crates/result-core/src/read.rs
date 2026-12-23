@@ -70,6 +70,7 @@ impl Page {
   pub fn facts(&self) -> sigil_protocol::rpc::result::Facts {
     let complete = self.closed && self.end_reason == Some(EndReason::SourceEnd);
     sigil_protocol::rpc::result::Facts {
+      created_s: None,
       bytes_seen: self.bytes,
       bytes_kept: self.bytes,
       total_lines: self.total_lines,

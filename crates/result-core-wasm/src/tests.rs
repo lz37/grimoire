@@ -170,6 +170,28 @@ fn a_restart_bumps_the_epoch_and_seals_what_it_inherits() {
 }
 
 #[test]
+fn a_hosts_initial_epoch_is_used_only_by_a_fresh_namespace() {
+  let calls = MemCalls::at(1_000);
+  let epoch = (1u64 << 63) | 0x1234_5678;
+  calls.set_initial_epoch(Some(epoch));
+  let bridge = Bridge::install(Rc::new(calls.clone()));
+  let store = open_with(bridge.clone(), limits()).expect("open fresh");
+  assert_eq!(store.epoch(), epoch);
+  let first = store.create(Some("agent-a")).expect("create");
+  assert_eq!(first.id, format!("{}-1", result_core::base36(epoch)));
+
+  let restarted = open_with(bridge, limits()).expect("reopen");
+  assert_eq!(restarted.epoch(), epoch + 1);
+  assert_eq!(
+    restarted.resolve(Some("agent-a"), &first.id).expect("old"),
+    first.key
+  );
+  let next = restarted.create(Some("agent-a")).expect("next");
+  assert_eq!(next.id, format!("{}-1", result_core::base36(epoch + 1)));
+  assert_ne!(next.id, first.id);
+}
+
+#[test]
 fn a_bridge_outlives_every_handle_that_still_names_it() {
   let calls = MemCalls::at(0);
   let before = crate::bridge::live_slots();
@@ -198,7 +220,7 @@ fn the_exported_surface_round_trips_through_the_registry() {
   let handle = registry::insert_store(store);
 
   let epoch = parse(&store_epoch(handle).expect("epoch"));
-  assert_eq!(epoch["epoch"], 1);
+  assert_eq!(epoch["epoch"], "1");
   assert_eq!(epoch["limits"]["retain"], 3_000);
 
   let stream = stream_create(handle, None, 0.0).expect("create");

@@ -65,7 +65,10 @@ function failure(refusal: Refusal): Error {
 }
 
 /** Assemble one in-memory namespace, its adapter and its call log. */
-export function createMemoryBridge(options: { readonly startMs: number }): MemoryBridge {
+export function createMemoryBridge(options: {
+  readonly startMs: number
+  readonly initialEpoch?: string
+}): MemoryBridge {
   const files = new Map<string, MemoryFile>()
   const appends = new Map<number, string>()
   const sources = new Map<number, { key: string; position: number }>()
@@ -224,6 +227,9 @@ export function createMemoryBridge(options: { readonly startMs: number }): Memor
       nowMs() {
         return clock
       },
+      ...(options.initialEpoch === undefined
+        ? {}
+        : { initialEpoch: () => options.initialEpoch ?? '1' }),
       warn(message) {
         warnings.push(message)
       },

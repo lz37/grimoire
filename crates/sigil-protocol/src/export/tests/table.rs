@@ -342,6 +342,7 @@ pub(super) fn samples() -> Vec<Sample> {
         exit_code: None,
         signal: Some("SIGTERM".to_string()),
         duration_ms: Some(900),
+        created_s: Some(1_762_761_600),
         parts: Vec::new(),
       },
     ),

@@ -591,7 +591,7 @@ impl Run<'_> {
   fn store_observation(&self, op: &str) -> Value {
     json!({
       "op": op,
-      "epoch": self.store.epoch(),
+      "epoch": self.store.epoch().to_string(),
       "limits": LimitsView::from(self.store.limits()),
     })
   }

@@ -17,6 +17,7 @@
  * core cannot name an fd it did not receive — and `close` drops them all without
  * deleting a single file, which is what makes a dispose different from a sweep.
  */
+import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
   closeSync,
@@ -38,7 +39,7 @@ import { dirname, join, resolve } from 'node:path'
 
 import type { ResultHostBridge, ScannedEntry } from 'result-core-wasm'
 
-/** The root every key lives in, and the two platform inputs the core may not read. */
+/** The root every key lives in, and the platform inputs the core may not read. */
 export interface ResultBridgeOptions {
   /** The dedicated directory this namespace owns; created `0700` when absent. */
   readonly root: string
@@ -425,6 +426,12 @@ export function createResultFileBridge(options: ResultBridgeOptions): ResultFile
     },
     host: {
       nowMs: () => options.nowMs(),
+      initialEpoch: () => {
+        // 62 random bits with the top bit set: nonzero, below u64::MAX so a
+        // restart can still increment it, and exact as a decimal string.
+        const raw = randomBytes(8).readBigUInt64LE(0)
+        return ((raw >> 2n) | (1n << 63n)).toString()
+      },
       warn: (message) => options.warn(message),
     },
     close() {

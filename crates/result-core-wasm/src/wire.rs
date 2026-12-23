@@ -102,9 +102,12 @@ impl From<&Limits> for LimitsView {
 }
 
 /// What `open_store` and `store_epoch` report: the epoch a reader must see.
+///
+/// The epoch is a decimal string so a full 64-bit value never loses precision
+/// crossing into JavaScript.
 #[derive(Debug, Serialize)]
 pub struct EpochView {
-  pub epoch: u64,
+  pub epoch: String,
   pub limits: LimitsView,
 }
 

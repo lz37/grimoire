@@ -4,8 +4,9 @@
 //! under is `<agent32>-<epoch>-<counter>.jsonl`. The agent half is a filename
 //! prefix and never part of the name the model copies, so two agents that both
 //! hold a result called `3-1k` have two keys and neither can read the other's.
-//! The epoch is bumped once per process start and the counter only ever grows, so
-//! an id is never reused and an old id can never resolve against a newer file.
+//! A fresh namespace starts with an unpredictable epoch; a restart bumps the
+//! recorded epoch and the counter only ever grows, so an id is never reused and
+//! an old id can never resolve against a newer file.
 //!
 //! Keys are opaque to the adapter: it joins them into whatever namespace it owns
 //! and never parses one. Everything about the shape — base 36, the base-32 agent
