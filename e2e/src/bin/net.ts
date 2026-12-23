@@ -6,11 +6,12 @@ import { PACKAGE_ROOT } from '../harness/context.ts'
 import { readNdjson, valueOf } from '../harness/events.ts'
 import { runSync } from '../harness/process.ts'
 import { CONTEXT } from '../mode/config.ts'
-import { endpoint } from '../net/endpoint.ts'
-import { execute, logRoot, nodeTarget, requests, scenario } from '../net/profile.ts'
+import { networkCases } from '../net/cases.ts'
+import { egressCases } from '../net/egress.ts'
+import { assertStarts, script as networkScript, serve, workspaceConfig } from '../net/kit.ts'
+import { lifecycleCases } from '../net/lifecycle.ts'
+import { logRoot, nodeTarget, requests, scenario } from '../net/profile.ts'
 
-import type { ToolRow } from '../harness/events.ts'
-import type { Endpoint, Transport } from '../net/endpoint.ts'
 import type { Case } from '../net/profile.ts'
 
 const timeout = 10000
@@ -18,57 +19,9 @@ const workspace = 'ws:proj'
 const transports = ['json', 'stream', 'legacy'] as const
 const shared = 'shared'
 
-type Check = (row: ToolRow) => void
 function script(test: Case) {
-  const checks: Check[] = []
-  function step(
-    tool: string,
-    args: Record<string, unknown>,
-    check: Check | string[],
-    delay_ms?: number,
-  ) {
-    test.steps.push({ tool, args, delay_ms })
-    checks.push(
-      typeof check === 'function'
-        ? check
-        : (row) => {
-            assert.equal(
-              row.status,
-              'completed',
-              `${tool} ${JSON.stringify(args)}: ${row.result.slice(0, 250)}`,
-            )
-            for (const piece of check)
-              assert(
-                row.result.includes(piece),
-                `${tool} ${JSON.stringify(args)} missing ${piece}: ${row.result.slice(0, 250)}`,
-              )
-          },
-    )
-  }
-  function echo(target: string, server: string, marker: string, delay?: number) {
-    step(
-      'mcp_tool_call',
-      { target, server, tool: 'echo', arguments: { text: 'hi' }, timeout },
-      [`${marker}echo: hi`],
-      delay,
-    )
-  }
-  function reload(target: string, server: string) {
-    const state = target === 'global' ? 'restarted running' : 'running'
-    step('mcp_reload', { target, server, timeout }, [`${server}: ${state}`])
-  }
-  function open(name: string) {
-    step('ws_open', { target: nodeTarget, path: path.join(test.dir, name), name }, [
-      `node=net-node workspace=${name}`,
-      'lifecycle=open',
-    ])
-  }
-  function close(name: string) {
-    step('ws_close', { target: `ws:${name}`, timeout }, (row) => {
-      assert.equal(row.status, 'completed')
-      assert.match(row.result, /clos(?:e|ed)|released/iu)
-    })
-  }
+  const plan = networkScript(test)
+  const { step } = plan
   function bulk(target: string, server: string, marker: string, wrong?: string) {
     step('mcp_tool_call', { target, server, tool: 'bulk', arguments: {}, timeout }, (row) =>
       assert.equal(row.status, 'completed'),
@@ -97,8 +50,7 @@ function script(test: Case) {
       })
   }
   async function verify() {
-    const rows = await execute(test)
-    for (const [i, check] of checks.entries()) check(rows[i])
+    await plan.verify()
     for (const peer of test.endpoints) {
       if (peer.marker.endsWith('_denied')) continue
       assert(
@@ -107,47 +59,7 @@ function script(test: Case) {
       )
     }
   }
-  return { step, echo, reload, open, close, bulk, verify }
-}
-
-async function serve(test: Case, marker: string, transport: Transport, onEcho?: () => void) {
-  const peer = await endpoint(
-    path.join(logRoot, test.id, 'requests.ndjson'),
-    marker,
-    transport,
-    onEcho,
-  )
-  test.endpoints.push(peer)
-  return peer
-}
-
-function workspaceConfig(test: Case, name: string, mcpServers: Record<string, unknown>) {
-  const root = path.join(test.dir, name)
-  fs.mkdirSync(root, { recursive: true })
-  const file = path.join(root, '.mcp.json')
-  fs.writeFileSync(`${file}.new`, JSON.stringify({ mcpServers }))
-  fs.renameSync(`${file}.new`, file)
-}
-
-function assertStarts(peer: Endpoint, expected: number) {
-  const method = peer.transport === 'json' ? 'server/discover' : 'initialize'
-  assert.equal(
-    peer.receipts.filter((r) => r.method === method).length,
-    expected,
-    `${peer.marker}: ${method}`,
-  )
-  if (peer.transport === 'legacy') {
-    assert.equal(
-      peer.receipts.filter((r) => r.event === 'endpoint').length,
-      expected,
-      `${peer.marker}: SSE opened`,
-    )
-    assert.equal(
-      peer.receipts.filter((r) => r.event === 'closed').length,
-      expected,
-      `${peer.marker}: SSE released`,
-    )
-  }
+  return { ...plan, bulk, verify }
 }
 
 async function matrix(test: Case, target: string) {
@@ -469,6 +381,9 @@ const cases: Record<string, (test: Case) => Promise<void>> = {
   implicit: (test) => reject(test, 'implicit'),
   explicit: (test) => reject(test, 'explicit'),
   mixed: (test) => reject(test, 'mixed'),
+  ...networkCases,
+  ...egressCases,
+  ...lifecycleCases,
 }
 const selected = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(cases)
 console.log(`MCP transport evidence: ${logRoot}`)

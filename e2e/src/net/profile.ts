@@ -23,6 +23,7 @@ import { headlessPatchBody, writeStandardPatch } from '../mode/patch.ts'
 import type { ChildProcess } from 'node:child_process'
 
 import type { DshEvent, ProviderEntry, ToolRow } from '../harness/events.ts'
+import type { RawMessage } from '../harness/scripted.ts'
 import type { Step } from '../mode/scenario.ts'
 
 import type { Endpoint } from './endpoint.ts'
@@ -37,11 +38,21 @@ export interface Case {
   id: string
   dir: string
   steps: Step[]
+  child?: { task: string; steps: Step[] }
   host: Record<string, unknown>
   endpoints: Endpoint[]
   node?: Record<string, object>
   idleMs?: number
+  /** Stop the node without waiting; kept for the existing isolation case. */
   disconnect?: () => void
+  /** Wait until the node process is gone. */
+  stopNode?: () => Promise<void>
+  /** Stop the node if needed and start it again under the same identity. */
+  reconnect?: () => Promise<void>
+  /** Rewrite the node's trusted config atomically, keeping the same identity. */
+  updateNode?: (servers: Record<string, object>) => void
+  /** Kill the spawned processes when an in-process orchestration aborts. */
+  abort?: () => void
 }
 
 export function scenario(id: string): Case {
@@ -108,6 +119,18 @@ export function requests(id: string) {
     })
 }
 
+/** Every message of one parent or child provider request, in request order. */
+export function providerRequests(id: string, delegated: boolean) {
+  const dir = path.join(logRoot, id)
+  return readNdjson<ProviderEntry>(path.join(dir, `${id}-requests.ndjson`))
+    .filter((row) => row.kind !== 'title' && Boolean(row.delegated) === delegated)
+    .map(({ index }) => {
+      const body = fs.readFileSync(path.join(dir, `${id}-request-${String(index)}.json`), 'utf8')
+      const { messages } = JSON.parse(body) as { messages: RawMessage[] }
+      return { index, messages }
+    })
+}
+
 export async function execute(test: Case): Promise<ToolRow[]> {
   const { id, dir, host, steps } = test
   const logs = path.join(logRoot, id)
@@ -116,13 +139,25 @@ export async function execute(test: Case): Promise<ToolRow[]> {
   const node = { alias: 'net-node', dir: path.join(dir, 'node') }
   const url = sigilUrl(SIGIL_PORT)
   const trusted = []
+  const writeNode = (servers: Record<string, object>) => {
+    // Stage beside the target so the node config watcher only ever sees a
+    // complete file, including during mid-scenario updates.
+    const staging = { alias: node.alias, dir: path.join(dir, 'node-config-staging') }
+    fs.mkdirSync(staging.dir, { recursive: true })
+    writeNodeConfig(staging, { url, machine: 'loopback', description: 'isolated transport tests' })
+    if (test.idleMs !== undefined) {
+      fs.appendFileSync(configOf(staging), `\n[mcp]\nidle_ms = ${test.idleMs}\n`)
+    }
+    writeServers(configOf(staging), servers)
+    fs.renameSync(configOf(staging), configOf(node))
+    fs.rmSync(staging.dir, { recursive: true, force: true })
+  }
   if (test.node) {
     trusted.push({ name: node.alias, key: await ensureIdentity(node, weaved, url) })
-    writeNodeConfig(node, { url, machine: 'loopback', description: 'isolated transport tests' })
-    if (test.idleMs !== undefined) {
-      fs.appendFileSync(configOf(node), `\n[mcp]\nidle_ms = ${test.idleMs}\n`)
+    writeNode(test.node)
+    test.updateNode = (servers) => {
+      writeNode(servers)
     }
-    writeServers(configOf(node), test.node)
   }
   const dshHome = path.join(dir, 'dsh-home')
   const config = { trusted, lsp: { configHints: false }, mcp: host }
@@ -138,7 +173,13 @@ export async function execute(test: Case): Promise<ToolRow[]> {
   const gate = path.join(dir, 'go')
   const script = path.join(dir, 'steps.json')
   const text = `complete ${id}`
-  fs.writeFileSync(script, JSON.stringify({ steps: [...steps, { text }] }))
+  fs.writeFileSync(
+    script,
+    JSON.stringify({
+      steps: [...steps, { text }],
+      ...(test.child === undefined ? {} : { child: test.child }),
+    }),
+  )
   const env = { PATH: process.env.PATH, HOME: dir, DSH_TELEMETRY_DISABLED: '1' }
   const stub = child(
     nodeBin,
@@ -149,6 +190,19 @@ export async function execute(test: Case): Promise<ToolRow[]> {
   )
   let daemon: ChildProcess | undefined
   let hostProcess: ChildProcess | undefined
+  let nodeRuns = 0
+  const startNode = async () => {
+    nodeRuns += 1
+    const log = path.join(dir, nodeRuns === 1 ? 'weaved.log' : `weaved-${nodeRuns}.log`)
+    daemon = child(
+      weaved,
+      ['--config', configOf(node), '--state-dir', stateOf(node)],
+      dir,
+      { ...env, HOME: homeOf(node), ...credentials(test, false) },
+      log,
+    )
+    await waitLog(log, 'authenticated', node.alias)
+  }
   const out = path.join(dir, 'dsh.stdout.log')
   const err = path.join(dir, 'dsh.stderr.log')
   try {
@@ -176,20 +230,28 @@ export async function execute(test: Case): Promise<ToolRow[]> {
       fs.closeSync(stdout)
       fs.closeSync(stderr)
     }
+    test.abort = () => {
+      hostProcess?.kill('SIGKILL')
+      daemon?.kill('SIGKILL')
+      stub.kill('SIGKILL')
+    }
     const exited = Promise.withResolvers<number | null>()
     hostProcess.once('close', exited.resolve)
     if (test.node) {
       await waitPort(SIGIL_PORT, 'dsh')
-      const log = path.join(dir, 'weaved.log')
-      daemon = child(
-        weaved,
-        ['--config', configOf(node), '--state-dir', stateOf(node)],
-        dir,
-        { ...env, HOME: homeOf(node), ...credentials(test, false) },
-        log,
-      )
-      await waitLog(log, 'authenticated', node.alias)
-      test.disconnect = () => daemon?.kill('SIGTERM')
+      await startNode()
+      test.disconnect = () => {
+        daemon?.kill('SIGTERM')
+      }
+      test.stopNode = async () => {
+        await stop(daemon)
+        daemon = undefined
+      }
+      test.reconnect = async () => {
+        await stop(daemon)
+        daemon = undefined
+        await startNode()
+      }
     }
     fs.writeFileSync(gate, 'go')
     const code = await exited.promise
@@ -203,7 +265,13 @@ export async function execute(test: Case): Promise<ToolRow[]> {
       rows.map((row) => row.tool),
       steps.map((step) => step.tool),
     )
-    auditProviderSurface(dir, id, false, steps.length + 1, 0)
+    auditProviderSurface(
+      dir,
+      id,
+      false,
+      steps.length + 1,
+      test.child === undefined ? 0 : test.child.steps.length,
+    )
     fs.writeFileSync(
       path.join(dir, 'tool-calls.jsonl'),
       rows.map((row) => JSON.stringify(row)).join('\n') + '\n',

@@ -74,7 +74,11 @@ gitignored.
 without an inference provider or external credentials. Select one or more of
 `global`, `node`, `workspace`, `discovery`, `isolation`, `idle`, `faults`,
 `node-faults`, `workspace-faults`, `implicit`, `explicit`, `mixed`. The last
-three check refusal of host commands. Run these
+three check refusal of host commands. `a3-params` checks the arguments received
+by the named service. `r1-overlap`, `r1-results`, `x1-attribution` and
+`x2-rebind` exercise concurrent calls, result ownership and service replacement.
+`egress` uses two private loopback networks at the same address; `lifecycle`
+checks foreground and background processes. Run these
 separately from the mode suite: they share ports. Receipts are under
 `e2e/.artifacts/mode/<run>/net/`.
 
