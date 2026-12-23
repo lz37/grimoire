@@ -876,8 +876,9 @@ impl Server {
   }
 
   /// Queue one document version. `false` means nothing was queued, so no
-  /// receipt may be reported for it.
-  pub fn enqueue(&self, uri: String, text: String, version: u64, language_id: String) -> bool {
+  /// receipt may be reported for it. `text` is shared with every other server
+  /// queued for the same version and any snapshot the caller keeps for it.
+  pub fn enqueue(&self, uri: String, text: Arc<str>, version: u64, language_id: String) -> bool {
     self.gate.enqueue(
       &self.socket,
       Document {
@@ -1405,7 +1406,9 @@ enum WireState {
 /// One document version that is already on disk.
 struct Document {
   uri: String,
-  text: String,
+  /// The exact bytes queued for this version, shared across servers and the
+  /// query's snapshot rather than copied per destination.
+  text: Arc<str>,
   version: u64,
   /// Language id this document is opened with; the id follows the file, so it
   /// travels with the document rather than with the server.
@@ -1508,6 +1511,7 @@ impl Gate {
 /// `didChange` with the whole text afterwards, then `didSave`.
 fn send_document(socket: &ServerSocket, wire: &mut Wire, document: &Document) -> bool {
   let uri = document.uri.as_str();
+  let text: &str = document.text.as_ref();
   let first = wire.opened.insert(document.uri.clone());
   let opened = if first {
     socket.notify::<DidOpenTextDocument>(json!({
@@ -1515,14 +1519,14 @@ fn send_document(socket: &ServerSocket, wire: &mut Wire, document: &Document) ->
             "uri": uri,
             "languageId": document.language_id,
             "version": document.version,
-            "text": document.text,
+            "text": text,
         }
     }))
   } else {
     socket.notify::<DidChangeTextDocument>(json!({
         "textDocument": { "uri": uri, "version": document.version },
         // Full sync: one change carrying the whole document.
-        "contentChanges": [{ "text": document.text }],
+        "contentChanges": [{ "text": text }],
     }))
   };
   if opened.is_err() {

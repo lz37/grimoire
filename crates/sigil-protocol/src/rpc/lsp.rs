@@ -84,7 +84,8 @@ pub struct LspFormat {
 /// `selector` counts the lines of the rendered Markdown document, `raw` leaves
 /// the line numbers off, and an absent selector names the default folded window.
 /// A pinned `version` also carries the per-server answers as structured facts
-/// beside the page; an unpinned read carries the page alone.
+/// beside the page; an unpinned read carries the page alone unless it opts in
+/// with `facts: true`, which carries the complete rows the page served.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LspDiagnosticsParams {
   pub path: String,
@@ -104,6 +105,10 @@ pub struct LspDiagnosticsParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
+  /// Ask for selected complete rows as structured facts beside the page.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub facts: Option<bool>,
 }
 
 /// One server's diagnostics for the document version a caller pinned.
@@ -137,10 +142,11 @@ pub struct LspDiagnosticFacts {
 /// order, and a server that failed states its error there instead of dropping
 /// the other answers.
 ///
-/// `servers` carries the same answers as structured facts, and only when the
-/// request pinned `version`: a version-pinned caller is asking about one write's
-/// bytes, and the facts are what a per-server advisory needs. An unpinned read
-/// has the page alone.
+/// `servers` carries structured facts only on request: when the request pinned
+/// `version` it holds every server's answer for that version, and when an
+/// unpinned request named `facts: true` it holds only the server rows (and
+/// selected failure lines) the page completely served. Without either, the
+/// field is absent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspDiagnosticsResult {
   pub workspace: String,
@@ -176,6 +182,11 @@ pub struct LspDiagnosticsResult {
 ///
 /// `include_declaration` is read by `lsp.references` only; absent means `true`,
 /// which is the LSP default. The other methods ignore it.
+///
+/// `facts: true` asks the answer to carry the complete selected rows (or a
+/// completely selected failure line, or a completely selected hover section) as
+/// structured `servers` facts beside the page. Absent or `false` leaves the
+/// response unchanged and carries the page alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LspPositionParams {
   pub workspace: String,
@@ -200,6 +211,10 @@ pub struct LspPositionParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
+  /// Ask for selected complete rows as structured facts beside the page.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub facts: Option<bool>,
 }
 
 /// One position inside one file, both numbers 1-based and counted in characters.
@@ -232,6 +247,20 @@ pub struct LspLocation {
   pub column: u32,
 }
 
+/// One server's selected location rows, in the server's declared order.
+///
+/// `locations` carries only the location rows the answer's page completely
+/// served, duplicates kept. `error` is set only when the server's failure line
+/// was itself completely served by the page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct LspServerLocations {
+  pub server: String,
+  pub locations: Vec<LspLocation>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub error: Option<ProtocolError>,
+}
+
 /// Result of `lsp.definition`, `lsp.references`, `lsp.implementation` and
 /// `lsp.type_definition`.
 ///
@@ -241,11 +270,36 @@ pub struct LspLocation {
 /// document the document is empty — nothing is started to answer a query, so an
 /// empty page means "ask again after something has opened this file", not
 /// "nothing is defined".
+///
+/// `servers` is present only when the request asked for `facts: true`, and then
+/// holds only the server sections with a completely selected row or failure
+/// line, in the same order as the document. A heading-only or row-clipped page
+/// carries no location for that row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspLocationsResult {
   pub workspace: String,
   pub path: String,
   pub page: ReadPage,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub servers: Option<Vec<LspServerLocations>>,
+}
+
+/// One server's hover facts when the page completely served its section.
+///
+/// `contents` is the server's flattened hover text and `range` is its span when
+/// it named one. A failed server carries `error` instead when its error line
+/// was completely served; `contents` is then empty.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct LspServerHover {
+  pub server: String,
+  pub contents: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub range: Option<LspRange>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub error: Option<ProtocolError>,
 }
 
 /// Result of `lsp.hover`.
@@ -254,11 +308,18 @@ pub struct LspLocationsResult {
 /// hover text line for line, and the span it attributed the text to. A
 /// `MarkedString`/array answer is joined with blank lines before it is supplied,
 /// so the caller reads prose instead of decoding LSP's union.
+///
+/// `servers` is present only when the request asked for `facts: true`; a server
+/// appears only when the page completely served its whole hover section, or its
+/// failure line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspHoverResult {
   pub workspace: String,
   pub path: String,
   pub page: ReadPage,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub servers: Option<Vec<LspServerHover>>,
 }
 
 /// `lsp.symbols` parameters.
@@ -283,6 +344,10 @@ pub struct LspSymbolsParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
+  /// Ask for selected complete rows as structured facts beside the page.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub facts: Option<bool>,
 }
 
 /// One symbol a server named.
@@ -304,16 +369,33 @@ pub struct LspSymbol {
   pub column: u32,
 }
 
+/// One server's selected symbol rows, in the server's declared order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct LspServerSymbols {
+  pub server: String,
+  pub symbols: Vec<LspSymbol>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub error: Option<ProtocolError>,
+}
+
 /// Result of `lsp.symbols`.
 ///
 /// `page` is the one Markdown document: a table per server, in the workspace's
 /// declared order, plus a failure section for a server that could not answer.
+///
+/// `servers` is present only when the request asked for `facts: true`, and then
+/// holds only the server sections with a completely selected row or failure
+/// line, in the same order as the document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct LspSymbolsResult {
   pub workspace: String,
   /// The document path, or `"*"` for a workspace symbol search.
   pub path: String,
   pub page: ReadPage,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub servers: Option<Vec<LspServerSymbols>>,
 }
 
 /// One text replacement, in the same 1-based character spelling as [`LspPoint`].

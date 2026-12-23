@@ -1,19 +1,22 @@
+use std::sync::Arc;
+
 use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::lsp::{
   LspCodeAction, LspLocation, LspPoint, LspProgress, LspProgressKind, LspRange,
-  LspServerCapabilities, LspServerStatus, LspSymbol,
+  LspServerCapabilities, LspServerStatus,
 };
 use sigil_protocol::rpc::workspace::{WorkspaceService, WorkspaceStatus};
+use vfs_core::fold::CONTINUATION;
 use vfs_core::{
   LSP_CAPABILITIES, LSP_CODE_ACTIONS, LSP_DIAGNOSTICS, LSP_HOVER, LSP_LIST, LSP_REFERENCES,
   LSP_STATUS, LSP_SYMBOLS,
 };
 
 use super::{
-  ServerActions, ServerDiagnostics, ServerHover, ServerLocations, ServerSymbols, read_actions,
-  read_capabilities, read_diagnostics, read_hover, read_locations, read_servers, read_status,
-  read_symbols, reply_document,
+  REASON_LSP_SYMBOLS_TOO_LARGE, ServerActions, ServerDiagnostics, ServerHover, ServerLocations,
+  ServerSymbols, SymbolRow, read_actions, read_capabilities, read_diagnostics, read_hover,
+  read_locations, read_servers, read_status, read_symbols, reply_document,
 };
 
 fn tokens(list: &[&str]) -> Vec<String> {
@@ -58,7 +61,9 @@ fn locations_spell_one_table_per_server_and_a_failed_server_section() {
       locations: &[],
     },
   ];
-  let page = read_locations(&servers, &raw(), LSP_REFERENCES).expect("a page");
+  let page = read_locations(&servers, &raw(), LSP_REFERENCES, true)
+    .expect("a page")
+    .page;
   assert_eq!(
     page.text,
     "## rust-analyzer (2 locations)\n\
@@ -79,13 +84,17 @@ fn locations_spell_one_table_per_server_and_a_failed_server_section() {
     error: None,
     locations: &[location("/src/a.rs", 1, 1)],
   }];
-  let page = read_locations(&single, &raw(), LSP_REFERENCES).expect("a page");
+  let page = read_locations(&single, &raw(), LSP_REFERENCES, true)
+    .expect("a page")
+    .page;
   assert!(page.text.starts_with("## ra (1 location)"), "{}", page.text);
 }
 
 #[test]
 fn an_answer_from_no_server_is_an_empty_document() {
-  let page = read_locations(&[], &raw(), LSP_REFERENCES).expect("a page");
+  let page = read_locations(&[], &raw(), LSP_REFERENCES, true)
+    .expect("a page")
+    .page;
   assert_eq!(page.text, "");
   assert_eq!(page.total_lines, 0);
   assert!(!page.truncated);
@@ -98,7 +107,9 @@ fn a_server_with_no_locations_still_keeps_its_place() {
     error: None,
     locations: &[],
   }];
-  let page = read_locations(&servers, &raw(), LSP_REFERENCES).expect("a page");
+  let page = read_locations(&servers, &raw(), LSP_REFERENCES, true)
+    .expect("a page")
+    .page;
   assert_eq!(
     page.text,
     "## ra (0 locations)\n\n| Path | Line | Column |\n| --- | --- | --- |"
@@ -122,7 +133,9 @@ fn a_diagnostic_row_names_position_severity_code_and_message() {
     error: None,
     diagnostics: &published,
   }];
-  let page = read_diagnostics(&servers, &raw(), LSP_DIAGNOSTICS).expect("a page");
+  let page = read_diagnostics(&servers, &raw(), LSP_DIAGNOSTICS, true)
+    .expect("a page")
+    .page;
   assert_eq!(
     page.text,
     "## ra (2 diagnostics)\n\
@@ -137,16 +150,16 @@ fn a_diagnostic_row_names_position_severity_code_and_message() {
 #[test]
 fn symbols_keep_the_kind_number_and_an_absent_container_empty() {
   let symbols = vec![
-    LspSymbol {
-      name: "run".to_string(),
+    SymbolRow {
+      name: "run".into(),
       kind: 12,
-      container: Some("Runner".to_string()),
+      container: Some("Runner".into()),
       path: "/src/a.rs".to_string(),
       line: 3,
       column: 1,
     },
-    LspSymbol {
-      name: "helper".to_string(),
+    SymbolRow {
+      name: "helper".into(),
       kind: 6,
       container: None,
       path: "/src/b.rs".to_string(),
@@ -159,7 +172,9 @@ fn symbols_keep_the_kind_number_and_an_absent_container_empty() {
     error: None,
     symbols: &symbols,
   }];
-  let page = read_symbols(&servers, &raw(), LSP_SYMBOLS).expect("a page");
+  let page = read_symbols(&servers, &raw(), LSP_SYMBOLS, true)
+    .expect("a page")
+    .page;
   assert_eq!(
     page.text,
     "## ra (2 symbols)\n\
@@ -168,6 +183,105 @@ fn symbols_keep_the_kind_number_and_an_absent_container_empty() {
      | --- | --- | --- | --- | --- | --- |\n\
      | run | 12 | Runner | /src/a.rs | 3 | 1 |\n\
      | helper | 6 |  | /src/b.rs | 9 | 5 |"
+  );
+}
+
+#[test]
+fn folded_pathological_inherited_names_are_bounded_and_logical_keeps_the_full_name() {
+  let parent: Arc<str> = "p".repeat(64 * 1024).into();
+  let mut symbols = Vec::with_capacity(8_193);
+  symbols.push(SymbolRow {
+    name: Arc::clone(&parent),
+    kind: 12,
+    container: None,
+    path: "/src/a.rs".to_string(),
+    line: 1,
+    column: 1,
+  });
+  for _ in 0..8_192 {
+    symbols.push(SymbolRow {
+      name: "child".into(),
+      kind: 13,
+      container: Some(Arc::clone(&parent)),
+      path: "/src/a.rs".to_string(),
+      line: 1,
+      column: 1,
+    });
+  }
+  let servers = [ServerSymbols {
+    server: "ra",
+    error: None,
+    symbols: &symbols,
+  }];
+  // A folded selector needs the folded total of the whole table, but a
+  // pathological inherited name is refused instead of expanding once per child.
+  let heading =
+    read_symbols(&servers, &tokens(&["folded:1-1"]), LSP_SYMBOLS, true).expect("a page");
+  assert_eq!(heading.page.text, "1:## ra");
+  assert_eq!(heading.page.total_lines, 3);
+  assert_eq!(heading.sections[0].rows, Vec::<usize>::new());
+  assert!(!heading.sections[0].error);
+  let failed = read_symbols(&servers, &tokens(&["folded:3-3"]), LSP_SYMBOLS, true).expect("a page");
+  assert!(failed.sections[0].error);
+  let error = failed.sections[0]
+    .failure
+    .as_ref()
+    .expect("structured per-server error");
+  assert_eq!(error.code, ErrorCode::Overloaded);
+  assert_eq!(error.reason(), Some(REASON_LSP_SYMBOLS_TOO_LARGE));
+  let data = error.data.as_ref().expect("structured error data");
+  assert_eq!(data["server"], "ra");
+  assert!(data["max_bytes"].as_u64().is_some());
+  assert!(failed.page.text.starts_with("3:error `overloaded`: "));
+  // A logical selection renders only the row it names, folding it for display,
+  // and keeps the full inherited name across its segments.
+  let logical = read_symbols(&servers, &tokens(&["4102-4102"]), LSP_SYMBOLS, true).expect("a page");
+  assert_eq!(logical.sections[0].rows, vec![4097]);
+  let row = logical
+    .page
+    .text
+    .strip_prefix("4102:")
+    .expect("the selected row")
+    .replace('\n', "")
+    .replace(CONTINUATION, "");
+  assert_eq!(
+    row,
+    format!("| child | 13 | {parent} | /src/a.rs | 1 | 1 |")
+  );
+}
+
+#[test]
+fn folded_symbols_keep_full_names_within_the_budget() {
+  let parent: Arc<str> = "p".repeat(100).into();
+  let symbols = vec![
+    SymbolRow {
+      name: Arc::clone(&parent),
+      kind: 12,
+      container: None,
+      path: "/src/a.rs".to_string(),
+      line: 1,
+      column: 1,
+    },
+    SymbolRow {
+      name: "child".into(),
+      kind: 13,
+      container: Some(Arc::clone(&parent)),
+      path: "/src/a.rs".to_string(),
+      line: 2,
+      column: 1,
+    },
+  ];
+  let servers = [ServerSymbols {
+    server: "ra",
+    error: None,
+    symbols: &symbols,
+  }];
+  let page = read_symbols(&servers, &tokens(&["folded:6-6"]), LSP_SYMBOLS, true).expect("a page");
+  assert_eq!(page.sections[0].rows, vec![1]);
+  assert_eq!(page.sections[0].failure, None);
+  assert_eq!(
+    page.page.text,
+    format!("6:| child | 13 | {parent} | /src/a.rs | 2 | 1 |")
   );
 }
 
@@ -194,7 +308,9 @@ fn an_action_row_indexes_the_servers_own_list_and_states_what_apply_does() {
     error: None,
     actions: &actions,
   }];
-  let page = read_actions(&servers, &raw(), LSP_CODE_ACTIONS).expect("a page");
+  let page = read_actions(&servers, &raw(), LSP_CODE_ACTIONS)
+    .expect("a page")
+    .page;
   assert_eq!(
     page.text,
     "## ra (2 actions)\n\
@@ -217,7 +333,9 @@ fn hover_keeps_the_authored_lines_and_names_the_span_it_belongs_to() {
       end: point(1, 4),
     }),
   }];
-  let page = read_hover(&servers, "/src/a.rs", &raw(), LSP_HOVER).expect("a page");
+  let page = read_hover(&servers, "/src/a.rs", &raw(), LSP_HOVER, true)
+    .expect("a page")
+    .page;
   assert_eq!(
     page.text,
     "## ra\n\n```rust\nfn main()\n```\n\nrange: `/src/a.rs`:1:1-1:4"
@@ -230,7 +348,9 @@ fn hover_keeps_the_authored_lines_and_names_the_span_it_belongs_to() {
     contents: "a type",
     range: None,
   }];
-  let page = read_hover(&plain, "/src/a.rs", &raw(), LSP_HOVER).expect("a page");
+  let page = read_hover(&plain, "/src/a.rs", &raw(), LSP_HOVER, true)
+    .expect("a page")
+    .page;
   assert_eq!(page.text, "## ra\n\na type");
   // The index keeps the authored lines exactly as the splitter always spelled
   // them: a CRLF answer loses only its terminator, blank lines stay blank,
@@ -241,7 +361,9 @@ fn hover_keeps_the_authored_lines_and_names_the_span_it_belongs_to() {
     contents: "first\r\n\r\nsecond\r\r\n",
     range: None,
   }];
-  let page = read_hover(&crlf, "/src/a.rs", &raw(), LSP_HOVER).expect("a page");
+  let page = read_hover(&crlf, "/src/a.rs", &raw(), LSP_HOVER, true)
+    .expect("a page")
+    .page;
   assert_eq!(page.text, "## ra\n\nfirst\n\nsecond\r");
   assert_eq!(page.total_lines, 5);
 }
@@ -258,12 +380,16 @@ fn a_folded_window_numbers_the_document_and_offers_the_rest() {
     error: None,
     locations: &locations,
   }];
-  let page = read_locations(&servers, &tokens(&["folded:1-2"]), LSP_REFERENCES).expect("a page");
+  let page = read_locations(&servers, &tokens(&["folded:1-2"]), LSP_REFERENCES, true)
+    .expect("a page")
+    .page;
   assert_eq!(page.text, "1:## ra (3 locations)\n2:");
   assert_eq!(page.total_lines, 7);
   assert!(page.truncated);
   assert_eq!(page.next_selector, Some(tokens(&["folded:3-4"])));
-  let rest = read_locations(&servers, &tokens(&["3-"]), LSP_REFERENCES).expect("a page");
+  let rest = read_locations(&servers, &tokens(&["3-"]), LSP_REFERENCES, true)
+    .expect("a page")
+    .page;
   assert_eq!(
     rest.text,
     "3:| Path | Line | Column |\n\
@@ -308,7 +434,9 @@ fn the_same_answer_always_spells_the_same_bytes() {
       error: None,
       locations: &locations,
     }];
-    read_locations(&servers, &tokens(&["folded:1-2000"]), LSP_REFERENCES).expect("a page")
+    read_locations(&servers, &tokens(&["folded:1-2000"]), LSP_REFERENCES, true)
+      .expect("a page")
+      .page
   };
   assert_eq!(build(), build());
 }
@@ -445,4 +573,137 @@ fn other_replies_are_one_deterministic_fenced_json_block() {
   );
   assert_eq!(reply_document(&json!(7)), "```json\n7\n```");
   assert_eq!(reply_document(&json!([])), "```json\n[]\n```");
+}
+
+#[test]
+fn heading_only_and_clipped_rows_carry_no_complete_facts() {
+  let long = format!("/src/{}", "a".repeat(500));
+  let locations = [location(&long, 3, 1), location("/src/b.rs", 4, 2)];
+  let servers = [ServerLocations {
+    server: "ra",
+    error: None,
+    locations: &locations,
+  }];
+  // The heading is a complete line, but no location row was served.
+  let heading = read_locations(&servers, &tokens(&["1-1"]), LSP_REFERENCES, true).expect("a page");
+  assert_eq!(heading.sections[0].rows, Vec::<usize>::new());
+  assert!(!heading.sections[0].error);
+  // Row 5 is the first location; folded:5-5 serves only its first display
+  // segment, so it cannot become a complete fact.
+  let clipped =
+    read_locations(&servers, &tokens(&["folded:5-5"]), LSP_REFERENCES, true).expect("a page");
+  assert!(
+    clipped.page.text.starts_with("5:") && !clipped.page.text.contains("| 3 | 1 |"),
+    "the page shows only the first display segment of the long row: {:?}",
+    clipped.page.text
+  );
+  assert_eq!(clipped.sections[0].rows, Vec::<usize>::new());
+  for ranges in [&["folded:6-"][..], &["folded:5", "folded:7-"]] {
+    let partial = read_locations(&servers, &tokens(ranges), LSP_REFERENCES, true).expect("a page");
+    assert_eq!(partial.sections[0].rows, vec![1]);
+    let plain = read_locations(&servers, &tokens(ranges), LSP_REFERENCES, false).expect("no facts");
+    assert_eq!(plain.page, partial.page);
+    assert!(plain.sections.is_empty());
+  }
+  // A logical selector serves the whole logical line even when it folds across
+  // several display lines, so the row is complete.
+  let whole = read_locations(&servers, &tokens(&["5-5"]), LSP_REFERENCES, true).expect("a page");
+  assert_eq!(whole.sections[0].rows, vec![0]);
+  // The second row is ordinary one-segment text; selecting it alone carries
+  // only that row.
+  let second = read_locations(&servers, &tokens(&["6-6"]), LSP_REFERENCES, true).expect("a page");
+  assert_eq!(second.sections[0].rows, vec![1]);
+  let both = read_locations(&servers, &tokens(&["5-"]), LSP_REFERENCES, true).expect("a page");
+  assert_eq!(both.sections[0].rows, vec![0, 1]);
+}
+
+#[test]
+fn failure_and_hover_facts_require_the_selected_complete_section() {
+  let failure = unavailable();
+  let failed = [ServerLocations {
+    server: "ra",
+    error: Some(&failure),
+    locations: &[],
+  }];
+  let heading = read_locations(&failed, &tokens(&["1-1"]), LSP_REFERENCES, true).expect("a page");
+  assert!(!heading.sections[0].error);
+  let error_line =
+    read_locations(&failed, &tokens(&["3-3"]), LSP_REFERENCES, true).expect("a page");
+  assert!(error_line.sections[0].error);
+
+  let hover = [ServerHover {
+    server: "ra",
+    error: None,
+    contents: "line one",
+    range: Some(LspRange {
+      start: LspPoint { line: 1, column: 1 },
+      end: LspPoint { line: 1, column: 3 },
+    }),
+  }];
+  let partial =
+    read_hover(&hover, "/src/a.rs", &tokens(&["1-3"]), LSP_HOVER, true).expect("a page");
+  assert!(!partial.sections[0].whole);
+  let complete =
+    read_hover(&hover, "/src/a.rs", &tokens(&["1-5"]), LSP_HOVER, true).expect("a page");
+  assert!(complete.sections[0].whole);
+}
+
+#[test]
+fn diagnostics_and_symbols_select_only_served_rows_and_error_lines() {
+  let published = vec![
+    json!({ "message": "first" }),
+    json!({ "message": "second" }),
+  ];
+  let failure = unavailable();
+  let diagnostics = [
+    ServerDiagnostics {
+      server: "ra",
+      error: None,
+      diagnostics: &published,
+    },
+    ServerDiagnostics {
+      server: "ts",
+      error: Some(&failure),
+      diagnostics: &[],
+    },
+  ];
+  // Sections: ra lines 1-6 (heading 1, blank 2, header 3, sep 4, rows 5-6),
+  // gap line 7, ts failure lines 8-10.
+  let one =
+    read_diagnostics(&diagnostics, &tokens(&["6-6"]), LSP_DIAGNOSTICS, true).expect("a page");
+  assert_eq!(one.sections[0].rows, vec![1]);
+  assert_eq!(one.sections[1].rows, Vec::<usize>::new());
+  assert!(!one.sections[1].error);
+  let ts_error =
+    read_diagnostics(&diagnostics, &tokens(&["10-10"]), LSP_DIAGNOSTICS, true).expect("a page");
+  assert_eq!(ts_error.sections[0].rows, Vec::<usize>::new());
+  assert!(ts_error.sections[1].error);
+
+  let symbols = [
+    SymbolRow {
+      name: "first".into(),
+      kind: 12,
+      container: None,
+      path: "/src/a.rs".to_string(),
+      line: 1,
+      column: 1,
+    },
+    SymbolRow {
+      name: "second".into(),
+      kind: 12,
+      container: None,
+      path: "/src/a.rs".to_string(),
+      line: 2,
+      column: 1,
+    },
+  ];
+  let rows = [ServerSymbols {
+    server: "ra",
+    error: None,
+    symbols: &symbols,
+  }];
+  let one = read_symbols(&rows, &tokens(&["5-5"]), LSP_SYMBOLS, true).expect("a page");
+  assert_eq!(one.sections[0].rows, vec![0]);
+  let both = read_symbols(&rows, &tokens(&["raw"]), LSP_SYMBOLS, true).expect("a page");
+  assert_eq!(both.sections[0].rows, vec![0, 1]);
 }

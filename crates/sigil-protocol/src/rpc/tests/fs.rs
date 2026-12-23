@@ -148,6 +148,7 @@ fn navigation_shapes_are_field_triples_with_no_address() {
       server: None,
       include_declaration: None,
       selector: None,
+      facts: None,
     }),
     json!({ "workspace": "proj", "path": "src/a.rs", "line": 3, "column": 5 })
   );
@@ -162,10 +163,12 @@ fn navigation_shapes_are_field_triples_with_no_address() {
     server: Some("rust-analyzer".to_string()),
     include_declaration: Some(false),
     selector: Some(vec!["1-5".to_string()]),
+    facts: Some(true),
   });
   assert_eq!(by_symbol["symbol"], json!("main#2"));
   assert_eq!(by_symbol["include_declaration"], json!(false));
   assert_eq!(by_symbol["selector"], json!(["1-5"]));
+  assert_eq!(by_symbol["facts"], json!(true));
   assert!(by_symbol.get("column").is_none());
   assert_eq!(
     to_json(LspLocation {
@@ -181,6 +184,7 @@ fn navigation_shapes_are_field_triples_with_no_address() {
     workspace: "proj".to_string(),
     path: "/home/dev/proj/src/a.rs".to_string(),
     page: sample_page("1:| rust-analyzer | /w/lib.rs | 3 | 1 |", 1),
+    servers: None,
   });
   assert_eq!(locations["page"]["total_lines"], json!(1));
   assert!(locations.get("servers").is_none());
@@ -189,6 +193,7 @@ fn navigation_shapes_are_field_triples_with_no_address() {
     workspace: "proj".to_string(),
     path: "/home/dev/proj/src/a.rs".to_string(),
     page: sample_page("## rust-analyzer\n\nfn main", 3),
+    servers: None,
   });
   assert_eq!(hover["page"]["text"], json!("## rust-analyzer\n\nfn main"));
   assert!(hover.get("servers").is_none());

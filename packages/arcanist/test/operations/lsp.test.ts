@@ -411,12 +411,12 @@ describe('lsp operations', () => {
   it('reloads one server or every server with the caller deadline', async () => {
     const { ctx, query } = recording()
 
-    await lspReload({ server: 'ra', timeout: 30 }, ctx)
+    await lspReload({ server: 'ra', timeout: 300 }, ctx)
     await lspReload({ timeout: 5 }, ctx)
 
     expect(query).toHaveBeenNthCalledWith(1, scope, 'reload', {
       server: 'ra',
-      deadlineMs: 30_000,
+      deadlineMs: 300_000,
     })
     expect(query).toHaveBeenNthCalledWith(2, scope, 'reload', { deadlineMs: 5_000 })
   })

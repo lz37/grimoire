@@ -41,12 +41,12 @@ use sigil_protocol::error::{ErrorCode, ProtocolError, REASON_ALREADY_EXISTS};
 use sigil_protocol::rpc::lsp::{
   LspAppliedAction, LspCapabilitiesResult, LspCodeAction, LspCodeActionsParams,
   LspCodeActionsResult, LspRenameFileParams, LspRenameFileResult, LspRenameParams, LspRenameResult,
-  LspRequestParams, LspServerCapabilities, LspServerStatus, LspStatusResult, LspSymbol,
+  LspRequestParams, LspServerCapabilities, LspServerStatus, LspServerSymbols, LspStatusResult,
   LspSymbolsParams, LspSymbolsResult,
 };
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
 use vfs_core::{LSP_CAPABILITIES, LSP_CODE_ACTIONS, LSP_STATUS, LSP_SYMBOLS, Selector};
-use vfs_render::lsp::{ServerActions, ServerSymbols, read_actions, read_symbols};
+use vfs_render::lsp::{ServerActions, ServerSymbols, SymbolRow, read_actions, read_symbols};
 
 use super::{
   LspRuntime, REASON_LSP_FILE_TYPE, REASON_LSP_UNCONFIGURED, task_failed, unavailable_for,
@@ -243,8 +243,15 @@ impl LspRuntime {
       let mut files = position::Files::new();
       let mut all = Vec::new();
       match &at {
-        Some(path) => symbols_of(&mut files, root, Some(path.as_path()), &value, &mut all),
-        None => symbols_of(&mut files, root, None, &value, &mut all),
+        Some(path) => symbols_of(
+          &mut files,
+          root,
+          Some(path.as_path()),
+          &value,
+          None,
+          &mut all,
+        ),
+        None => symbols_of(&mut files, root, None, &value, None, &mut all),
       }
       answers.push(SymbolsAnswer {
         server: config.name,
@@ -263,15 +270,40 @@ impl LspRuntime {
       })
       .collect();
     let capability = LSP_SYMBOLS;
-    let page = read_symbols(
+    let selected = read_symbols(
       &rows,
       params.selector.as_deref().unwrap_or_default(),
       capability.clone(),
-    );
+      params.facts.unwrap_or(false),
+    )
+    .map_err(|error| error.protocol(&capability.action))?;
+    let servers = params.facts.unwrap_or(false).then(|| {
+      answers
+        .iter()
+        .zip(&selected.sections)
+        .filter_map(|(answer, section)| {
+          let symbols = section
+            .rows
+            .iter()
+            .filter_map(|&row| answer.symbols.get(row).map(SymbolRow::to_lsp_symbol))
+            .collect::<Vec<_>>();
+          let error = section.failure.clone();
+          if symbols.is_empty() && error.is_none() {
+            return None;
+          }
+          Some(LspServerSymbols {
+            server: answer.server.clone(),
+            symbols,
+            error,
+          })
+        })
+        .collect()
+    });
     Ok(LspSymbolsResult {
       workspace: workspace.to_string(),
       path: params.path.clone(),
-      page: super::page::read(page, capability.action.as_ref())?,
+      page: super::page::read(Ok(selected.page), capability.action.as_ref())?,
+      servers,
     })
   }
 
@@ -432,11 +464,12 @@ impl LspRuntime {
       error: None,
       actions: &listed,
     }];
-    let page = read_actions(&rows, selector, capability.clone());
+    let page = read_actions(&rows, selector, capability.clone())
+      .map_err(|error| error.protocol(&capability.action))?;
     Ok(LspCodeActionsResult {
       workspace: workspace.to_string(),
       path: path::model(document, Some(root)),
-      page: super::page::read(page, capability.action.as_ref())?,
+      page: super::page::read(Ok(page.page), capability.action.as_ref())?,
       applied,
     })
   }
@@ -1009,18 +1042,22 @@ fn symbols_of(
   root: &Path,
   document: Option<&Path>,
   value: &Value,
-  out: &mut Vec<LspSymbol>,
+  enclosing: Option<&Arc<str>>,
+  out: &mut Vec<SymbolRow>,
 ) {
-  let entries: Vec<&Value> = match value {
-    Value::Null => Vec::new(),
-    Value::Array(entries) => entries.iter().collect(),
-    other => vec![other],
+  let entries = match value {
+    Value::Null => return,
+    Value::Array(entries) => entries.as_slice(),
+    other => std::slice::from_ref(other),
   };
   for entry in entries {
-    let name = text_field(entry, "name");
+    let Some(name) = entry.get("name").and_then(Value::as_str) else {
+      continue;
+    };
     if name.is_empty() {
       continue;
     }
+    let name: Arc<str> = Arc::from(name);
     let kind = entry
       .get("kind")
       .and_then(Value::as_u64)
@@ -1029,7 +1066,8 @@ fn symbols_of(
     let container = entry
       .get("containerName")
       .and_then(Value::as_str)
-      .map(str::to_string);
+      .map(Arc::<str>::from)
+      .or_else(|| enclosing.cloned());
     if let Some(location) = entry.get("location") {
       let Some(uri) = location.get("uri").and_then(Value::as_str) else {
         continue;
@@ -1045,7 +1083,7 @@ fn symbols_of(
         continue;
       };
       let point = files.point(&target, line as u32 + 1, character as u32);
-      out.push(LspSymbol {
+      out.push(SymbolRow {
         name,
         kind,
         container,
@@ -1070,7 +1108,9 @@ fn symbols_of(
       continue;
     };
     let point = files.point(document, line as u32 + 1, character as u32);
-    out.push(LspSymbol {
+    let children = entry.get("children");
+    let child_enclosing = children.map(|_| Arc::clone(&name));
+    out.push(SymbolRow {
       name,
       kind,
       container,
@@ -1078,8 +1118,15 @@ fn symbols_of(
       line: point.line,
       column: point.column,
     });
-    if let Some(children) = entry.get("children") {
-      symbols_of(files, root, Some(document), children, out);
+    if let Some(children) = children {
+      symbols_of(
+        files,
+        root,
+        Some(document),
+        children,
+        child_enclosing.as_ref(),
+        out,
+      );
     }
   }
 }
@@ -1950,7 +1997,7 @@ fn not_tracking(server: &str, display: &str) -> ProtocolError {
 /// so the document states what happened instead of dropping the entry.
 struct SymbolsAnswer {
   server: String,
-  symbols: Vec<LspSymbol>,
+  symbols: Vec<SymbolRow>,
   error: Option<ProtocolError>,
 }
 
@@ -1960,5 +2007,62 @@ fn failed_symbols(server: &str, error: ProtocolError) -> SymbolsAnswer {
     server: server.to_string(),
     symbols: Vec::new(),
     error: Some(error),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::path::Path;
+  use std::sync::Arc;
+
+  use serde_json::json;
+
+  use super::symbols_of;
+  use crate::workspace::lsp::position;
+
+  #[test]
+  fn inherited_containers_share_one_enclosing_name() {
+    let parent = "p".repeat(64 * 1024);
+    let children = (0..8_192)
+      .map(|index| {
+        json!({
+            "name": format!("child{index}"),
+            "kind": 13,
+            "selectionRange": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 1 },
+            },
+        })
+      })
+      .collect::<Vec<_>>();
+    let value = json!([{
+        "name": parent.clone(),
+        "kind": 12,
+        "selectionRange": {
+            "start": { "line": 0, "character": 0 },
+            "end": { "line": 0, "character": 1 },
+        },
+        "children": children,
+    }]);
+    let mut files = position::Files::new();
+    let mut rows = Vec::new();
+    symbols_of(
+      &mut files,
+      Path::new("/"),
+      Some(Path::new("/missing.rs")),
+      &value,
+      None,
+      &mut rows,
+    );
+    assert_eq!(rows.len(), 8_193);
+    assert_eq!(&*rows[0].name, parent.as_str());
+    let enclosing = &rows[0].name;
+    for row in &rows[1..] {
+      let container = row.container.as_ref().expect("inherited container");
+      assert!(
+        Arc::ptr_eq(container, enclosing),
+        "every child shares the parent name"
+      );
+    }
   }
 }

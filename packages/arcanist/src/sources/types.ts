@@ -50,6 +50,8 @@ export type LspOp =
  * bounded budget; every flat tool's required `timeout` seconds becomes it.
  */
 export interface LspInput {
+  /** Typed consumers only: include facts for complete entries in the selected page. */
+  readonly facts?: boolean
   readonly server?: string
   readonly path?: string
   readonly line?: number

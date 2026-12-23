@@ -46,8 +46,9 @@ use crate::rpc::lsp::{
   LspHoverResult, LspLocation, LspLocationsResult, LspPoint, LspPositionParams, LspProgress,
   LspProgressKind, LspRange, LspReloadParams, LspReloadResult, LspReloadServer,
   LspRenameFileParams, LspRenameFileResult, LspRenameParams, LspRenameResult, LspRequestParams,
-  LspRequestResult, LspServerCapabilities, LspServerStatus, LspStatusParams, LspStatusResult,
-  LspSymbol, LspSymbolsParams, LspSymbolsResult, LspSync, LspTextEdit,
+  LspRequestResult, LspServerCapabilities, LspServerHover, LspServerLocations, LspServerStatus,
+  LspServerSymbols, LspStatusParams, LspStatusResult, LspSymbol, LspSymbolsParams,
+  LspSymbolsResult, LspSync, LspTextEdit,
 };
 use crate::rpc::mcp::{
   McpCallParams, McpDescribeResult, McpLifecycleResult, McpListParams, McpListResult,
@@ -643,10 +644,13 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<LspPoint>(out, cfg);
   push_type::<LspRange>(out, cfg);
   push_type::<LspLocation>(out, cfg);
+  push_type::<LspServerLocations>(out, cfg);
   push_type::<LspLocationsResult>(out, cfg);
+  push_type::<LspServerHover>(out, cfg);
   push_type::<LspHoverResult>(out, cfg);
   push_type::<LspSymbolsParams>(out, cfg);
   push_type::<LspSymbol>(out, cfg);
+  push_type::<LspServerSymbols>(out, cfg);
   push_type::<LspSymbolsResult>(out, cfg);
   push_type::<LspTextEdit>(out, cfg);
   push_type::<LspFileEdits>(out, cfg);

@@ -171,7 +171,7 @@ async fn a_server_request_is_answered_so_the_session_never_stalls() {
   let version = docs.begin(URI, DISPLAY);
   assert!(server.enqueue(
     URI.to_string(),
-    "fn main() {}\n".to_string(),
+    Arc::from("fn main() {}\n"),
     version,
     "rust".to_string()
   ));
@@ -208,7 +208,7 @@ async fn a_publish_for_a_document_this_node_never_opened_is_ignored() {
   let version = docs.begin(URI, DISPLAY);
   assert!(server.enqueue(
     URI.to_string(),
-    "fn main() {}\n".to_string(),
+    Arc::from("fn main() {}\n"),
     version,
     "rust".to_string()
   ));
@@ -268,7 +268,7 @@ async fn a_publish_version_above_i32_max_reaches_the_documents_as_the_same_u64()
   assert_eq!(version, 1);
   assert!(server.enqueue(
     URI.to_string(),
-    "fn main() {}\n".to_string(),
+    Arc::from("fn main() {}\n"),
     version,
     "rust".to_string()
   ));
@@ -308,7 +308,7 @@ async fn a_stream_that_ends_answers_waiters_and_marks_the_server_dead() {
   let version = docs.begin(URI, DISPLAY);
   assert!(server.enqueue(
     URI.to_string(),
-    "fn main() {}\n".to_string(),
+    Arc::from("fn main() {}\n"),
     version,
     "rust".to_string()
   ));
@@ -352,7 +352,7 @@ async fn a_stop_during_the_handshake_ends_the_session_without_waiting_for_it() {
   let version = docs.begin(URI, DISPLAY);
   assert!(server.enqueue(
     URI.to_string(),
-    "fn main() {}\n".to_string(),
+    Arc::from("fn main() {}\n"),
     version,
     "rust".to_string()
   ));
@@ -383,7 +383,7 @@ async fn a_dropped_handle_ends_a_handshaking_session_without_waiting_for_it() {
   let version = docs.begin(URI, DISPLAY);
   assert!(server.enqueue(
     URI.to_string(),
-    "fn main() {}\n".to_string(),
+    Arc::from("fn main() {}\n"),
     version,
     "rust".to_string()
   ));
@@ -452,7 +452,7 @@ async fn settings_and_initialization_options_reach_the_server_that_asked() {
   let version = docs.begin(URI, DISPLAY);
   assert!(server.enqueue(
     URI.to_string(),
-    "fn main() {}\n".to_string(),
+    Arc::from("fn main() {}\n"),
     version,
     "rust".to_string()
   ));
@@ -536,7 +536,7 @@ async fn a_formatting_timeout_ends_the_session_that_holds_the_request() {
   let version = docs.begin(URI, DISPLAY);
   assert!(server.enqueue(
     URI.to_string(),
-    "fn main() {}\n".to_string(),
+    Arc::from("fn main() {}\n"),
     version,
     "rust".to_string()
   ));

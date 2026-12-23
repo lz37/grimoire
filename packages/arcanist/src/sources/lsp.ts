@@ -218,6 +218,7 @@ function paramsOf(op: LspOp, workspace: string, input: LspInput): Record<string,
     case 'symbols':
       return {
         ...base,
+        ...(input.facts === true ? { facts: true } : {}),
         path: input.path,
         ...(input.server === undefined ? {} : { server: input.server }),
         ...(input.query === undefined ? {} : { query: input.query }),
@@ -265,6 +266,7 @@ function paramsOf(op: LspOp, workspace: string, input: LspInput): Record<string,
     case 'diagnostics':
       return {
         ...base,
+        ...(input.facts === true ? { facts: true } : {}),
         path: input.path,
         ...(input.server === undefined ? {} : { server: input.server }),
         ...(input.selector === undefined ? {} : { selector: input.selector }),
@@ -276,6 +278,7 @@ function paramsOf(op: LspOp, workspace: string, input: LspInput): Record<string,
     case 'hover':
       return {
         ...base,
+        ...(input.facts === true ? { facts: true } : {}),
         path: input.path,
         line: input.line,
         ...(input.column === undefined ? {} : { column: input.column }),
@@ -352,7 +355,7 @@ export function lspSource(rpc: RpcPort): LspSource {
       const next = recordOf(recordOf(result)?.page)?.next_selector
       if (!Array.isArray(next)) return textProduced(result as Json, text)
 
-      const { workspace: _workspace, selector: _selector, ...replay } = params
+      const { workspace: _workspace, selector: _selector, facts: _facts, ...replay } = params
       if (op === 'code_actions') {
         // Following a list page must not reapply the previous action.
         delete replay.apply

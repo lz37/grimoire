@@ -11,22 +11,21 @@
 //!
 //! Reading is bounded rather than trusted:
 //!
-//! * a request position reads only up to its own line, so a huge file costs the
-//!   prefix the caller asked about;
-//! * one line longer than [`MAX_LINE_BYTES`] is refused as a file this node will not
-//!   buffer, exactly as a binary file is refused as one it cannot count;
+//! * a request position skips preceding lines without buffering them, up to its own
+//!   line, so a huge file costs the prefix the caller asked about;
+//! * a target line longer than [`MAX_LINE_BYTES`] is refused as text this node will
+//!   not buffer, exactly as a binary target line is refused as one it cannot count;
 //! * a *response* position needs the target line, and a `references` answer can name
 //!   hundreds of them, so [`Files`] remembers the lines it already read for this one
-//!   answer, under a total budget. A file it cannot read — missing, binary, over the
+//!   answer, under a total budget, and keeps bounded sparse seek checkpoints for files
+//!   too large to cache whole. A file it cannot read — missing, binary, over the
 //!   budget — keeps the exact line and falls back to the server's own UTF-16 offset,
 //!   which is the only honest answer left: the line number is always right, and the
 //!   column is off only when the target line has non-ASCII text before it.
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sigil_protocol::error::{ErrorCode, ProtocolError};
@@ -43,6 +42,20 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// Bytes of target text one answer may remember while it converts positions.
 const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Bytes of individually read target lines one answer may remember as a
+/// fallback when a whole file is too large for [`MAX_CACHED_BYTES`].
+const MAX_CACHED_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bytes buffered from one source file while scanning it.
+const READ_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Minimum byte distance between sparse line-start checkpoints in a file too
+/// large to cache whole.
+const CHECKPOINT_STRIDE_BYTES: u64 = 64 * 1024;
+
+/// Maximum sparse checkpoints remembered for one file.
+const MAX_CHECKPOINTS_PER_FILE: usize = 1024;
 
 /// The LSP position for one 1-based character position.
 ///
@@ -84,43 +97,82 @@ fn characters_before(text: &str, character: u32) -> u32 {
   characters
 }
 
+/// The 1-based character column of one UTF-16 offset in one line of text.
+///
+/// The line may carry its `\n` or `\r\n` terminator; it is ignored so a cursor
+/// past the end clamps to the line's content, just as [`Files::point`] does.
+fn column_in_line(line: &str, character: u32) -> u32 {
+  characters_before(line.trim_end_matches(['\n', '\r']), character) + 1
+}
+
 /// The text of one 1-based line, without its terminator.
 fn read_line(path: &Path, line: u32) -> Result<String, ProtocolError> {
+  if line == 0 {
+    return Err(invalid_field(path, "line", "must be at least 1"));
+  }
   let display = path::display(path);
-  let file = File::open(path).map_err(|error| path::from_io(&display, "open", &error))?;
-  let mut reader = BufReader::new(file);
-  let mut buffer = Vec::new();
+  let file = open_source(path).map_err(|error| path::from_io(&display, "open", &error))?;
+  let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
   let mut current = 1u32;
-  loop {
-    buffer.clear();
-    let read = reader
-      .read_until(b'\n', &mut buffer)
+  while current < line {
+    let skipped = reader
+      .skip_until(b'\n')
       .map_err(|error| path::from_io(&display, "read", &error))?;
-    if read == 0 {
-      return Err(
-        ProtocolError::new(
-          ErrorCode::BadFrame,
-          format!("line {line} is past the end of {display}"),
-        )
-        .with_data(json!({
-            "reason": REASON_INVALID_PARAMS,
-            "field": "line",
-            "path": display,
-            "lines": current - 1,
-        })),
-      );
-    }
-    if buffer.len() > MAX_LINE_BYTES {
-      return Err(line_too_long(&display, line));
-    }
-    if current == line {
-      break;
+    if skipped == 0 {
+      return Err(line_past_end(&display, line, current - 1));
     }
     current += 1;
   }
-  let text =
-    String::from_utf8(buffer).map_err(|error| not_utf8(&display, error.as_bytes().len()))?;
-  Ok(text.trim_end_matches(['\n', '\r']).to_string())
+  match read_bounded_line(&mut reader).map_err(|error| path::from_io(&display, "read", &error))? {
+    BoundedLine::End => Err(line_past_end(&display, line, current - 1)),
+    BoundedLine::TooLong => Err(line_too_long(&display, line)),
+    BoundedLine::Line(bytes) => {
+      let text =
+        String::from_utf8(bytes).map_err(|error| not_utf8(&display, error.as_bytes().len()))?;
+      Ok(trim_line(text))
+    }
+  }
+}
+
+enum BoundedLine {
+  Line(Vec<u8>),
+  TooLong,
+  End,
+}
+
+/// Read one target line under [`MAX_LINE_BYTES`], stopping as soon as the limit is crossed.
+fn read_bounded_line<R: BufRead>(reader: &mut R) -> std::io::Result<BoundedLine> {
+  let mut bytes = Vec::new();
+  let size = reader
+    .take(MAX_LINE_BYTES as u64)
+    .read_until(b'\n', &mut bytes)?;
+  Ok(if size == 0 {
+    BoundedLine::End
+  } else if size == MAX_LINE_BYTES && bytes.last() != Some(&b'\n') && !reader.fill_buf()?.is_empty()
+  {
+    BoundedLine::TooLong
+  } else {
+    BoundedLine::Line(bytes)
+  })
+}
+
+fn trim_line(mut text: String) -> String {
+  let end = text.trim_end_matches(['\n', '\r']).len();
+  text.truncate(end);
+  text
+}
+
+fn line_past_end(display: &str, line: u32, lines: u32) -> ProtocolError {
+  ProtocolError::new(
+    ErrorCode::BadFrame,
+    format!("line {line} is past the end of {display}"),
+  )
+  .with_data(json!({
+      "reason": REASON_INVALID_PARAMS,
+      "field": "line",
+      "path": display,
+      "lines": lines,
+  }))
 }
 
 /// The 1-based character column a caller named by column or by symbol.
@@ -242,8 +294,30 @@ fn occurrence(symbol: &str) -> (&str, u32) {
 #[derive(Debug, Default)]
 pub(crate) struct Files {
   /// Whole-file lines, or `None` for a file this answer will not read again.
-  cache: BTreeMap<PathBuf, Option<Arc<Vec<String>>>>,
+  cache: BTreeMap<PathBuf, Option<CachedFile>>,
   bytes: usize,
+  /// Bounded single-line reads for files too large to cache whole.
+  target_lines: BTreeMap<(PathBuf, u32), Option<String>>,
+  target_bytes: usize,
+  /// Sparse seek checkpoints for files read under the bounded target-line path.
+  indexes: BTreeMap<PathBuf, SparseFile>,
+}
+
+#[derive(Debug)]
+struct CachedFile {
+  text: String,
+  starts: Vec<u32>,
+}
+
+impl CachedFile {
+  fn line(&self, index: usize) -> Option<&str> {
+    let start = *self.starts.get(index)? as usize;
+    let end = self
+      .starts
+      .get(index + 1)
+      .map_or(self.text.len(), |&next| next as usize);
+    Some(&self.text[start..end])
+  }
 }
 
 impl Files {
@@ -253,42 +327,163 @@ impl Files {
 
   /// The 1-based point one LSP position names, counted in characters.
   ///
-  /// When the target cannot be read, the line is still exact and the column is the
-  /// server's own UTF-16 offset moved to 1-based: the documented fallback.
+  /// When the whole file does not fit the answer's cache budget, the target
+  /// line is read on its own under [`MAX_LINE_BYTES`]. Only when that line cannot
+  /// be read either (missing, binary, or too long) is the documented fallback
+  /// used: the line is still exact and the column is the server's own UTF-16
+  /// offset moved to 1-based.
   pub(crate) fn point(&mut self, path: &Path, line: u32, character: u32) -> LspPoint {
     let column = self
-      .lines(path)
-      .and_then(|lines| {
-        lines
-          .get(line.saturating_sub(1) as usize)
-          .map(|text| characters_before(text, character) + 1)
-      })
+      .exact_column(path, line, character)
       .unwrap_or(character.saturating_add(1));
     LspPoint { line, column }
   }
 
-  fn lines(&mut self, path: &Path) -> Option<Arc<Vec<String>>> {
-    if let Some(cached) = self.cache.get(path) {
-      return cached.clone();
+  /// The 1-based character column of one UTF-16 offset, or `None` when the
+  /// target line cannot be read under the bounded reader.
+  fn exact_column(&mut self, path: &Path, line: u32, character: u32) -> Option<u32> {
+    let index = line.checked_sub(1)? as usize;
+    if !self.cache.contains_key(path) {
+      let loaded = self.load(path);
+      self.cache.insert(path.to_path_buf(), loaded);
     }
-    let loaded = self.load(path);
-    self.cache.insert(path.to_path_buf(), loaded.clone());
-    loaded
+    if let Some(Some(file)) = self.cache.get(path) {
+      return file.line(index).map(|text| column_in_line(text, character));
+    }
+    let key = (path.to_path_buf(), line);
+    if let Some(cached) = self.target_lines.get(&key) {
+      return cached
+        .as_deref()
+        .map(|text| column_in_line(text, character));
+    }
+    let text = self.read_fallback_line(path, line);
+    let column = text.as_deref().map(|text| column_in_line(text, character));
+    let cost = text.as_ref().map_or(0, String::capacity);
+    if self.target_bytes.saturating_add(cost) <= MAX_CACHED_LINE_BYTES {
+      self.target_bytes += cost;
+      self.target_lines.insert(key, text);
+    }
+    column
   }
 
-  fn load(&mut self, path: &Path) -> Option<Arc<Vec<String>>> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let remaining = MAX_CACHED_BYTES.checked_sub(self.bytes)?;
-    if text.len() > remaining {
+  fn read_fallback_line(&mut self, path: &Path, line: u32) -> Option<String> {
+    if self
+      .indexes
+      .get(path)
+      .is_some_and(|index| index.is_past_end(line))
+    {
       return None;
     }
-    self.bytes += text.len();
-    Some(Arc::new(
+    let file = open_source(path).ok()?;
+    if !self.indexes.contains_key(path) {
+      let len = file.metadata().ok().map_or(0, |metadata| metadata.len());
+      self
+        .indexes
+        .insert(path.to_path_buf(), SparseFile::new(len));
+    }
+    let index = self.indexes.get_mut(path)?;
+    let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
+    index.read_line(&mut reader, line).ok().flatten()
+  }
+
+  fn load(&mut self, path: &Path) -> Option<CachedFile> {
+    let remaining = MAX_CACHED_BYTES.checked_sub(self.bytes)?;
+    let file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size > remaining as u64 {
+      return None;
+    }
+    let mut text = String::with_capacity(size as usize);
+    file
+      .take(remaining as u64 + 1)
+      .read_to_string(&mut text)
+      .ok()?;
+    // Count before allocation: a newline-heavy index can exceed the file size.
+    let count = text.split('\n').count();
+    let cost = text.capacity() + count * size_of::<u32>();
+    if cost > remaining {
+      return None;
+    }
+    let mut starts = Vec::with_capacity(count);
+    starts.push(0);
+    starts.extend(
       text
-        .split('\n')
-        .map(|line| line.trim_end_matches('\r').to_string())
-        .collect(),
-    ))
+        .match_indices('\n')
+        .map(|(offset, _)| (offset + 1) as u32),
+    );
+    self.bytes += cost;
+    Some(CachedFile { text, starts })
+  }
+}
+
+/// Bounded sparse line-start checkpoints for one file read in target-line mode.
+#[derive(Debug)]
+struct SparseFile {
+  /// 1-based line number to byte offset of its first byte; line 1 is always present.
+  checkpoints: BTreeMap<u32, u64>,
+  /// Minimum byte distance between checkpoints added while scanning.
+  stride: u64,
+  /// Total line count, once scanning reached EOF.
+  line_count: Option<u32>,
+}
+
+impl SparseFile {
+  fn new(file_len: u64) -> Self {
+    let stride = file_len
+      .div_ceil(MAX_CHECKPOINTS_PER_FILE as u64)
+      .max(CHECKPOINT_STRIDE_BYTES);
+    let mut checkpoints = BTreeMap::new();
+    checkpoints.insert(1, 0);
+    Self {
+      checkpoints,
+      stride,
+      line_count: None,
+    }
+  }
+
+  fn is_past_end(&self, line: u32) -> bool {
+    self.line_count.is_some_and(|total| line > total)
+  }
+
+  fn read_line<R: BufRead + Seek>(
+    &mut self,
+    reader: &mut R,
+    line: u32,
+  ) -> std::io::Result<Option<String>> {
+    if line == 0 || self.is_past_end(line) {
+      return Ok(None);
+    }
+    let (start_line, start_offset) = self
+      .checkpoints
+      .range(..=line)
+      .next_back()
+      .map_or((1, 0), |(&line, &offset)| (line, offset));
+    reader.seek(SeekFrom::Start(start_offset))?;
+    let mut current = start_line;
+    let mut offset = start_offset;
+    // Dense hits near the start must not consume the index before the tail is read.
+    let mut next_checkpoint = start_offset.saturating_add(self.stride);
+    while current < line {
+      let skipped = reader.skip_until(b'\n')? as u64;
+      if skipped == 0 {
+        self.line_count = Some(current - 1);
+        return Ok(None);
+      }
+      offset = offset.saturating_add(skipped);
+      current += 1;
+      if offset >= next_checkpoint && self.checkpoints.len() < MAX_CHECKPOINTS_PER_FILE {
+        self.checkpoints.insert(current, offset);
+        next_checkpoint = offset.saturating_add(self.stride);
+      }
+    }
+    match read_bounded_line(reader)? {
+      BoundedLine::End => {
+        self.line_count = Some(line - 1);
+        Ok(None)
+      }
+      BoundedLine::TooLong => Ok(None),
+      BoundedLine::Line(bytes) => Ok(String::from_utf8(bytes).ok().map(trim_line)),
+    }
   }
 }
 
@@ -327,6 +522,68 @@ fn invalid_field(path: &Path, field: &str, detail: &str) -> ProtocolError {
       "field": field,
       "path": path::display(path),
   }))
+}
+
+#[cfg(not(test))]
+type Source = std::fs::File;
+#[cfg(test)]
+type Source = counting::CountingFile;
+
+#[cfg(not(test))]
+fn open_source(path: &Path) -> std::io::Result<Source> {
+  std::fs::File::open(path)
+}
+
+#[cfg(test)]
+fn open_source(path: &Path) -> std::io::Result<Source> {
+  counting::CountingFile::open(path)
+}
+
+/// Test-only file wrapper counting bytes read from the underlying file.
+#[cfg(test)]
+mod counting {
+  use std::cell::Cell;
+  use std::fs::File;
+  use std::io::{Read, Seek, SeekFrom};
+  use std::path::Path;
+
+  thread_local! {
+    static READ_BYTES: Cell<u64> = const { Cell::new(0) };
+  }
+
+  pub(super) fn reset() {
+    READ_BYTES.with(|bytes| bytes.set(0));
+  }
+
+  pub(super) fn bytes() -> u64 {
+    READ_BYTES.with(Cell::get)
+  }
+
+  pub(super) struct CountingFile(File);
+
+  impl CountingFile {
+    pub(super) fn open(path: &Path) -> std::io::Result<Self> {
+      Ok(Self(File::open(path)?))
+    }
+
+    pub(super) fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+      self.0.metadata()
+    }
+  }
+
+  impl Read for CountingFile {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+      let read = self.0.read(buffer)?;
+      READ_BYTES.with(|bytes| bytes.set(bytes.get().saturating_add(read as u64)));
+      Ok(read)
+    }
+  }
+
+  impl Seek for CountingFile {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+      self.0.seek(position)
+    }
+  }
 }
 
 #[cfg(test)]
@@ -429,14 +686,122 @@ mod tests {
   }
 
   #[test]
+  fn a_file_beyond_the_cache_budget_reads_its_target_line_bounded() {
+    let file = sample("position-bounded", "😀😀x\n");
+    let mut files = Files::new();
+    // Exhaust the whole-file budget; the bounded target-line reader still
+    // converts the requested line instead of claiming the UTF-16 offset.
+    files.bytes = MAX_CACHED_BYTES;
+    assert_eq!(files.point(&file, 1, 4), LspPoint { line: 1, column: 3 });
+  }
+
+  #[test]
   fn one_answer_reads_each_target_file_once() {
     let file = sample("position-cache", "alpha\nbeta\ngamma\n");
     let mut files = Files::new();
     assert_eq!(files.point(&file, 3, 2), LspPoint { line: 3, column: 3 });
-    let cached = files.lines(&file).expect("cached");
-    // The second lookup is the cached text: the file is gone and still counts.
+    // The second lookup uses the original bytes, even after the file is gone.
     std::fs::remove_file(&file).expect("remove");
-    assert_eq!(files.point(&file, 2, 0), LspPoint { line: 2, column: 1 });
-    assert_eq!(files.lines(&file).expect("cached").len(), cached.len());
+    assert_eq!(files.exact_column(&file, 2, 3), Some(4));
+  }
+
+  #[test]
+  fn forced_exhaustion_skips_an_oversized_prefix_before_a_short_line() {
+    let dir = temp_dir("position-oversized-prefix");
+    let file = dir.join("a.txt");
+    let mut body = vec![b'a'; MAX_LINE_BYTES + 1];
+    body.extend_from_slice("\n😀x\r\n".as_bytes());
+    std::fs::write(&file, &body).expect("write");
+
+    // A preceding line beyond the limit is skipped without being buffered and
+    // does not stop conversion of the short emoji line after it.
+    assert_eq!(
+      to_utf16(&file, 2, 2).expect("position"),
+      json!({ "line": 1, "character": 2 })
+    );
+
+    let mut files = Files::new();
+    files.bytes = MAX_CACHED_BYTES;
+    assert_eq!(files.point(&file, 2, 2), LspPoint { line: 2, column: 2 });
+    // Past the line end clamps to the trimmed content, excluding `\r\n`.
+    assert_eq!(
+      files.point(&file, 2, u32::MAX),
+      LspPoint { line: 2, column: 3 }
+    );
+  }
+
+  #[test]
+  fn dense_prefix_does_not_exhaust_the_index_before_later_hits() {
+    let mut body = "a\n".repeat(MAX_CHECKPOINTS_PER_FILE);
+    body.push_str(&"x".repeat(2 * MAX_LINE_BYTES));
+    body.push_str("\nfirst\nsecond\n");
+    let file = sample("position-dense-prefix", &body);
+    let mut files = Files::new();
+    files.bytes = MAX_CACHED_BYTES;
+    let prefix = MAX_CHECKPOINTS_PER_FILE as u32;
+    for line in 1..=prefix {
+      assert_eq!(files.exact_column(&file, line, 1), Some(2));
+    }
+    assert_eq!(files.exact_column(&file, prefix + 2, 5), Some(6));
+    super::counting::reset();
+    assert_eq!(files.exact_column(&file, prefix + 3, 6), Some(7));
+    assert!(super::counting::bytes() <= READ_BUFFER_BYTES as u64);
+  }
+
+  #[test]
+  fn forced_exhaustion_seeks_shuffled_and_caches_duplicate_lines() {
+    let dir = temp_dir("position-shuffled");
+    let file = dir.join("a.txt");
+    let filler = "x".repeat(1000);
+    let make_line = |index: u32| format!("line {index:04} 漢😀{filler}");
+    let mut body = String::new();
+    for index in 0..2000u32 {
+      body.push_str(&make_line(index));
+      body.push_str("\r\n");
+    }
+    std::fs::write(&file, &body).expect("write");
+    let len = body.len() as u64;
+
+    let mut files = Files::new();
+    files.bytes = MAX_CACHED_BYTES;
+    let mut targets: Vec<u32> = (0..200u32)
+      .map(|index| 1901 + ((index * 37) % 100))
+      .collect();
+    targets.extend([2000, 1901, 2000, 1950, 1901]);
+    let character = 13;
+
+    super::counting::reset();
+    for &line in &targets {
+      let expected = characters_before(&make_line(line - 1), character) + 1;
+      assert_eq!(
+        files.point(&file, line, character),
+        LspPoint {
+          line,
+          column: expected
+        }
+      );
+    }
+    let reads = super::counting::bytes();
+    let calls = targets.len() as u64;
+    // One pass to reach the first near-end target plus at most two buffers per
+    // location: the prefix is never read again for each reference.
+    assert!(
+      reads <= len + calls * 2 * READ_BUFFER_BYTES as u64,
+      "read {reads} bytes for {calls} locations in a {len}-byte file"
+    );
+
+    // Duplicate locations come from the target-line cache without reopening the file.
+    super::counting::reset();
+    for &line in &targets {
+      let expected = characters_before(&make_line(line - 1), character) + 1;
+      assert_eq!(
+        files.point(&file, line, character),
+        LspPoint {
+          line,
+          column: expected
+        }
+      );
+    }
+    assert_eq!(super::counting::bytes(), 0);
   }
 }

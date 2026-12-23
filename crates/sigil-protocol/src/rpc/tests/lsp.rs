@@ -219,6 +219,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
       version: None,
       wait_ms: None,
       selector: None,
+      facts: None,
     }),
     json!({ "path": "/home/dev/proj/src/a.rs" })
   );
@@ -230,6 +231,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
       version: Some(3),
       wait_ms: Some(2_000),
       selector: Some(vec!["1-5".to_string()]),
+      facts: Some(true),
     }),
     json!({
         "path": "src/a.rs",
@@ -238,6 +240,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
         "version": 3,
         "wait_ms": 2_000,
         "selector": ["1-5"],
+        "facts": true,
     })
   );
   // Naming a server and a version narrows the wait to that pair; either may
@@ -251,6 +254,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
       version: Some(3),
       wait_ms: None,
       selector: None,
+      facts: None,
     }),
     json!({ "path": "/home/dev/proj/src/a.rs", "version": 3 })
   );
@@ -263,6 +267,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
     version: None,
     wait_ms: None,
     selector: Some(vec!["raw".to_string()]),
+    facts: None,
   });
   assert_eq!(profiled["selector"], json!(["raw"]));
   assert!(profiled.get("selector_profile").is_none());
@@ -273,6 +278,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
   assert_eq!(params.version, None);
   assert_eq!(params.wait_ms, None);
   assert_eq!(params.selector, None);
+  assert_eq!(params.facts, None);
 }
 
 /// One rendered page, in the envelope every LSP read answer carries.
@@ -398,6 +404,7 @@ fn every_read_result_carries_one_required_page() {
     workspace: "proj".to_string(),
     path: "/w/a.rs".to_string(),
     page: page(),
+    servers: None,
   });
   assert_eq!(locations["page"]["total_lines"], json!(5));
   assert!(locations.get("servers").is_none());
@@ -405,6 +412,7 @@ fn every_read_result_carries_one_required_page() {
     workspace: "proj".to_string(),
     path: "*".to_string(),
     page: page(),
+    servers: None,
   });
   assert_eq!(symbols["path"], json!("*"));
   assert!(symbols.get("servers").is_none());
@@ -412,6 +420,7 @@ fn every_read_result_carries_one_required_page() {
     workspace: "proj".to_string(),
     path: "/w/a.rs".to_string(),
     page: page(),
+    servers: None,
   });
   assert!(hover.get("servers").is_none());
   assert!(hover.get("total").is_none());
@@ -478,4 +487,84 @@ fn a_raw_request_payload_tells_absent_from_explicit_null() {
     serde_json::from_str::<LspRequestParams>(&text).expect("parses"),
     null
   );
+}
+
+#[test]
+fn facts_opt_in_is_optional_and_its_server_facts_elide_when_absent() {
+  let params: LspPositionParams =
+    serde_json::from_str(r#"{"workspace":"proj","path":"src/a.rs","line":1,"column":2}"#)
+      .expect("parses");
+  assert_eq!(params.facts, None);
+  let opted: LspPositionParams = serde_json::from_str(
+    r#"{"workspace":"proj","path":"src/a.rs","line":1,"column":2,"facts":true}"#,
+  )
+  .expect("parses");
+  assert_eq!(opted.facts, Some(true));
+  let diagnostics: LspDiagnosticsParams =
+    serde_json::from_str(r#"{"path":"a.rs","facts":true}"#).expect("parses");
+  assert_eq!(diagnostics.facts, Some(true));
+  let symbols: LspSymbolsParams =
+    serde_json::from_str(r#"{"workspace":"proj","path":"*","facts":true}"#).expect("parses");
+  assert_eq!(symbols.facts, Some(true));
+
+  let with_facts = to_json(LspLocationsResult {
+    workspace: "proj".to_string(),
+    path: "src/a.rs".to_string(),
+    page: page(),
+    servers: Some(vec![LspServerLocations {
+      server: "rust-analyzer".to_string(),
+      locations: vec![LspLocation {
+        path: "src/lib.rs".to_string(),
+        line: 1,
+        column: 5,
+      }],
+      error: None,
+    }]),
+  });
+  assert_eq!(with_facts["servers"][0]["server"], json!("rust-analyzer"));
+  assert_eq!(with_facts["servers"][0]["locations"][0]["column"], json!(5));
+  assert!(with_facts["servers"][0].get("error").is_none());
+  let elided = to_json(LspLocationsResult {
+    workspace: "proj".to_string(),
+    path: "src/a.rs".to_string(),
+    page: page(),
+    servers: None,
+  });
+  assert!(elided.get("servers").is_none());
+  let hover = to_json(LspHoverResult {
+    workspace: "proj".to_string(),
+    path: "src/a.rs".to_string(),
+    page: page(),
+    servers: Some(vec![LspServerHover {
+      server: "ra".to_string(),
+      contents: "fn main".to_string(),
+      range: None,
+      error: None,
+    }]),
+  });
+  assert_eq!(hover["servers"][0]["contents"], json!("fn main"));
+  let symbols = to_json(LspSymbolsResult {
+    workspace: "proj".to_string(),
+    path: "*".to_string(),
+    page: page(),
+    servers: Some(vec![LspServerSymbols {
+      server: "ra".to_string(),
+      symbols: Vec::new(),
+      error: Some(ProtocolError::new(
+        ErrorCode::LspUnavailable,
+        "server exited",
+      )),
+    }]),
+  });
+  assert_eq!(
+    symbols["servers"][0]["error"]["code"],
+    json!("lsp_unavailable")
+  );
+  let elided_symbols = to_json(LspSymbolsResult {
+    workspace: "proj".to_string(),
+    path: "*".to_string(),
+    page: page(),
+    servers: None,
+  });
+  assert!(elided_symbols.get("servers").is_none());
 }

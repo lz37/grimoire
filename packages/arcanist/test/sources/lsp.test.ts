@@ -420,6 +420,30 @@ describe('lsp source', () => {
     })
   })
 
+  it('keeps optional page data out of model content and copyable next calls', async () => {
+    const locations = [{ path: 'src/selected.ts', line: 7, column: 5 }]
+    const result = {
+      workspace: 'proj',
+      path: 'src/a.ts',
+      page: page('heading', ['3-']),
+      servers: [{ server: 'ts', locations }],
+    }
+    const { port, calls } = makeRpc(() => result)
+    const answer = await lspSource(port).query(scope, 'references', {
+      path: result.path,
+      line: 4,
+      column: 3,
+      facts: true,
+      deadlineMs: 5000,
+    })
+    expect(calls.map(({ params }) => params)).toEqual([
+      { workspace: 'proj', path: result.path, line: 4, column: 3, facts: true },
+    ])
+    expect(answer.value).toBe(result)
+    expect(answer.text).toContain('next: lsp_references')
+    expect(answer.text).not.toMatch(/selected|facts/u)
+  })
+
   it('hands off a stored request to result_read, not another LSP request', async () => {
     const reply = {
       workspace: 'proj',

@@ -594,7 +594,12 @@ async fn document_and_workspace_symbols_project_their_own_shapes() {
   let open = navigation_task(
     "s1",
     SYMBOLS,
-    json!({ "workspace": "proj", "path": "src/main.rs", "selector": ["raw"] }),
+    json!({
+        "workspace": "proj",
+        "path": "src/main.rs",
+        "selector": ["raw"],
+        "facts": true,
+    }),
     5_000,
   );
   let opened = answered(super::symbols(
@@ -617,15 +622,28 @@ async fn document_and_workspace_symbols_project_their_own_shapes() {
        | Name | Kind | Container | Path | Line | Column |\n\
        | --- | --- | --- | --- | --- | --- |\n\
        | main | 12 |  | {shown} | 1 | 4 |\n\
-       | x | 13 |  | {shown} | 2 | 9 |"
+       | x | 13 | main | {shown} | 2 | 9 |"
     )
   );
   assert_eq!(document.page.total_lines, 6);
+  let document_facts = document.servers.expect("document symbols facts");
+  assert_eq!(document_facts[0].symbols.len(), 2);
+  assert!(document_facts[0].symbols[0].container.is_none());
+  assert_eq!(
+    document_facts[0].symbols[1].container.as_deref(),
+    Some("main")
+  );
 
   let workspace = navigation_task(
     "s2",
     SYMBOLS,
-    json!({ "workspace": "proj", "path": "*", "query": "main", "selector": ["raw"] }),
+    json!({
+        "workspace": "proj",
+        "path": "*",
+        "query": "main",
+        "selector": ["raw"],
+        "facts": true,
+    }),
     5_000,
   );
   let searched = answered(super::symbols(
@@ -655,6 +673,169 @@ async fn document_and_workspace_symbols_project_their_own_shapes() {
   );
   drop(peer);
   services.stop_workspace("proj");
+}
+
+#[tokio::test]
+async fn high_fanout_inherited_symbols_serve_heading_and_one_selected_row() {
+  let (root, services, registry, peer) = served("lsp-symbol-fanout");
+  let text = "fn main() {}\n";
+  let (canonical, _document) = document(&root, text);
+  let shown = path::model(&canonical, Some(&root));
+  let parent = "p".repeat(64 * 1024);
+  let children = (0..8_192)
+    .map(|index| {
+      json!({
+          "name": format!("child{index}"),
+          "kind": 13,
+          "range": {
+              "start": { "line": 0, "character": 0 },
+              "end": { "line": 0, "character": 1 },
+          },
+          "selectionRange": {
+              "start": { "line": 0, "character": 0 },
+              "end": { "line": 0, "character": 1 },
+          },
+      })
+    })
+    .collect::<Vec<_>>();
+  let answer = json!([{
+      "name": parent.clone(),
+      "kind": 12,
+      "range": {
+          "start": { "line": 0, "character": 0 },
+          "end": { "line": 0, "character": 1 },
+      },
+      "selectionRange": {
+          "start": { "line": 0, "character": 0 },
+          "end": { "line": 0, "character": 1 },
+      },
+      "children": children,
+  }]);
+  let driven = std::thread::spawn(move || {
+    let mut peer = peer;
+    peer.expect_initialize();
+    peer.expect("initialized");
+    expect_open(&mut peer, "fn main() {}\n");
+    let heading = peer.answer_request("textDocument/documentSymbol", answer.clone());
+    peer.expect("textDocument/didChange");
+    peer.expect("textDocument/didSave");
+    let folded = peer.answer_request("textDocument/documentSymbol", answer.clone());
+    peer.expect("textDocument/didChange");
+    peer.expect("textDocument/didSave");
+    let folded_error = peer.answer_request("textDocument/documentSymbol", answer.clone());
+    peer.expect("textDocument/didChange");
+    peer.expect("textDocument/didSave");
+    let single = peer.answer_request("textDocument/documentSymbol", answer);
+    (peer, heading, folded, folded_error, single)
+  });
+  let call = |id: &str, selector: &str| {
+    navigation_task(
+      id,
+      SYMBOLS,
+      json!({
+          "workspace": "proj",
+          "path": "src/main.rs",
+          "selector": [selector],
+          "facts": true,
+      }),
+      5_000,
+    )
+  };
+  let heading = answered(super::symbols(
+    call("f1", "1-1"),
+    Arc::clone(&registry),
+    Arc::clone(&services),
+  ))
+  .await;
+  let folded = answered(super::symbols(
+    call("f2", "folded:1-1"),
+    Arc::clone(&registry),
+    Arc::clone(&services),
+  ))
+  .await;
+  let folded_error = answered(super::symbols(
+    call("f3", "folded:3-3"),
+    Arc::clone(&registry),
+    Arc::clone(&services),
+  ))
+  .await;
+  let single = answered(super::symbols(
+    call("f4", "4102-4102"),
+    Arc::clone(&registry),
+    Arc::clone(&services),
+  ))
+  .await;
+  let (peer, heading_request, folded_request, folded_error_request, single_request) =
+    driven.join().expect("peer");
+  let expected = json!({ "textDocument": { "uri": file_uri(&canonical).expect("file uri") } });
+  for request in [
+    &heading_request,
+    &folded_request,
+    &folded_error_request,
+    &single_request,
+  ] {
+    assert_eq!(request["params"], expected);
+  }
+  drop(peer);
+  let Terminal::Ok(value) = heading else {
+    panic!("heading-only symbols");
+  };
+  let heading: LspSymbolsResult = serde_json::from_value(value).expect("symbols shape");
+  assert_eq!(heading.page.text, "1:## rust-analyzer (8193 symbols)");
+  assert_eq!(
+    heading.servers,
+    Some(Vec::new()),
+    "the heading selects no facts"
+  );
+  let Terminal::Ok(value) = folded else {
+    panic!("folded heading-only symbols");
+  };
+  let folded: LspSymbolsResult = serde_json::from_value(value).expect("symbols shape");
+  assert_eq!(folded.page.text, "1:## rust-analyzer");
+  assert_eq!(folded.page.total_lines, 3);
+  assert_eq!(
+    folded.servers,
+    Some(Vec::new()),
+    "the bounded failure heading selects no facts"
+  );
+  let Terminal::Ok(value) = folded_error else {
+    panic!("folded error-line symbols");
+  };
+  let folded_error: LspSymbolsResult = serde_json::from_value(value).expect("symbols shape");
+  assert!(folded_error.page.text.starts_with("3:error `overloaded`: "));
+  let facts = folded_error.servers.expect("the selected failure line");
+  assert_eq!(facts.len(), 1);
+  assert_eq!(facts[0].server, SERVER);
+  assert!(facts[0].symbols.is_empty());
+  let error = facts[0]
+    .error
+    .as_ref()
+    .expect("structured per-server error");
+  assert_eq!(error.code, ErrorCode::Overloaded);
+  assert_eq!(
+    error.reason(),
+    Some(vfs_render::lsp::REASON_LSP_SYMBOLS_TOO_LARGE)
+  );
+  let Terminal::Ok(value) = single else {
+    panic!("single-row symbols");
+  };
+  let single: LspSymbolsResult = serde_json::from_value(value).expect("symbols shape");
+  assert_eq!(single.page.total_lines, 8_197);
+  assert_eq!(single.page.first_line, 4_102);
+  assert_eq!(single.page.last_line, 4_102);
+  assert!(single.page.text.contains("| child4096 | 13 |"));
+  assert!(!single.page.text.contains("child4095"));
+  assert!(!single.page.text.contains("child4097"));
+  let facts = single.servers.expect("selected facts");
+  assert_eq!(facts.len(), 1);
+  assert_eq!(facts[0].symbols.len(), 1);
+  let symbol = &facts[0].symbols[0];
+  assert_eq!(symbol.name, "child4096");
+  assert_eq!(symbol.container.as_deref(), Some(parent.as_str()));
+  assert_eq!(symbol.path, shown);
+  assert_eq!(symbol.line, 1);
+  assert_eq!(symbol.column, 1);
+  drop(services);
 }
 
 #[tokio::test]
@@ -2814,4 +2995,200 @@ async fn a_no_op_does_not_exempt_a_stale_version() {
     "the no-op left the version where the call queued it"
   );
   services.stop_workspace("proj");
+}
+
+#[tokio::test]
+async fn navigation_facts_carry_selected_complete_rows_and_partial_failures() {
+  let (root, services, registry, peer, other_peer) = served_pair("lsp-facts-navigation");
+  let root = std::fs::canonicalize(&root).expect("canonical root");
+  let text = "// 😀x\nfn main() {}\n";
+  std::fs::write(root.join("src").join("main.rs"), text).expect("write document");
+  let target = root.join("src").join("lib.rs");
+  std::fs::write(&target, "// 😀x\n").expect("write target");
+  let target_uri = file_uri(&target).expect("target uri");
+  let target_model = path::model(&target, Some(&root));
+  let (sync, opened) = std::sync::mpsc::channel();
+  let answer_locations = json!([
+      {
+          "uri": target_uri,
+          "range": {
+              "start": { "line": 0, "character": 5 },
+              "end": { "line": 0, "character": 6 },
+          },
+      },
+      {
+          "uri": target_uri,
+          "range": {
+              "start": { "line": 0, "character": 5 },
+              "end": { "line": 0, "character": 6 },
+          },
+      },
+  ]);
+  let driven = std::thread::spawn({
+    let sync = sync.clone();
+    move || {
+      let mut peer = peer;
+      peer.expect_initialize();
+      peer.expect("initialized");
+      expect_open(&mut peer, text);
+      sync.send(()).expect("opened");
+      peer.answer_request("textDocument/definition", answer_locations);
+      peer
+    }
+  });
+  let failing = std::thread::spawn(move || {
+    let mut peer = other_peer;
+    peer.expect_initialize();
+    peer.expect("initialized");
+    expect_open(&mut peer, text);
+    sync.send(()).expect("opened");
+    let request = peer.expect("textDocument/definition");
+    let id = request["id"].clone();
+    peer.send(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32603, "message": "index unavailable" },
+    }));
+    peer
+  });
+  services.synced(
+    "proj",
+    &root,
+    &[config(), second()],
+    &environment(),
+    &root.join("src").join("main.rs"),
+    text,
+    &crate::fs::mutate::exclusive(),
+  );
+  wait_opened(&opened);
+  wait_opened(&opened);
+  let task = navigation_task(
+    "n1",
+    DEFINITION,
+    json!({
+        "workspace": "proj",
+        "path": "src/main.rs",
+        "line": 1,
+        "column": 5,
+        "selector": ["raw"],
+        "facts": true,
+    }),
+    5_000,
+  );
+  let terminal = answered(super::definition(
+    task,
+    Arc::clone(&registry),
+    Arc::clone(&services),
+  ))
+  .await;
+  drop(driven.join().expect("peer"));
+  drop(failing.join().expect("other peer"));
+  let Terminal::Ok(value) = terminal else {
+    panic!("a navigation answer with facts is a success");
+  };
+  let answer: sigil_protocol::rpc::lsp::LspLocationsResult =
+    serde_json::from_value(value).expect("locations shape");
+  let servers = answer.servers.expect("facts requested");
+  let ra = servers
+    .iter()
+    .find(|server| server.server == SERVER)
+    .expect("the successful server keeps its facts");
+  assert_eq!(ra.locations.len(), 2, "duplicate rows are kept in order");
+  for location in &ra.locations {
+    assert_eq!(location.path, target_model);
+    assert_eq!(
+      (location.line, location.column),
+      (1, 5),
+      "characters not UTF-16"
+    );
+  }
+  assert!(ra.error.is_none());
+  let failed = servers
+    .iter()
+    .find(|server| server.server == OTHER)
+    .expect("the failed server's selected error line is kept");
+  assert!(failed.locations.is_empty());
+  let error = failed.error.as_ref().expect("server failure");
+  assert!(error.message.contains("index unavailable"), "{error:?}");
+  drop(services);
+}
+
+#[tokio::test]
+async fn heading_only_navigation_facts_leak_no_rows_and_absent_facts_stay_absent() {
+  let (root, services, registry, peer) = served("lsp-facts-heading");
+  let text = "// 😀x\nfn main() {}\n";
+  let target = root.join("src").join("lib.rs");
+  std::fs::write(&target, "// 😀x\n").expect("write target");
+  let target_uri = file_uri(&target).expect("target uri");
+  let (sync, opened) = std::sync::mpsc::channel();
+  let driven = std::thread::spawn(move || {
+    let mut peer = peer;
+    peer.expect_initialize();
+    peer.expect("initialized");
+    expect_open(&mut peer, text);
+    sync.send(()).expect("opened");
+    let answer = json!([{
+        "uri": target_uri,
+        "range": {
+            "start": { "line": 0, "character": 5 },
+            "end": { "line": 0, "character": 6 },
+        },
+    }]);
+    peer.answer_request("textDocument/definition", answer.clone());
+    peer.answer_request("textDocument/definition", answer);
+    peer
+  });
+  services.synced(
+    "proj",
+    &root,
+    &[config()],
+    &environment(),
+    &root.join("src").join("main.rs"),
+    text,
+    &crate::fs::mutate::exclusive(),
+  );
+  wait_opened(&opened);
+  let call = |selector: serde_json::Value, facts: Option<bool>| {
+    let mut params = json!({
+        "workspace": "proj",
+        "path": "src/main.rs",
+        "line": 1,
+        "column": 5,
+        "selector": selector,
+    });
+    if let Some(facts) = facts {
+      params["facts"] = json!(facts);
+    }
+    navigation_task("n1", DEFINITION, params, 5_000)
+  };
+  let plain = answered(super::definition(
+    call(json!(["raw"]), None),
+    Arc::clone(&registry),
+    Arc::clone(&services),
+  ))
+  .await;
+  let heading = answered(super::definition(
+    call(json!(["1-1"]), Some(true)),
+    Arc::clone(&registry),
+    Arc::clone(&services),
+  ))
+  .await;
+  drop(driven.join().expect("peer"));
+  let Terminal::Ok(value) = plain else {
+    panic!("plain navigation");
+  };
+  let plain: sigil_protocol::rpc::lsp::LspLocationsResult =
+    serde_json::from_value(value).expect("locations shape");
+  assert!(plain.servers.is_none(), "absent facts remain off the wire");
+  let Terminal::Ok(value) = heading else {
+    panic!("heading-only navigation");
+  };
+  let heading: sigil_protocol::rpc::lsp::LspLocationsResult =
+    serde_json::from_value(value).expect("locations shape");
+  assert_eq!(
+    heading.servers,
+    Some(Vec::new()),
+    "a heading-only page carries no page-outside locations"
+  );
+  drop(services);
 }

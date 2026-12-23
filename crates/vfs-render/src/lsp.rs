@@ -18,20 +18,41 @@
 
 use std::borrow::Cow;
 use std::fmt::Write;
+use std::sync::Arc;
 
-use serde_json::Value;
-use sigil_protocol::error::ProtocolError;
+use serde_json::{Value, json};
+use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::lsp::{
   LspCodeAction, LspLocation, LspProgress, LspRange, LspServerCapabilities, LspServerStatus,
   LspSymbol,
 };
 use sigil_protocol::rpc::workspace::WorkspaceService;
-use vfs_core::{Capability, LineError, LinePage};
+use vfs_core::fold::Segment;
+use vfs_core::{
+  Capability, Coordinate, LineError, LinePage, LineSource, Selector, Span, read_lines,
+};
 
-use crate::markdown::{push_cell, push_identity_cell, push_text, read_view};
+use crate::markdown::{push_cell, push_identity_cell, push_text, read_view, selected_rows};
 
 /// The leading lines of one table section: heading, blank, header, separator.
 const TABLE_LEADING: usize = 4;
+
+/// `data.reason` for a server's symbols whose folded rendering exceeds the
+/// per-answer byte budget.
+pub const REASON_LSP_SYMBOLS_TOO_LARGE: &str = "lsp_symbols_too_large";
+
+/// Largest total rendered size of one server's symbol rows a folded page will
+/// count.
+///
+/// Folded coordinates count every display segment of every row, even for a
+/// selection such as `folded:1-1`. A shared inherited container name can expand
+/// one parent name once per child, so a pathological answer would otherwise scan
+/// the same megabytes thousands of times. Logical selections render only the rows
+/// they name and keep every full name.
+const MAX_FOLDED_SYMBOL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Table punctuation and numeric columns outside a symbol row's cell text.
+const SYMBOL_ROW_OVERHEAD: usize = 32;
 
 const LOCATION_HEADER: &str = "| Path | Line | Column |";
 const DIAGNOSTIC_HEADER: &str = "| Line | Column | Severity | Source | Code | Message |";
@@ -39,6 +60,29 @@ const SYMBOL_HEADER: &str = "| Name | Kind | Container | Path | Line | Column |"
 const ACTION_HEADER: &str = "| # | Title | Kind | Disabled | Edit | Command |";
 const SEPARATOR: &str = "| --- | --- | --- | --- | --- | --- |";
 const THREE: &str = "| --- | --- | --- |";
+
+/// One rendered LSP document and which parts of it the page completely served.
+///
+/// When requested, `sections` keeps one entry per server in input order, so a
+/// caller can project only the rows the page really shows. A folded row is
+/// complete only when every display segment of its logical line is in the page;
+/// a heading, blank line or a row clipped by the window is not a row fact.
+pub struct LspPage {
+  pub page: LinePage,
+  pub sections: Vec<SectionPage>,
+}
+
+/// What one server section of a page completely served.
+pub struct SectionPage {
+  /// Indices into this section's input rows, in document order.
+  pub rows: Vec<usize>,
+  /// Whether the section's single failure line is completely served.
+  pub error: bool,
+  /// The failure the section states, when its failure line is completely served.
+  pub failure: Option<ProtocolError>,
+  /// Whether every line the section holds is completely served.
+  pub whole: bool,
+}
 
 /// Every configured language server and its lifecycle state as one table.
 ///
@@ -264,11 +308,40 @@ pub struct ServerHover<'a> {
   pub range: Option<LspRange>,
 }
 
+/// One projected symbol row, with its enclosing name shared until selected.
+///
+/// Children that inherit one enclosing container keep one `Arc<str>` instead of
+/// copying the parent name into every row. Only a selected row converts to the
+/// owned wire type, through [`SymbolRow::to_lsp_symbol`].
+#[derive(Debug, Clone)]
+pub struct SymbolRow {
+  pub name: Arc<str>,
+  pub kind: u32,
+  pub container: Option<Arc<str>>,
+  pub path: String,
+  pub line: u32,
+  pub column: u32,
+}
+
+impl SymbolRow {
+  /// Own this row as the protocol fact, allocating its strings once.
+  pub fn to_lsp_symbol(&self) -> LspSymbol {
+    LspSymbol {
+      name: self.name.to_string(),
+      kind: self.kind,
+      container: self.container.as_deref().map(str::to_string),
+      path: self.path.clone(),
+      line: self.line,
+      column: self.column,
+    }
+  }
+}
+
 /// One server's symbols, or the failure that kept it from naming any.
 pub struct ServerSymbols<'a> {
   pub server: &'a str,
   pub error: Option<&'a ProtocolError>,
-  pub symbols: &'a [LspSymbol],
+  pub symbols: &'a [SymbolRow],
 }
 
 /// One server's code actions for one position.
@@ -286,7 +359,8 @@ pub fn read_locations(
   servers: &[ServerLocations<'_>],
   tokens: &[String],
   capability: Capability,
-) -> Result<LinePage, LineError> {
+  facts: bool,
+) -> Result<LspPage, LineError> {
   let sections = servers
     .iter()
     .map(|server| match server.error {
@@ -298,7 +372,7 @@ pub fn read_locations(
       ),
     })
     .collect();
-  document(LOCATION_HEADER, THREE, sections).page(tokens, capability)
+  document(LOCATION_HEADER, THREE, sections).page(tokens, capability, facts)
 }
 
 /// Every server's diagnostics as one document.
@@ -309,7 +383,8 @@ pub fn read_diagnostics(
   servers: &[ServerDiagnostics<'_>],
   tokens: &[String],
   capability: Capability,
-) -> Result<LinePage, LineError> {
+  facts: bool,
+) -> Result<LspPage, LineError> {
   let sections = servers
     .iter()
     .map(|server| match server.error {
@@ -321,7 +396,7 @@ pub fn read_diagnostics(
       ),
     })
     .collect();
-  document(DIAGNOSTIC_HEADER, SEPARATOR, sections).page(tokens, capability)
+  document(DIAGNOSTIC_HEADER, SEPARATOR, sections).page(tokens, capability, facts)
 }
 
 /// Every server's hover text as one document.
@@ -338,7 +413,8 @@ pub fn read_hover(
   document_path: &str,
   tokens: &[String],
   capability: Capability,
-) -> Result<LinePage, LineError> {
+  facts: bool,
+) -> Result<LspPage, LineError> {
   let sections = servers
     .iter()
     .map(|server| match server.error {
@@ -364,7 +440,7 @@ pub fn read_hover(
       }
     })
     .collect();
-  document("", "", sections).page(tokens, capability)
+  document("", "", sections).page(tokens, capability, facts)
 }
 
 /// Every server's symbols as one document.
@@ -375,11 +451,29 @@ pub fn read_symbols(
   servers: &[ServerSymbols<'_>],
   tokens: &[String],
   capability: Capability,
-) -> Result<LinePage, LineError> {
+  facts: bool,
+) -> Result<LspPage, LineError> {
+  let selector = Selector::parse(tokens.iter().map(String::as_str), capability.clone())?;
+  let folded = selector.coordinate() == Coordinate::Folded;
   let sections = servers
     .iter()
     .map(|server| match server.error {
       Some(error) => failure(server.server, error),
+      None if folded => {
+        let expanded = symbol_bytes(server.symbols);
+        if expanded > MAX_FOLDED_SYMBOL_BYTES {
+          failed(
+            server.server,
+            Cow::Owned(symbols_too_large(server.server, expanded)),
+          )
+        } else {
+          rows(
+            server.server,
+            ("symbol", "symbols"),
+            Rows::Symbols(server.symbols),
+          )
+        }
+      }
       None => rows(
         server.server,
         ("symbol", "symbols"),
@@ -387,7 +481,7 @@ pub fn read_symbols(
       ),
     })
     .collect();
-  document(SYMBOL_HEADER, SEPARATOR, sections).page(tokens, capability)
+  document(SYMBOL_HEADER, SEPARATOR, sections).page(tokens, capability, facts)
 }
 
 /// Every server's code actions as one document.
@@ -401,7 +495,7 @@ pub fn read_actions(
   servers: &[ServerActions<'_>],
   tokens: &[String],
   capability: Capability,
-) -> Result<LinePage, LineError> {
+) -> Result<LspPage, LineError> {
   let sections = servers
     .iter()
     .map(|server| match server.error {
@@ -413,14 +507,14 @@ pub fn read_actions(
       ),
     })
     .collect();
-  document(ACTION_HEADER, SEPARATOR, sections).page(tokens, capability)
+  document(ACTION_HEADER, SEPARATOR, sections).page(tokens, capability, false)
 }
 
 /// The rows one table section holds, already projected by its owner.
 enum Rows<'a> {
   Locations(&'a [LspLocation]),
   Diagnostics(&'a [Value]),
-  Symbols(&'a [LspSymbol]),
+  Symbols(&'a [SymbolRow]),
   Actions(&'a [LspCodeAction]),
 }
 
@@ -459,7 +553,7 @@ struct Section<'a> {
 /// What a section holds after its heading.
 enum Body<'a> {
   Rows(Rows<'a>),
-  Failure(&'a ProtocolError),
+  Failure(Cow<'a, ProtocolError>),
   /// The server's authored lines, indexed once, and the span they describe.
   Hover {
     lines: Vec<&'a str>,
@@ -488,6 +582,10 @@ fn rows<'a>(server: &'a str, noun: (&'static str, &'static str), rows: Rows<'a>)
 }
 
 fn failure<'a>(server: &'a str, error: &'a ProtocolError) -> Section<'a> {
+  failed(server, Cow::Borrowed(error))
+}
+
+fn failed<'a>(server: &'a str, error: Cow<'a, ProtocolError>) -> Section<'a> {
   Section {
     server,
     count: None,
@@ -522,15 +620,138 @@ fn document<'a>(
   }
 }
 
+/// The driver reports the logical spans it touched. For facts we must also
+/// exclude rows cut by either edge of a normalized (merged) folded range.
+/// Only those boundaries need storage, even for a tail of a very long table.
+struct SelectedView<'a, 'doc> {
+  doc: &'a Document<'doc>,
+  row: String,
+  clipped: Vec<u64>,
+}
+
+impl LineSource for SelectedView<'_, '_> {
+  fn total_lines(&self) -> u64 {
+    self.doc.total as u64
+  }
+
+  fn normalize_cr(&self) -> bool {
+    false
+  }
+
+  fn read_folded(
+    &mut self,
+    span: Span,
+    sink: &mut dyn FnMut(u64, u64, Segment, &str) -> bool,
+  ) -> Result<(), ProtocolError> {
+    let mut unit = 0u64;
+    let mut clipped = std::mem::take(&mut self.clipped);
+    self.read_segments(
+      Span {
+        start: 1,
+        end: self.total_lines(),
+      },
+      &mut |line, kind, text| {
+        unit += 1;
+        if unit < span.start {
+          return true;
+        }
+        if (unit == span.start || unit > span.end) && matches!(kind, Segment::Continuation) {
+          clipped.push(line);
+        }
+        unit <= span.end && sink(line, unit, kind, text)
+      },
+    )?;
+    self.clipped = clipped;
+    Ok(())
+  }
+
+  fn read_range(
+    &mut self,
+    span: Span,
+    sink: &mut dyn FnMut(u64, &[u8]) -> bool,
+  ) -> Result<(), ProtocolError> {
+    for line in span.start..=span.end {
+      self.row.clear();
+      self.doc.write((line - 1) as usize, &mut self.row);
+      if !sink(line, self.row.as_bytes()) {
+        break;
+      }
+    }
+    Ok(())
+  }
+}
+
 impl Document<'_> {
-  fn page(self, tokens: &[String], capability: Capability) -> Result<LinePage, LineError> {
-    let total = self.total;
-    read_view(
-      total,
-      |index, out| self.write(index, out),
-      tokens,
-      capability,
-    )
+  fn page(
+    self,
+    tokens: &[String],
+    capability: Capability,
+    facts: bool,
+  ) -> Result<LspPage, LineError> {
+    if !facts {
+      let page = read_view(
+        self.total,
+        |index, out| self.write(index, out),
+        tokens,
+        capability,
+      )?;
+      return Ok(LspPage {
+        page,
+        sections: Vec::new(),
+      });
+    }
+    let mut source = SelectedView {
+      doc: &self,
+      row: String::new(),
+      clipped: Vec::new(),
+    };
+    let page = read_lines(&mut source, tokens, capability)?;
+    let complete = |first, last| {
+      page
+        .logical_spans
+        .iter()
+        .any(|span| span.holds(first) && span.holds(last))
+        && !source
+          .clipped
+          .iter()
+          .any(|&line| first <= line && line <= last)
+    };
+    let sections = self
+      .sections
+      .iter()
+      .map(|section| {
+        let first = section.start as u64 + 1;
+        let whole = complete(first, first + section.lines as u64 - 1);
+        let rows = match &section.body {
+          Body::Rows(rows) => {
+            let header = section.start + TABLE_LEADING;
+            selected_rows(&page, header, rows.len())
+              .filter(|row| {
+                source
+                  .clipped
+                  .binary_search(&((header + row + 1) as u64))
+                  .is_err()
+              })
+              .collect()
+          }
+          _ => Vec::new(),
+        };
+        let failure = match &section.body {
+          Body::Failure(error) if complete(first + 2, first + 2) => {
+            Some(ProtocolError::clone(error.as_ref()))
+          }
+          _ => None,
+        };
+        let error = failure.is_some();
+        SectionPage {
+          rows,
+          error,
+          failure,
+          whole,
+        }
+      })
+      .collect();
+    Ok(LspPage { page, sections })
   }
 
   /// Spell one zero-based line. Separator lines spell nothing.
@@ -558,6 +779,7 @@ impl Document<'_> {
         0 => section.heading(out),
         1 => {}
         _ => {
+          let error = error.as_ref();
           out.push_str("error `");
           out.push_str(error.code.as_str());
           out.push_str("`: ");
@@ -669,13 +891,40 @@ fn code_text(code: &Value) -> String {
   }
 }
 
-fn symbol_row(out: &mut String, symbol: &LspSymbol) {
+fn symbol_row(out: &mut String, symbol: &SymbolRow) {
   out.push('|');
   push_cell(out, &symbol.name);
   let _ = write!(out, " {} |", symbol.kind);
   push_cell(out, symbol.container.as_deref().unwrap_or_default());
   push_identity_cell(out, &symbol.path);
   let _ = write!(out, " {} | {} |", symbol.line, symbol.column);
+}
+
+/// Estimated bytes one server's symbol table expands to when rendered.
+fn symbol_bytes(rows: &[SymbolRow]) -> usize {
+  rows.iter().fold(0usize, |total, row| {
+    total
+      .saturating_add(row.name.len())
+      .saturating_add(row.container.as_deref().map_or(0, str::len))
+      .saturating_add(row.path.len())
+      .saturating_add(SYMBOL_ROW_OVERHEAD)
+  })
+}
+
+/// `overloaded` for a symbol answer that cannot be counted inside the folded budget.
+fn symbols_too_large(server: &str, expanded: usize) -> ProtocolError {
+  ProtocolError::new(
+    ErrorCode::Overloaded,
+    format!(
+      "language server {server} returned symbols that expand to {expanded} bytes, beyond the {MAX_FOLDED_SYMBOL_BYTES}-byte folded rendering budget"
+    ),
+  )
+  .with_data(json!({
+      "reason": REASON_LSP_SYMBOLS_TOO_LARGE,
+      "server": server,
+      "max_bytes": MAX_FOLDED_SYMBOL_BYTES,
+      "expanded_bytes": expanded,
+  }))
 }
 
 fn action_row(index: usize, out: &mut String, action: &LspCodeAction) {

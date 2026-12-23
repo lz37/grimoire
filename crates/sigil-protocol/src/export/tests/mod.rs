@@ -30,8 +30,9 @@ use crate::rpc::lsp::{
   LspHoverResult, LspLocation, LspLocationsResult, LspPoint, LspPositionParams, LspProgress,
   LspProgressKind, LspRange, LspReloadParams, LspReloadResult, LspReloadServer,
   LspRenameFileParams, LspRenameFileResult, LspRenameParams, LspRenameResult, LspRequestParams,
-  LspRequestResult, LspServerCapabilities, LspServerStatus, LspStatusParams, LspStatusResult,
-  LspSymbol, LspSymbolsParams, LspSymbolsResult, LspSync, LspTextEdit,
+  LspRequestResult, LspServerCapabilities, LspServerHover, LspServerLocations, LspServerStatus,
+  LspServerSymbols, LspStatusParams, LspStatusResult, LspSymbol, LspSymbolsParams,
+  LspSymbolsResult, LspSync, LspTextEdit,
 };
 use crate::rpc::mcp::{
   McpCallParams, McpDescribeResult, McpLifecycleResult, McpListParams, McpListResult,

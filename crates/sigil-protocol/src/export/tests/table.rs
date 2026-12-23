@@ -728,6 +728,7 @@ pub(super) fn samples() -> Vec<Sample> {
         version: Some(2),
         wait_ms: Some(2_000),
         selector: Some(vec!["1-10".to_string()]),
+        facts: Some(true),
       },
     ),
     sample(
@@ -868,6 +869,7 @@ pub(super) fn samples() -> Vec<Sample> {
         server: Some("rust-analyzer".to_string()),
         include_declaration: Some(false),
         selector: Some(vec!["1-20".to_string()]),
+        facts: Some(true),
       },
     ),
     sample(
@@ -904,6 +906,27 @@ pub(super) fn samples() -> Vec<Sample> {
         workspace: "proj".to_string(),
         path: "/home/dev/proj/src/a.rs".to_string(),
         page: page("1:## rust-analyzer"),
+        servers: Some(vec![LspServerLocations {
+          server: "rust-analyzer".to_string(),
+          locations: vec![LspLocation {
+            path: "/home/dev/proj/src/lib.rs".to_string(),
+            line: 3,
+            column: 1,
+          }],
+          error: None,
+        }]),
+      },
+    ),
+    sample(
+      "LspServerLocations",
+      LspServerLocations {
+        server: "rust-analyzer".to_string(),
+        locations: vec![LspLocation {
+          path: "/home/dev/proj/src/lib.rs".to_string(),
+          line: 3,
+          column: 1,
+        }],
+        error: None,
       },
     ),
     sample("ReadPage", page("1:| Path | Line | Column |")),
@@ -913,6 +936,30 @@ pub(super) fn samples() -> Vec<Sample> {
         workspace: "proj".to_string(),
         path: "/home/dev/proj/src/a.rs".to_string(),
         page: page("1:fn main()"),
+        servers: Some(vec![LspServerHover {
+          server: "rust-analyzer".to_string(),
+          contents: "fn main()".to_string(),
+          range: Some(LspRange {
+            start: LspPoint {
+              line: 12,
+              column: 7,
+            },
+            end: LspPoint {
+              line: 12,
+              column: 10,
+            },
+          }),
+          error: None,
+        }]),
+      },
+    ),
+    sample(
+      "LspServerHover",
+      LspServerHover {
+        server: "rust-analyzer".to_string(),
+        contents: "fn main()".to_string(),
+        range: None,
+        error: None,
       },
     ),
     sample(
@@ -923,6 +970,7 @@ pub(super) fn samples() -> Vec<Sample> {
         server: Some("rust-analyzer".to_string()),
         query: Some("main".to_string()),
         selector: Some(vec!["1-20".to_string()]),
+        facts: Some(true),
       },
     ),
     sample(
@@ -942,6 +990,29 @@ pub(super) fn samples() -> Vec<Sample> {
         workspace: "proj".to_string(),
         path: "*".to_string(),
         page: page("1:| Symbol | Kind | Path |"),
+        servers: Some(vec![LspServerSymbols {
+          server: "rust-analyzer".to_string(),
+          symbols: vec![LspSymbol {
+            name: "main".to_string(),
+            kind: 12,
+            container: Some("mod app".to_string()),
+            path: "/home/dev/proj/src/main.rs".to_string(),
+            line: 1,
+            column: 4,
+          }],
+          error: None,
+        }]),
+      },
+    ),
+    sample(
+      "LspServerSymbols",
+      LspServerSymbols {
+        server: "rust-analyzer".to_string(),
+        symbols: Vec::new(),
+        error: Some(ProtocolError::new(
+          ErrorCode::LspUnavailable,
+          "server exited",
+        )),
       },
     ),
     sample(

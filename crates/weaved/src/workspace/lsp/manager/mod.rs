@@ -40,7 +40,8 @@ use serde_json::Value;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::lsp::{
   FormatStatus, LspDiagnosticFacts, LspDiagnosticsParams, LspDiagnosticsResult, LspFormat,
-  LspHoverResult, LspLocation, LspLocationsResult, LspPositionParams, LspRange, LspSync,
+  LspHoverResult, LspLocation, LspLocationsResult, LspPositionParams, LspRange, LspServerHover,
+  LspServerLocations, LspSync,
 };
 use sigil_protocol::rpc::shared::{DETAIL_NOT_UTF8, REASON_INVALID_PARAMS, REASON_TASK_FAILED};
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
@@ -124,6 +125,8 @@ pub struct Answer {
   pub version: u64,
   /// One entry per server that was asked, in the workspace's declared order.
   pub servers: Vec<ServerAnswer>,
+  /// Exact queued bytes for projecting UTF-16 positions. Pinned reads queue nothing.
+  snapshot: Option<Arc<str>>,
 }
 
 /// One server's answer: diagnostics, or the reason it has none.
@@ -345,10 +348,11 @@ impl LspRuntime {
     }
     let display = path::display(path);
     let version = service.docs.begin(&uri, &display);
+    let text: Arc<str> = Arc::from(text);
     let mut receipts = Vec::with_capacity(live.len());
     for (config, server) in live {
       let language_id = config.language_id(path);
-      if server.enqueue(uri.clone(), text.to_string(), version, language_id) {
+      if server.enqueue(uri.clone(), Arc::clone(&text), version, language_id) {
         receipts.push(LspSync {
           server: config.name.clone(),
           version,
@@ -538,19 +542,20 @@ impl LspRuntime {
     };
     let prepared = prepared?;
 
+    let Prepared {
+      version,
+      entries,
+      snapshot,
+    } = prepared;
+
     // Every server then answers on its own, on the same version.
-    let waits: Vec<_> = prepared
-      .entries
+    let waits: Vec<_> = entries
       .into_iter()
       .map(|entry| {
         let service = Arc::clone(&service);
         let uri = uri.clone();
         let display = display.clone();
-        async move {
-          service
-            .ask(&entry, &uri, &display, prepared.version, wait)
-            .await
-        }
+        async move { service.ask(&entry, &uri, &display, version, wait).await }
       })
       .collect();
     let mut answers = Vec::with_capacity(waits.len());
@@ -560,8 +565,9 @@ impl LspRuntime {
       answers.push(outcome?);
     }
     Ok(Answer {
-      version: prepared.version,
+      version,
       servers: answers,
+      snapshot,
     })
   }
 
@@ -704,6 +710,11 @@ struct Entry {
 struct Prepared {
   version: u64,
   entries: Vec<Entry>,
+  /// The exact snapshot queued for a versionless query, shared with every server
+  /// that received it. The public projection converts that version's diagnostics
+  /// against these bytes instead of rereading a file that may have changed; `None`
+  /// for a pinned query or when no server could be queued.
+  snapshot: Option<Arc<str>>,
 }
 
 impl WorkspaceLsp {
@@ -808,7 +819,7 @@ impl WorkspaceLsp {
     let text = read_text(path, display)?;
     let version = self.docs.begin(uri, display);
     let language_id = config.language_id(path);
-    server.enqueue(uri.to_string(), text, version, language_id);
+    server.enqueue(uri.to_string(), Arc::from(text), version, language_id);
     drop(ordered);
     Ok(Some((server, version)))
   }
@@ -930,25 +941,34 @@ impl WorkspaceLsp {
         return Ok(Prepared {
           version: self.docs.current(uri).unwrap_or(0),
           entries,
+          snapshot: None,
         });
       }
       // Read and queue under the mutation slot: the version this query waits for
       // has to describe the bytes on disk, and no write may slip between the read
       // and the queue.
       let ordered = crate::fs::mutate::exclusive();
-      let text = read_text(path, display)?;
+      let text: Arc<str> = Arc::from(read_text(path, display)?);
       let version = self.docs.begin(uri, display);
       for entry in &entries {
         if let Ok(server) = &entry.server {
           let language_id = entry.config.language_id(path);
-          server.enqueue(uri.to_string(), text.clone(), version, language_id);
+          server.enqueue(uri.to_string(), Arc::clone(&text), version, language_id);
         }
       }
       drop(ordered);
-      return Ok(Prepared { version, entries });
+      return Ok(Prepared {
+        version,
+        entries,
+        snapshot: Some(text),
+      });
     };
     match self.docs.state(uri, version) {
-      VersionState::Current => Ok(Prepared { version, entries }),
+      VersionState::Current => Ok(Prepared {
+        version,
+        entries,
+        snapshot: None,
+      }),
       VersionState::Superseded { current } => {
         Err(super::docs::stale(None, display, version, current))
       }
@@ -1143,7 +1163,9 @@ async fn query(
   let root = registry.root(&workspace)?;
   let servers = configured(registry, &workspace, &path, params.server.as_deref())?;
   let environment = registry.environment(&workspace)?;
-  let answer = services
+  let pinned = params.version.is_some();
+  let want_facts = params.facts.unwrap_or(false) && !pinned;
+  let mut answer = services
     .diagnostics(
       &workspace,
       &root,
@@ -1154,9 +1176,39 @@ async fn query(
       wait,
     )
     .await?;
+  // A version-pinned answer is a mutation's own raw advisory and keeps its exact
+  // payload. A public read projects each diagnostic to the bounded fields its
+  // page displays, converting start positions from UTF-16 units to 1-based
+  // character columns against the exact snapshot queued for this version. The
+  // renderer adds one to the zero-based values it reads, so the projected range
+  // stores the converted zero-based character offset.
+  if !pinned {
+    let mut starts = Vec::new();
+    for (server, section) in answer.servers.iter_mut().enumerate() {
+      for (diagnostic, value) in section.diagnostics.iter_mut().enumerate() {
+        if let Some((line, character)) = diagnostic_start(value) {
+          starts.push(DiagnosticStart {
+            server,
+            diagnostic,
+            line,
+            character,
+            column: character.saturating_add(1),
+          });
+        } else {
+          *value = project_diagnostic(value, None);
+        }
+      }
+    }
+    convert_starts(answer.snapshot.take().as_deref(), &mut starts);
+    for start in starts {
+      let value = &answer.servers[start.server].diagnostics[start.diagnostic];
+      let projected = project_diagnostic(value, Some((start.line, start.column)));
+      answer.servers[start.server].diagnostics[start.diagnostic] = projected;
+    }
+  }
   let selector = params.selector.as_deref().unwrap_or_default();
   // Pinned diagnostic facts identify the document; public reads name the copyable path.
-  let display = if params.version.is_some() {
+  let display = if pinned {
     path::display(&path)
   } else {
     path::model(&path, params.workspace.as_deref().map(|_| root.as_path()))
@@ -1164,37 +1216,70 @@ async fn query(
   // Every server keeps a section, and one that failed states its own error
   // there: the document is the answer, so no server's answer is dropped and
   // none is paged a second time.
-  let page = {
-    let rows: Vec<vfs_render::lsp::ServerDiagnostics<'_>> = answer
-      .servers
-      .iter()
-      .map(|server| vfs_render::lsp::ServerDiagnostics {
-        server: &server.server,
-        error: server.error.as_ref(),
-        diagnostics: &server.diagnostics,
-      })
-      .collect();
-    let capability = LSP_DIAGNOSTICS;
-    page::read(
-      vfs_render::lsp::read_diagnostics(&rows, selector, capability.clone()),
-      capability.action.as_ref(),
-    )?
-  };
-  // A caller that pinned a version asked about one write's bytes — a mutation's
-  // own receipts — so it also gets the answers as facts. The unpinned public
-  // read has the page alone, and the facts move out of the same answer rather
-  // than being asked for twice.
-  let servers = params.version.map(|_| {
+  let rows: Vec<vfs_render::lsp::ServerDiagnostics<'_>> = answer
+    .servers
+    .iter()
+    .map(|server| vfs_render::lsp::ServerDiagnostics {
+      server: &server.server,
+      error: server.error.as_ref(),
+      diagnostics: &server.diagnostics,
+    })
+    .collect();
+  let capability = LSP_DIAGNOSTICS;
+  let selected = vfs_render::lsp::read_diagnostics(&rows, selector, capability.clone(), want_facts)
+    .map_err(|error| error.protocol(&capability.action))?;
+  let selected_servers = if want_facts {
     answer
       .servers
-      .into_iter()
-      .map(|server| LspDiagnosticFacts {
-        server: server.server,
-        diagnostics: server.diagnostics,
-        error: server.error,
+      .iter()
+      .zip(&selected.sections)
+      .filter_map(|(server, section)| {
+        let diagnostics = section
+          .rows
+          .iter()
+          .filter_map(|&row| server.diagnostics.get(row).map(diagnostic_fact))
+          .collect::<Vec<_>>();
+        let error = if section.error {
+          server.error.clone()
+        } else {
+          None
+        };
+        if diagnostics.is_empty() && error.is_none() {
+          return None;
+        }
+        Some(LspDiagnosticFacts {
+          server: server.server.clone(),
+          diagnostics,
+          error,
+        })
       })
       .collect()
-  });
+  } else {
+    Vec::new()
+  };
+  let page = page::read(Ok(selected.page), capability.action.as_ref())?;
+  // A caller that pinned a version asked about one write's bytes — a mutation's
+  // own receipts — so it also gets every server's raw answer as facts. Otherwise
+  // `facts: true` carries only the converted bounded rows and failure lines this
+  // page completely served; the public read without either carries the page
+  // alone.
+  let servers = if pinned {
+    Some(
+      answer
+        .servers
+        .into_iter()
+        .map(|server| LspDiagnosticFacts {
+          server: server.server,
+          diagnostics: server.diagnostics,
+          error: server.error,
+        })
+        .collect(),
+    )
+  } else if want_facts {
+    Some(selected_servers)
+  } else {
+    None
+  };
   Ok(LspDiagnosticsResult {
     workspace,
     path: display,
@@ -1378,11 +1463,45 @@ async fn asked(
           locations,
         })
         .collect();
-      let page = read_locations(&rows, selector, capability.clone());
+      let selected = read_locations(
+        &rows,
+        selector,
+        capability.clone(),
+        params.facts.unwrap_or(false),
+      )
+      .map_err(|error| error.protocol(&capability.action))?;
+      let servers = params.facts.unwrap_or(false).then(|| {
+        answers
+          .iter()
+          .zip(&projected)
+          .zip(&selected.sections)
+          .filter_map(|((answer, locations), section)| {
+            let locations = section
+              .rows
+              .iter()
+              .filter_map(|&row| locations.get(row).cloned())
+              .collect::<Vec<_>>();
+            let error = if section.error {
+              answer.error.clone()
+            } else {
+              None
+            };
+            if locations.is_empty() && error.is_none() {
+              return None;
+            }
+            Some(LspServerLocations {
+              server: answer.server.clone(),
+              locations,
+              error,
+            })
+          })
+          .collect()
+      });
       encode_navigation(LspLocationsResult {
         workspace,
         path: model,
-        page: page::read(page, capability.action.as_ref())?,
+        page: page::read(Ok(selected.page), capability.action.as_ref())?,
+        servers,
       })?
     }
     Navigation::Hover => {
@@ -1406,11 +1525,46 @@ async fn asked(
         })
         .collect();
       let capability = LSP_HOVER;
-      let page = read_hover(&rows, &model, selector, capability.clone());
+      let selected = read_hover(
+        &rows,
+        &model,
+        selector,
+        capability.clone(),
+        params.facts.unwrap_or(false),
+      )
+      .map_err(|error| error.protocol(&capability.action))?;
+      let servers = params.facts.unwrap_or(false).then(|| {
+        answers
+          .iter()
+          .zip(&projected)
+          .zip(&selected.sections)
+          .filter_map(|((answer, (contents, range)), section)| {
+            let error = if section.error {
+              answer.error.clone()
+            } else {
+              None
+            };
+            if !section.whole && error.is_none() {
+              return None;
+            }
+            Some(LspServerHover {
+              server: answer.server.clone(),
+              contents: if section.whole {
+                contents.clone()
+              } else {
+                String::new()
+              },
+              range: if section.whole { *range } else { None },
+              error,
+            })
+          })
+          .collect()
+      });
       encode_navigation(LspHoverResult {
         workspace,
         path: model,
-        page: page::read(page, capability.action.as_ref())?,
+        page: page::read(Ok(selected.page), capability.action.as_ref())?,
+        servers,
       })?
     }
   };
@@ -1469,6 +1623,147 @@ fn locations(files: &mut super::position::Files, root: &Path, value: &Value) -> 
     });
   }
   out
+}
+
+/// The diagnostic start offset one unpinned diagnostic names, clamped to `u32`.
+fn diagnostic_start(diagnostic: &Value) -> Option<(u32, u32)> {
+  let start = diagnostic.get("range")?.get("start")?;
+  let line = u32::try_from(start.get("line")?.as_u64()?).unwrap_or(u32::MAX);
+  let character = u32::try_from(start.get("character")?.as_u64()?).unwrap_or(u32::MAX);
+  Some((line, character))
+}
+
+/// One unpinned diagnostic's requested start offset, indexed back into its answer.
+struct DiagnosticStart {
+  server: usize,
+  diagnostic: usize,
+  line: u32,
+  character: u32,
+  /// The converted 1-based character column, or the server offset fallback.
+  column: u32,
+}
+
+/// The zero-based snapshot line a diagnostic line addresses.
+fn snapshot_line(line: u32) -> usize {
+  usize::try_from(line.saturating_add(1).saturating_sub(1)).unwrap_or(usize::MAX)
+}
+
+/// Convert every requested start against one exact snapshot in sorted order.
+///
+/// Starts are grouped by line and walked once per line, so a long line is not
+/// rescanned for each diagnostic and no line vector is allocated for the whole
+/// snapshot. A line the snapshot lacks keeps the server's own offset as its
+/// column, matching the old bounded-reader fallback.
+fn convert_starts(snapshot: Option<&str>, starts: &mut [DiagnosticStart]) {
+  let Some(snapshot) = snapshot else {
+    return;
+  };
+  if starts.is_empty() {
+    return;
+  }
+  starts.sort_unstable_by_key(|start| (snapshot_line(start.line), start.character));
+  let mut lines = snapshot.split('\n').enumerate();
+  let mut line = lines.next();
+  let mut cursor = 0;
+  while cursor < starts.len() {
+    let index = snapshot_line(starts[cursor].line);
+    while let Some((number, _)) = line {
+      if number >= index {
+        break;
+      }
+      line = lines.next();
+    }
+    let Some((number, text)) = line else {
+      break;
+    };
+    if number != index {
+      cursor += 1;
+      continue;
+    }
+    let end = starts[cursor..]
+      .iter()
+      .position(|start| snapshot_line(start.line) != index)
+      .map_or(starts.len(), |offset| cursor + offset);
+    let trimmed = text.trim_end_matches(['\n', '\r']);
+    let mut chars = trimmed.chars();
+    let mut next = chars.next();
+    let mut units = 0u32;
+    let mut characters = 0u32;
+    for start in &mut starts[cursor..end] {
+      while let Some(one) = next {
+        if units >= start.character {
+          break;
+        }
+        units += one.len_utf16() as u32;
+        characters += 1;
+        next = chars.next();
+      }
+      start.column = characters + 1;
+    }
+    cursor = end;
+  }
+}
+
+/// One unpinned diagnostic projected to the fields the page displays.
+///
+/// The converted start position is stored in the zero-based shape the renderer
+/// adds one to (line unchanged, character the converted zero-based column).
+/// Opaque payloads such as `data` and `relatedInformation` are not retained;
+/// the pinned mutation path keeps its raw server objects separately.
+fn project_diagnostic(diagnostic: &Value, start: Option<(u32, u32)>) -> Value {
+  let mut out = serde_json::Map::new();
+  if let Some((line, column)) = start {
+    out.insert(
+      "range".to_string(),
+      serde_json::json!({
+          "start": {
+              "line": line,
+              "character": column.saturating_sub(1),
+          },
+      }),
+    );
+  }
+  if let Some(severity) = diagnostic.get("severity").filter(|value| value.is_number()) {
+    out.insert("severity".to_string(), severity.clone());
+  }
+  if let Some(source) = diagnostic.get("source").and_then(Value::as_str) {
+    out.insert("source".to_string(), Value::String(source.to_string()));
+  }
+  if let Some(code) = diagnostic.get("code").filter(|value| !value.is_null()) {
+    let code = match code {
+      Value::String(text) => Value::String(text.clone()),
+      Value::Number(number) => Value::Number(number.clone()),
+      other => Value::String(other.to_string()),
+    };
+    out.insert("code".to_string(), code);
+  }
+  if let Some(message) = diagnostic.get("message").and_then(Value::as_str) {
+    out.insert("message".to_string(), Value::String(message.to_string()));
+  }
+  Value::Object(out)
+}
+
+/// One selected unpinned diagnostic as a one-based character fact.
+fn diagnostic_fact(diagnostic: &Value) -> Value {
+  let mut out = serde_json::Map::new();
+  let (line, column) = diagnostic
+    .get("range")
+    .and_then(|range| range.get("start"))
+    .and_then(|start| {
+      Some((
+        start.get("line")?.as_u64()?.saturating_add(1),
+        start.get("character")?.as_u64()?.saturating_add(1),
+      ))
+    })
+    .unwrap_or((0, 0));
+  out.insert("line".to_string(), serde_json::json!(line));
+  out.insert("column".to_string(), serde_json::json!(column));
+  for key in ["severity", "source", "code", "message"] {
+    if let Some(value) = diagnostic.get(key) {
+      out.insert(key.to_string(), value.clone());
+    }
+  }
+  Value::Object(out)
 }
 
 /// One server's hover answer: its text, flattened, and the range it names.
