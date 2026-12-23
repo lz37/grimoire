@@ -1,9 +1,10 @@
 use super::*;
 use crate::rpc::methods::METHOD_NODE_PING;
+use crate::rpc::workspace::RequestBinding;
 use crate::test_fixtures::public_key;
 use crate::version::PROTOCOL_VERSION;
 
-fn hello() -> Hello {
+fn hello() -> Box<Hello> {
   let mut shells = BTreeMap::new();
   shells.insert(
     "bash".to_string(),
@@ -12,19 +13,24 @@ fn hello() -> Hello {
       path: None,
     },
   );
-  Hello {
+  Box::new(Hello {
     protocol_version: PROTOCOL_VERSION.to_string(),
     node_id: "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string(),
     name: "win-box".to_string(),
     description: "Windows build box".to_string(),
     machine: "desk-1".to_string(),
     agents_root: Some("C:\\Users\\dev\\.agents".to_string()),
+    result_retention: Some(ResultRetention {
+      store_id: None,
+      idle_ttl_ms: 3_600_000,
+      max_lifetime_ms: 86_400_000,
+    }),
     pubkey: public_key(),
     os: "windows".to_string(),
     arch: "x86_64".to_string(),
     shells,
     capabilities: Vec::new(),
-  }
+  })
 }
 
 #[test]
@@ -33,6 +39,13 @@ fn handshake_frames_carry_their_type_tag() {
   assert_eq!(hello["type"], FRAME_TYPE_HELLO);
   assert_eq!(hello["protocol_version"], PROTOCOL_VERSION);
   assert_eq!(hello["agents_root"], "C:\\Users\\dev\\.agents");
+  assert_eq!(
+    hello["result_retention"],
+    serde_json::json!({
+        "idle_ttl_ms": 3_600_000,
+        "max_lifetime_ms": 86_400_000,
+    })
+  );
   assert_eq!(hello["shells"]["bash"]["available"], true);
   assert!(hello["shells"]["bash"].get("path").is_none());
 
@@ -92,6 +105,7 @@ fn requests_omit_absent_audit_labels() {
     agent: None,
     session: None,
     deadline_ms: 5_000,
+    binding: None,
   };
   let value = serde_json::to_value(SigilToWeaved::Request(request.clone())).expect("serialises");
   assert_eq!(value["type"], FRAME_TYPE_REQUEST);
@@ -100,6 +114,7 @@ fn requests_omit_absent_audit_labels() {
   assert_eq!(value["deadline_ms"], 5_000u64);
   assert!(value.get("agent").is_none());
   assert!(value.get("session").is_none());
+  assert!(value.get("binding").is_none());
 
   let labelled = Request {
     agent: Some("agent-7f3".to_string()),
@@ -109,6 +124,69 @@ fn requests_omit_absent_audit_labels() {
   let value = serde_json::to_value(SigilToWeaved::Request(labelled)).expect("serialises");
   assert_eq!(value["agent"], "agent-7f3");
   assert_eq!(value["session"], "sess-2a1");
+}
+
+#[test]
+fn requests_carry_an_optional_binding() {
+  let request = Request {
+    id: "01JBQ6Z3K8V7Q2N4M5X6P7R8S9".to_string(),
+    method: METHOD_NODE_PING.to_string(),
+    params: serde_json::json!({}),
+    agent: None,
+    session: None,
+    deadline_ms: 5_000,
+    binding: None,
+  };
+
+  // A legacy frame written before bindings existed still parses, with no
+  // binding attached.
+  let legacy = serde_json::json!({
+    "type": "request",
+    "id": "01JBQ6Z3K8V7Q2N4M5X6P7R8S9",
+    "method": METHOD_NODE_PING,
+    "params": {},
+    "deadline_ms": 5_000,
+  });
+  let decoded: SigilToWeaved = serde_json::from_value(legacy).expect("legacy request parses");
+  assert_eq!(decoded, SigilToWeaved::Request(request.clone()));
+
+  // A node-only binding omits the absent workspace and registration fields.
+  let node_bound = Request {
+    binding: Some(RequestBinding {
+      node_id: "node-1".to_string(),
+      workspace: None,
+      registration: None,
+    }),
+    ..request.clone()
+  };
+  let value = serde_json::to_value(SigilToWeaved::Request(node_bound.clone())).expect("serialises");
+  assert_eq!(value["binding"], serde_json::json!({ "node_id": "node-1" }));
+  assert!(value["binding"].get("workspace").is_none());
+  assert!(value["binding"].get("registration").is_none());
+  let decoded: SigilToWeaved = serde_json::from_value(value).expect("parses");
+  assert_eq!(decoded, SigilToWeaved::Request(node_bound));
+
+  // A workspace binding carries the alias and the durable registration token.
+  let workspace_bound = Request {
+    binding: Some(RequestBinding {
+      node_id: "node-1".to_string(),
+      workspace: Some("proj".to_string()),
+      registration: Some("reg-1".to_string()),
+    }),
+    ..request
+  };
+  let value =
+    serde_json::to_value(SigilToWeaved::Request(workspace_bound.clone())).expect("serialises");
+  assert_eq!(
+    value["binding"],
+    serde_json::json!({
+      "node_id": "node-1",
+      "workspace": "proj",
+      "registration": "reg-1",
+    })
+  );
+  let decoded: SigilToWeaved = serde_json::from_value(value).expect("parses");
+  assert_eq!(decoded, SigilToWeaved::Request(workspace_bound));
 }
 
 /// Every notice kind is one exact spelling, and no two share it: a consumer
@@ -150,6 +228,30 @@ fn hello_carries_the_description_verbatim() {
 
   let bare = serde_json::to_value(WeavedToSigil::Hello(hello())).expect("serialises");
   assert_eq!(bare["description"], "Windows build box");
+}
+
+#[test]
+fn a_hello_without_result_retention_omits_the_field() {
+  let mut bare = hello();
+  bare.result_retention = None;
+  let frame = serde_json::to_value(WeavedToSigil::Hello(bare.clone())).expect("serialises");
+  assert!(
+    frame.get("result_retention").is_none(),
+    "an absent retention policy must not be serialised: {frame}"
+  );
+  let parsed: WeavedToSigil =
+    serde_json::from_value(frame).expect("a frame without the field parses");
+  assert_eq!(parsed, WeavedToSigil::Hello(bare));
+
+  let mut malformed = serde_json::to_value(WeavedToSigil::Hello(hello())).expect("serialises");
+  malformed["result_retention"] = serde_json::json!({ "idle_ttl_ms": 1 });
+  assert!(
+    serde_json::from_value::<WeavedToSigil>(malformed).is_err(),
+    "both retention limits are required when the policy is advertised"
+  );
+  let mut negative = serde_json::to_value(WeavedToSigil::Hello(hello())).expect("serialises");
+  negative["result_retention"]["max_lifetime_ms"] = serde_json::json!(-1);
+  assert!(serde_json::from_value::<WeavedToSigil>(negative).is_err());
 }
 
 #[test]

@@ -58,6 +58,7 @@ async fn a_character_position_crosses_as_utf16_and_the_answer_comes_back_as_char
         "line": 1,
         "column": 5,
         "selector": ["raw"],
+        "program_bytes": 4_096,
     }),
     5_000,
   );
@@ -92,6 +93,17 @@ async fn a_character_position_crosses_as_utf16_and_the_answer_comes_back_as_char
   assert_eq!(
     target_model,
     format!("src{}lib.rs", std::path::MAIN_SEPARATOR)
+  );
+  let program = answer.program.as_ref().expect("program requested");
+  assert_eq!(
+    program.status,
+    sigil_protocol::rpc::shared::ProgramStatus::Complete
+  );
+  let value = program.value.as_ref().expect("complete program value");
+  assert_eq!(value["servers"][0]["server"], json!("rust-analyzer"));
+  assert_eq!(
+    value["servers"][0]["locations"][0],
+    json!({ "path": target_model, "line": 1, "column": 5 })
   );
   // The target's own line and character survive the projection: the answer
   // names a place a `read` call takes, not a UTF-16 offset.

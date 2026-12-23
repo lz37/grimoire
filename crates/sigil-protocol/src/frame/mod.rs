@@ -16,6 +16,7 @@ use ts_rs::{Config, TS};
 use crate::error::ProtocolError;
 use crate::keys::PublicKey;
 use crate::nonce::{AuthSignature, Nonce};
+use crate::rpc::workspace::RequestBinding;
 
 /// `type` value of a hello frame.
 pub const FRAME_TYPE_HELLO: &str = "hello";
@@ -85,6 +86,22 @@ pub struct ShellInfo {
   pub path: Option<String>,
 }
 
+/// Result-store retention advertised by a node, in milliseconds.
+///
+/// The node's config owns both numbers; sigil mirrors them so a host result
+/// index can retain and expire a node's results under the same rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ResultRetention {
+  /// Stable identity of this result directory across process restarts.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub store_id: Option<String>,
+  /// Sliding lifetime from the last read.
+  pub idle_ttl_ms: u64,
+  /// Absolute lifetime from the result's creation.
+  pub max_lifetime_ms: u64,
+}
+
 /// Longest `hello.description` a node may advertise, in bytes. The node's own
 /// config refuses a longer one, so no frame can carry a description sigil would
 /// have to truncate.
@@ -117,6 +134,11 @@ pub struct Hello {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub agents_root: Option<String>,
+  /// How long this node's stored results live, when it advertises a policy.
+  /// Absent for an older node; sigil then falls back to its own defaults.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub result_retention: Option<ResultRetention>,
   pub pubkey: PublicKey,
   pub os: String,
   pub arch: String,
@@ -166,6 +188,11 @@ pub struct Request {
   #[ts(optional)]
   pub session: Option<String>,
   pub deadline_ms: u64,
+  /// Authenticated binding the host resolved before sending this call. Absent
+  /// on calls that did not resolve a node identity or workspace registration.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub binding: Option<RequestBinding>,
 }
 
 /// One streaming fragment of the request `id`. `seq` is monotonically
@@ -354,7 +381,7 @@ impl<'de> Deserialize<'de> for Response {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WeavedToSigil {
-  Hello(Hello),
+  Hello(Box<Hello>),
   Auth(Auth),
   Response(Response),
   Event(Event),

@@ -7,8 +7,8 @@ use serde_json::Value;
 use super::*;
 use crate::error::{ErrorCode, ProtocolError};
 use crate::frame::{
-  Auth, Cancel, Challenge, Event, Heartbeat, Hello, Notify, Request, Response, ShellInfo,
-  SigilToWeaved, WeavedToSigil, Welcome,
+  Auth, Cancel, Challenge, Event, Heartbeat, Hello, Notify, Request, Response, ResultRetention,
+  ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
 };
 use crate::keys::ED25519_KEY_BYTES;
 use crate::node::{NodeMeta, NodeStatus};
@@ -46,12 +46,12 @@ use crate::rpc::search::{
   GrepMode, SearchFileCount, SearchGlobParams, SearchGlobResult, SearchGrepParams,
   SearchGrepResult, SearchGrepRows, SearchLineMatch, SearchPathMatch,
 };
-use crate::rpc::shared::ReadPage;
+use crate::rpc::shared::{ProgramData, ProgramStatus, ReadPage};
 use crate::rpc::shell::{
   ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
 };
 use crate::rpc::workspace::{
-  WorkspaceCloseParams, WorkspaceInfo, WorkspaceLifecycle, WorkspaceListResult,
+  RequestBinding, WorkspaceCloseParams, WorkspaceInfo, WorkspaceLifecycle, WorkspaceListResult,
   WorkspaceNameParams, WorkspaceOpenParams, WorkspaceReleaseItem, WorkspaceReleaseOutcome,
   WorkspaceReleaseParams, WorkspaceReleaseResult, WorkspaceService, WorkspaceStatus,
   WorkspaceStatusParams, WorkspaceStatusResult, WorkspaceStatusView,
@@ -84,7 +84,7 @@ fn accepts<T: DeserializeOwned>(value: &Value) -> bool {
   serde_json::from_value::<T>(value.clone()).is_ok()
 }
 
-fn hello() -> Hello {
+fn hello() -> Box<Hello> {
   let mut shells = BTreeMap::new();
   shells.insert(
     "pwsh".to_string(),
@@ -100,19 +100,24 @@ fn hello() -> Hello {
       path: None,
     },
   );
-  Hello {
+  Box::new(Hello {
     protocol_version: PROTOCOL_VERSION.to_string(),
     node_id: NODE_ID.to_string(),
     name: "win-box".to_string(),
     description: "Windows build box for the dsh link".to_string(),
     machine: "desk-1".to_string(),
     agents_root: Some("C:\\Users\\dev\\.agents".to_string()),
+    result_retention: Some(ResultRetention {
+      store_id: None,
+      idle_ttl_ms: 3_600_000,
+      max_lifetime_ms: 86_400_000,
+    }),
     pubkey: public_key(),
     os: "windows".to_string(),
     arch: "x86_64".to_string(),
     shells,
     capabilities: Vec::new(),
-  }
+  })
 }
 
 fn workspace_info() -> WorkspaceInfo {
@@ -134,6 +139,7 @@ fn workspace_info() -> WorkspaceInfo {
       direnv: true,
       status: EnvironmentStatus::Resolved,
     }),
+    registration: Some("6d2c9f7a-0e91-4f77-9a54-6b6f3d3a2c11:1".to_string()),
   }
 }
 
@@ -160,6 +166,7 @@ struct Sample {
   name: &'static str,
   json: Value,
   accepts: fn(&Value) -> bool,
+  reserialize: fn(&Value) -> Value,
 }
 
 fn sample<T: Serialize + DeserializeOwned + 'static>(name: &'static str, value: T) -> Sample {
@@ -167,6 +174,12 @@ fn sample<T: Serialize + DeserializeOwned + 'static>(name: &'static str, value: 
     name,
     json: to_json(value),
     accepts: accepts::<T>,
+    reserialize: |value| {
+      to_json(
+        serde_json::from_value::<T>(value.clone())
+          .unwrap_or_else(|error| panic!("sample value is rejected by serde: {error}")),
+      )
+    },
   }
 }
 
@@ -188,6 +201,7 @@ const DEDICATED_TEST_DECLARATIONS: &[&str] = &[
   "GrepMode",
   "SearchGrepRows",
   "FormatStatus",
+  "ProgramStatus",
   "LspProgressKind",
   "LspFileOperationKind",
   "ShellKind",

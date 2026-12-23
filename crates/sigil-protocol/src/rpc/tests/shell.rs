@@ -6,10 +6,11 @@ fn shell_shapes_carry_a_tail_facts_and_an_optional_id() {
     to_json(ShellRunParams {
       shell: Some(ShellKind::Bash),
       command: "pnpm build".to_string(),
-      workdir: "/home/dev/proj".to_string(),
+      workdir: Some("/home/dev/proj".to_string()),
       timeout_ms: 120_000,
       workspace: None,
       max_bytes: None,
+      program_bytes: None,
     }),
     json!({
         "shell": "bash",
@@ -36,6 +37,7 @@ fn shell_shapes_carry_a_tail_facts_and_an_optional_id() {
       exit_code: Some(0),
       ..Facts::default()
     },
+    program: None,
   });
   assert_eq!(small["resolved_as"], json!("bash"));
   assert_eq!(small["tail"], json!({ "stdout": "done\n", "stderr": "" }));
@@ -70,6 +72,7 @@ fn shell_shapes_carry_a_tail_facts_and_an_optional_id() {
       duration_ms: Some(900),
       ..Facts::default()
     },
+    program: None,
   });
   assert_eq!(large["id"], json!("3-1k"));
   assert_eq!(large["facts"]["incomplete_reason"], json!("ceiling"));
@@ -83,44 +86,120 @@ fn an_omitted_shell_is_absent_from_the_wire_and_decodes_as_none() {
   let omitted = ShellRunParams {
     shell: None,
     command: "pnpm build".to_string(),
-    workdir: "/home/dev/proj".to_string(),
+    workdir: None,
     timeout_ms: 120_000,
     workspace: None,
     max_bytes: None,
+    program_bytes: None,
   };
   assert_eq!(
     to_json(omitted.clone()),
     json!({
         "command": "pnpm build",
-        "workdir": "/home/dev/proj",
         "timeout_ms": 120_000,
     }),
     "no default is invented on this side of the link"
   );
   let decoded: ShellRunParams = serde_json::from_value(json!({
       "command": "pnpm build",
-      "workdir": "/home/dev/proj",
       "timeout_ms": 120_000,
   }))
-  .expect("a request without a shell decodes");
+  .expect("a request without a shell or workdir decodes");
   assert_eq!(decoded, omitted);
 
   let omitted = ShellStartParams {
     shell: None,
     command: "pnpm dev".to_string(),
-    workdir: "/home/dev/proj".to_string(),
+    workdir: None,
     workspace: None,
     description: None,
     max_bytes: None,
   };
-  assert_eq!(
-    to_json(omitted.clone()),
-    json!({ "command": "pnpm dev", "workdir": "/home/dev/proj" })
-  );
+  assert_eq!(to_json(omitted.clone()), json!({ "command": "pnpm dev" }));
   let decoded: ShellStartParams = serde_json::from_value(json!({
       "command": "pnpm dev",
-      "workdir": "/home/dev/proj",
   }))
-  .expect("a start without a shell decodes");
+  .expect("a start without a shell or workdir decodes");
   assert_eq!(decoded, omitted);
+}
+
+#[test]
+fn an_explicit_null_workdir_is_rejected_not_treated_as_omitted() {
+  for params in [
+    json!({ "command": "true", "timeout_ms": 1_000, "workdir": null }),
+    json!({ "command": "true", "workdir": null }),
+  ] {
+    assert!(
+      serde_json::from_value::<ShellRunParams>(params.clone()).is_err(),
+      "run workdir null must not decode as omitted: {params}"
+    );
+    assert!(
+      serde_json::from_value::<ShellStartParams>(params.clone()).is_err(),
+      "start workdir null must not decode as omitted: {params}"
+    );
+  }
+  let empty: ShellRunParams = serde_json::from_value(json!({
+      "command": "true",
+      "timeout_ms": 1_000,
+      "workdir": "",
+  }))
+  .expect("empty is a supplied string");
+  assert_eq!(
+    empty.workdir.as_deref(),
+    Some(""),
+    "empty is not omitted and stays for node validation"
+  );
+}
+
+#[test]
+fn shell_program_bytes_and_program_are_optional_wire_fields() {
+  let params = ShellRunParams {
+    shell: Some(ShellKind::Bash),
+    command: "printf out".to_string(),
+    workdir: Some(".".to_string()),
+    timeout_ms: 5_000,
+    workspace: Some("proj".to_string()),
+    max_bytes: None,
+    program_bytes: Some(65_536),
+  };
+  assert_eq!(
+    to_json(params.clone()),
+    json!({
+        "shell": "bash",
+        "command": "printf out",
+        "workdir": ".",
+        "timeout_ms": 5_000,
+        "workspace": "proj",
+        "program_bytes": 65_536,
+    })
+  );
+  let decoded: ShellRunParams = serde_json::from_value(json!({
+      "command": "printf out",
+      "timeout_ms": 5_000,
+      "program_bytes": 1024,
+  }))
+  .expect("program_bytes decodes");
+  assert_eq!(decoded.workdir, None);
+  assert_eq!(decoded.program_bytes, Some(1024));
+
+  let complete = to_json(ShellRunResult {
+    resolved_as: ShellKind::Bash,
+    tail: ShellTail {
+      stdout: "out".to_string(),
+      stderr: String::new(),
+    },
+    id: None,
+    facts: Facts::default(),
+    program: Some(ProgramData::complete(json!({
+        "stdout": "out\r\n",
+        "stderr": "",
+        "exit_code": 0,
+        "signal": null,
+    }))),
+  });
+  assert_eq!(complete["program"]["status"], json!("complete"));
+  assert_eq!(complete["program"]["value"]["stdout"], json!("out\r\n"));
+  let partial = to_json(ProgramData::partial(json!({}), "non_utf8"));
+  assert_eq!(partial["status"], json!("partial"));
+  assert_eq!(partial["reason"], json!("non_utf8"));
 }

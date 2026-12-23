@@ -12,7 +12,8 @@
 use std::collections::BTreeMap;
 
 use sigil_protocol::frame::{
-  Auth, Cancel, Heartbeat, Hello, Request, ShellInfo, SigilToWeaved, WeavedToSigil,
+  Auth, Cancel, Heartbeat, Hello, Request, Response, ResultRetention, ShellInfo, SigilToWeaved,
+  WeavedToSigil,
 };
 use sigil_protocol::version::{
   CLOSE_BAD_FRAME, CLOSE_VERSION_MISMATCH, HEARTBEAT_PING_INTERVAL_MS, HEARTBEAT_PONG_TIMEOUT_MS,
@@ -75,6 +76,9 @@ impl Session {
   /// [`crate::paths::agents_root`], the platform's own answer, and stays absent
   /// on a platform without writable agent state so no consumer invents a node
   /// tier that does not exist.
+  ///
+  /// `result_retention` is the result store's configured idle and absolute
+  /// limits, advertised so sigil can mirror the node's own policy.
   #[allow(clippy::too_many_arguments)]
   pub fn new(
     identity: Identity,
@@ -82,6 +86,7 @@ impl Session {
     name: String,
     description: String,
     machine: String,
+    result_retention: ResultRetention,
     surface: Surface,
   ) -> Self {
     let hello = Hello {
@@ -91,6 +96,7 @@ impl Session {
       description,
       machine,
       agents_root: crate::paths::agents_root().map(|root| crate::fs::path::display(&root)),
+      result_retention: Some(result_retention),
       pubkey: identity.public_key(),
       os: std::env::consts::OS.to_string(),
       arch: std::env::consts::ARCH.to_string(),
@@ -124,7 +130,7 @@ impl Session {
 
   /// First frame of a connection: introduce ourselves.
   pub fn start(&self) -> WeavedToSigil {
-    WeavedToSigil::Hello(self.hello.clone())
+    WeavedToSigil::Hello(Box::new(self.hello.clone()))
   }
 
   /// Feed a parsed inbound frame and get the reaction.
@@ -152,7 +158,18 @@ impl Session {
         self.phase = Phase::Ready;
         Action::Idle
       }
-      (Phase::Ready, SigilToWeaved::Request(request)) => Action::Request(Box::new(request)),
+      (Phase::Ready, SigilToWeaved::Request(request)) => {
+        if let Some(binding) = request.binding.as_ref()
+          && binding.node_id != self.hello.node_id
+        {
+          let error = crate::exec::node_binding_mismatch();
+          return Action::Send(Box::new(WeavedToSigil::Response(Response::err(
+            request.id.clone(),
+            error,
+          ))));
+        }
+        Action::Request(Box::new(request))
+      }
       // A cancel is legal at any point after `welcome`, and only the first
       // one for a live request answers.
       (Phase::Ready, SigilToWeaved::Cancel(cancel)) => Action::Cancel(Box::new(cancel)),

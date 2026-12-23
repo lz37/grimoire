@@ -43,6 +43,7 @@ pub mod image;
 pub mod list;
 pub mod mutate;
 pub mod path;
+pub(crate) mod program;
 pub mod read;
 pub mod selector;
 
@@ -53,11 +54,15 @@ use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::fs::{
   EntryKind, FsReadParams, FsReadResult, FsStatParams, FsStatResult, ReadResolution,
 };
+#[cfg(test)]
+use sigil_protocol::rpc::shared::ProgramStatus;
 use sigil_protocol::rpc::shared::{
   DETAIL_NOT_A_REGULAR_FILE, DETAIL_NOT_UTF8, REASON_INVALID_PARAMS, REASON_INVALID_SELECTOR,
 };
 
 use self::selector::Suffix;
+use crate::observe::ObservationProof;
+#[cfg(test)]
 use crate::observe::Watch;
 
 /// `fs.stat`: canonical path, entry kind, size, opaque version and mtime.
@@ -92,8 +97,35 @@ pub fn stat(params: &FsStatParams) -> Result<FsStatResult, ProtocolError> {
   })
 }
 
+/// A file read whose observation is not published until its answer is known to
+/// be deliverable.
+pub(crate) struct PendingRead {
+  pub(crate) result: FsReadResult,
+  pub(crate) proof: ObservationProof,
+}
+
 /// `fs.read`: a literal-file read, or the selector over its base path.
+///
+/// The connection's watch is published only by a successful ordinary read. A
+/// program read never becomes ordinary `Observed` evidence: a complete program
+/// answer publishes program-only proof for an explicit version instead, and a
+/// limited or failed program answer publishes nothing.
+#[cfg(test)]
 pub fn read(params: &FsReadParams, watch: &Watch) -> Result<FsReadResult, ProtocolError> {
+  let PendingRead { result, proof } = read_pending(params)?;
+  match result.program.as_ref() {
+    None => proof.publish(watch),
+    Some(program) if program.status == ProgramStatus::Complete => proof.publish_program(watch),
+    Some(_) => {}
+  }
+  Ok(result)
+}
+
+/// Read one file and return its observation proof without publishing it.
+///
+/// The dispatch layer publishes the proof only after the answer has been fitted
+/// to one frame, so a refused answer can never authorize a later write.
+pub(crate) fn read_pending(params: &FsReadParams) -> Result<PendingRead, ProtocolError> {
   let selector = params.selector.clone().unwrap_or_default();
 
   path::validate(&params.path)?;
@@ -107,11 +139,12 @@ pub fn read(params: &FsReadParams, watch: &Watch) -> Result<FsReadResult, Protoc
     Ok(canonical) => {
       // A literal path keeps the request's selector: its own suffix-shaped
       // tail is part of the file's name, not a selection.
-      let outcome = read::read_file(&canonical, &selector)?;
-      // A read is the observation a later write is compared against, keyed by
-      // the canonical path this node resolved rather than by its spelling.
-      watch.record(&canonical, &outcome.version);
-      return Ok(result(canonical, outcome, ReadResolution::Literal));
+      let outcome = read::read_file_with_program(&canonical, &selector, params.program_bytes)?;
+      let proof = ObservationProof::new(&canonical, &outcome.version);
+      return Ok(PendingRead {
+        result: result(canonical, outcome, ReadResolution::Literal),
+        proof,
+      });
     }
     Err(error) if path::is_missing(&error) && attempt.fallback.is_some() => {}
     Err(error) if path::is_missing(&error) => {
@@ -132,9 +165,12 @@ pub fn read(params: &FsReadParams, watch: &Watch) -> Result<FsReadResult, Protoc
     }
     Err(error) => return Err(path::from_io(&attempt.base, "resolve", &error)),
   };
-  let outcome = read::read_file(&canonical, &selector)?;
-  watch.record(&canonical, &outcome.version);
-  Ok(result(canonical, outcome, ReadResolution::Lines))
+  let outcome = read::read_file_with_program(&canonical, &selector, params.program_bytes)?;
+  let proof = ObservationProof::new(&canonical, &outcome.version);
+  Ok(PendingRead {
+    result: result(canonical, outcome, ReadResolution::Lines),
+    proof,
+  })
 }
 
 /// The two paths a selector-bearing read may name.
@@ -195,6 +231,7 @@ fn result(canonical: PathBuf, outcome: read::Outcome, resolved_as: ReadResolutio
     version: outcome.version,
     resolved_as,
     workspace: None,
+    program: outcome.program,
   }
 }
 

@@ -350,6 +350,306 @@ async fn a_close_that_times_out_keeps_sweeping_and_refuses_new_work() {
   assert!(backend.workspaces.identity(&opened.name).is_none());
 }
 
+fn bound_request(
+  id: &str,
+  method: &str,
+  params: serde_json::Value,
+  agent: &str,
+  binding: Option<RequestBinding>,
+) -> Request {
+  let mut request = request_as(id, method, params, agent, 5_000);
+  request.binding = binding;
+  request
+}
+
+fn workspace_binding(name: &str, registration: Option<&str>) -> RequestBinding {
+  RequestBinding {
+    node_id: "node-a".to_string(),
+    workspace: Some(name.to_string()),
+    registration: registration.map(str::to_string),
+  }
+}
+
+#[tokio::test]
+async fn a_stale_write_and_close_cannot_reach_a_reopened_same_root_registration() {
+  let dir = temp_dir("exec-stale-write");
+  let target = dir.join("a.txt");
+  std::fs::write(&target, "before\n").expect("write before");
+  let backend = Arc::new(NodeBackend::new(Arc::new(Shells::detect())));
+  let watch = Watch::default();
+
+  let Terminal::Ok(value) = backend.execute(
+    &request_as(
+      "o1",
+      METHOD_WORKSPACE_OPEN,
+      serde_json::json!({ "path": dir.to_string_lossy(), "name": "proj" }),
+      "agent-a",
+      5_000,
+    ),
+    &watch,
+  ) else {
+    panic!("open must succeed");
+  };
+  let opened: WorkspaceInfo = serde_json::from_value(value).expect("workspace shape");
+  let old = opened.registration.clone().expect("registration token");
+  let closed = streamed(
+    &backend,
+    bound_request(
+      "c1",
+      METHOD_WORKSPACE_CLOSE,
+      serde_json::json!({ "name": "proj", "timeout_ms": 5_000 }),
+      "agent-a",
+      Some(workspace_binding("proj", Some(&old))),
+    ),
+  )
+  .await;
+  assert!(matches!(closed, Terminal::Ok(_)), "{closed:?}");
+
+  // While the name is absent, a pinned registration is refused at admission
+  // instead of being admitted unguarded and resolving against a later reopen.
+  let missing = backend
+    .workspaces
+    .begin_work_for("proj", Some(&old))
+    .expect_err("a missing workspace cannot admit a pinned registration");
+  assert_eq!(missing.code.as_str(), "precondition_failed");
+  assert_eq!(
+    missing.reason(),
+    Some(crate::workspace::REASON_STALE_BINDING)
+  );
+  assert!(
+    backend
+      .workspaces
+      .begin_work_for("proj", None)
+      .expect("an unbound legacy lookup still reports absence")
+      .is_none()
+  );
+  let (mut dispatcher, mut answers) = linked(Arc::clone(&backend) as Arc<dyn Backend>);
+  let absent_write = dispatched(
+    &mut dispatcher,
+    &mut answers,
+    bound_request(
+      "w0",
+      METHOD_FS_WRITE,
+      serde_json::json!({ "path": "a.txt", "content": "stale\n", "workspace": "proj" }),
+      "agent-a",
+      Some(workspace_binding("proj", Some(&old))),
+    ),
+  )
+  .await;
+  let Response::Err { error, .. } = absent_write else {
+    panic!("a missing bound workspace must refuse before work: {absent_write:?}");
+  };
+  assert_eq!(error.code.as_str(), "precondition_failed");
+  assert_eq!(error.reason(), Some(crate::workspace::REASON_STALE_BINDING));
+  assert_eq!(
+    std::fs::read_to_string(&target).expect("the absent target was not touched"),
+    "before\n"
+  );
+
+  // Same name and same root reopened: a new registration for the same root.
+  let Terminal::Ok(value) = backend.execute(
+    &request_as(
+      "o2",
+      METHOD_WORKSPACE_OPEN,
+      serde_json::json!({ "path": dir.to_string_lossy(), "name": "proj" }),
+      "agent-a",
+      5_000,
+    ),
+    &watch,
+  ) else {
+    panic!("reopen must succeed");
+  };
+  let reopened: WorkspaceInfo = serde_json::from_value(value).expect("workspace shape");
+  let current = reopened.registration.clone().expect("new token");
+  assert_ne!(old, current, "a reopen is a new registration");
+
+  // A write resolved against the old registration must not land on the new one.
+  let stale_write = dispatched(
+    &mut dispatcher,
+    &mut answers,
+    bound_request(
+      "w1",
+      METHOD_FS_WRITE,
+      serde_json::json!({ "path": "a.txt", "content": "stale\n", "workspace": "proj" }),
+      "agent-a",
+      Some(workspace_binding("proj", Some(&old))),
+    ),
+  )
+  .await;
+  let Response::Err { error, .. } = stale_write else {
+    panic!("a stale write must be refused: {stale_write:?}");
+  };
+  assert_eq!(error.code.as_str(), "precondition_failed");
+  assert_eq!(error.reason(), Some(crate::workspace::REASON_STALE_BINDING));
+  assert_eq!(
+    std::fs::read_to_string(&target).expect("stale write must not touch the file"),
+    "before\n"
+  );
+
+  // A binding that names another workspace alias is refused before dispatch.
+  let wrong_alias = dispatched(
+    &mut dispatcher,
+    &mut answers,
+    bound_request(
+      "w2",
+      METHOD_FS_READ,
+      serde_json::json!({ "path": "a.txt", "workspace": "proj" }),
+      "agent-a",
+      Some(RequestBinding {
+        node_id: "node-a".to_string(),
+        workspace: Some("other".to_string()),
+        registration: Some(current.clone()),
+      }),
+    ),
+  )
+  .await;
+  let Response::Err { error, .. } = wrong_alias else {
+    panic!("a mismatched workspace binding must be refused: {wrong_alias:?}");
+  };
+  assert_eq!(error.reason(), Some(crate::workspace::REASON_STALE_BINDING));
+
+  // The reopened registration accepts the work its own binding resolved.
+  let fresh_write = dispatched(
+    &mut dispatcher,
+    &mut answers,
+    bound_request(
+      "w3",
+      METHOD_FS_WRITE,
+      serde_json::json!({ "path": "a.txt", "content": "fresh\n", "workspace": "proj" }),
+      "agent-a",
+      Some(workspace_binding("proj", Some(&current))),
+    ),
+  )
+  .await;
+  assert!(
+    matches!(fresh_write, Response::Ok { .. }),
+    "{fresh_write:?}"
+  );
+  assert_eq!(
+    std::fs::read_to_string(&target).expect("fresh write must land"),
+    "fresh\n"
+  );
+
+  // A stale close must not close the reopened registration.
+  let stale_close = streamed(
+    &backend,
+    bound_request(
+      "c2",
+      METHOD_WORKSPACE_CLOSE,
+      serde_json::json!({ "name": "proj", "timeout_ms": 5_000 }),
+      "agent-a",
+      Some(workspace_binding("proj", Some(&old))),
+    ),
+  )
+  .await;
+  let Terminal::Err(error) = stale_close else {
+    panic!("a stale close must be refused: {stale_close:?}");
+  };
+  assert_eq!(error.code.as_str(), "precondition_failed");
+  assert_eq!(error.reason(), Some(crate::workspace::REASON_STALE_BINDING));
+  assert!(
+    backend.workspaces.identity("proj").is_some(),
+    "a refused stale close changed nothing"
+  );
+
+  // A stale status answer must not describe the newer registration.
+  let stale_status = backend.execute(
+    &bound_request(
+      "s1",
+      METHOD_WORKSPACE_STATUS,
+      serde_json::json!({ "name": "proj" }),
+      "agent-a",
+      Some(workspace_binding("proj", Some(&old))),
+    ),
+    &watch,
+  );
+  let Terminal::Err(error) = stale_status else {
+    panic!("a stale status must be refused: {stale_status:?}");
+  };
+  assert_eq!(error.reason(), Some(crate::workspace::REASON_STALE_BINDING));
+  let Terminal::Ok(value) = backend.execute(
+    &bound_request(
+      "s2",
+      METHOD_WORKSPACE_STATUS,
+      serde_json::json!({ "name": "proj" }),
+      "agent-a",
+      Some(workspace_binding("proj", Some(&current))),
+    ),
+    &watch,
+  ) else {
+    panic!("the current binding reads status");
+  };
+  let status: WorkspaceInfo = serde_json::from_value(value).expect("workspace shape");
+  assert_eq!(status.registration.as_deref(), Some(current.as_str()));
+
+  // A stale reload is refused at admission; the current binding reloads into a
+  // new generation, after which the previous token is stale in turn.
+  let stale_reload = dispatched(
+    &mut dispatcher,
+    &mut answers,
+    bound_request(
+      "r1",
+      METHOD_WORKSPACE_RELOAD,
+      serde_json::json!({ "name": "proj" }),
+      "agent-a",
+      Some(workspace_binding("proj", Some(&old))),
+    ),
+  )
+  .await;
+  let Response::Err { error, .. } = stale_reload else {
+    panic!("a stale reload must be refused: {stale_reload:?}");
+  };
+  assert_eq!(error.reason(), Some(crate::workspace::REASON_STALE_BINDING));
+  let reloaded = dispatched(
+    &mut dispatcher,
+    &mut answers,
+    bound_request(
+      "r2",
+      METHOD_WORKSPACE_RELOAD,
+      serde_json::json!({ "name": "proj" }),
+      "agent-a",
+      Some(workspace_binding("proj", Some(&current))),
+    ),
+  )
+  .await;
+  let Response::Ok { result, .. } = reloaded else {
+    panic!("the current binding reloads: {reloaded:?}");
+  };
+  let info: WorkspaceInfo = serde_json::from_value(result).expect("workspace shape");
+  let latest = info.registration.clone().expect("reloaded token");
+  assert_ne!(current, latest, "a reload is a new generation");
+
+  let stale_after_reload = streamed(
+    &backend,
+    bound_request(
+      "c3",
+      METHOD_WORKSPACE_CLOSE,
+      serde_json::json!({ "name": "proj", "timeout_ms": 5_000 }),
+      "agent-a",
+      Some(workspace_binding("proj", Some(&current))),
+    ),
+  )
+  .await;
+  let Terminal::Err(error) = stale_after_reload else {
+    panic!("the registration a reload replaced is stale");
+  };
+  assert_eq!(error.reason(), Some(crate::workspace::REASON_STALE_BINDING));
+
+  let closed = streamed(
+    &backend,
+    bound_request(
+      "c4",
+      METHOD_WORKSPACE_CLOSE,
+      serde_json::json!({ "name": "proj", "timeout_ms": 5_000 }),
+      "agent-a",
+      Some(workspace_binding("proj", Some(&latest))),
+    ),
+  )
+  .await;
+  assert!(matches!(closed, Terminal::Ok(_)), "{closed:?}");
+  assert!(backend.workspaces.identity("proj").is_none());
+}
+
 #[test]
 fn close_and_release_are_stream_methods_in_the_method_table() {
   use sigil_protocol::rpc::methods::Method;

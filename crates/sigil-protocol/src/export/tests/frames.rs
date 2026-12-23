@@ -46,6 +46,7 @@ fn frame_discriminants_match_serde_and_their_declarations() {
         agent: None,
         session: None,
         deadline_ms: 5_000,
+        binding: None,
       })),
       FRAME_TYPE_REQUEST,
     ),

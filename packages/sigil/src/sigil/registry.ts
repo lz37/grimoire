@@ -1,7 +1,7 @@
 import { isNodeAlias, nodeNameMatcher } from '#sigil/names'
 import { MAX_DESCRIPTION_SUMMARY_BYTES } from '#sigil/protocol.gen'
 
-import type { Hello, NodeMeta } from '#sigil/protocol.gen'
+import type { Hello, NodeMeta, ResultRetention } from '#sigil/protocol.gen'
 
 /**
  * The subset of a `hello` frame that becomes registry metadata.
@@ -13,6 +13,10 @@ import type { Hello, NodeMeta } from '#sigil/protocol.gen'
  * invent a path. It is deliberately not part of {@link snapshot}: node metadata
  * is the frozen protocol shape, and a node's state root is an address, not a
  * listing field.
+ *
+ * `result_retention` rides along for the same reason: it is the node's own
+ * result-store policy, read through {@link NodeRegistry.resultRetention} while
+ * the identity is live, never a `node_info` field.
  */
 export type NodeIdentity = Pick<
   Hello,
@@ -25,6 +29,7 @@ export type NodeIdentity = Pick<
   | 'description'
   | 'machine'
   | 'agents_root'
+  | 'result_retention'
 >
 
 /**
@@ -208,6 +213,9 @@ export class NodeRegistry {
         ...identity,
         capabilities: [...identity.capabilities],
         shells: { ...identity.shells },
+        ...(identity.result_retention === undefined
+          ? {}
+          : { result_retention: { ...identity.result_retention } }),
       },
       status: 'online',
       lastSeen: at.toISOString(),
@@ -258,6 +266,12 @@ export class NodeRegistry {
     return record === undefined || record.generation !== generation ? undefined : record
   }
 
+  /** A reconnect changes this fence even if both the node and its store are unchanged. */
+  onlineGeneration(nodeId: string): number | undefined {
+    const record = this.#byId.get(nodeId)
+    return record?.status === 'online' ? record.generation : undefined
+  }
+
   /** Metadata for one `node_id`. */
   get(nodeId: string): NodeMeta | undefined {
     const record = this.#byId.get(nodeId)
@@ -300,6 +314,23 @@ export class NodeRegistry {
    */
   agentsRoot(nodeId: string): string | undefined {
     return this.#byId.get(nodeId)?.identity.agents_root
+  }
+
+  /**
+   * The result-store retention policy one live node advertised in `hello`.
+   *
+   * Only an online record answers: a node's retention governs results it is
+   * currently producing, and an offline or unknown identity has no live policy
+   * to apply. The value is a copy, so a caller cannot rewrite registry state.
+   *
+   * @param nodeId - node identity the policy belongs to.
+   * @returns the advertised limits, or undefined when unknown, offline, or absent.
+   */
+  resultRetention(nodeId: string): ResultRetention | undefined {
+    const record = this.#byId.get(nodeId)
+    if (record === undefined || record.status !== 'online') return undefined
+    const retention = record.identity.result_retention
+    return retention === undefined ? undefined : { ...retention }
   }
 
   /**

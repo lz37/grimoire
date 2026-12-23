@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::ProtocolError;
-use crate::rpc::shared::ReadPage;
+use crate::rpc::shared::{ProgramData, ReadPage};
 use crate::rpc::workspace::WorkspaceStatus;
 
 /// One language server a written or edited document version was queued for.
@@ -109,6 +109,10 @@ pub struct LspDiagnosticsParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub facts: Option<bool>,
+  /// Ask for the complete, unpaged per-server answer as bounded program data.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program_bytes: Option<u64>,
 }
 
 /// One server's diagnostics for the document version a caller pinned.
@@ -157,6 +161,10 @@ pub struct LspDiagnosticsResult {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub servers: Option<Vec<LspDiagnosticFacts>>,
+  /// Complete unpaged per-server answer, present only when requested.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program: Option<ProgramData>,
 }
 
 /// Parameters of `lsp.definition`, `lsp.references` and `lsp.hover`.
@@ -215,6 +223,10 @@ pub struct LspPositionParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub facts: Option<bool>,
+  /// Ask for the complete, unpaged per-server answer as bounded program data.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program_bytes: Option<u64>,
 }
 
 /// One position inside one file, both numbers 1-based and counted in characters.
@@ -283,6 +295,10 @@ pub struct LspLocationsResult {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub servers: Option<Vec<LspServerLocations>>,
+  /// Complete unpaged per-server answer, present only when requested.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program: Option<ProgramData>,
 }
 
 /// One server's hover facts when the page completely served its section.
@@ -320,6 +336,10 @@ pub struct LspHoverResult {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub servers: Option<Vec<LspServerHover>>,
+  /// Complete unpaged per-server answer, present only when requested.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program: Option<ProgramData>,
 }
 
 /// `lsp.symbols` parameters.
@@ -348,6 +368,10 @@ pub struct LspSymbolsParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub facts: Option<bool>,
+  /// Ask for the complete, unpaged per-server answer as bounded program data.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program_bytes: Option<u64>,
 }
 
 /// One symbol a server named.
@@ -396,6 +420,10 @@ pub struct LspSymbolsResult {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub servers: Option<Vec<LspServerSymbols>>,
+  /// Complete unpaged per-server answer, present only when requested.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program: Option<ProgramData>,
 }
 
 /// One text replacement, in the same 1-based character spelling as [`LspPoint`].
@@ -702,6 +730,19 @@ pub struct LspRequestResult {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub result_id: Option<String>,
+  /// Bytes kept by the sealed result, present only with `result_id`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub result_bytes: Option<u64>,
+  /// Logical lines in the sealed result, present only with `result_id`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub result_lines: Option<u64>,
+  /// Creation time of the sealed result in Unix seconds, present only with
+  /// `result_id`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub result_created_s: Option<i64>,
 }
 
 /// One `$/progress` window a server reported.
@@ -834,13 +875,24 @@ pub struct LspCapabilitiesResult {
 /// `lsp.reload` parameters.
 ///
 /// `server` names one configured entry; absent or `"*"` reloads every entry the
-/// workspace configures.
+/// workspace configures. Expiry answers `timeout` with
+/// `data.reason: "lsp_reload_in_progress"` while the accepted reload continues.
+///
+/// `timeout_ms` is the caller's wait budget, separate from the request's
+/// `deadline_ms` on purpose: the transport deadline carries headroom past the
+/// budget so the structured `timeout` answer still crosses the link, while the
+/// node spends exactly the budget the caller asked for. Absent falls back to
+/// `deadline_ms`, which is the whole budget for a caller that sends no field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LspReloadParams {
   pub workspace: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub server: Option<String>,
+  /// Caller's wait budget in milliseconds; absent spends `deadline_ms` instead.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub timeout_ms: Option<u64>,
 }
 
 /// One server's outcome of a reload.

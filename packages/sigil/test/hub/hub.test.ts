@@ -17,7 +17,7 @@ import type { AddressInfo } from 'node:net'
 
 import type { SigilHubOptions } from '#sigil/hub/hub'
 import type { NodeReplacement } from '#sigil/sigil/registry'
-import type { FakeNode, KeyMaterial, LogLine } from '#sigil/testing'
+import type { FakeNode, FakeNodeOptions, KeyMaterial, LogLine } from '#sigil/testing'
 
 interface ServedHub {
   readonly hub: SigilHub
@@ -68,13 +68,14 @@ async function serve(
 function connect(
   served: ServedHub,
   keys: KeyMaterial,
-  options: { nodeId?: string; name?: string } = {},
+  options: { nodeId?: string; name?: string; answer?: FakeNodeOptions['answer'] } = {},
 ): FakeNode {
   const node = connectFakeNode({
     url: served.url,
     keys,
     ...(options.nodeId === undefined ? {} : { nodeId: options.nodeId }),
     ...(options.name === undefined ? {} : { name: options.name }),
+    ...(options.answer === undefined ? {} : { answer: options.answer }),
   })
   nodes.push(node)
   return node
@@ -223,6 +224,7 @@ describe('SigilHub', () => {
     try {
       await expect(served.hub.request('missing', METHOD_NODE_PING, {})).rejects.toMatchObject({
         code: 'node_unknown',
+        delivery: 'unsent',
       })
       const node = connect(served, keys, { nodeId: 'node-1', name: 'alpha' })
       await node.welcome
@@ -230,7 +232,115 @@ describe('SigilHub', () => {
       await waitFor(() => served.hub.registry.findByName('alpha')?.status === 'offline')
       await expect(served.hub.request('alpha', METHOD_NODE_PING, {})).rejects.toMatchObject({
         code: 'node_offline',
+        delivery: 'unsent',
       })
+    } finally {
+      await served.close()
+    }
+  })
+
+  it('refuses a binding for a different node id without sending or retrying', async () => {
+    const keys = keypair()
+    const served = await serve({ keys })
+    try {
+      const first = connect(served, keys, { nodeId: 'node-1', name: 'alpha' })
+      await first.welcome
+
+      // The alias is online under node-1: a binding for node-2 must fail before
+      // any frame reaches the live alias holder.
+      await expect(
+        served.hub.request(
+          'alpha',
+          METHOD_NODE_PING,
+          {},
+          {
+            binding: { node_id: 'node-2' },
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'node_offline', delivery: 'unsent' })
+      expect(first.requests).toEqual([])
+      expect(first.cancels).toEqual([])
+
+      // After node-1 goes offline, node-2 replaces the alias. A request still
+      // bound to node-1 must not be retried against node-2.
+      first.close()
+      await waitFor(() => served.hub.registry.findByName('alpha')?.status === 'offline')
+      const second = connect(served, keys, { nodeId: 'node-2', name: 'alpha' })
+      await second.welcome
+      await expect(
+        served.hub.request(
+          'alpha',
+          METHOD_NODE_PING,
+          {},
+          {
+            binding: { node_id: 'node-1' },
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'node_offline', delivery: 'unsent' })
+      expect(second.requests).toEqual([])
+      expect(second.cancels).toEqual([])
+    } finally {
+      await served.close()
+    }
+  })
+
+  it('never resends a failed bound call to a replacement identity', async () => {
+    const keys = keypair()
+    const served = await serve({ keys })
+    try {
+      const first = connect(served, keys, {
+        nodeId: 'node-1',
+        name: 'alpha',
+        answer: () => {},
+      })
+      await first.welcome
+      const pending = served.hub.request(
+        'alpha',
+        METHOD_NODE_PING,
+        {},
+        {
+          binding: { node_id: 'node-1' },
+          deadlineMs: 30_000,
+        },
+      )
+      await waitFor(() => first.requests.length === 1)
+      const failed = expect(pending).rejects.toMatchObject({
+        code: 'node_offline',
+        delivery: 'sent',
+      })
+
+      first.close()
+      await failed
+      await waitFor(() => served.hub.registry.findByName('alpha')?.status === 'offline')
+      const second = connect(served, keys, { nodeId: 'node-2', name: 'alpha' })
+      await second.welcome
+      expect(second.requests).toEqual([])
+    } finally {
+      await served.close()
+    }
+  })
+
+  it('allows a bound request after the same node id reconnects', async () => {
+    const keys = keypair()
+    const served = await serve({ keys })
+    try {
+      const first = connect(served, keys, { nodeId: 'node-1', name: 'alpha' })
+      await first.welcome
+      first.close()
+      await waitFor(() => served.hub.registry.findByName('alpha')?.status === 'offline')
+
+      const second = connect(served, keys, { nodeId: 'node-1', name: 'alpha' })
+      await second.welcome
+      const binding = {
+        node_id: 'node-1',
+        workspace: 'proj',
+        registration: 'reg-1',
+      }
+      await expect(served.hub.request('alpha', METHOD_NODE_PING, {}, { binding })).resolves.toEqual(
+        {},
+      )
+      expect(second.requests).toHaveLength(1)
+      expect(second.requests[0].binding).toEqual(binding)
     } finally {
       await served.close()
     }

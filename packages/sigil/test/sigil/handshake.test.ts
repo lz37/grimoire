@@ -57,6 +57,7 @@ function decodedHello(raw: unknown): Hello {
 
 describe('handshake evaluation', () => {
   it('a trusted peer on the current version may proceed under its configured alias', () => {
+    expect(PROTOCOL_VERSION).toBe('4')
     const raw = keypair()
     const trusted = parseTrustedKeys([{ name: 'workstation', key: formatPublicKey(raw) }])
     // `alpha` is only the node's self-reported name; the model-visible address alias
@@ -118,6 +119,22 @@ describe('handshake evaluation', () => {
     expect('agents_root' in without.identity).toBe(false)
   })
 
+  it('carries the node result retention into the identity untouched', () => {
+    const raw = keypair()
+    const trusted = parseTrustedKeys([{ name: 'workstation', key: formatPublicKey(raw) }])
+    const retention = { idle_ttl_ms: 3_600_000, max_lifetime_ms: 86_400_000 }
+    const verdict = evaluateHello(
+      hello({ pubkey: formatPublicKey(raw), result_retention: retention }),
+      trusted,
+    )
+    if (!verdict.ok) throw new Error(verdict.detail)
+    expect(verdict.identity.result_retention).toEqual(retention)
+
+    const absent = evaluateHello(hello({ pubkey: formatPublicKey(raw) }), trusted)
+    if (!absent.ok) throw new Error(absent.detail)
+    expect('result_retention' in absent.identity).toBe(false)
+  })
+
   it('a peer cannot take over another alias by self-reporting it', () => {
     const owner = keypair()
     const other = keypair()
@@ -139,11 +156,11 @@ describe('handshake evaluation', () => {
   it('an incompatible version closes 4002 before trust is even considered', () => {
     const raw = keypair()
     const trusted = parseTrustedKeys([{ name: 'workstation', key: formatPublicKey(raw) }])
-    // `1` is the previous contract: it carried authorization fields this node no
-    // longer honours, so it is refused at the handshake instead of served a
-    // frame shape it cannot act on.
+    // `3` is the previous contract: it lacks the current bindings, workspace
+    // registration and program-data fields, so it is refused at the handshake
+    // instead of served a frame shape it cannot act on.
     const verdict = evaluateHello(
-      hello({ protocol_version: '1', pubkey: formatPublicKey(raw) }),
+      hello({ protocol_version: '3', pubkey: formatPublicKey(raw) }),
       trusted,
     )
     expect(verdict).toMatchObject({ ok: false, code: CLOSE_VERSION_MISMATCH })
@@ -237,6 +254,40 @@ describe('node frame decoding', () => {
       expect(decodeNodeFrame({ ...complete, machine: broken }).ok, JSON.stringify(broken)).toBe(
         false,
       )
+    }
+  })
+
+  it('a hello result retention is optional but both limits must be safe integers', () => {
+    const complete = hello()
+    const { result_retention: _absent, ...older } = complete
+    expect(decodedHello(older)).not.toHaveProperty('result_retention')
+
+    const retention = {
+      idle_ttl_ms: 1_000,
+      max_lifetime_ms: 9_000,
+      store_id: '0123456789abcdef'.repeat(2),
+    }
+    expect(decodedHello({ ...complete, result_retention: retention }).result_retention).toEqual(
+      retention,
+    )
+
+    for (const broken of [
+      null,
+      [],
+      {},
+      { idle_ttl_ms: 1_000 },
+      { max_lifetime_ms: 9_000 },
+      { idle_ttl_ms: -1, max_lifetime_ms: 9_000 },
+      { idle_ttl_ms: 1.5, max_lifetime_ms: 9_000 },
+      { idle_ttl_ms: 1_000, max_lifetime_ms: '9000' },
+      { ...retention, store_id: 'bad-id' },
+      { ...retention, store_id: null },
+      { idle_ttl_ms: Number.MAX_SAFE_INTEGER + 1, max_lifetime_ms: 9_000 },
+    ]) {
+      expect(
+        decodeNodeFrame({ ...complete, result_retention: broken }).ok,
+        JSON.stringify(broken),
+      ).toBe(false)
     }
   })
 

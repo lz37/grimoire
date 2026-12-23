@@ -26,9 +26,10 @@
 //!   background job has no command budget: it runs until it ends or is killed.
 //!
 //! `workdir` is a target-native path unless the request names a `workspace`, in
-//! which case it is relative to that registered root. Either way it is resolved
-//! before the process starts, and the result carries no workspace field: the
-//! shell result describes the process, not the association.
+//! which case it is relative to that registered root; an omitted workdir is `.`
+//! in a workspace and the executing node's own default outside one. Either way
+//! it is resolved once before the process starts, and the result carries no
+//! workspace field: the shell result describes the process, not the association.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -61,10 +62,15 @@ use crate::exec::{StopSignal, StreamTask, Terminal, cancelled, deadline_error, d
 use crate::fs;
 use crate::job::{Job, JobManager};
 use crate::notices::Notices;
-use crate::stream::{
-  Channel, EndReason, ResultOwner, Stream, StreamStore, Tail, Verdict, valid_budget,
-};
-use crate::workspace::{Environment, Registry};
+use crate::stream::{Channel, EndReason, Stream, StreamStore, Tail, Verdict, valid_budget};
+use crate::workspace::Registry;
+
+mod cwd;
+mod plan;
+mod program;
+
+pub use cwd::NodeCwd;
+use program::ProgramCapture;
 
 /// The inline budget a request asked for, or the refusal it earns.
 ///
@@ -143,6 +149,7 @@ pub struct Shells {
   fish: Option<PathBuf>,
   pwsh: Option<PathBuf>,
   cmd: Option<PathBuf>,
+  node_cwd: NodeCwd,
 }
 
 impl Shells {
@@ -159,7 +166,13 @@ impl Shells {
       fish: resolve_one(ShellKind::Fish, config.get(ShellKind::Fish)),
       pwsh: resolve_one(ShellKind::Pwsh, config.get(ShellKind::Pwsh)),
       cmd: resolve_one(ShellKind::Cmd, config.get(ShellKind::Cmd)),
+      node_cwd: NodeCwd::detect(config),
     }
+  }
+
+  /// The node-scoped default directory policy shared with search.
+  pub fn node_cwd(&self) -> &NodeCwd {
+    &self.node_cwd
   }
 
   /// Resolve the platform defaults, without any config overrides.
@@ -281,58 +294,53 @@ async fn background(
     Ok(params) => params,
     Err(error) => return Terminal::Err(error),
   };
+  let ShellStartParams {
+    shell: requested_shell,
+    command: command_text,
+    workdir: requested_workdir,
+    workspace: requested_workspace,
+    description,
+    max_bytes: requested_max_bytes,
+  } = params;
   let deadline = Duration::from_millis(request.deadline_ms.max(1));
   let started = Instant::now();
-  let (owner, workspace) = match resolve_target(
-    request.agent.as_deref(),
-    params.workspace.as_deref(),
+  let launch = match plan::resolve(
+    &request,
+    requested_shell,
+    requested_workspace.as_deref(),
+    requested_workdir.as_deref(),
     workspaces,
-  ) {
-    Ok(target) => target,
-    Err(error) => return Terminal::Err(error),
-  };
-  let workdir = match resolve_workdir(&params.workdir, params.workspace.as_deref(), workspaces) {
-    Ok(workdir) => workdir,
-    Err(error) => return Terminal::Err(error),
-  };
-  let environment = match shell_environment(
-    &workdir,
-    params.workspace.as_deref(),
-    workspaces,
+    shells,
     global_shell,
   ) {
-    Ok(environment) => environment,
+    Ok(launch) => launch,
     Err(error) => return Terminal::Err(error),
   };
-  // The node, not the caller, decides an omitted shell: resolve it before the
-  // availability check, the reservation and the spawn, so every later answer
-  // (error, job kind, result) names the family that actually ran.
-  let shell = match select_shell(params.shell, shells) {
-    Ok(shell) => shell,
-    Err(error) => return Terminal::Err(error),
-  };
-  let Some(program) = shells.path(shell) else {
-    return Terminal::Err(unavailable(shell, shells));
-  };
+  let owner = launch.owner;
+  let workspace = launch.workspace;
+  let workdir = launch.workdir;
+  let environment = launch.environment;
+  let shell = launch.shell;
+  let program = launch.program;
   // A cancel or a deadline that landed before anything was started must not
   // leave a process behind; the dispatcher has already answered `cancelled`.
   if stop.is_stopped() {
     return Terminal::Err(cancelled("cancelled"));
   }
 
-  let mut command = command_for(program, shell, &params.command, &workdir, &environment.env);
+  let mut command = command_for(&program, shell, &command_text, &workdir, &environment);
   // Capacity is decided before anything is started: a start this node is going
   // to refuse must be refused while it still has no side effect, so the answer
   // `overloaded` can never leave a process, a pump, an orphaned group or a
   // result file behind.
-  let max_bytes = match result_budget(params.max_bytes, streams) {
+  let max_bytes = match result_budget(requested_max_bytes, streams) {
     Ok(value) => value,
     Err(error) => return Terminal::Err(error),
   };
   let reservation = match jobs.reserve(
     shell,
-    params.command,
-    params.description,
+    command_text,
+    description,
     Arc::clone(streams),
     owner,
     max_bytes,
@@ -344,7 +352,7 @@ async fn background(
     Ok(child) => child,
     // Dropping the reservation returns the slot, the record it displaced and
     // the result file it created: a failed spawn costs the node nothing.
-    Err(error) => return Terminal::Err(spawn_error(program, &error)),
+    Err(error) => return Terminal::Err(spawn_error(&program, &error)),
   };
   let mut child = ChildGuard::new(child);
   let tree = Tree::new(&*child);
@@ -428,83 +436,6 @@ fn command_for(
   wrapped
 }
 
-/// Pick the family a request runs: the one it named, or the node's own default.
-fn select_shell(requested: Option<ShellKind>, shells: &Shells) -> Result<ShellKind, ProtocolError> {
-  let shell = requested.unwrap_or_else(platform_default);
-  if shells.path(shell).is_none() {
-    return Err(unavailable(shell, shells));
-  }
-  Ok(shell)
-}
-
-/// The environment a shell runs under: the environment of the workspace the
-/// workdir belongs to, when there is one.
-///
-/// A named workspace is the workspace the caller meant even when the workdir is
-/// outside its root. Without one, the deepest open workspace containing the
-/// workdir is used, so a shell in a project directory inherits that project's
-/// environment. Outside every workspace the node's `global_shell` decides whether
-/// the call is allowed at all, and the environment is the bare [`BASE_ENV`].
-fn shell_environment(
-  workdir: &Path,
-  requested: Option<&str>,
-  workspaces: &Registry,
-  global_shell: bool,
-) -> Result<Environment, ProtocolError> {
-  if let Some(name) = requested {
-    return workspaces.environment(name);
-  }
-  if let Some((_, environment)) = workspaces.environment_for_path(workdir) {
-    return Ok(environment);
-  }
-  if !global_shell {
-    return Err(
-      ProtocolError::new(
-        ErrorCode::ShellUnavailable,
-        "shell execution outside a workspace is disabled on this node",
-      )
-      .with_data(json!({
-          "reason": REASON_GLOBAL_SHELL_DISABLED,
-          "path": fs::path::display(workdir),
-      })),
-    );
-  }
-  Ok(Environment::skipped())
-}
-
-/// The result owner and (when workspace-scoped) the canonical workspace label a
-/// shell call resolved at launch. Capturing both here keeps a job's output and
-/// its finished notice on the original root even if the alias is reopened
-/// elsewhere while the process runs.
-fn resolve_target(
-  agent: Option<&str>,
-  workspace: Option<&str>,
-  workspaces: &Registry,
-) -> Result<(ResultOwner, Option<(String, String)>), ProtocolError> {
-  let Some(name) = workspace else {
-    return Ok((ResultOwner::node(agent), None));
-  };
-  let root = workspaces.root(name)?;
-  Ok((
-    ResultOwner::workspace(agent, name, &root),
-    Some((name.to_string(), fs::path::display(&root))),
-  ))
-}
-
-/// A named workspace makes `workdir` relative to its registered root; the joined
-/// path then goes through exactly the resolution an absolute one does.
-fn resolve_workdir(
-  raw: &str,
-  workspace: Option<&str>,
-  workspaces: &Registry,
-) -> Result<PathBuf, ProtocolError> {
-  let workdir = match workspace {
-    Some(name) => fs::path::display(&workspaces.resolve(name, raw)?),
-    None => raw.to_string(),
-  };
-  directory(&workdir)
-}
-
 /// Own a spawned tree until its leader's outcome is known.
 ///
 /// Unlike `KillOnDrop + JobObject`, dropping this guard after a normal exit does
@@ -585,7 +516,7 @@ async fn supervise(
   job: Arc<Job>,
   mut pumps: Pumps,
   notices: Arc<Notices>,
-  workspace: Option<(String, String)>,
+  workspace: Option<plan::WorkspaceLabel>,
 ) {
   let status = wait_leader(&mut *child).await;
   let natural_exit = status.is_ok();
@@ -634,7 +565,10 @@ async fn supervise(
   if job.closed() {
     notices.post_job_finished(
       job.agent_label(),
-      workspace,
+      workspace
+        .as_ref()
+        .map(|label| (label.alias.clone(), label.root.clone())),
+      workspace.and_then(|label| label.registration),
       &record,
       facts.bytes_kept,
       facts.total_lines,
@@ -684,54 +618,51 @@ async fn start(
     Ok(params) => params,
     Err(error) => return Terminal::Err(error),
   };
+  let ShellRunParams {
+    shell: requested_shell,
+    command: command_text,
+    workdir: requested_workdir,
+    timeout_ms,
+    workspace: requested_workspace,
+    max_bytes: requested_max_bytes,
+    program_bytes,
+  } = params;
   let started = Instant::now();
-  let (owner, _workspace) = match resolve_target(
-    request.agent.as_deref(),
-    params.workspace.as_deref(),
+  let launch = match plan::resolve(
+    &request,
+    requested_shell,
+    requested_workspace.as_deref(),
+    requested_workdir.as_deref(),
     workspaces,
-  ) {
-    Ok(target) => target,
-    Err(error) => return Terminal::Err(error),
-  };
-  let workdir = match resolve_workdir(&params.workdir, params.workspace.as_deref(), workspaces) {
-    Ok(workdir) => workdir,
-    Err(error) => return Terminal::Err(error),
-  };
-  let environment = match shell_environment(
-    &workdir,
-    params.workspace.as_deref(),
-    workspaces,
+    shells,
     global_shell,
   ) {
-    Ok(environment) => environment,
+    Ok(launch) => launch,
     Err(error) => return Terminal::Err(error),
   };
-  // Same rule as `shell.start`: the node's OS answers an omitted shell, and
-  // the answer names it, before anything is checked, spawned or reported.
-  let shell = match select_shell(params.shell, shells) {
-    Ok(shell) => shell,
-    Err(error) => return Terminal::Err(error),
-  };
-  let Some(program) = shells.path(shell) else {
-    return Terminal::Err(unavailable(shell, shells));
-  };
+  let owner = launch.owner;
+  let workdir = launch.workdir;
+  let environment = launch.environment;
+  let shell = launch.shell;
+  let program = launch.program;
 
-  let mut command = command_for(program, shell, &params.command, &workdir, &environment.env);
+  let mut command = command_for(&program, shell, &command_text, &workdir, &environment);
 
   let child = match command.spawn() {
     Ok(child) => child,
-    Err(error) => return Terminal::Err(spawn_error(program, &error)),
+    Err(error) => return Terminal::Err(spawn_error(&program, &error)),
   };
   let mut child = ChildGuard::new(child);
   let mut tree = Tree::new(&*child);
 
   // A foreground result starts in memory: it only becomes a file if it crosses
   // its inline budget, and then it is the same file `result.read` pages.
-  let max_bytes = match result_budget(params.max_bytes, streams) {
+  let max_bytes = match result_budget(requested_max_bytes, streams) {
     Ok(value) => value,
     Err(error) => return Terminal::Err(error),
   };
   let stream = Stream::foreground(Arc::clone(streams), Some(owner.key()), max_bytes);
+  let capture = program_bytes.map(ProgramCapture::new);
   let stdout = child.stdout().take().expect("stdout is piped");
   let stderr = child.stderr().take().expect("stderr is piped");
   // The ceiling is reported by the stream and acted on here: only the owner of
@@ -746,6 +677,7 @@ async fn start(
       Channel::Stdout,
       ceiling.clone(),
       Arc::clone(&lost_pipe),
+      capture.clone(),
     )),
     stderr: tokio::spawn(pump(
       stderr,
@@ -753,10 +685,11 @@ async fn start(
       Channel::Stderr,
       ceiling,
       lost_pipe,
+      capture.clone(),
     )),
   };
 
-  let budget = Duration::from_millis(params.timeout_ms.max(1));
+  let budget = Duration::from_millis(timeout_ms.max(1));
   let deadline = Duration::from_millis(request.deadline_ms);
   let end = wait_for(&mut *child, &stop, budget, deadline, &mut reached).await;
 
@@ -792,6 +725,9 @@ async fn start(
     End::Exit(Ok(status)) => {
       facts.exit_code = status.code();
       facts.signal = signal_name(&status);
+      let program = capture
+        .as_ref()
+        .map(|capture| capture.finish(facts.exit_code, facts.signal.clone(), clean));
       let Tail {
         stdout,
         stderr,
@@ -802,6 +738,7 @@ async fn start(
         tail: ShellTail { stdout, stderr },
         id: stream.id(),
         facts,
+        program,
       }))
     }
     End::Exit(Err(error)) => Terminal::Err(
@@ -818,10 +755,7 @@ async fn start(
     End::CommandTimeout => Terminal::Err(
       ProtocolError::new(
         ErrorCode::Timeout,
-        format!(
-          "command exceeded its {} ms budget",
-          params.timeout_ms.max(1)
-        ),
+        format!("command exceeded its {timeout_ms} ms budget"),
       )
       .with_data(with_output(
         json!({ "reason": REASON_COMMAND_TIMEOUT, "timeout_ms": budget.as_millis() as u64 }),
@@ -925,6 +859,7 @@ async fn pump<R>(
   channel: Channel,
   ceiling: watch::Sender<bool>,
   lost_pipe: Arc<std::sync::atomic::AtomicBool>,
+  capture: Option<Arc<ProgramCapture>>,
 ) where
   R: AsyncRead + Unpin,
 {
@@ -933,6 +868,9 @@ async fn pump<R>(
     match reader.read(&mut buffer).await {
       Ok(0) => break,
       Ok(read) => {
+        if let Some(capture) = &capture {
+          capture.push(channel, &buffer[..read]);
+        }
         if stream.write(channel, &buffer[..read]) == Verdict::Ceiling {
           // The stream only says the threshold was crossed; ending the
           // command is the caller's business.
@@ -1137,31 +1075,6 @@ fn fallback_path() -> &'static str {
 #[cfg(not(any(unix, windows)))]
 fn fallback_path() -> &'static str {
   "/usr/local/bin:/usr/bin:/bin"
-}
-
-/// Canonical absolute working directory.
-fn directory(raw: &str) -> Result<PathBuf, ProtocolError> {
-  fs::path::validate(raw)?;
-  let canonical =
-    std::fs::canonicalize(raw).map_err(|error| fs::path::from_io(raw, "resolve", &error))?;
-  if !canonical.is_dir() {
-    return Err(fs::path::invalid(
-      format!("not a directory on this node: {raw}"),
-      json!({ "reason": fs::path::REASON_NOT_A_DIRECTORY, "path": raw }),
-    ));
-  }
-  Ok(canonical)
-}
-
-fn unavailable(shell: ShellKind, shells: &Shells) -> ProtocolError {
-  ProtocolError::new(
-    ErrorCode::ShellUnavailable,
-    format!("{} is not available on this node", shell.as_str()),
-  )
-  .with_data(json!({
-      "shell": shell.as_str(),
-      "available": shells.available(),
-  }))
 }
 
 fn spawn_error(program: &Path, error: &io::Error) -> ProtocolError {

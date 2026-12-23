@@ -44,7 +44,7 @@ use super::{
   CloseAdmission, LspRuntime, McpCloseReport, McpRuntime, REASON_WORKSPACE_CLOSE_FAILED,
   REASON_WS_CLOSE_IN_PROGRESS, Registry, ReleaseItem, caller_agent,
 };
-use crate::exec::{StreamTask, Terminal, cancelled, decode, encode};
+use crate::exec::{StreamTask, Terminal, bound_registration, cancelled, decode, encode};
 
 /// What one graceful workspace close ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -124,7 +124,11 @@ pub fn close(
       return Terminal::Err(cancelled("cancelled"));
     }
     let agent = caller_agent(&request).to_string();
-    let admission = match registry.begin_close(&params.name, &agent) {
+    let expected = match bound_registration(&request, &params.name) {
+      Ok(expected) => expected,
+      Err(error) => return Terminal::Err(error),
+    };
+    let admission = match registry.begin_close_for(&params.name, &agent, expected) {
       Ok(admission) => admission,
       Err(error) => return Terminal::Err(error),
     };
@@ -205,12 +209,13 @@ pub fn release(
 }
 
 /// One release item's outcome, waiting at most the caller's remaining budget.
-async fn settle(item: &ReleaseItem, deadline: Instant) -> WorkspaceReleaseItem {
+pub(super) async fn settle(item: &ReleaseItem, deadline: Instant) -> WorkspaceReleaseItem {
   let Some(admission) = &item.admission else {
     return WorkspaceReleaseItem {
       name: item.name.clone(),
       outcome: WorkspaceReleaseOutcome::Released,
       holder_count: item.holder_count,
+      registration: None,
       reason: None,
     };
   };
@@ -220,18 +225,21 @@ async fn settle(item: &ReleaseItem, deadline: Instant) -> WorkspaceReleaseItem {
       name: item.name.clone(),
       outcome: WorkspaceReleaseOutcome::Closed,
       holder_count: 0,
+      registration: admission.info.registration.clone(),
       reason: None,
     },
     Some(_) => WorkspaceReleaseItem {
       name: item.name.clone(),
       outcome: WorkspaceReleaseOutcome::Failed,
       holder_count: 0,
+      registration: None,
       reason: Some(REASON_WORKSPACE_CLOSE_FAILED.to_string()),
     },
     None => WorkspaceReleaseItem {
       name: item.name.clone(),
       outcome: WorkspaceReleaseOutcome::Closing,
       holder_count: 0,
+      registration: None,
       reason: None,
     },
   }

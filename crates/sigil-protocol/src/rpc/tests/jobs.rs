@@ -6,7 +6,7 @@ fn shell_start_has_no_command_budget_and_answers_with_the_job() {
     to_json(ShellStartParams {
       shell: Some(ShellKind::Bash),
       command: "pnpm dev".to_string(),
-      workdir: "/home/dev/proj".to_string(),
+      workdir: Some("/home/dev/proj".to_string()),
       workspace: None,
       description: None,
       max_bytes: None,
@@ -21,7 +21,7 @@ fn shell_start_has_no_command_budget_and_answers_with_the_job() {
     to_json(ShellStartParams {
       shell: Some(ShellKind::Pwsh),
       command: "Get-ChildItem".to_string(),
-      workdir: "src".to_string(),
+      workdir: Some("src".to_string()),
       workspace: Some("proj".to_string()),
       description: Some("dev server".to_string()),
       max_bytes: None,

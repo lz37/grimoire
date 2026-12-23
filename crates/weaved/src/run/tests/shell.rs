@@ -183,14 +183,14 @@ async fn malformed_shell_params_are_a_bad_frame() {
       SigilToWeaved::Request(request(
         "bad",
         METHOD_SHELL_RUN,
-        serde_json::json!({ "shell": "bash", "command": "true", "timeout_ms": 1000 }),
+        serde_json::json!({ "shell": "bash", "command": "true", "workdir": 7, "timeout_ms": 1000 }),
         5_000,
       )),
     )
     .await;
     let (_, response) = settle(&mut socket, "bad").await;
     let Response::Err { error, .. } = response else {
-      panic!("a missing workdir must not run a command");
+      panic!("a malformed workdir must not run a command");
     };
     assert_eq!(error.code.as_str(), "bad_frame");
     assert_eq!(error.reason(), Some("invalid_params"));

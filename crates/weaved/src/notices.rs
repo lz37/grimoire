@@ -201,11 +201,14 @@ impl Notices {
   /// `agent` is the label the start named, `record` is the job's own coherent
   /// record (its id, status, exit code and caller description), and the numbers
   /// are what the closed file holds. Nothing is merged: two jobs that finish
-  /// together produce two notices.
+  /// together produce two notices. A workspace job carries the registration
+  /// token captured at start alongside its durable alias and root; a node job
+  /// carries none of those workspace fields.
   pub fn post_job_finished(
     &self,
     agent: Option<&str>,
     workspace: Option<(String, String)>,
+    workspace_registration: Option<String>,
     record: &JobInfo,
     bytes: u64,
     lines: u64,
@@ -217,6 +220,14 @@ impl Notices {
     if let Some((workspace, root)) = workspace {
       data.insert("workspace".to_string(), Value::String(workspace));
       data.insert("workspace_root".to_string(), Value::String(root));
+      if let Some(registration) = workspace_registration
+        && !registration.is_empty()
+      {
+        data.insert(
+          "workspace_registration".to_string(),
+          Value::String(registration),
+        );
+      }
     }
     if let Some(description) = &record.description {
       data.insert(
@@ -231,6 +242,9 @@ impl Notices {
     );
     if let Some(exit_code) = record.exit_code {
       data.insert("exit_code".to_string(), Value::from(exit_code));
+    }
+    if let Some(completed_ms) = record.finished_at {
+      data.insert("completed_ms".to_string(), Value::from(completed_ms));
     }
     data.insert("bytes".to_string(), Value::from(bytes));
     data.insert("lines".to_string(), Value::from(lines));

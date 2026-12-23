@@ -95,6 +95,7 @@ mod tests {
       status: WorkspaceStatus::Degraded,
       lifecycle: WorkspaceLifecycle::Closing,
       holder_count: 0,
+      registration: None,
       lsp: vec![service("zeta"), service("alpha")],
       mcp: vec![service("alpha")],
       environment: Some(WorkspaceEnvironment {

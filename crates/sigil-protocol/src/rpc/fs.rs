@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::lsp::{LspFormat, LspSync};
-use super::shared::ReadPage;
 #[expect(unused_imports, reason = "named by the doc links below")]
 use super::shared::{IMAGE_CHUNK_BYTES, MAX_DELETE_ENTRIES};
+use super::shared::{ProgramData, ReadPage};
 
 /// What kind of entry a path names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -102,6 +102,10 @@ pub struct FsListParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
+  /// Opt-in raw program-data budget. Absent keeps the ordinary display answer.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program_bytes: Option<u64>,
 }
 
 /// One immediate entry of a listed directory.
@@ -134,6 +138,11 @@ pub struct FsListResult {
   pub total: u32,
   /// The rendered page.
   pub page: ReadPage,
+  /// Exact program data, present only when the request asked for it with
+  /// `program_bytes`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program: Option<ProgramData>,
 }
 
 /// `fs.read` parameters.
@@ -164,6 +173,10 @@ pub struct FsReadParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub workspace: Option<String>,
+  /// Opt-in raw program-data budget. Absent keeps the ordinary display answer.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program_bytes: Option<u64>,
 }
 
 /// How a read resolved the path it was given.
@@ -221,6 +234,11 @@ pub struct FsReadResult {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub workspace: Option<String>,
+  /// Exact program data, present only when the request asked for it with
+  /// `program_bytes`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program: Option<ProgramData>,
 }
 
 /// A condition a write or edit must satisfy before it is applied.

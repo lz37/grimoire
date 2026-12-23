@@ -35,23 +35,25 @@ fn tree(label: &str) -> PathBuf {
 
 fn glob_params(root: &Path, pattern: &str) -> SearchGlobParams {
   SearchGlobParams {
-    path: path::display(root),
+    path: Some(path::display(root)),
     pattern: pattern.to_string(),
     workspace: None,
     max_results: None,
     selector: None,
+    program_bytes: None,
   }
 }
 
 fn grep_params(root: &Path, pattern: &str) -> SearchGrepParams {
   SearchGrepParams {
-    path: path::display(root),
+    path: Some(path::display(root)),
     pattern: pattern.to_string(),
     include: None,
     workspace: None,
     mode: None,
     ignore_case: None,
     selector: None,
+    program_bytes: None,
   }
 }
 
@@ -502,6 +504,7 @@ fn stream_task(
       agent: None,
       session: None,
       deadline_ms: 5_000,
+      binding: None,
     },
     out,
     stop,
@@ -517,7 +520,7 @@ async fn a_pre_cancelled_search_answers_cancelled_without_planning_or_walking() 
   let stop = StopSignal::new();
   stop.stop();
   let (task, _rx) = stream_task("g1", METHOD_SEARCH_GLOB, params, stop);
-  let terminal = glob(task, Arc::new(Registry::new())).await;
+  let terminal = glob(task, Arc::new(Registry::new()), NodeCwd::default()).await;
   match terminal {
     Terminal::Err(error) => {
       assert_eq!(error.code.as_str(), "cancelled");
@@ -534,7 +537,7 @@ async fn a_cancelled_grep_answering_mid_walk_is_also_cancelled() {
   let stop = StopSignal::new();
   stop.stop();
   let (task, _rx) = stream_task("g2", METHOD_SEARCH_GREP, params, stop);
-  let terminal = grep(task, Arc::new(Registry::new())).await;
+  let terminal = grep(task, Arc::new(Registry::new()), NodeCwd::default()).await;
   match terminal {
     Terminal::Err(error) => assert_eq!(error.code.as_str(), "cancelled"),
     Terminal::Ok(result) => panic!("a cancelled search must not answer results: {result}"),
@@ -615,11 +618,12 @@ fn a_linked_search_root_keeps_the_workspace_spelling_it_was_given() {
   // canonical directory it resolves to.
   let accepted = registry.resolve(&name, "linkdir").expect("the link routes");
   let params = SearchGlobParams {
-    path: path::display(&accepted),
+    path: Some(path::display(&accepted)),
     pattern: "*.rs".to_string(),
     workspace: Some(name.clone()),
     max_results: None,
     selector: None,
+    program_bytes: None,
   };
   let plan = plan_glob(&params, &Some(name.clone()), &registry).expect("plan");
   assert_eq!(plan.root, outside);
@@ -661,13 +665,16 @@ fn a_linked_search_root_keeps_the_workspace_spelling_it_was_given() {
 
   // A grep row uses the same rebased spelling as the glob row.
   let params = SearchGrepParams {
-    path: path::display(&registry.resolve(&name, "linkdir").expect("the link routes")),
+    path: Some(path::display(
+      &registry.resolve(&name, "linkdir").expect("the link routes"),
+    )),
     pattern: "fn ".to_string(),
     include: None,
     workspace: Some(name.clone()),
     mode: None,
     ignore_case: None,
     selector: None,
+    program_bytes: None,
   };
   let plan = plan_grep(&params, &Some(name.clone()), &registry).expect("plan");
   let result = walk_grep(&plan, &StopSignal::new()).expect("walk");
@@ -686,13 +693,404 @@ fn a_linked_search_root_keeps_the_workspace_spelling_it_was_given() {
     .resolve(&name, "src")
     .expect("the subdirectory routes");
   let params = SearchGlobParams {
-    path: path::display(&accepted),
+    path: Some(path::display(&accepted)),
     pattern: "*.rs".to_string(),
     workspace: Some(name.clone()),
     max_results: None,
     selector: None,
+    program_bytes: None,
   };
   let plan = plan_glob(&params, &Some(name), &registry).expect("plan");
   let result = walk_glob(&plan, &StopSignal::new()).expect("walk");
   assert_eq!(result.path, "src");
+}
+
+#[test]
+fn program_glob_returns_every_match_unpaged() {
+  use sigil_protocol::rpc::shared::ProgramStatus;
+
+  let root = tree("search-program-glob");
+  let mut params = glob_params(&root, "*.rs");
+  params.selector = Some(vec!["3-3".to_string()]);
+  params.program_bytes = Some(4_096);
+  let result = run_glob(&params).expect("walk");
+  assert_eq!(result.matches.len(), 1, "the display page serves one row");
+  let program = result.program.expect("program data");
+  assert_eq!(program.status, ProgramStatus::Complete);
+  let value = program.value.expect("value");
+  assert_eq!(value["path"], serde_json::json!(path::display(&root)));
+  assert_eq!(value["total"], 3);
+  let matches = value["matches"].as_array().expect("matches");
+  assert_eq!(matches.len(), 3);
+  let expected = [
+    path::display(&root.join("a.rs")),
+    path::display(&root.join("src").join("c.rs")),
+    path::display(&root.join("src").join("deep").join("d.rs")),
+  ];
+  for (row, path) in matches.iter().zip(expected) {
+    assert_eq!(row["path"], path);
+    assert_eq!(row["kind"], "file");
+  }
+
+  let mut limited = glob_params(&root, "*.rs");
+  limited.program_bytes = Some(8);
+  let program = run_glob(&limited).expect("walk").program.expect("program");
+  assert_eq!(program.status, ProgramStatus::Limit);
+  assert!(program.value.is_none());
+  assert_eq!(program.reason.as_deref(), Some("program_bytes"));
+
+  let mut stopped = glob_params(&root, "*.rs");
+  stopped.program_bytes = Some(4_096);
+  stopped.max_results = Some(1);
+  let program = run_glob(&stopped)
+    .expect("bounded scan")
+    .program
+    .expect("program");
+  assert_eq!(program.status, ProgramStatus::Partial);
+  assert_eq!(program.reason.as_deref(), Some("max_results"));
+  assert_eq!(program.value.expect("one match")["total"], 1);
+  let mut empty = glob_params(&root, "*.nothing");
+  empty.program_bytes = Some(4_096);
+  let program = run_glob(&empty).expect("walk").program.expect("program");
+  assert_eq!(program.status, ProgramStatus::Complete);
+  assert_eq!(
+    program.value,
+    Some(serde_json::json!({
+        "path": path::display(&root),
+        "matches": [],
+        "total": 0,
+    }))
+  );
+
+  assert!(
+    run_glob(&glob_params(&root, "*.rs"))
+      .expect("walk")
+      .program
+      .is_none()
+  );
+}
+
+#[test]
+fn program_grep_content_carries_positions_and_one_line_context() {
+  use sigil_protocol::rpc::shared::ProgramStatus;
+
+  let root = std::fs::canonicalize(temp_dir("search-program-grep")).expect("canonical root");
+  let file = root.join("a.txt");
+  write(
+    file.clone(),
+    "match first\nbefore\n中文match x\r\n\n  match again",
+  );
+  let mut params = grep_params(&root, "match");
+  params.selector = Some(vec!["1-1".to_string()]);
+  params.program_bytes = Some(8_192);
+  let result = run_grep(&params).expect("walk");
+  assert_eq!(lines(&result).len(), 1, "the page serves one matching line");
+  assert_eq!(result.total, 3);
+  let program = result.program.expect("program data");
+  assert_eq!(program.status, ProgramStatus::Complete);
+  let value = program.value.expect("value");
+  let shown = path::display(&file);
+  assert_eq!(value["path"], serde_json::json!(path::display(&root)));
+  assert_eq!(value["total"], 3);
+  assert_eq!(
+    value["matches"],
+    serde_json::json!([
+        {
+            "path": shown,
+            "line": 1,
+            "column": 1,
+            "text": "match first",
+            "after": ["before"],
+        },
+        {
+            "path": shown,
+            "line": 3,
+            "column": 3,
+            "text": "中文match x",
+            "before": ["before"],
+            "after": [""],
+        },
+        {
+            "path": shown,
+            "line": 5,
+            "column": 3,
+            "text": "  match again",
+            "before": [""],
+        },
+    ])
+  );
+
+  // A matching pattern with no rows is a complete empty array.
+  let mut none = grep_params(&root, "nothing-matches");
+  none.program_bytes = Some(4_096);
+  let program = run_grep(&none).expect("walk").program.expect("program");
+  assert_eq!(program.status, ProgramStatus::Complete);
+  assert_eq!(
+    program.value,
+    Some(serde_json::json!({
+        "path": path::display(&root),
+        "matches": [],
+        "total": 0,
+    }))
+  );
+
+  let mut limited = grep_params(&root, "match");
+  limited.program_bytes = Some(8);
+  let program = run_grep(&limited).expect("walk").program.expect("program");
+  assert_eq!(program.status, ProgramStatus::Limit);
+  assert!(program.value.is_none());
+  assert!(
+    run_grep(&grep_params(&root, "match"))
+      .expect("walk")
+      .program
+      .is_none()
+  );
+}
+
+#[test]
+fn program_grep_discards_rows_from_a_file_that_turns_out_binary() {
+  use sigil_protocol::rpc::shared::ProgramStatus;
+
+  let root = std::fs::canonicalize(temp_dir("search-program-rollback")).expect("canonical root");
+  write(root.join("a.txt"), b"match\nsecond\n\xff\n");
+  write(root.join("b.txt"), b"match\n");
+  let mut params = grep_params(&root, "match");
+  params.program_bytes = Some(4_096);
+  let result = run_grep(&params).expect("walk");
+  assert_eq!(
+    result.total, 1,
+    "the binary file is skipped as display data"
+  );
+  let program = result.program.expect("program data");
+  assert_eq!(
+    program.status,
+    ProgramStatus::Complete,
+    "skipping a binary file is not an I/O failure"
+  );
+  let value = program.value.expect("value");
+  assert_eq!(
+    value["matches"],
+    serde_json::json!([{
+        "path": path::display(&root.join("b.txt")),
+        "line": 1,
+        "column": 1,
+        "text": "match",
+    }])
+  );
+  assert_eq!(value["total"], 1);
+}
+
+#[test]
+fn program_grep_count_returns_every_count_unpaged() {
+  use sigil_protocol::rpc::shared::ProgramStatus;
+
+  let root = tree("search-program-count");
+  let mut params = grep_params(&root, "fn");
+  params.mode = Some(GrepMode::Count);
+  params.selector = Some(vec!["1-1".to_string()]);
+  params.program_bytes = Some(4_096);
+  let result = run_grep(&params).expect("walk");
+  assert_eq!(counts(&result).len(), 1, "the page serves one count");
+  let program = result.program.expect("program data");
+  assert_eq!(program.status, ProgramStatus::Complete);
+  assert_eq!(
+    program.value,
+    Some(serde_json::json!({
+        "path": path::display(&root),
+        "counts": [
+            { "path": path::display(&root.join("a.rs")), "count": 1 },
+            {
+                "path": path::display(&root.join("src").join("c.rs")),
+                "count": 1,
+            },
+            {
+                "path": path::display(&root.join("src").join("deep").join("d.rs")),
+                "count": 1,
+            },
+        ],
+        "total": 3,
+    }))
+  );
+
+  let mut limited = grep_params(&root, "fn");
+  limited.mode = Some(GrepMode::Count);
+  limited.program_bytes = Some(8);
+  let program = run_grep(&limited).expect("walk").program.expect("program");
+  assert_eq!(program.status, ProgramStatus::Limit);
+  assert!(program.value.is_none());
+}
+
+#[tokio::test]
+async fn a_streamed_glob_without_a_path_uses_the_node_default_and_returns_program() {
+  let root = std::fs::canonicalize(temp_dir("search-program-default")).expect("canonical root");
+  write(root.join("a.rs"), "fn a() {}\n");
+  // The node default must be an explicit usable directory, never the host cwd.
+  let configured_path = path::display(&root);
+  let configured = NodeCwd::for_test(Some(&configured_path), None, None);
+  let params = serde_json::json!({
+      "pattern": "*.rs",
+      "program_bytes": 4096,
+  });
+  let (task, _rx) = stream_task("g3", METHOD_SEARCH_GLOB, params, StopSignal::new());
+  let terminal = glob(task, Arc::new(Registry::new()), configured).await;
+  let Terminal::Ok(value) = terminal else {
+    panic!("a search with the node default must succeed");
+  };
+  assert_eq!(value["path"], path::display(&root));
+  assert_eq!(value["total"], 1);
+  assert_eq!(value["program"]["status"], "complete");
+  assert_eq!(
+    value["program"]["value"]["matches"][0]["path"],
+    path::display(&root.join("a.rs"))
+  );
+
+  // Without a configured default or a trusted startup directory, omission is a
+  // field-labelled bad_frame rather than a fallback to `/`.
+  let params = serde_json::json!({ "pattern": "*.rs" });
+  let (task, _rx) = stream_task("g4", METHOD_SEARCH_GLOB, params, StopSignal::new());
+  let terminal = glob(task, Arc::new(Registry::new()), NodeCwd::default()).await;
+  let Terminal::Err(error) = terminal else {
+    panic!("an unavailable default must fail");
+  };
+  assert_eq!(error.code.as_str(), "bad_frame");
+  let data = error.data.expect("structured data");
+  assert_eq!(data["reason"], "invalid_params");
+  assert_eq!(data["field"], "path");
+
+  // An explicit empty path is still refused by path validation.
+  let mut params = glob_params(&root, "*.rs");
+  params.path = Some(String::new());
+  let error = run_glob(&params).expect_err("empty path");
+  assert_eq!(error.code.as_str(), "path_invalid");
+}
+
+#[tokio::test]
+async fn explicit_null_search_path_is_rejected_before_default_resolution() {
+  let root = std::fs::canonicalize(temp_dir("search-null-path")).expect("canonical root");
+  write(root.join("a.rs"), "fn a() {}\n");
+  let configured = NodeCwd::for_test(Some(&path::display(&root)), None, None);
+
+  let (task, _rx) = stream_task(
+    "n1",
+    METHOD_SEARCH_GLOB,
+    serde_json::json!({ "path": null, "pattern": "*.rs" }),
+    StopSignal::new(),
+  );
+  let terminal = glob(task, Arc::new(Registry::new()), configured.clone()).await;
+  let Terminal::Err(error) = terminal else {
+    panic!("a null glob path must not use the node default");
+  };
+  assert_eq!(error.code.as_str(), "bad_frame");
+  assert_eq!(error.reason(), Some("invalid_params"));
+
+  let (task, _rx) = stream_task(
+    "n2",
+    METHOD_SEARCH_GREP,
+    serde_json::json!({ "path": null, "pattern": "fn" }),
+    StopSignal::new(),
+  );
+  let terminal = grep(task, Arc::new(Registry::new()), configured).await;
+  let Terminal::Err(error) = terminal else {
+    panic!("a null grep path must not use the node default");
+  };
+  assert_eq!(error.code.as_str(), "bad_frame");
+  assert_eq!(error.reason(), Some("invalid_params"));
+
+  let mut params = grep_params(&root, "fn");
+  params.path = Some(String::new());
+  let error = run_grep(&params).expect_err("an explicit empty grep path is invalid");
+  assert_eq!(error.code.as_str(), "path_invalid");
+}
+
+#[test]
+fn program_grep_treats_binary_skips_as_complete_zero_not_io_errors() {
+  use sigil_protocol::rpc::shared::ProgramStatus;
+
+  let root = std::fs::canonicalize(temp_dir("search-program-binary-only")).expect("canonical root");
+  write(root.join("mixed.dat"), b"match\n\xff\n");
+  for mode in [None, Some(GrepMode::Count)] {
+    let mut params = grep_params(&root, "match");
+    params.mode = mode;
+    params.program_bytes = Some(4_096);
+    let result = run_grep(&params).expect("walk");
+    assert_eq!(result.total, 0, "binary content is skipped");
+    let program = result.program.expect("program data");
+    assert_eq!(program.status, ProgramStatus::Complete);
+    assert_eq!(program.value.expect("value")["total"], 0);
+  }
+}
+
+#[test]
+fn program_glob_marks_a_vanished_directory_walk_partial() {
+  use sigil_protocol::rpc::shared::ProgramStatus;
+
+  let root = tree("search-program-glob-io");
+  let registry = Registry::new();
+  let mut params = glob_params(&root, "*.rs");
+  params.program_bytes = Some(4_096);
+  let plan = plan_glob(&params, &None, &registry).expect("plan");
+  std::fs::remove_dir_all(&root).expect("remove the root before walking");
+  let result = walk_glob(&plan, &StopSignal::new()).expect("walk");
+  assert!(result.matches.is_empty());
+  let program = result.program.expect("program data");
+  assert_eq!(program.status, ProgramStatus::Partial);
+  assert_eq!(program.reason.as_deref(), Some("io_error"));
+  assert_eq!(program.value.expect("value")["total"], 0);
+}
+
+#[test]
+fn program_grep_directory_errors_are_partial_for_content_and_count() {
+  use sigil_protocol::rpc::shared::ProgramStatus;
+
+  let root = tree("search-program-grep-dir-io");
+  let registry = Registry::new();
+  let mut content = grep_params(&root, "fn");
+  content.program_bytes = Some(4_096);
+  let content_plan = plan_grep(&content, &None, &registry).expect("content plan");
+  let mut count = grep_params(&root, "fn");
+  count.mode = Some(GrepMode::Count);
+  count.program_bytes = Some(4_096);
+  let count_plan = plan_grep(&count, &None, &registry).expect("count plan");
+  std::fs::remove_dir_all(&root).expect("remove the root before walking");
+
+  for result in [
+    walk_grep(&content_plan, &StopSignal::new()).expect("content walk"),
+    walk_grep(&count_plan, &StopSignal::new()).expect("count walk"),
+  ] {
+    assert_eq!(result.total, 0);
+    let program = result.program.expect("program data");
+    assert_eq!(program.status, ProgramStatus::Partial);
+    assert_eq!(program.reason.as_deref(), Some("io_error"));
+    assert_eq!(program.value.expect("value")["total"], 0);
+  }
+}
+
+#[test]
+fn program_grep_file_errors_are_partial_for_content_and_count() {
+  use sigil_protocol::rpc::shared::ProgramStatus;
+
+  let root =
+    std::fs::canonicalize(temp_dir("search-program-grep-file-io")).expect("canonical root");
+  let file = root.join("a.txt");
+  write(file.clone(), "match\n");
+  let registry = Registry::new();
+  let mut content = grep_params(&file, "match");
+  content.program_bytes = Some(4_096);
+  let content_plan = plan_grep(&content, &None, &registry).expect("content plan");
+  let mut count = grep_params(&file, "match");
+  count.mode = Some(GrepMode::Count);
+  count.program_bytes = Some(4_096);
+  let count_plan = plan_grep(&count, &None, &registry).expect("count plan");
+  std::fs::remove_file(&file).expect("remove the file before scanning");
+
+  for result in [
+    walk_grep(&content_plan, &StopSignal::new()).expect("content walk"),
+    walk_grep(&count_plan, &StopSignal::new()).expect("count walk"),
+  ] {
+    assert_eq!(result.total, 0);
+    let program = result.program.expect("program data");
+    assert_eq!(program.status, ProgramStatus::Partial);
+    assert_eq!(program.reason.as_deref(), Some("io_error"));
+    assert_eq!(program.value.expect("value")["total"], 0);
+  }
 }

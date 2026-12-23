@@ -40,8 +40,9 @@ fn a_job_id_is_the_name_of_its_result_file() {
   let second = manager
     .admit(ShellKind::Pwsh, "cmd".to_string(), Arc::clone(&streams))
     .expect("admitted");
-  assert_eq!(first.id(), "1-1");
-  assert_eq!(second.id(), "1-2");
+  let epoch = result_core::base36(streams.epoch());
+  assert_eq!(first.id(), format!("{epoch}-1"));
+  assert_eq!(second.id(), format!("{epoch}-2"));
   let path = first.stream.path().expect("a job always has a file");
   let name = path.file_name().expect("name").to_string_lossy();
   assert!(

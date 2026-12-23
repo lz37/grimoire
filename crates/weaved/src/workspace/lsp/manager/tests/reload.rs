@@ -26,12 +26,17 @@ async fn answered(future: impl Future<Output = Terminal>) -> Terminal {
 
 /// One reload request for the workspace's only server.
 fn reload_request(id: &str, deadline_ms: u64) -> StreamTask {
-  navigation_task(
-    id,
-    RELOAD,
-    json!({ "workspace": "proj", "server": SERVER }),
-    deadline_ms,
-  )
+  reload_request_with(id, deadline_ms, None)
+}
+
+/// One reload request with an optional explicit wait budget separate from the
+/// transport deadline.
+fn reload_request_with(id: &str, deadline_ms: u64, timeout_ms: Option<u64>) -> StreamTask {
+  let mut params = json!({ "workspace": "proj", "server": SERVER });
+  if let Some(timeout_ms) = timeout_ms {
+    params["timeout_ms"] = json!(timeout_ms);
+  }
+  navigation_task(id, RELOAD, params, deadline_ms)
 }
 
 /// Read `lsp.status` until the workspace's one server reaches `want`.
@@ -411,12 +416,13 @@ async fn a_slow_accept_spends_the_callers_whole_budget() {
   fifo(&configuration);
   let started = Instant::now();
   let caller = tokio::spawn(reload_entry(
-    reload_request("r1", 300),
+    reload_request_with("r1", 5_000, Some(300)),
     Arc::clone(&registry),
     Arc::clone(&services),
   ));
-  // The configuration stays blocked. The caller's own 300 ms deadline must
-  // answer before this test releases acceptance; the detached accept continues.
+  // The configuration stays blocked. The caller's own 300 ms wait budget must
+  // answer before this test releases acceptance, even with a 5 s transport
+  // deadline; the detached accept continues.
   let terminal = tokio::time::timeout(Duration::from_millis(800), caller)
     .await
     .expect("the caller budget ends before the slow accept is released")
@@ -431,7 +437,11 @@ async fn a_slow_accept_spends_the_callers_whole_budget() {
   };
   assert_eq!(error.code, ErrorCode::Timeout);
   assert_eq!(error.reason(), Some("lsp_reload_in_progress"));
-  assert_eq!(error.data.expect("structured data")["timeout_ms"], 300);
+  assert_eq!(
+    error.data.expect("structured data")["timeout_ms"],
+    300,
+    "the explicit wait budget is reported, not the transport deadline"
+  );
   // The answer precedes the configuration release: acceptance cannot spend time
   // outside the caller's budget and then report a timeout afterwards.
   assert!(

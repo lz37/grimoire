@@ -55,6 +55,9 @@ pub(crate) struct Fixture {
   /// Echo each `tools/call`'s own request id into its result, so a caller can
   /// tell two otherwise identical answers apart.
   pub echo_id: bool,
+  /// Echo each `tools/call`'s own argument object into its result, so a test can
+  /// observe the upstream received every business field and null unchanged.
+  pub echo_arguments: bool,
   /// A `ttlMs` and public `cacheScope` on every `tools/list` page, which is what
   /// makes the SDK's client answer a repeated enumeration from its own cache.
   pub list_ttl_ms: Option<u64>,
@@ -100,6 +103,7 @@ impl Default for Fixture {
       call_delay: None,
       call_delays: None,
       echo_id: false,
+      echo_arguments: false,
       list_ttl_ms: None,
       hangs_up: false,
       tap_retained: None,
@@ -160,6 +164,12 @@ impl Fixture {
   /// Put each call's own request id in its result.
   pub fn echoing_ids(mut self) -> Self {
     self.echo_id = true;
+    self
+  }
+
+  /// Echo each call's own arguments in its result.
+  pub fn echoing_arguments(mut self) -> Self {
+    self.echo_arguments = true;
     self
   }
 
@@ -656,6 +666,13 @@ async fn answer(fixture: &Fixture, handle: &Handle, writer: &Writer, line: &str)
         && let Some(id) = id.clone()
       {
         result["echoedId"] = id;
+      }
+      if fixture.echo_arguments {
+        result["echoedArguments"] = message
+          .get("params")
+          .and_then(|params| params.get("arguments"))
+          .cloned()
+          .unwrap_or_else(|| json!({}));
       }
       let delay = fixture
         .call_delays

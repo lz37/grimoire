@@ -75,6 +75,9 @@ export function evaluateHello(hello: Hello, trusted: readonly TrustedKey[]): Hel
       // Absence is a fact worth keeping absent: it means "no node tier here",
       // never "somewhere else".
       ...(hello.agents_root === undefined ? {} : { agents_root: hello.agents_root }),
+      // The node's own result-store retention, kept for the registry after the
+      // authenticated handshake admits this identity.
+      ...(hello.result_retention === undefined ? {} : { result_retention: hello.result_retention }),
     },
   }
 }

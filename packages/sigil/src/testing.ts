@@ -18,6 +18,7 @@ import type {
   Cancel,
   Hello,
   Request,
+  ResultRetention,
   SigilToWeaved,
   WeavedToSigil,
   Welcome,
@@ -78,6 +79,8 @@ export interface FakeNodeOptions {
   readonly description?: string
   /** Machine grouping the node publishes in `hello`; omitted means it has none. */
   readonly machine?: string
+  /** Result-store retention the node publishes in `hello`; omitted means none. */
+  readonly resultRetention?: ResultRetention
   /** Advertised key, defaulting to the identity's own public key. */
   readonly pubkey?: string
   /** Bytes to sign instead of the real auth payload, to fail possession. */
@@ -130,6 +133,7 @@ export function connectFakeNode(options: FakeNodeOptions): FakeNode {
     capabilities: ['node.ping'],
     description: options.description ?? '',
     machine: options.machine ?? '',
+    ...(options.resultRetention === undefined ? {} : { result_retention: options.resultRetention }),
   }
   socket.on('open', () => {
     socket.send(JSON.stringify(hello))

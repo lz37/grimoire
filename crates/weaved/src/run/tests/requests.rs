@@ -304,3 +304,130 @@ async fn an_oversized_job_list_is_refused_and_the_link_keeps_answering() {
   assert!(!end.reconnects(), "the link never needed a reconnect");
   server.await.expect("server task");
 }
+
+/// Trusted optional program data is the first thing dropped when it pushes an
+/// answer past one frame; the receipt, facts, tail and nested business data stay.
+#[test]
+fn a_program_value_past_the_frame_limit_is_dropped_without_touching_business_data() {
+  let quoted = "\"".repeat(600 * 1000);
+  let result = serde_json::json!({
+      "text": quoted.clone(),
+      "id": "res-0123456789abcdef",
+      "facts": { "exit_code": 0 },
+      "tail": { "stdout": "ok\n", "stderr": "" },
+      "value": { "program": { "status": "complete", "value": "business" } },
+      "program": { "status": "complete", "value": quoted },
+  });
+  let text = frame_text(WeavedToSigil::Response(Response::ok("sh1", result)))
+    .expect("the answer fits once program is limited");
+  assert!(text.len() <= MAX_FRAME_BYTES);
+  let WeavedToSigil::Response(Response::Ok { id, result }) =
+    serde_json::from_str(&text).expect("frame parses")
+  else {
+    panic!("dropping program data must keep the answer a success");
+  };
+  assert_eq!(id, "sh1");
+  assert_eq!(result["id"], "res-0123456789abcdef");
+  assert_eq!(result["facts"]["exit_code"], 0);
+  assert_eq!(result["tail"]["stdout"], "ok\n");
+  assert_eq!(
+    result["program"],
+    serde_json::json!({ "status": "limit", "reason": REASON_PROGRAM_FRAME_BYTES })
+  );
+  assert_eq!(
+    result["value"]["program"],
+    serde_json::json!({ "status": "complete", "value": "business" }),
+    "untrusted nested business program fields are never touched"
+  );
+}
+
+/// A display page that cannot fit even after dropping program data is still
+/// refused with the existing safe failure.
+#[test]
+fn an_unrepresentable_display_is_still_refused() {
+  let controls = "\u{0001}".repeat(400_000);
+  let result = serde_json::json!({
+      "text": controls,
+      "version": "v1-a",
+      "program": { "status": "complete", "value": "small" },
+  });
+  let text =
+    frame_text(WeavedToSigil::Response(Response::ok("rd", result))).expect("the refusal encodes");
+  assert!(text.len() <= MAX_FRAME_BYTES);
+  let WeavedToSigil::Response(Response::Err { id, error }) =
+    serde_json::from_str(&text).expect("frame parses")
+  else {
+    panic!("an unrepresentable display must not answer success");
+  };
+  assert_eq!(id, "rd");
+  assert_eq!(error.code.as_str(), "overloaded");
+  assert_eq!(error.reason(), Some(REASON_RESPONSE_TOO_LARGE));
+  let data = error.data.expect("structured data");
+  assert_eq!(data["max_bytes"], MAX_FRAME_BYTES as u64);
+  assert!(data["answered_bytes"].as_u64().expect("bytes") > MAX_FRAME_BYTES as u64);
+}
+
+/// A shell receipt with control-character-heavy program output keeps its stored
+/// result id, facts and folded tail after the program value is limited.
+#[test]
+fn a_control_char_heavy_shell_receipt_keeps_its_id_facts_and_tail() {
+  use sigil_protocol::rpc::result::Facts;
+  use sigil_protocol::rpc::shared::{ProgramData, ProgramStatus};
+  use sigil_protocol::rpc::shell::{ShellKind, ShellRunResult, ShellTail};
+
+  let controls = "\u{0001}".repeat(400_000);
+  let result = ShellRunResult {
+    resolved_as: ShellKind::Bash,
+    tail: ShellTail {
+      stdout: "done\n".to_string(),
+      stderr: String::new(),
+    },
+    id: Some("res-0123456789abcdef".to_string()),
+    facts: Facts {
+      bytes_seen: 400_000,
+      bytes_kept: 400_000,
+      total_lines: 1,
+      source_complete: true,
+      exit_code: Some(0),
+      ..Facts::default()
+    },
+    program: Some(ProgramData::complete(serde_json::Value::String(controls))),
+  };
+  let frame = WeavedToSigil::Response(Response::ok(
+    "sh1",
+    serde_json::to_value(result).expect("shell shape"),
+  ));
+  let text = frame_text(frame).expect("the receipt fits after program is limited");
+  assert!(text.len() <= MAX_FRAME_BYTES);
+  let WeavedToSigil::Response(Response::Ok { id, result }) =
+    serde_json::from_str(&text).expect("frame parses")
+  else {
+    panic!("the receipt must remain a success");
+  };
+  assert_eq!(id, "sh1");
+  let shell: ShellRunResult = serde_json::from_value(result).expect("shell shape");
+  assert_eq!(shell.id.as_deref(), Some("res-0123456789abcdef"));
+  assert_eq!(shell.facts.exit_code, Some(0));
+  assert_eq!(shell.facts.bytes_seen, 400_000);
+  assert_eq!(shell.tail.stdout, "done\n");
+  let program = shell.program.expect("program field");
+  assert_eq!(program.status, ProgramStatus::Limit);
+  assert!(program.value.is_none());
+  assert_eq!(program.reason.as_deref(), Some(REASON_PROGRAM_FRAME_BYTES));
+}
+
+/// An ordinary answer that already fits goes out byte-for-byte unchanged.
+#[test]
+fn an_unchanged_ordinary_answer_still_serializes_identically() {
+  let frame = WeavedToSigil::Response(Response::ok(
+    "rd",
+    serde_json::json!({
+        "path": "a.ts",
+        "text": "1:one",
+        "version": "v1-a",
+    }),
+  ));
+  let expected = serde_json::to_string(&frame).expect("encodes");
+  let text = frame_text(frame).expect("fits");
+  assert_eq!(text, expected);
+}

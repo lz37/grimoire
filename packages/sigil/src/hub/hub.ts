@@ -11,6 +11,7 @@ import type { Duplex } from 'node:stream'
 import type { WebSocket } from 'ws'
 
 import type { SigilLogger } from '#sigil/logger'
+import type { RequestBinding } from '#sigil/protocol.gen'
 import type { TrustedKey } from '#sigil/sigil/auth'
 import type { NodeNotice } from '#sigil/sigil/frame'
 import type { HeartbeatBudget, LinkRequestOptions } from '#sigil/sigil/link'
@@ -43,6 +44,11 @@ export interface SigilRequestOptions {
   readonly agent?: string
   /** Audit label: which session issued the call. */
   readonly session?: string
+  /**
+   * Authenticated node identity and workspace registration the caller resolved
+   * before routing. The request is refused when the alias selects another node.
+   */
+  readonly binding?: RequestBinding
 }
 
 /** A listener the hub calls for an identity replacement. */
@@ -131,14 +137,25 @@ export class SigilHub {
   ): Promise<Result> {
     const meta = this.registry.findByName(node)
     if (meta === undefined) {
-      throw new SigilError('node_unknown', `no node is registered as ${node}`)
+      throw new SigilError('node_unknown', `no node is registered as ${node}`, {
+        delivery: 'unsent',
+      })
+    }
+    if (options.binding !== undefined && options.binding.node_id !== meta.node_id) {
+      throw new SigilError(
+        'node_offline',
+        `node ${node} resolves to ${meta.node_id}, not the bound node ${options.binding.node_id}`,
+        { delivery: 'unsent' },
+      )
     }
     if (meta.status !== 'online') {
-      throw new SigilError('node_offline', `node ${node} is offline`)
+      throw new SigilError('node_offline', `node ${node} is offline`, { delivery: 'unsent' })
     }
     const link = this.#links.get(meta.node_id)
     if (link === undefined) {
-      throw new SigilError('node_offline', `node ${node} has no live link`)
+      throw new SigilError('node_offline', `node ${node} has no live link`, {
+        delivery: 'unsent',
+      })
     }
     return link.request<Result>(method, params, {
       deadlineMs: options.deadlineMs ?? DEFAULT_DEADLINE_MS,
@@ -146,6 +163,7 @@ export class SigilHub {
       onEvent: options.onEvent,
       agent: options.agent,
       session: options.session,
+      ...(options.binding === undefined ? {} : { binding: options.binding }),
     })
   }
 

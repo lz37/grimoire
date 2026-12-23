@@ -40,8 +40,21 @@ fn generated_declarations_match_rust_serialisation() {
       let mut sparse = object.clone();
       sparse.remove(field);
       assert!(
-        (sample.accepts)(&Value::Object(sparse)),
+        (sample.accepts)(&Value::Object(sparse.clone())),
         "{}.{field} is declared optional but serde rejects the value without it",
+        sample.name
+      );
+      let reserialised = (sample.reserialize)(&Value::Object(sparse));
+      // Omitted MCP arguments intentionally round-trip as an empty object.
+      if (sample.name, field.as_str()) == ("McpCallParams", "arguments") {
+        assert_eq!(reserialised[field], serde_json::json!({}));
+        continue;
+      }
+      assert!(
+        reserialised
+          .as_object()
+          .is_some_and(|object| !object.contains_key(field)),
+        "{}.{field} is declared optional but serde writes it back when absent: {reserialised}",
         sample.name
       );
     }

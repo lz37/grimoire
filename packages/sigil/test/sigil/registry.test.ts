@@ -135,8 +135,11 @@ describe('NodeRegistry', () => {
   it('an offline record can be re-admitted by the same node', () => {
     const registry = new NodeRegistry()
     const first = admitted(registry.admit(identity(), AT))
+    expect(registry.onlineGeneration('node-1')).toBe(first.generation)
     registry.markOffline('node-1', first.generation, LATER)
+    expect(registry.onlineGeneration('node-1')).toBeUndefined()
     const second = admitted(registry.admit(identity(), AT))
+    expect(registry.onlineGeneration('node-1')).toBe(second.generation)
     expect(second.meta.status).toBe('online')
     expect(second.generation).toBeGreaterThan(first.generation)
   })
@@ -296,6 +299,44 @@ describe('node description', () => {
     expect(registry.agentsRoot('node-missing')).toBeUndefined()
     // Node metadata is the protocol's own shape: the root is an address, not a row.
     expect(registry.get('node-1')).not.toHaveProperty('agents_root')
+  })
+
+  it('answers the advertised retention only for a live known identity', () => {
+    const registry = new NodeRegistry()
+    const retention = { idle_ttl_ms: 1_200, max_lifetime_ms: 9_600 }
+    const input = { ...retention }
+    const { generation, meta } = admitted(registry.admit(identity({ result_retention: input }), AT))
+    expect(registry.resultRetention('node-1')).toEqual(retention)
+    expect(registry.resultRetention('missing')).toBeUndefined()
+    // Neither node metadata nor the caller's own input can rewrite or expose it.
+    expect(meta).not.toHaveProperty('result_retention')
+    expect(registry.get('node-1')).not.toHaveProperty('result_retention')
+    input.idle_ttl_ms = 1
+    const copy = registry.resultRetention('node-1')
+    if (copy === undefined) throw new Error('expected a retention policy')
+    copy.max_lifetime_ms = 1
+    expect(registry.resultRetention('node-1')).toEqual(retention)
+
+    // Going offline leaves no live policy to apply.
+    expect(registry.markOffline('node-1', generation, LATER)).toBe(true)
+    expect(registry.resultRetention('node-1')).toBeUndefined()
+  })
+
+  it('treats an absent retention as undefined and follows a reconnect', () => {
+    const registry = new NodeRegistry()
+    admitted(registry.admit(identity(), AT))
+    expect(registry.resultRetention('node-1')).toBeUndefined()
+
+    const first = { idle_ttl_ms: 1_000, max_lifetime_ms: 5_000 }
+    admitted(registry.admit(identity({ result_retention: first }), LATER))
+    expect(registry.resultRetention('node-1')).toEqual(first)
+
+    const next = { idle_ttl_ms: 2_000, max_lifetime_ms: 7_000 }
+    admitted(registry.admit(identity({ result_retention: next }), LATEST))
+    expect(registry.resultRetention('node-1')).toEqual(next)
+
+    admitted(registry.admit(identity(), LATEST))
+    expect(registry.resultRetention('node-1')).toBeUndefined()
   })
 
   it('follows a rename to the name the node holds now', () => {

@@ -60,6 +60,16 @@ fn wire_enums_declare_exactly_the_values_serde_emits() {
   literals("DeletedKind", decl, &DeletedKind::ALL);
   let decl = declaration(&module, "FormatStatus");
   literals("FormatStatus", decl, &FormatStatus::ALL);
+  let decl = declaration(&module, "ProgramStatus");
+  literals(
+    "ProgramStatus",
+    decl,
+    &[
+      ProgramStatus::Complete,
+      ProgramStatus::Partial,
+      ProgramStatus::Limit,
+    ],
+  );
   let decl = declaration(&module, "LspProgressKind");
   literals("LspProgressKind", decl, &LspProgressKind::ALL);
   let decl = declaration(&module, "GrepMode");

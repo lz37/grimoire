@@ -14,7 +14,7 @@
 //!
 //! Encoding rules ([`version`], [`keys`], [`nonce`]):
 //!
-//! - `protocol_version` is the string `"3"`; a peer that speaks `"2"` is refused
+//! - `protocol_version` is the string `"4"`; a peer that speaks `"3"` is refused
 //!   at the handshake.
 //! - Public and private keys are `ed25519:` followed by 64 lowercase hex characters.
 //! - Nonces are 32 random bytes in standard padded base64.

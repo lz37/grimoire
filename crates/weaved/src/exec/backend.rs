@@ -431,12 +431,14 @@ impl NodeBackend {
   pub(super) fn workspace_status(
     &self,
     params: WorkspaceStatusParams,
+    expected_registration: Option<&str>,
   ) -> Result<WorkspaceStatusResult, ProtocolError> {
-    let (registration, pending_config) = self.workspaces.status_snapshot(
+    let (registration, pending_config) = self.workspaces.status_snapshot_for(
       &params.name,
       params
         .view
         .map(|_| sigil_protocol::rpc::workspace::ConfigChangeFamily::Lsp),
+      expected_registration,
     )?;
     let info = self.decorate_at(registration.info, Some(registration.id));
     let page = match (params.view, params.selector) {
@@ -509,6 +511,33 @@ impl NodeBackend {
 }
 
 impl NodeBackend {
+  /// Resolve the durable owner of one stored-result request.
+  ///
+  /// A bound registration is checked under the same registry lock that
+  /// resolves the workspace root, so a stale or absent registration is refused
+  /// before any result is read, listed or released. An unbound call keeps the
+  /// alias-only lookup: a missing name has no owner.
+  fn result_owner(
+    &self,
+    request: &Request,
+    workspace: Option<&str>,
+  ) -> Result<Option<crate::stream::ResultOwner>, ProtocolError> {
+    let expected = check_result_binding(request, workspace)?;
+    match workspace {
+      Some(name) => match self.workspaces.result_root(name, expected)? {
+        Some(root) => Ok(Some(crate::stream::ResultOwner::workspace(
+          request.agent.as_deref(),
+          name,
+          &root,
+        ))),
+        None => Ok(None),
+      },
+      None => Ok(Some(crate::stream::ResultOwner::node(
+        request.agent.as_deref(),
+      ))),
+    }
+  }
+
   /// `result.read`: one page of one stored result.
   ///
   /// The page is rendered by the result core ([`result_core::Page`]), so the
@@ -520,16 +549,16 @@ impl NodeBackend {
       Ok(params) => params,
       Err(error) => return Terminal::Err(error),
     };
-    let Some(owner) = crate::stream::ResultOwner::for_target(
-      &self.workspaces,
-      request.agent.as_deref(),
-      params.workspace.as_deref(),
-    ) else {
+    let owner = match self.result_owner(request, params.workspace.as_deref()) {
+      Ok(owner) => owner,
+      Err(error) => return Terminal::Err(error),
+    };
+    let Some(owner) = owner else {
       return Terminal::Err(result_unavailable(&params.id));
     };
     let key = match self.streams.resolve(Some(&owner.key()), &params.id) {
       Ok(key) => key,
-      Err(_) => return Terminal::Err(result_unavailable(&params.id)),
+      Err(error) => return Terminal::Err(result_read_error(&params.id, &error)),
     };
     let selector = params.selector.unwrap_or_default();
     if let Err(error) = Selector::parse(selector.iter().map(String::as_str), RESULT_READ) {
@@ -553,7 +582,7 @@ impl NodeBackend {
         ProtocolError::new(ErrorCode::BadFrame, error.to_string())
           .with_data(serde_json::json!({ "reason": REASON_INVALID_PARAMS, "field": "selector" })),
       ),
-      Err(_) => Terminal::Err(result_unavailable(&params.id)),
+      Err(error) => Terminal::Err(result_read_error(&params.id, &error)),
     }
   }
 
@@ -563,15 +592,22 @@ impl NodeBackend {
       Ok(params) => params,
       Err(error) => return Terminal::Err(error),
     };
-    let owner = crate::stream::ResultOwner::for_target(
-      &self.workspaces,
-      request.agent.as_deref(),
-      params.workspace.as_deref(),
-    );
-    let results = owner
-      .as_ref()
-      .and_then(|owner| self.streams.list(Some(&owner.key())).ok())
-      .unwrap_or_default();
+    let owner = match self.result_owner(request, params.workspace.as_deref()) {
+      Ok(owner) => owner,
+      Err(error) => return Terminal::Err(error),
+    };
+    let results = match owner {
+      Some(owner) => match self.streams.list(Some(&owner.key())) {
+        Ok(results) => results,
+        Err(error) => {
+          return Terminal::Err(ProtocolError::new(
+            ErrorCode::UpstreamError,
+            format!("cannot list stored results: {error}"),
+          ));
+        }
+      },
+      None => Vec::new(),
+    };
     let items: Vec<ResultInfo> = results
       .into_iter()
       .map(|file| ResultInfo {
@@ -595,11 +631,11 @@ impl NodeBackend {
       Ok(params) => params,
       Err(error) => return Terminal::Err(error),
     };
-    let Some(owner) = crate::stream::ResultOwner::for_target(
-      &self.workspaces,
-      request.agent.as_deref(),
-      params.workspace.as_deref(),
-    ) else {
+    let owner = match self.result_owner(request, params.workspace.as_deref()) {
+      Ok(owner) => owner,
+      Err(error) => return Terminal::Err(error),
+    };
+    let Some(owner) = owner else {
       return Terminal::Ok(serde_json::json!(ResultReleaseResult { released: false }));
     };
     let Ok(key) = self.streams.resolve(Some(&owner.key()), &params.id) else {
@@ -615,6 +651,17 @@ impl NodeBackend {
         .with_data(serde_json::json!({ "reason": REASON_RESULT_UNAVAILABLE, "id": params.id })),
       ),
     }
+  }
+}
+
+// Only a missing result retires its logical address. Never forward local I/O details.
+fn result_read_error(id: &str, error: &std::io::Error) -> ProtocolError {
+  match error.kind() {
+    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput => result_unavailable(id),
+    _ => ProtocolError::new(
+      ErrorCode::UpstreamError,
+      "result storage temporarily unavailable",
+    ),
   }
 }
 

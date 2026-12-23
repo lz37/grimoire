@@ -12,6 +12,15 @@ import type { ErrorCode } from '#sigil/protocol.gen'
 export type SigilFailureCode = ErrorCode
 
 /**
+ * How far a failed call got before it failed, as decided by this side.
+ *
+ * `unsent` means no frame was written; `sent` means it was written and the
+ * outcome is unknown (it may have been accepted); `answered` means the node
+ * itself answered with a failure. Absent when this side cannot classify it.
+ */
+export type SigilDelivery = 'unsent' | 'sent' | 'answered'
+
+/**
  * Internal failure carrying a wire-stable code.
  *
  * The one failure type the node link throws. Its `code` is drawn from the frozen
@@ -32,21 +41,31 @@ export class SigilError extends Error {
    * opaque and never parsed here; a caller that needs the discriminator narrows it.
    */
   readonly data: unknown
+  /**
+   * Trusted delivery classification supplied by the link or hub that raised
+   * this failure. Never derived from `data` or any other wire payload.
+   */
+  readonly delivery?: SigilDelivery
 
   /**
    * @param code - wire-stable failure identifier.
    * @param message - human-readable detail; free-form and never parsed.
-   * @param options - optional underlying cause and the node's structured error body.
+   * @param options - optional underlying cause, node error body, and trusted delivery stage.
    */
   constructor(
     code: SigilFailureCode,
     message: string,
-    options: { readonly cause?: unknown; readonly data?: unknown } = {},
+    options: {
+      readonly cause?: unknown
+      readonly data?: unknown
+      readonly delivery?: SigilDelivery
+    } = {},
   ) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause })
     this.name = 'SigilError'
     this.code = code
     this.data = options.data
+    this.delivery = options.delivery
   }
 }
 

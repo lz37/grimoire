@@ -39,9 +39,27 @@ describe('PendingRequests', () => {
       ok: false,
       error: { code: 'upstream_error', message: 'method_unknown' },
     })
-    await expect(outcome).rejects.toMatchObject({ code: 'upstream_error' })
+    await expect(outcome).rejects.toMatchObject({ code: 'upstream_error', delivery: 'answered' })
     await expect(outcome).rejects.toThrow('method_unknown')
     expect(pending.size).toBe(0)
+  })
+
+  it('a remote error is answered regardless of delivery hints in its data', async () => {
+    const pending = new PendingRequests()
+    const outcome = pending.expect(request('req-forged'))
+    pending.settle('req-forged', {
+      ok: false,
+      error: {
+        code: 'precondition_failed',
+        message: 'stale',
+        data: { delivery: 'unsent' },
+      },
+    })
+    await expect(outcome).rejects.toMatchObject({
+      code: 'precondition_failed',
+      delivery: 'answered',
+      data: { delivery: 'unsent' },
+    })
   })
 
   it('keeps the codes a node chose instead of collapsing them to upstream_error', async () => {
@@ -105,7 +123,7 @@ describe('PendingRequests', () => {
       )
       expect(pending.size).toBe(1)
       vi.advanceTimersByTime(10)
-      await expect(outcome).rejects.toMatchObject({ code: 'timeout' })
+      await expect(outcome).rejects.toMatchObject({ code: 'timeout', delivery: 'sent' })
       expect(pending.size).toBe(0)
       expect(cancels).toEqual(['timeout'])
       // The cleared timer cannot fire a second settlement or a second cancel.
@@ -121,12 +139,28 @@ describe('PendingRequests', () => {
     const first = pending.expect(request('req-4'))
     const second = pending.expect(request('req-5'))
     expect(pending.size).toBe(2)
-    pending.failAll(new SigilError('node_offline', 'the node disconnected'))
+    pending.failAll(new SigilError('node_offline', 'the node disconnected', { delivery: 'unsent' }))
     await Promise.all([
-      expect(first).rejects.toMatchObject({ code: 'node_offline' }),
-      expect(second).rejects.toMatchObject({ code: 'node_offline' }),
+      expect(first).rejects.toMatchObject({ code: 'node_offline', delivery: 'sent' }),
+      expect(second).rejects.toMatchObject({ code: 'node_offline', delivery: 'sent' }),
     ])
     expect(pending.size).toBe(0)
+  })
+
+  it('fails one request with its own delivery and leaves other waiters sent', async () => {
+    const pending = new PendingRequests()
+    const unsent = pending.expect(request('req-unsent'))
+    const sent = pending.expect(request('req-sent'))
+    expect(
+      pending.fail(
+        'req-unsent',
+        new SigilError('node_offline', 'the link refused', { delivery: 'unsent' }),
+      ),
+    ).toBe(true)
+    await expect(unsent).rejects.toMatchObject({ code: 'node_offline', delivery: 'unsent' })
+    expect(pending.size).toBe(1)
+    pending.failAll(new SigilError('node_offline', 'the link was lost'))
+    await expect(sent).rejects.toMatchObject({ code: 'node_offline', delivery: 'sent' })
   })
 
   it('a dying link does not ask a cancelled node to stop', async () => {
@@ -146,7 +180,7 @@ describe('PendingRequests', () => {
       request('req-6', { signal: controller.signal, onCancel: (r) => cancels.push(r) }),
     )
     controller.abort()
-    await expect(outcome).rejects.toMatchObject({ code: 'cancelled' })
+    await expect(outcome).rejects.toMatchObject({ code: 'cancelled', delivery: 'sent' })
     expect(pending.size).toBe(0)
     expect(cancels).toEqual(['cancelled'])
   })
@@ -159,7 +193,7 @@ describe('PendingRequests', () => {
     const outcome = pending.expect(
       request('req-7', { signal: controller.signal, onCancel: (r) => cancels.push(r) }),
     )
-    await expect(outcome).rejects.toMatchObject({ code: 'cancelled' })
+    await expect(outcome).rejects.toMatchObject({ code: 'cancelled', delivery: 'sent' })
     expect(pending.size).toBe(0)
     expect(cancels).toEqual(['cancelled'])
   })

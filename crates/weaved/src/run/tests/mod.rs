@@ -195,6 +195,7 @@ fn request(id: &str, method: &str, params: serde_json::Value, deadline_ms: u64) 
     params,
     agent: Some("agent-7f3".to_string()),
     session: Some("sess-2a1".to_string()),
+    binding: None,
     deadline_ms,
   }
 }
@@ -224,7 +225,7 @@ async fn drive_with(config: &Config, backend: Arc<dyn Backend>) -> LinkEnd {
 /// must be longer than the virtual time the test expects to pass.
 async fn drive_within(config: &Config, backend: Arc<dyn Backend>, budget: Duration) -> LinkEnd {
   let node = node_for(config);
-  tokio::time::timeout(budget, attempt(config, &node, backend))
+  tokio::time::timeout(budget, attempt(config, &node, backend, None))
     .await
     .expect("the link must end, not hang")
     .expect("the link ends without a local error")

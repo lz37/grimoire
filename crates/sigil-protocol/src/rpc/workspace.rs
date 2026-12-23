@@ -95,6 +95,28 @@ impl WorkspaceLifecycle {
   }
 }
 
+/// The authenticated binding a resolved node call carries to the node.
+///
+/// `node_id` is the handshake identity the host resolved the alias to before
+/// sending. For a workspace-scoped call, `workspace` names the alias and
+/// `registration` is the durable `WorkspaceInfo.registration` the caller
+/// resolved. A node refuses a request whose binding no longer matches its
+/// current identity or workspace registration instead of running it against a
+/// replacement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RequestBinding {
+  /// Authenticated node identity the host resolved for the alias.
+  pub node_id: String,
+  /// Workspace alias, for a workspace-scoped call.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
+  /// Durable registration token resolved with the workspace alias.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub registration: Option<String>,
+}
+
 /// One workspace as the node reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WorkspaceInfo {
@@ -118,6 +140,13 @@ pub struct WorkspaceInfo {
   pub lsp: Vec<WorkspaceService>,
   /// MCP servers configured for the workspace.
   pub mcp: Vec<WorkspaceService>,
+  /// Durable opaque identity of this workspace registration. It changes on a
+  /// close/reopen, a reload that replaces services, and every node process
+  /// restart, even when the name, root and in-memory counter repeat. Absent
+  /// only on payloads written before registrations carried an identity.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub registration: Option<String>,
   /// Environment resolution for this registration, when one was considered.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
@@ -270,6 +299,13 @@ pub struct WorkspaceReleaseItem {
   /// Workspace whose lease was dropped.
   pub name: String,
   pub outcome: WorkspaceReleaseOutcome,
+  /// Durable registration token of the workspace whose close removed the
+  /// binding, when `outcome` is `closed`. Absent for outcomes that leave the
+  /// binding addressable and for legacy replies; a host must not remove a
+  /// mirrored workspace without it.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub registration: Option<String>,
   /// Leases still held after the release: other agents for `released`, zero
   /// once the workspace is closing.
   pub holder_count: u32,

@@ -645,6 +645,7 @@ fn a_read_sees_the_written_bytes_and_the_new_version() {
       selector_fallback: None,
       selector: None,
       workspace: None,
+      program_bytes: None,
     },
     &crate::observe::Watch::default(),
   )

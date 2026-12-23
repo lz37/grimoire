@@ -103,7 +103,9 @@ export class PendingRequests {
     })
     timer = setTimeout(() => {
       settle(
-        new SigilError('timeout', `${method} did not answer within ${deadlineMs}ms`),
+        new SigilError('timeout', `${method} did not answer within ${deadlineMs}ms`, {
+          delivery: 'sent',
+        }),
         undefined,
         'timeout',
       )
@@ -112,7 +114,9 @@ export class PendingRequests {
     if (signal !== undefined) {
       onAbort = (): void => {
         settle(
-          new SigilError('cancelled', `${method} was cancelled by the caller`),
+          new SigilError('cancelled', `${method} was cancelled by the caller`, {
+            delivery: 'sent',
+          }),
           undefined,
           'cancelled',
         )
@@ -142,6 +146,7 @@ export class PendingRequests {
         new SigilError(outcome.error.code, `${outcome.error.code}: ${outcome.error.message}`, {
           cause: outcome.error,
           data: outcome.error.data,
+          delivery: 'answered',
         }),
       )
     }
@@ -162,10 +167,35 @@ export class PendingRequests {
   }
 
   /**
+   * Reject one pending request locally with a failure this side decided.
+   * @param id - request id from the pending table.
+   * @param error - failure to deliver unchanged, including its delivery stage.
+   * @returns whether the request was still pending.
+   */
+  fail(id: string, error: SigilError): boolean {
+    const entry = this.#entries.get(id)
+    if (entry === undefined) return false
+    entry.settle(error)
+    return true
+  }
+
+  /**
    * Fail every outstanding request at once, as a dying link must.
+   *
+   * Every pending entry has already been written to the wire, so a dying link
+   * is post-send loss — possibly accepted — never an unsent refusal. Even if
+   * the caller passes an unsent error, other waiters are not mislabeled.
    * @param error - shared failure delivered to each waiter.
    */
   failAll(error: SigilError): void {
-    for (const entry of this.#entries.values()) entry.settle(error)
+    const failure =
+      error.delivery === 'sent'
+        ? error
+        : new SigilError(error.code, error.message, {
+            cause: error.cause,
+            data: error.data,
+            delivery: 'sent',
+          })
+    for (const entry of this.#entries.values()) entry.settle(failure)
   }
 }

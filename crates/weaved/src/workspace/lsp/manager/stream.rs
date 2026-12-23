@@ -7,11 +7,13 @@
 //! the budget every blocking wait is given, and the one place each answer is
 //! encoded.
 //!
-//! `lsp.reload` is the exception that proves the rule: its `timeout` bounds the
-//! caller's wait, never the reload it accepted, so it gets its own wait and its own
-//! `lsp_reload_in_progress` answer. That wait is measured from the call's entry, so
-//! the configuration acceptance it needs spends the same budget instead of buying a
-//! second one.
+//! `lsp.reload` is the exception that proves the rule: its `timeout_ms` wait
+//! budget bounds only the caller's wait, never the reload it accepted, so it gets
+//! its own wait and its own `lsp_reload_in_progress` answer. That wait is
+//! measured from the call's entry, so the configuration acceptance it needs
+//! spends the same budget instead of buying a second one. The request's
+//! `deadline_ms` is the transport budget that carries headroom past `timeout_ms`;
+//! absent `timeout_ms` falls back to `deadline_ms`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -299,13 +301,23 @@ pub fn request(
         }
         let document = vfs_render::lsp::reply_document(&reply.result);
         let (page, pending) = super::page::sealed(&streams, owner, &document)?;
+        let result_id = pending.id();
+        let (result_bytes, result_lines) = if result_id.is_some() {
+          (Some(pending.bytes_kept()), Some(pending.total_lines()))
+        } else {
+          (None, None)
+        };
+        let result_created_s = pending.created_s();
         let value = super::encode_navigation(LspRequestResult {
           workspace: reply.workspace,
           server: reply.server,
           method: reply.method,
           result: reply.result,
           page,
-          result_id: pending.id(),
+          result_id,
+          result_bytes,
+          result_lines,
+          result_created_s,
         })?;
         Ok((value, pending))
       })
@@ -325,10 +337,13 @@ pub fn request(
 
 /// One `lsp.reload` request.
 ///
-/// The accepted reload outlives this task: the caller's budget ends its wait and
-/// answers `lsp_reload_in_progress`, while every selected server is still being
-/// reconciled. The budget starts at entry, so a slow configuration accept spends
-/// it rather than granting a second, fresh wait afterwards.
+/// The accepted reload outlives this task: the caller's wait budget ends its
+/// wait and answers `lsp_reload_in_progress`, while every selected server is
+/// still being reconciled. The budget is the request's `timeout_ms` when it
+/// carries one and its `deadline_ms` otherwise: a caller may give the transport
+/// more time than its own wait, so this answer can still cross the link. The
+/// budget starts at entry, so a slow configuration accept spends it rather than
+/// granting a second, fresh wait afterwards.
 pub fn reload(
   task: StreamTask,
   registry: Arc<Registry>,
@@ -341,14 +356,17 @@ pub fn reload(
       stop,
       ..
     } = task;
-    // One absolute budget for the whole call: the accept below runs inside it, and
-    // the wait only sees what is left. Nothing here cancels accepted work.
-    let budget = Duration::from_millis(request.deadline_ms.max(1));
-    let deadline = Instant::now() + budget;
+    // The budget starts at entry, so the configuration read spends it rather
+    // than granting a second, fresh wait afterwards.
+    let started = Instant::now();
     let params: LspReloadParams = match decode(&request) {
       Ok(params) => params,
       Err(error) => return Terminal::Err(error),
     };
+    // The wait is the caller's own budget when it sent one: the transport
+    // deadline that carried this request is deliberately larger, so answering
+    // `timeout` is this side's job rather than the link's.
+    let budget = Duration::from_millis(params.timeout_ms.unwrap_or(request.deadline_ms).max(1));
     if stop.is_stopped() {
       return Terminal::Err(cancelled("cancelled"));
     }
@@ -368,14 +386,14 @@ pub fn reload(
             Ok(Err(error)) => return Terminal::Err(error),
             Err(error) => return Terminal::Err(task_failed(error)),
         },
-        () = tokio::time::sleep(deadline.saturating_duration_since(Instant::now())) => {
+        () = tokio::time::sleep(budget.saturating_sub(started.elapsed())) => {
             return Terminal::Err(reload_in_progress(&params, budget));
         }
     };
     let waiting = tokio::task::spawn_blocking(move || {
       let mut rows = Vec::with_capacity(jobs.len());
       for job in jobs {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = budget.saturating_sub(started.elapsed());
         match job.wait(left) {
           Some(row) => rows.push(row),
           None => return None,

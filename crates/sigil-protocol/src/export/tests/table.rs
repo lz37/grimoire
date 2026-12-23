@@ -9,6 +9,11 @@ pub(super) fn samples() -> Vec<Sample> {
     agent: None,
     session: None,
     deadline_ms: 5_000,
+    binding: Some(RequestBinding {
+      node_id: NODE_ID.to_string(),
+      workspace: Some("proj".to_string()),
+      registration: Some("6d2c9f7a-0e91-4f77-9a54-6b6f3d3a2c11:1".to_string()),
+    }),
   };
   let heartbeat = Heartbeat {
     ping_interval_ms: HEARTBEAT_PING_INTERVAL_MS,
@@ -31,6 +36,14 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample("Heartbeat", heartbeat),
+    sample(
+      "ResultRetention",
+      ResultRetention {
+        store_id: Some("0123456789abcdef0123456789abcdef".into()),
+        idle_ttl_ms: 3_600_000,
+        max_lifetime_ms: 86_400_000,
+      },
+    ),
     sample("Hello", WeavedToSigil::Hello(hello())),
     sample(
       "Challenge",
@@ -53,6 +66,18 @@ pub(super) fn samples() -> Vec<Sample> {
       }),
     ),
     sample("Request", SigilToWeaved::Request(request)),
+    sample(
+      "RequestBinding",
+      RequestBinding {
+        node_id: NODE_ID.to_string(),
+        workspace: Some("proj".to_string()),
+        registration: Some("6d2c9f7a-0e91-4f77-9a54-6b6f3d3a2c11:1".to_string()),
+      },
+    ),
+    sample(
+      "ProgramData",
+      ProgramData::partial(serde_json::json!({ "stdout": "done\n" }), "server_error"),
+    ),
     sample(
       "Event",
       WeavedToSigil::Event(Event {
@@ -124,6 +149,7 @@ pub(super) fn samples() -> Vec<Sample> {
         path: "src".to_string(),
         workspace: Some("proj".to_string()),
         selector: Some(vec!["1-32".to_string()]),
+        program_bytes: Some(65_536),
       },
     ),
     sample(
@@ -157,6 +183,11 @@ pub(super) fn samples() -> Vec<Sample> {
         ],
         total: 3,
         page: page("1:| Name | Kind | Size |"),
+        program: Some(ProgramData::complete(serde_json::json!({
+          "path": "/home/dev/proj/src",
+          "entries": [],
+          "total": 0,
+        }))),
       },
     ),
     sample(
@@ -177,6 +208,7 @@ pub(super) fn samples() -> Vec<Sample> {
         selector_fallback: Some(":10-20".to_string()),
         selector: Some(vec!["10-20".to_string()]),
         workspace: None,
+        program_bytes: Some(65_536),
       },
     ),
     sample(
@@ -192,6 +224,11 @@ pub(super) fn samples() -> Vec<Sample> {
         version: "v1".to_string(),
         resolved_as: ReadResolution::Lines,
         workspace: None,
+        program: Some(ProgramData::complete(serde_json::json!({
+          "path": "/home/dev/proj/src/a.ts",
+          "text": "10:const answer = 42",
+          "version": "v1",
+        }))),
       },
     ),
     sample(
@@ -323,10 +360,11 @@ pub(super) fn samples() -> Vec<Sample> {
         // Omitted: the node picks the default for its own OS.
         shell: None,
         command: "pnpm build".to_string(),
-        workdir: "/home/dev/proj".to_string(),
+        workdir: Some("/home/dev/proj".to_string()),
         timeout_ms: 120_000,
         workspace: None,
         max_bytes: Some(DEFAULT_RESULT_BYTES),
+        program_bytes: Some(65_536),
       },
     ),
     sample(
@@ -380,6 +418,11 @@ pub(super) fn samples() -> Vec<Sample> {
           exit_code: Some(0),
           ..Facts::default()
         },
+        program: Some(ProgramData::complete(serde_json::json!({
+          "resolved_as": "bash",
+          "stdout": "done\n",
+          "stderr": "",
+        }))),
       },
     ),
     sample(
@@ -387,7 +430,7 @@ pub(super) fn samples() -> Vec<Sample> {
       ShellStartParams {
         shell: Some(ShellKind::Bash),
         command: "pnpm dev".to_string(),
-        workdir: "/home/dev/proj".to_string(),
+        workdir: Some("/home/dev/proj".to_string()),
         workspace: Some("proj".to_string()),
         description: Some("dev server".to_string()),
         max_bytes: None,
@@ -624,8 +667,9 @@ pub(super) fn samples() -> Vec<Sample> {
       "WorkspaceReleaseItem",
       WorkspaceReleaseItem {
         name: "proj".to_string(),
-        outcome: WorkspaceReleaseOutcome::Closing,
+        outcome: WorkspaceReleaseOutcome::Closed,
         holder_count: 0,
+        registration: Some("6d2c9f7a-0e91-4f77-9a54-6b6f3d3a2c11:1".to_string()),
         reason: None,
       },
     ),
@@ -637,6 +681,7 @@ pub(super) fn samples() -> Vec<Sample> {
           name: "proj".to_string(),
           outcome: WorkspaceReleaseOutcome::Released,
           holder_count: 1,
+          registration: None,
           reason: None,
         }],
       },
@@ -650,11 +695,12 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "SearchGlobParams",
       SearchGlobParams {
-        path: "/home/dev/proj".to_string(),
+        path: Some("/home/dev/proj".to_string()),
         pattern: "src/**/*.ts".to_string(),
         workspace: Some("proj".to_string()),
         max_results: Some(200),
         selector: Some(vec!["1-50".to_string()]),
+        program_bytes: Some(65_536),
       },
     ),
     sample(
@@ -675,18 +721,24 @@ pub(super) fn samples() -> Vec<Sample> {
         total: 1,
         page: page("1:| Path | Kind |"),
         workspace: Some("proj".to_string()),
+        program: Some(ProgramData::complete(serde_json::json!({
+          "path": "/home/dev/proj",
+          "matches": [{ "path": "/home/dev/proj/src/a.ts", "kind": "file" }],
+          "total": 1,
+        }))),
       },
     ),
     sample(
       "SearchGrepParams",
       SearchGrepParams {
-        path: "src".to_string(),
+        path: Some("src".to_string()),
         pattern: "TODO|FIXME".to_string(),
         include: Some("*.[ch]".to_string()),
         workspace: Some("proj".to_string()),
         mode: Some(GrepMode::Count),
         ignore_case: Some(true),
         selector: Some(vec!["1-10".to_string()]),
+        program_bytes: Some(65_536),
       },
     ),
     sample(
@@ -718,6 +770,11 @@ pub(super) fn samples() -> Vec<Sample> {
         total: 1,
         page: page("1:| Path | Line | Match |"),
         workspace: None,
+        program: Some(ProgramData::complete(serde_json::json!({
+          "path": "/home/dev/proj",
+          "rows": { "mode": "content", "matches": [] },
+          "total": 1,
+        }))),
       },
     ),
     sample(
@@ -730,6 +787,7 @@ pub(super) fn samples() -> Vec<Sample> {
         wait_ms: Some(2_000),
         selector: Some(vec!["1-10".to_string()]),
         facts: Some(true),
+        program_bytes: Some(65_536),
       },
     ),
     sample(
@@ -752,6 +810,9 @@ pub(super) fn samples() -> Vec<Sample> {
           diagnostics: vec![serde_json::json!({"message": "mismatched types"})],
           error: None,
         }]),
+        program: Some(ProgramData::complete(serde_json::json!({
+          "servers": [{ "server": "rust-analyzer", "diagnostics": [] }],
+        }))),
       },
     ),
     sample(
@@ -857,6 +918,7 @@ pub(super) fn samples() -> Vec<Sample> {
         tool: "status".to_string(),
         arguments: serde_json::Map::from_iter([("short".to_string(), serde_json::json!(true))]),
         max_bytes: None,
+        program_bytes: Some(65_536),
       },
     ),
     sample(
@@ -871,6 +933,7 @@ pub(super) fn samples() -> Vec<Sample> {
         include_declaration: Some(false),
         selector: Some(vec!["1-20".to_string()]),
         facts: Some(true),
+        program_bytes: Some(65_536),
       },
     ),
     sample(
@@ -916,6 +979,9 @@ pub(super) fn samples() -> Vec<Sample> {
           }],
           error: None,
         }]),
+        program: Some(ProgramData::complete(serde_json::json!({
+          "servers": [{ "server": "rust-analyzer", "locations": [] }],
+        }))),
       },
     ),
     sample(
@@ -952,6 +1018,9 @@ pub(super) fn samples() -> Vec<Sample> {
           }),
           error: None,
         }]),
+        program: Some(ProgramData::complete(serde_json::json!({
+          "servers": [{ "server": "rust-analyzer", "contents": "fn main()" }],
+        }))),
       },
     ),
     sample(
@@ -972,6 +1041,7 @@ pub(super) fn samples() -> Vec<Sample> {
         query: Some("main".to_string()),
         selector: Some(vec!["1-20".to_string()]),
         facts: Some(true),
+        program_bytes: Some(65_536),
       },
     ),
     sample(
@@ -1003,6 +1073,9 @@ pub(super) fn samples() -> Vec<Sample> {
           }],
           error: None,
         }]),
+        program: Some(ProgramData::complete(serde_json::json!({
+          "servers": [{ "server": "rust-analyzer", "symbols": [] }],
+        }))),
       },
     ),
     sample(
@@ -1160,6 +1233,9 @@ pub(super) fn samples() -> Vec<Sample> {
         result: serde_json::json!({ "crates": [] }),
         page: page("1:```json\n2:{\n3:  \"crates\": []\n4:}\n5:```"),
         result_id: Some("0-1".to_string()),
+        result_bytes: Some(31),
+        result_lines: Some(5),
+        result_created_s: Some(1_762_761_600),
       },
     ),
     sample(
@@ -1226,6 +1302,7 @@ pub(super) fn samples() -> Vec<Sample> {
       LspReloadParams {
         workspace: "proj".to_string(),
         server: Some("*".to_string()),
+        timeout_ms: Some(30_000),
       },
     ),
     sample(
@@ -1317,6 +1394,9 @@ pub(super) fn samples() -> Vec<Sample> {
         }),
         id: None,
         facts: Facts::default(),
+        program: Some(ProgramData::complete(serde_json::json!({
+          "content": [{ "type": "text", "text": "ok" }],
+        }))),
       },
     ),
     sample(

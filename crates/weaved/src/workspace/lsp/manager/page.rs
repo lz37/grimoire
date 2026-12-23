@@ -67,9 +67,12 @@ pub(super) fn sealed(
     return Err(too_large(MAX_REPLY_BYTES, "raw output"));
   }
   let limits = streams.limits();
-  let pending = PendingResult {
+  // A ceiling or failed seal can already have spilled. Arm cleanup before the first write.
+  let mut pending = PendingResult {
     stream: Stream::foreground(Arc::clone(streams), Some(owner.key()), DEFAULT_RESULT_BYTES),
     published: false,
+    bytes_kept: 0,
+    total_lines: 0,
   };
   let stream = &pending.stream;
   let mut rest = document.as_bytes();
@@ -87,8 +90,10 @@ pub(super) fn sealed(
   if facts.bytes_seen > limits.retain || facts.head_dropped || facts.partial_first_line {
     return Err(too_large(limits.retain, "result retention"));
   }
+  pending.bytes_kept = facts.bytes_kept;
+  pending.total_lines = facts.total_lines;
 
-  if let Some(key) = stream.key() {
+  if let Some(key) = pending.stream.key() {
     // Preview the capture with the same reader as result_read, including its
     // original segment boundaries and any bare carriage return at EOF.
     let page = streams.page(&key, &[]).map_err(|error| {
@@ -119,11 +124,27 @@ pub(super) fn sealed(
 pub(super) struct PendingResult {
   stream: Arc<Stream>,
   published: bool,
+  bytes_kept: u64,
+  total_lines: u64,
 }
 
 impl PendingResult {
   pub(super) fn id(&self) -> Option<String> {
     self.stream.id()
+  }
+
+  pub(super) fn created_s(&self) -> Option<i64> {
+    self.stream.created_s()
+  }
+
+  /// Bytes retained by the sealed stream, matching the provider's facts.
+  pub(super) fn bytes_kept(&self) -> u64 {
+    self.bytes_kept
+  }
+
+  /// Logical lines numbered in the sealed stream.
+  pub(super) fn total_lines(&self) -> u64 {
+    self.total_lines
   }
 
   pub(super) fn publish(mut self) {

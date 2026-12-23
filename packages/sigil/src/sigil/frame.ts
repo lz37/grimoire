@@ -1,7 +1,7 @@
 import { isNodeName } from '#sigil/names'
 import { MAX_DESCRIPTION_BYTES } from '#sigil/protocol.gen'
 
-import type { Frame, Hello, ProtocolError } from '#sigil/protocol.gen'
+import type { Frame, Hello, ProtocolError, ResultRetention } from '#sigil/protocol.gen'
 
 /** The subset of the protocol frame union a node may send. */
 export type NodeFrame = Extract<Frame, { type: 'hello' | 'auth' | 'response' | 'event' | 'notify' }>
@@ -78,6 +78,35 @@ function decodeHello(record: Record<string, unknown>): FrameDecode {
   ) {
     return bad('hello.agents_root must be a non-empty string without a NUL byte when present')
   }
+  let resultRetention: ResultRetention | undefined
+  if (record.result_retention !== undefined) {
+    const raw = record.result_retention
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      return bad('hello.result_retention must be an object when present')
+    }
+    const { idle_ttl_ms, max_lifetime_ms, store_id } = raw as Record<string, unknown>
+    if (
+      store_id !== undefined &&
+      (typeof store_id !== 'string' || !/^[0-9a-f]{32}$/u.test(store_id))
+    ) {
+      return bad('hello.result_retention.store_id must be a 32-character hexadecimal identity')
+    }
+    if (typeof idle_ttl_ms !== 'number' || !Number.isSafeInteger(idle_ttl_ms) || idle_ttl_ms < 0) {
+      return bad('hello.result_retention.idle_ttl_ms must be a non-negative safe integer')
+    }
+    if (
+      typeof max_lifetime_ms !== 'number' ||
+      !Number.isSafeInteger(max_lifetime_ms) ||
+      max_lifetime_ms < 0
+    ) {
+      return bad('hello.result_retention.max_lifetime_ms must be a non-negative safe integer')
+    }
+    resultRetention = {
+      idle_ttl_ms,
+      max_lifetime_ms,
+      ...(store_id === undefined ? {} : { store_id }),
+    }
+  }
   if (Buffer.byteLength(description, 'utf8') > MAX_DESCRIPTION_BYTES) {
     return bad(`hello.description must be at most ${MAX_DESCRIPTION_BYTES} bytes of UTF-8`)
   }
@@ -98,6 +127,7 @@ function decodeHello(record: Record<string, unknown>): FrameDecode {
       description,
       machine,
       ...(agentsRoot === undefined ? {} : { agents_root: agentsRoot }),
+      ...(resultRetention === undefined ? {} : { result_retention: resultRetention }),
     },
   }
 }

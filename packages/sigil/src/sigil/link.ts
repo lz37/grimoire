@@ -27,7 +27,7 @@ import { createUlid } from '#sigil/sigil/ulid'
 import type { RawData } from 'ws'
 
 import type { SigilLogger } from '#sigil/logger'
-import type { SigilToWeaved } from '#sigil/protocol.gen'
+import type { RequestBinding, SigilToWeaved } from '#sigil/protocol.gen'
 import type { TrustedKey } from '#sigil/sigil/auth'
 import type { NodeFrame, NodeNotice, RequestEvent } from '#sigil/sigil/frame'
 import type { CancelReason } from '#sigil/sigil/pending'
@@ -122,6 +122,11 @@ export interface LinkRequestOptions {
   readonly agent?: string
   /** Audit label: which session issued the call. Never changes node behavior. */
   readonly session?: string
+  /**
+   * Authenticated node identity and workspace registration this call was
+   * resolved against. The link refuses to write a call bound to another node.
+   */
+  readonly binding?: RequestBinding
 }
 
 /** Read one WebSocket payload as UTF-8 text. */
@@ -222,21 +227,36 @@ export class SigilLink {
     params: unknown,
     options: LinkRequestOptions,
   ): Promise<Result> {
-    const { deadlineMs, signal, onEvent, agent, session } = options
-    if (this.#phase !== 'ready' || this.#nodeId === undefined) {
-      throw new SigilError('node_offline', 'the node link is not established')
+    const { deadlineMs, signal, onEvent, agent, session, binding } = options
+    const checkDispatch = (): void => {
+      if (this.#phase !== 'ready' || this.#nodeId === undefined) {
+        throw new SigilError('node_offline', 'the node link is not established', {
+          delivery: 'unsent',
+        })
+      }
+      if (binding !== undefined && binding.node_id !== this.#nodeId) {
+        throw new SigilError(
+          'node_offline',
+          `the node link is ${this.#nodeId}, but the call is bound to ${binding.node_id}`,
+          { delivery: 'unsent' },
+        )
+      }
     }
+    checkDispatch()
     if (this.#pending.size >= MAX_IN_FLIGHT_REQUESTS) {
       throw new SigilError(
         'overloaded',
         `the node already has ${MAX_IN_FLIGHT_REQUESTS} requests in flight`,
+        { delivery: 'unsent' },
       )
     }
     // A call cancelled before it starts must never reach the wire: sending it and
     // then cancelling would let the node begin work it can no longer be stopped,
     // and would put `cancel` before `request` on the socket.
     if (signal?.aborted === true) {
-      throw new SigilError('cancelled', `${method} was cancelled by the caller`)
+      throw new SigilError('cancelled', `${method} was cancelled by the caller`, {
+        delivery: 'unsent',
+      })
     }
     const id = createUlid()
     const response = this.#pending.expect({
@@ -250,6 +270,9 @@ export class SigilLink {
       },
     })
     try {
+      // Re-check immediately before the frame is written: a call must never
+      // land on a different node identity after it was resolved.
+      checkDispatch()
       this.#send({
         type: 'request',
         id,
@@ -258,12 +281,25 @@ export class SigilLink {
         deadline_ms: deadlineMs,
         ...(agent === undefined ? {} : { agent }),
         ...(session === undefined ? {} : { session }),
+        ...(binding === undefined ? {} : { binding }),
       })
     } catch (error) {
-      // The socket refused the frame, so no answer can arrive: fail this and
-      // every other waiter instead of letting their timers expire misleadingly.
+      // The socket refused the frame, or the link no longer matches the bound
+      // identity: this request never left, so it is unsent. Other outstanding
+      // requests were already written, so they are post-send loss instead.
+      const failure =
+        error instanceof SigilError
+          ? error
+          : new SigilError('node_offline', 'the node link is not writable', {
+              cause: error,
+              delivery: 'unsent',
+            })
+      this.#pending.fail(id, failure)
       this.#pending.failAll(
-        new SigilError('node_offline', 'the node link is not writable', { cause: error }),
+        new SigilError('node_offline', 'the node link is not writable', {
+          cause: error,
+          delivery: 'sent',
+        }),
       )
     }
     return (await response) as Result
@@ -293,7 +329,9 @@ export class SigilLink {
     if (this.#phase === 'closed') return
     this.#attached = false
     this.#pending.failAll(
-      new SigilError('node_offline', 'the node reconnected on a newer connection'),
+      new SigilError('node_offline', 'the node reconnected on a newer connection', {
+        delivery: 'sent',
+      }),
     )
     this.#closeWith(CLOSE_REPLACED, `node ${String(this.#nodeId)} connected again`)
   }
@@ -588,7 +626,9 @@ export class SigilLink {
       `sigil: node ${String(this.#nodeId)} answered no ping for ${elapsedMs}ms; dropping the link`,
     )
     this.#pending.failAll(
-      new SigilError('node_offline', 'the node stopped answering heartbeat pings'),
+      new SigilError('node_offline', 'the node stopped answering heartbeat pings', {
+        delivery: 'sent',
+      }),
     )
     this.#phase = 'closed'
     this.#options.socket.terminate()
@@ -605,7 +645,9 @@ export class SigilLink {
   #onClose(): void {
     this.#phase = 'closed'
     this.#clearBeat()
-    this.#pending.failAll(new SigilError('node_offline', 'the node disconnected'))
+    this.#pending.failAll(
+      new SigilError('node_offline', 'the node disconnected', { delivery: 'sent' }),
+    )
     this.#options.onClosed(this)
     if (!this.#attached) return
     this.#attached = false

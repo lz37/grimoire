@@ -22,7 +22,9 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
-use sigil_protocol::frame::{NOTIFY_MCP_IDLE_STOPPED, Notify, Response, WeavedToSigil};
+use sigil_protocol::frame::{
+  NOTIFY_MCP_IDLE_STOPPED, Notify, Response, ResultRetention, WeavedToSigil,
+};
 use sigil_protocol::version::{CLOSE_BAD_FRAME, MAX_FRAME_BYTES, PROTOCOL_VERSION, close_reason};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -79,11 +81,12 @@ pub async fn run(
 
   // The result store belongs to the process, not to a link: a job keeps writing
   // while no sigil is connected, and the janitor keeps sweeping.
-  let streams =
-    match crate::stream::open_store(config.streams.dir(state_dir), config.streams.limits()) {
-      Ok(streams) => streams,
-      Err(error) => return Err(RunError::Streams(error)),
-    };
+  let (streams, store_id) = crate::stream::native::open_for_node(
+    config.streams.dir(state_dir),
+    config.streams.limits(),
+    node.node_id(),
+  )
+  .map_err(RunError::Streams)?;
   let backend: Arc<dyn Backend> = Arc::new(NodeBackend::from_config(config, Arc::clone(&streams)));
   // Node-resident MCP servers start with the node, before any link or
   // workspace. The attempt is detached: a slow or failing handshake must not
@@ -113,7 +116,7 @@ pub async fn run(
   );
   let mut reconnector = Reconnector::new();
   loop {
-    let end = attempt(config, node, Arc::clone(&backend)).await?;
+    let end = attempt(config, node, Arc::clone(&backend), Some(&store_id)).await?;
     eprintln!("weaved: {}", end.describe());
     match reconnector.step(&end, random_unit()) {
       Retry::Stop => return Ok(()),
@@ -131,6 +134,7 @@ async fn attempt(
   config: &Config,
   node: &NodeIdentity,
   backend: Arc<dyn Backend>,
+  store_id: Option<&str>,
 ) -> Result<LinkEnd, RunError> {
   let (mut socket, _response) = match connect_async(config.sigil.as_str()).await {
     Ok(connected) => connected,
@@ -150,12 +154,18 @@ async fn attempt(
     }
   };
 
+  let limits = config.streams.limits();
   let mut session = Session::new(
     node.identity().clone(),
     node.node_id().to_string(),
     config.name.clone(),
     config.description.clone(),
     config.machine.clone(),
+    ResultRetention {
+      store_id: store_id.map(str::to_owned),
+      idle_ttl_ms: limits.idle_ttl_ms,
+      max_lifetime_ms: limits.max_lifetime_ms,
+    },
     backend.surface(),
   );
   let (out, mut outbound) = mpsc::channel(OUTBOUND_CAPACITY);
@@ -492,40 +502,232 @@ where
     .map_err(SendError::Write)
 }
 
-/// The text of one frame, with a success answer that cannot fit replaced by a
-/// small error the sigil can read.
-///
-/// `job.list` is what makes this reachable: a node keeps up to
-/// [`sigil_protocol::rpc::shared::MAX_RETAINED_JOBS`] jobs and every label is the whole command
-/// line, so the answer can pass the sigil's payload limit without anything in the
-/// node being unbounded. Truncating it would misreport what the node holds and
-/// splitting it has no protocol, so the request is answered `overloaded` instead:
-/// the sigil closes the link on an oversized message, which would cost every job
-/// and workspace the node keeps — including this answer's own subject.
-fn frame_text(frame: WeavedToSigil) -> Result<String, serde_json::Error> {
-  let text = serde_json::to_string(&frame)?;
-  if text.len() <= MAX_FRAME_BYTES {
-    return Ok(text);
+/// `ProgramData.reason` when a trusted optional program value had to be dropped
+/// so the answer around it still fits one frame.
+pub(crate) const REASON_PROGRAM_FRAME_BYTES: &str = "frame_bytes";
+
+/// The outcome of fitting one success answer to the frame limit.
+pub(crate) enum Fit {
+  Fits(serde_json::Value),
+  Refused(ProtocolError),
+}
+
+#[derive(serde::Serialize)]
+struct ResponseFrameRef<'a> {
+  #[serde(rename = "type")]
+  kind: &'static str,
+  id: &'a str,
+  ok: bool,
+  result: &'a serde_json::Value,
+}
+
+struct BoundedWriter {
+  buf: Vec<u8>,
+  capture: bool,
+  total: u64,
+  overflow: bool,
+}
+
+impl BoundedWriter {
+  fn new(capture: bool) -> Self {
+    Self {
+      buf: Vec::new(),
+      capture,
+      total: 0,
+      overflow: false,
+    }
   }
-  let WeavedToSigil::Response(Response::Ok { id, .. }) = frame else {
-    // An error frame is small by construction, and every other frame is a
-    // bounded payload; there is nothing smaller to say about it.
-    return Ok(text);
+}
+
+impl std::io::Write for BoundedWriter {
+  fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    if self.overflow {
+      return Err(std::io::Error::new(
+        std::io::ErrorKind::WriteZero,
+        "frame limit exceeded",
+      ));
+    }
+    self.total = self.total.saturating_add(bytes.len() as u64);
+    if self.total > MAX_FRAME_BYTES as u64 {
+      self.overflow = true;
+      self.buf = Vec::new();
+      return Err(std::io::Error::new(
+        std::io::ErrorKind::WriteZero,
+        "frame limit exceeded",
+      ));
+    }
+    if self.capture {
+      self.buf.extend_from_slice(bytes);
+    }
+    Ok(bytes.len())
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
+
+enum FitCheck {
+  Fits,
+  Overflow(u64),
+}
+
+enum Rendered {
+  Text(String),
+  Overflow(u64),
+}
+
+fn check_answer(id: &str, result: &serde_json::Value) -> Result<FitCheck, serde_json::Error> {
+  let view = ResponseFrameRef {
+    kind: "response",
+    id,
+    ok: true,
+    result,
   };
-  let refused = ProtocolError::new(
+  let mut writer = BoundedWriter::new(false);
+  match serde_json::to_writer(&mut writer, &view) {
+    Ok(()) => Ok(FitCheck::Fits),
+    Err(_) if writer.overflow => Ok(FitCheck::Overflow(writer.total)),
+    Err(error) => Err(error),
+  }
+}
+
+fn render_answer(id: &str, result: &serde_json::Value) -> Result<Rendered, serde_json::Error> {
+  let view = ResponseFrameRef {
+    kind: "response",
+    id,
+    ok: true,
+    result,
+  };
+  let mut writer = BoundedWriter::new(true);
+  match serde_json::to_writer(&mut writer, &view) {
+    Ok(()) => Ok(Rendered::Text(
+      String::from_utf8(writer.buf).expect("serde_json writes UTF-8"),
+    )),
+    Err(_) if writer.overflow => Ok(Rendered::Overflow(writer.total)),
+    Err(error) => Err(error),
+  }
+}
+
+/// Upper bound on the serialized answer, without constructing any JSON text.
+///
+/// A normal small answer skips the exact framing pass in dispatch; the bound is
+/// deliberately generous (six bytes per input byte, 64 per number, extra
+/// structural bytes), so `true` always means the frame really fits.
+fn fits_frame_conservatively(id: &str, result: &serde_json::Value) -> bool {
+  fn bound(value: &serde_json::Value) -> u64 {
+    match value {
+      serde_json::Value::Null => 4,
+      serde_json::Value::Bool(true) => 4,
+      serde_json::Value::Bool(false) => 5,
+      serde_json::Value::Number(_) => 64,
+      serde_json::Value::String(text) => (text.len() as u64).saturating_mul(6).saturating_add(2),
+      serde_json::Value::Array(items) => items.iter().fold(2u64, |total, item| {
+        total.saturating_add(bound(item)).saturating_add(1)
+      }),
+      serde_json::Value::Object(entries) => entries.iter().fold(2u64, |total, (key, value)| {
+        total
+          .saturating_add((key.len() as u64).saturating_mul(6))
+          .saturating_add(2)
+          .saturating_add(1)
+          .saturating_add(bound(value))
+          .saturating_add(1)
+      }),
+    }
+  }
+  let envelope = 256u64.saturating_add((id.len() as u64).saturating_mul(6));
+  bound(result).saturating_add(envelope) <= MAX_FRAME_BYTES as u64
+}
+
+/// Drop only the trusted top-level `program` value; nested business data is
+/// never inspected or rewritten.
+fn strip_program_value(result: &mut serde_json::Value) -> bool {
+  let Some(object) = result.as_object_mut() else {
+    return false;
+  };
+  let Some(program) = object.get_mut("program") else {
+    return false;
+  };
+  let disposable = program.as_object().is_some_and(|entry| {
+    matches!(
+      entry.get("status").and_then(serde_json::Value::as_str),
+      Some("complete" | "partial" | "limit")
+    ) && entry.contains_key("value")
+  });
+  if !disposable {
+    return false;
+  }
+  *program = json!({
+      "status": "limit",
+      "reason": REASON_PROGRAM_FRAME_BYTES,
+  });
+  true
+}
+
+fn response_too_large(id: &str, answered: u64) -> ProtocolError {
+  eprintln!(
+    "weaved: answer to {id} is {answered} bytes, past the {MAX_FRAME_BYTES}-byte frame limit; answering {REASON_RESPONSE_TOO_LARGE}"
+  );
+  ProtocolError::new(
     ErrorCode::Overloaded,
     format!("the answer to {id} exceeds the {MAX_FRAME_BYTES}-byte frame limit"),
   )
   .with_data(json!({
       "reason": REASON_RESPONSE_TOO_LARGE,
       "max_bytes": MAX_FRAME_BYTES,
-      "answered_bytes": text.len(),
-  }));
-  eprintln!(
-    "weaved: answer to {id} is {} bytes, past the {MAX_FRAME_BYTES}-byte frame limit; answering {REASON_RESPONSE_TOO_LARGE}",
-    text.len()
-  );
-  serde_json::to_string(&WeavedToSigil::Response(Response::err(id, refused)))
+      "answered_bytes": answered,
+  }))
+}
+
+/// Fit one success answer to the wire limit before any observation proof is
+/// published. Trusted optional program data is dropped first; an answer that is
+/// still too large is refused exactly like before.
+pub(crate) fn fit_answer(
+  id: &str,
+  mut result: serde_json::Value,
+) -> Result<Fit, serde_json::Error> {
+  if fits_frame_conservatively(id, &result) {
+    return Ok(Fit::Fits(result));
+  }
+  let answered = match check_answer(id, &result)? {
+    FitCheck::Fits => return Ok(Fit::Fits(result)),
+    FitCheck::Overflow(bytes) => bytes,
+  };
+  if strip_program_value(&mut result) && matches!(check_answer(id, &result)?, FitCheck::Fits) {
+    return Ok(Fit::Fits(result));
+  }
+  Ok(Fit::Refused(response_too_large(id, answered)))
+}
+
+/// The text of one frame, with a success answer fitted to the wire limit.
+///
+/// A normal success serializes once into the returned text. If its trusted
+/// optional program value is what made it too large, that value is dropped and
+/// the answer still goes out with its receipt, facts and version; only an answer
+/// whose display alone cannot fit becomes `overloaded`, because the sigil
+/// closes the link on an oversized message.
+fn frame_text(frame: WeavedToSigil) -> Result<String, serde_json::Error> {
+  match frame {
+    WeavedToSigil::Response(Response::Ok { id, mut result }) => {
+      let answered = match render_answer(&id, &result)? {
+        Rendered::Text(text) => return Ok(text),
+        Rendered::Overflow(bytes) => bytes,
+      };
+      if strip_program_value(&mut result) {
+        match render_answer(&id, &result)? {
+          Rendered::Text(text) => return Ok(text),
+          Rendered::Overflow(_) => {}
+        }
+      }
+      let refused = response_too_large(&id, answered);
+      serde_json::to_string(&WeavedToSigil::Response(Response::err(id, refused)))
+    }
+    other => {
+      // An error frame is small by construction, and every other frame is a
+      // bounded payload; there is nothing smaller to say about it.
+      serde_json::to_string(&other)
+    }
+  }
 }
 
 /// This end closes the link. A failed close still ends the session: dropping the

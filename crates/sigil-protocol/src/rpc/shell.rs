@@ -4,6 +4,16 @@ use ts_rs::TS;
 use super::result::Facts;
 #[expect(unused_imports, reason = "named by the doc links below")]
 use super::shared::DEFAULT_RESULT_BYTES;
+use super::shared::ProgramData;
+
+/// Decode a present string parameter as `Some`, so only a genuinely missing
+/// field reaches `#[serde(default)]`; an explicit JSON `null` is rejected.
+fn deserialize_present_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  String::deserialize(deserializer).map(Some)
+}
 
 /// Which shell runs a command. The node must advertise it in `hello.shells`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
@@ -46,8 +56,10 @@ impl ShellKind {
   }
 }
 
-/// `shell.run` parameters. `workdir` is required and is a target-native path
-/// unless `workspace` names a workspace, in which case it is relative to it.
+/// `shell.run` parameters. `workdir` is a target-native path unless
+/// `workspace` names a workspace, in which case it is relative to it. An
+/// omitted `workdir` is resolved on the executing node: `.` in a workspace,
+/// and the node's own default directory outside one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellRunParams {
   /// Shell family to run. Absent lets the node pick its own OS default
@@ -57,7 +69,15 @@ pub struct ShellRunParams {
   #[ts(optional)]
   pub shell: Option<ShellKind>,
   pub command: String,
-  pub workdir: String,
+  /// Working directory, relative to `workspace` when one is named. Absent
+  /// asks the executing node to resolve its own safe default.
+  #[serde(
+    default,
+    deserialize_with = "deserialize_present_string",
+    skip_serializing_if = "Option::is_none"
+  )]
+  #[ts(optional)]
+  pub workdir: Option<String>,
   /// Relative budget for the command itself, in milliseconds.
   pub timeout_ms: u64,
   /// Workspace `workdir` is relative to; absent keeps `workdir` absolute.
@@ -70,6 +90,11 @@ pub struct ShellRunParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub max_bytes: Option<u64>,
+  /// Opt-in raw program-data budget. Absent keeps the ordinary display answer
+  /// without a second copy of the output.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program_bytes: Option<u64>,
 }
 
 /// `shell.run` result.
@@ -89,6 +114,11 @@ pub struct ShellRunResult {
   #[ts(optional)]
   pub id: Option<String>,
   pub facts: Facts,
+  /// Exact program data, present only when the request asked for it with
+  /// `program_bytes`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program: Option<ProgramData>,
 }
 
 /// The tail of one shell result: one folded suffix per channel.
@@ -103,7 +133,8 @@ pub struct ShellTail {
 /// The spawn half of `shell.run` without a command budget: a background job runs
 /// until it ends by itself or a `job.kill` stops its process group. `workdir` is a
 /// target-native path unless `workspace` names a workspace, in which case it is
-/// relative to that registered root, exactly as for `shell.run`.
+/// relative to that registered root, exactly as for `shell.run`; an omitted
+/// workdir resolves on the executing node by the same rule as `shell.run`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellStartParams {
   /// Shell family to run. Absent lets the node pick its own OS default
@@ -113,7 +144,15 @@ pub struct ShellStartParams {
   #[ts(optional)]
   pub shell: Option<ShellKind>,
   pub command: String,
-  pub workdir: String,
+  /// Working directory, relative to `workspace` when one is named. Absent
+  /// asks the executing node to resolve its own safe default.
+  #[serde(
+    default,
+    deserialize_with = "deserialize_present_string",
+    skip_serializing_if = "Option::is_none"
+  )]
+  #[ts(optional)]
+  pub workdir: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub workspace: Option<String>,

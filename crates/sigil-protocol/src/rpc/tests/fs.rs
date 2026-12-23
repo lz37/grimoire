@@ -54,6 +54,7 @@ fn list_shapes_carry_names_kinds_and_sizes() {
       path: "/home/dev/proj/src".to_string(),
       workspace: None,
       selector: None,
+      program_bytes: None,
     }),
     json!({ "path": "/home/dev/proj/src" })
   );
@@ -62,8 +63,14 @@ fn list_shapes_carry_names_kinds_and_sizes() {
       path: "src".to_string(),
       workspace: Some("proj".to_string()),
       selector: Some(vec!["10-20".to_string()]),
+      program_bytes: Some(4096),
     }),
-    json!({ "path": "src", "workspace": "proj", "selector": ["10-20"] })
+    json!({
+        "path": "src",
+        "workspace": "proj",
+        "selector": ["10-20"],
+        "program_bytes": 4096,
+    })
   );
 
   // `size` is a regular file's own bytes; a directory and a link have none.
@@ -106,6 +113,11 @@ fn list_shapes_carry_names_kinds_and_sizes() {
         truncated: true,
         next_selector: Some(vec!["folded:2-3".to_string()]),
       },
+      program: Some(ProgramData::complete(json!({
+          "path": "/home/dev/proj/src",
+          "entries": [{ "name": "a.ts", "kind": "file", "size": 42 }],
+          "total": 1,
+      }))),
     }),
     json!({
         "path": "/home/dev/proj/src",
@@ -119,7 +131,46 @@ fn list_shapes_carry_names_kinds_and_sizes() {
             "truncated": true,
             "next_selector": ["folded:2-3"],
         },
+        "program": {
+            "status": "complete",
+            "value": {
+                "path": "/home/dev/proj/src",
+                "entries": [{ "name": "a.ts", "kind": "file", "size": 42 }],
+                "total": 1,
+            },
+        },
     })
+  );
+  // Omitted program_bytes stays off the wire, and no program field is present
+  // unless the node answered one.
+  let omitted = serde_json::from_str::<FsListParams>(r#"{"path":"/w"}"#).expect("parses");
+  assert_eq!(omitted.program_bytes, None);
+  let plain = to_json(FsListResult {
+    path: "/w".to_string(),
+    entries: Vec::new(),
+    total: 0,
+    page: sample_page("1:No entries.", 1),
+    program: None,
+  });
+  assert!(plain.get("program").is_none());
+
+  // A value over the budget is `limit` with no value and the shared reason.
+  let limited = to_json(FsReadResult {
+    path: "/w/a.ts".to_string(),
+    text: "1:a".to_string(),
+    first_line: 1,
+    last_line: 1,
+    total_lines: 1,
+    next_selector: None,
+    truncated: false,
+    version: "v1".to_string(),
+    resolved_as: ReadResolution::Literal,
+    workspace: None,
+    program: Some(ProgramData::limit()),
+  });
+  assert_eq!(
+    limited["program"],
+    json!({ "status": "limit", "reason": "program_bytes" })
   );
 }
 
@@ -149,6 +200,7 @@ fn navigation_shapes_are_field_triples_with_no_address() {
       include_declaration: None,
       selector: None,
       facts: None,
+      program_bytes: None,
     }),
     json!({ "workspace": "proj", "path": "src/a.rs", "line": 3, "column": 5 })
   );
@@ -164,6 +216,7 @@ fn navigation_shapes_are_field_triples_with_no_address() {
     include_declaration: Some(false),
     selector: Some(vec!["1-5".to_string()]),
     facts: Some(true),
+    program_bytes: None,
   });
   assert_eq!(by_symbol["symbol"], json!("main#2"));
   assert_eq!(by_symbol["include_declaration"], json!(false));
@@ -185,6 +238,7 @@ fn navigation_shapes_are_field_triples_with_no_address() {
     path: "/home/dev/proj/src/a.rs".to_string(),
     page: sample_page("1:| rust-analyzer | /w/lib.rs | 3 | 1 |", 1),
     servers: None,
+    program: None,
   });
   assert_eq!(locations["page"]["total_lines"], json!(1));
   assert!(locations.get("servers").is_none());
@@ -194,6 +248,7 @@ fn navigation_shapes_are_field_triples_with_no_address() {
     path: "/home/dev/proj/src/a.rs".to_string(),
     page: sample_page("## rust-analyzer\n\nfn main", 3),
     servers: None,
+    program: None,
   });
   assert_eq!(hover["page"]["text"], json!("## rust-analyzer\n\nfn main"));
   assert!(hover.get("servers").is_none());
@@ -285,6 +340,7 @@ fn read_shapes_carry_the_shared_selector_and_the_page_fields() {
       selector_fallback: None,
       selector: None,
       workspace: None,
+      program_bytes: None,
     }),
     json!({ "path": "/home/dev/proj/src/a.ts" })
   );
@@ -294,11 +350,13 @@ fn read_shapes_carry_the_shared_selector_and_the_page_fields() {
       selector_fallback: Some(":10-20".to_string()),
       selector: Some(vec!["1-5".to_string(), "raw".to_string()]),
       workspace: None,
+      program_bytes: Some(8192),
     }),
     json!({
         "path": "/home/dev/proj/src/a.ts",
         "selectorFallback": ":10-20",
         "selector": ["1-5", "raw"],
+        "program_bytes": 8192,
     })
   );
   assert_eq!(
@@ -313,6 +371,7 @@ fn read_shapes_carry_the_shared_selector_and_the_page_fields() {
       version: "v1".to_string(),
       resolved_as: ReadResolution::Literal,
       workspace: None,
+      program: Some(ProgramData::complete(json!("full file text"))),
     }),
     json!({
         "path": "/home/dev/proj/src/a.ts",
@@ -324,6 +383,7 @@ fn read_shapes_carry_the_shared_selector_and_the_page_fields() {
         "truncated": true,
         "version": "v1",
         "resolved_as": "literal",
+        "program": { "status": "complete", "value": "full file text" },
     })
   );
   assert_eq!(to_json(ReadResolution::Lines), json!("lines"));
@@ -606,6 +666,7 @@ fn payloads_round_trip_through_json() {
     selector_fallback: Some(":2-3".to_string()),
     selector: Some(vec!["2-3".to_string()]),
     workspace: Some("proj".to_string()),
+    program_bytes: Some(1024),
   };
   let text = serde_json::to_string(&params).expect("serialises");
   assert_eq!(

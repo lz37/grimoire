@@ -4,7 +4,7 @@ use ts_rs::TS;
 use super::result::{FactPart, Facts};
 #[expect(unused_imports, reason = "named by the doc links below")]
 use super::shared::DEFAULT_RESULT_BYTES;
-use super::shared::ReadPage;
+use super::shared::{ProgramData, ReadPage};
 use super::workspace::WorkspaceStatus;
 use crate::error::ProtocolError;
 
@@ -204,6 +204,12 @@ pub struct McpCallParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub max_bytes: Option<u64>,
+  /// Program-data budget in bytes. When requested, the answer's `program`
+  /// carries the upstream answer's raw JSON bounded by this budget, before
+  /// inline storage or display projection. Absent means no program data.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program_bytes: Option<u64>,
 }
 
 /// Parameters of `mcp.resources`: one workspace, which of its servers, and a
@@ -336,6 +342,11 @@ pub struct McpResult {
   pub id: Option<String>,
   /// What the answer held, including one entry per content block.
   pub facts: Facts,
+  /// Trusted program data requested by this call, before storage or display
+  /// projection; absent unless the request opted in.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program: Option<ProgramData>,
 }
 
 /// What a stored MCP answer puts in `value` in place of the upstream result.

@@ -27,9 +27,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use sigil_protocol::error::{ErrorCode, ProtocolError};
-use sigil_protocol::rpc::shared::REASON_FILE_CHANGED;
+use sigil_protocol::rpc::shared::{MAX_PROGRAM_BYTES, ProgramData, REASON_FILE_CHANGED};
 use vfs_core::fold::{FoldedEvent, FoldedStream, Segment};
 use vfs_core::{Coordinate, FS_READ, LineError, LinePage, LineSource, Selector, Span, read_lines};
 
@@ -58,10 +58,27 @@ pub struct Outcome {
   /// The page left lines unread.
   pub truncated: bool,
   pub version: String,
+  /// The complete file text, present only when a program budget was requested.
+  pub program: Option<ProgramData>,
 }
 
 /// Read one file and render the page `selector` asks for.
+#[cfg(test)]
 pub fn read_file(target: &Path, selector: &[String]) -> Result<Outcome, ProtocolError> {
+  read_file_with_program(target, selector, None)
+}
+
+/// Read one file and render the page `selector` asks for.
+///
+/// When `program_bytes` is present, the same scan also captures the complete
+/// raw UTF-8 text up to that budget, independent of `selector` and before any
+/// line numbering or folding. A file over the budget answers `limit` with no
+/// value; the display page and version are unaffected.
+pub fn read_file_with_program(
+  target: &Path,
+  selector: &[String],
+  program_bytes: Option<u64>,
+) -> Result<Outcome, ProtocolError> {
   let display = path::display(target);
   let mut file = File::open(target).map_err(|error| path::from_io(&display, "open", &error))?;
   let before = file
@@ -81,7 +98,8 @@ pub fn read_file(target: &Path, selector: &[String]) -> Result<Outcome, Protocol
     Ok(selector) => selector.coordinate() == Coordinate::Folded,
     Err(error) => return Err(error.protocol("read.text")),
   };
-  let (total_lines, total_folded) = scan_file(&mut file, &display, folded)?;
+  let mut capture = program_bytes.map(RawCapture::new);
+  let (total_lines, total_folded) = scan_file(&mut file, &display, folded, capture.as_mut())?;
   let mut source = FileLines {
     file,
     display: display.clone(),
@@ -118,7 +136,52 @@ pub fn read_file(target: &Path, selector: &[String]) -> Result<Outcome, Protocol
     next_selector: page.next_selector,
     truncated: page.truncated,
     version,
+    program: capture.map(RawCapture::finish),
   })
+}
+
+/// Bounded capture of the raw file bytes for program data.
+///
+/// The scan still validates the whole file and its unchanged version; only this
+/// copy stops at the budget. Once the budget is crossed the stored prefix is
+/// discarded and the answer is `limit`, never a truncated value.
+struct RawCapture {
+  limit: u64,
+  bytes: Vec<u8>,
+  over: bool,
+}
+
+impl RawCapture {
+  fn new(max_bytes: u64) -> Self {
+    let limit = max_bytes.min(MAX_PROGRAM_BYTES);
+    Self {
+      limit,
+      bytes: Vec::new(),
+      over: limit == 0,
+    }
+  }
+
+  fn push(&mut self, chunk: &[u8]) {
+    if self.over {
+      return;
+    }
+    if self.bytes.len() as u64 + chunk.len() as u64 > self.limit {
+      self.over = true;
+      self.bytes = Vec::new();
+      return;
+    }
+    self.bytes.extend_from_slice(chunk);
+  }
+
+  fn finish(self) -> ProgramData {
+    if self.over {
+      return ProgramData::limit();
+    }
+    match String::from_utf8(self.bytes) {
+      Ok(text) => ProgramData::bounded(Value::String(text), self.limit),
+      Err(_) => ProgramData::limit(),
+    }
+  }
 }
 
 /// One file's lines, supplied to the shared line driver.
@@ -247,6 +310,7 @@ fn scan_file(
   file: &mut File,
   display: &str,
   count_folded: bool,
+  mut capture: Option<&mut RawCapture>,
 ) -> Result<(u64, Option<u64>), ProtocolError> {
   file
     .seek(SeekFrom::Start(0))
@@ -279,6 +343,9 @@ fn scan_file(
         newlines,
         display,
       )?;
+      if let Some(capture) = capture.as_deref_mut() {
+        capture.push(chunk);
+      }
       // The chunk is valid so far, so the fold sees exactly the bytes a page
       // would; a later invalid sequence aborts the read before any page exists.
       if let Some(folded) = &mut folded {

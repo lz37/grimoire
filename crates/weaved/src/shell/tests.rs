@@ -3,6 +3,8 @@ use sigil_protocol::frame::{Request, WeavedToSigil};
 use sigil_protocol::rpc::job::{JobKillOutcome, JobKillParams};
 use tokio::sync::mpsc;
 
+use super::cwd::directory;
+use super::plan::{resolve_target, unavailable};
 use super::*;
 use crate::job::KILL_GRACE;
 use crate::stream::{NativeStream, ResultOwner, open_store};
@@ -196,6 +198,7 @@ fn start_task_with(
       params,
       agent: None,
       session: None,
+      binding: None,
       deadline_ms: 5_000,
     },
     out,
@@ -235,6 +238,7 @@ fn run_task(
       params,
       agent: None,
       session: None,
+      binding: None,
       deadline_ms: 15_000,
     },
     out,
@@ -253,6 +257,32 @@ async fn a_shell_outside_every_workspace_needs_global_shell() {
   let terminal = start(task, &Shells::detect(), &Registry::new(), &streams, false).await;
   let Terminal::Err(error) = terminal else {
     panic!("global shell is closed");
+  };
+  assert_eq!(error.code, ErrorCode::ShellUnavailable);
+  assert_eq!(error.reason(), Some("global_shell_disabled"));
+}
+
+/// A node-scoped call whose cwd happens to be inside an open workspace still
+/// needs `global_shell`; it must not inherit workspace capability by path.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_node_shell_inside_a_workspace_does_not_inherit_workspace_shell_access() {
+  let dir = temp_dir("shell-node-in-ws");
+  let root = std::fs::canonicalize(&dir).expect("canonical");
+  let registry = Registry::new();
+  registry
+    .open(&sigil_protocol::rpc::workspace::WorkspaceOpenParams {
+      path: fs::path::display(&root),
+      name: Some("proj".to_string()),
+      direnv: None,
+      timeout_ms: None,
+    })
+    .expect("open");
+  let (task, _rx) = run_task(Some("bash"), "true", &root);
+  let streams = streams();
+  let terminal = start(task, &Shells::detect(), &registry, &streams, false).await;
+  let Terminal::Err(error) = terminal else {
+    panic!("node shell must still obey global_shell");
   };
   assert_eq!(error.code, ErrorCode::ShellUnavailable);
   assert_eq!(error.reason(), Some("global_shell_disabled"));
@@ -300,11 +330,11 @@ async fn a_shell_child_receives_the_resolved_direnv_environment() {
 }
 
 #[test]
-fn a_shell_workspace_target_captures_its_root_at_resolution() {
+fn a_shell_workspace_target_captures_its_root_and_registration_at_resolution() {
   let first = std::fs::canonicalize(temp_dir("shell-target-first")).expect("canonical");
   let second = std::fs::canonicalize(temp_dir("shell-target-second")).expect("canonical");
   let registry = Registry::new();
-  registry
+  let opened = registry
     .open(&sigil_protocol::rpc::workspace::WorkspaceOpenParams {
       path: fs::path::display(&first),
       name: Some("proj".to_string()),
@@ -312,18 +342,22 @@ fn a_shell_workspace_target_captures_its_root_at_resolution() {
       timeout_ms: None,
     })
     .expect("open first root");
+  let first_token = opened.registration.expect("registration token");
   let (owner, workspace) =
-    resolve_target(Some("caller"), Some("proj"), &registry).expect("resolved target");
+    resolve_target(Some("caller"), Some("proj"), None, &registry).expect("resolved target");
+  let workspace = workspace.expect("workspace label");
+  assert_eq!(workspace.alias, "proj");
+  assert_eq!(workspace.root, fs::path::display(&first));
   assert_eq!(
-    workspace,
-    Some(("proj".to_string(), fs::path::display(&first)))
+    workspace.registration.as_deref(),
+    Some(first_token.as_str())
   );
   assert_eq!(
     owner.key(),
     ResultOwner::workspace(Some("caller"), "proj", &first).key()
   );
   assert!(
-    resolve_target(Some("caller"), Some("missing"), &registry).is_err(),
+    resolve_target(Some("caller"), Some("missing"), None, &registry).is_err(),
     "an unknown workspace has no owner instead of falling back to the node"
   );
 
@@ -332,7 +366,7 @@ fn a_shell_workspace_target_captures_its_root_at_resolution() {
       name: "proj".to_string(),
     })
     .expect("close");
-  registry
+  let reopened = registry
     .open(&sigil_protocol::rpc::workspace::WorkspaceOpenParams {
       path: fs::path::display(&second),
       name: Some("proj".to_string()),
@@ -340,13 +374,24 @@ fn a_shell_workspace_target_captures_its_root_at_resolution() {
       timeout_ms: None,
     })
     .expect("open second root");
+  let second_token = reopened.registration.expect("new token");
+  assert_ne!(first_token, second_token);
   let (moved, notice) =
-    resolve_target(Some("caller"), Some("proj"), &registry).expect("resolved moved target");
+    resolve_target(Some("caller"), Some("proj"), None, &registry).expect("resolved moved target");
+  let moved_label = notice.expect("moved label");
+  assert_eq!(moved_label.alias, "proj");
+  assert_eq!(moved_label.root, fs::path::display(&second));
   assert_eq!(
-    notice,
-    Some(("proj".to_string(), fs::path::display(&second)))
+    moved_label.registration.as_deref(),
+    Some(second_token.as_str())
   );
   assert_ne!(moved.key(), owner.key());
+
+  // A bound registration from original admission is kept verbatim instead of
+  // being replaced by a later lookup.
+  let (_, bound) = resolve_target(Some("caller"), Some("proj"), Some(&first_token), &registry)
+    .expect("bound target");
+  assert_eq!(bound.expect("bound label").registration, Some(first_token));
   assert_eq!(
     owner.key(),
     ResultOwner::workspace(Some("caller"), "proj", &first).key(),
@@ -757,5 +802,430 @@ async fn a_group_that_ignores_sigterm_is_killed_after_the_grace() {
   assert!(
     began.elapsed() >= KILL_GRACE,
     "the SIGKILL waits for the grace"
+  );
+}
+
+#[cfg(unix)]
+fn task_with(
+  method: &str,
+  params: serde_json::Value,
+  deadline_ms: u64,
+) -> (StreamTask, mpsc::Receiver<WeavedToSigil>) {
+  let (out, rx) = mpsc::channel(8);
+  let task = StreamTask {
+    request: Request {
+      id: "t1".to_string(),
+      method: method.to_string(),
+      params,
+      agent: Some("caller".to_string()),
+      session: None,
+      binding: None,
+      deadline_ms,
+    },
+    out,
+    stop: StopSignal::new(),
+    watch: crate::observe::Watch::new(),
+  };
+  (task, rx)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_omitted_workdir_uses_the_configured_node_default() {
+  let dir = std::fs::canonicalize(temp_dir("shell-default-cwd")).expect("canonical");
+  let shells = Shells::resolve(&ShellConfig {
+    default_workdir: Some(dir.to_string_lossy().into_owned()),
+    ..ShellConfig::default()
+  });
+  let (task, _rx) = task_with(
+    sigil_protocol::rpc::methods::METHOD_SHELL_RUN,
+    json!({ "shell": "bash", "command": "pwd", "timeout_ms": 5_000 }),
+    10_000,
+  );
+  let streams = streams();
+  let terminal = start(task, &shells, &Registry::new(), &streams, true).await;
+  let Terminal::Ok(value) = terminal else {
+    panic!("the command runs: {terminal:?}");
+  };
+  let result: ShellRunResult = serde_json::from_value(value).expect("shell result");
+  assert_eq!(result.tail.stdout, fs::path::display(&dir));
+  assert!(
+    result.program.is_none(),
+    "a normal call carries no program data"
+  );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_omitted_workdir_uses_the_same_configured_default() {
+  let dir = std::fs::canonicalize(temp_dir("shell-default-cwd-bg")).expect("canonical");
+  let shells = Shells::resolve(&ShellConfig {
+    default_workdir: Some(dir.to_string_lossy().into_owned()),
+    ..ShellConfig::default()
+  });
+  let jobs = JobManager::new();
+  let streams = streams();
+  let notices = notices();
+  let (task, _rx) = task_with(
+    sigil_protocol::rpc::methods::METHOD_SHELL_START,
+    json!({ "shell": "bash", "command": "printf ok" }),
+    5_000,
+  );
+  let terminal = background(
+    task,
+    &shells,
+    &Registry::new(),
+    &jobs,
+    &streams,
+    &notices,
+    true,
+  )
+  .await;
+  let Terminal::Ok(value) = terminal else {
+    panic!("the job starts: {terminal:?}");
+  };
+  let started: ShellStartResult = serde_json::from_value(value).expect("start result");
+  assert_eq!(started.workdir, fs::path::display(&dir));
+  let settled = jobs.settle_wait(&started.id, Duration::from_secs(5)).await;
+  assert_eq!(settled.status, JobStatus::Completed);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_finished_workspace_job_notice_keeps_the_original_registration_and_completion_time() {
+  let root = std::fs::canonicalize(temp_dir("shell-notice-registration")).expect("canonical");
+  let registry = Registry::new();
+  let opened = registry
+    .open(&sigil_protocol::rpc::workspace::WorkspaceOpenParams {
+      path: fs::path::display(&root),
+      name: Some("project".to_string()),
+      direnv: None,
+      timeout_ms: None,
+    })
+    .expect("open");
+  let original_registration = opened.registration.expect("registration token");
+  let go = root.join("go");
+  let command = format!(
+    "while [ ! -e '{}' ]; do sleep 0.02; done; printf 'done\\n'",
+    go.display()
+  );
+  let jobs = JobManager::new();
+  let streams = streams();
+  let notices = notices();
+  let (task, _rx) = task_with(
+    sigil_protocol::rpc::methods::METHOD_SHELL_START,
+    json!({
+        "shell": "bash",
+        "command": command,
+        "workspace": "project",
+        "workdir": ".",
+    }),
+    5_000,
+  );
+  let terminal = background(
+    task,
+    &Shells::detect(),
+    &registry,
+    &jobs,
+    &streams,
+    &notices,
+    true,
+  )
+  .await;
+  let Terminal::Ok(value) = terminal else {
+    panic!("the workspace job starts: {terminal:?}");
+  };
+  let started: ShellStartResult = serde_json::from_value(value).expect("start result");
+
+  // The name is closed and reopened while the job runs; the notice must still
+  // carry the registration that admitted the original start.
+  registry
+    .close(&sigil_protocol::rpc::workspace::WorkspaceNameParams {
+      name: "project".to_string(),
+    })
+    .expect("close");
+  let reopened = registry
+    .open(&sigil_protocol::rpc::workspace::WorkspaceOpenParams {
+      path: fs::path::display(&root),
+      name: Some("project".to_string()),
+      direnv: None,
+      timeout_ms: None,
+    })
+    .expect("reopen");
+  assert_ne!(
+    reopened.registration.as_deref(),
+    Some(original_registration.as_str())
+  );
+  std::fs::write(&go, "go").expect("release job");
+  let settled = jobs.settle_wait(&started.id, Duration::from_secs(5)).await;
+  let completed_ms = settled.finished_at.expect("job completion time");
+  assert!(completed_ms > 0);
+
+  let mut found = None;
+  for _ in 0..200 {
+    for notice in notices.ready(Instant::now()) {
+      if notice.kind == sigil_protocol::frame::NOTIFY_JOB_FINISHED
+        && notice.data["id"].as_str() == Some(started.id.as_str())
+      {
+        found = Some(notice);
+      }
+    }
+    if found.is_some() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  let notice = found.expect("job_finished notice");
+  assert_eq!(notice.data["workspace"], "project");
+  assert_eq!(notice.data["workspace_root"], fs::path::display(&root));
+  assert_eq!(
+    notice.data["workspace_registration"],
+    json!(original_registration)
+  );
+  assert_eq!(
+    notice.data["completed_ms"],
+    json!(completed_ms),
+    "completed_ms is the original completion clock, not the harvest time"
+  );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unusable_configured_default_fails_before_running() {
+  let root = temp_dir("shell-bad-cwd");
+  let marker = root.join("ran");
+  let file = root.join("file");
+  std::fs::write(&file, "x").expect("file");
+  let shells = Shells::resolve(&ShellConfig {
+    default_workdir: Some(file.to_string_lossy().into_owned()),
+    ..ShellConfig::default()
+  });
+  let command = format!("touch '{}'", marker.display());
+  let (task, _rx) = task_with(
+    sigil_protocol::rpc::methods::METHOD_SHELL_RUN,
+    json!({ "shell": "bash", "command": command, "timeout_ms": 5_000 }),
+    10_000,
+  );
+  let streams = streams();
+  let terminal = start(task, &shells, &Registry::new(), &streams, true).await;
+  assert!(
+    matches!(terminal, Terminal::Err(_)),
+    "invalid config must fail"
+  );
+  assert!(!marker.exists(), "nothing ran");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_run_program_data_preserves_exact_channels_and_exit() {
+  let dir = temp_dir("shell-program");
+  let streams = streams();
+  for (id, command, program_bytes, check) in [
+    (
+      "p1",
+      "printf 'out\\r\\n'; printf 'err' >&2",
+      4096u64,
+      "complete",
+    ),
+    ("p2", "printf 'x\\n'; exit 7", 4096u64, "complete"),
+    ("p3", "printf 'abcd'; exit 0", 0u64, "limit"),
+    ("p4", "printf 'abcd'; exit 0", 3u64, "limit"),
+    (
+      "p5",
+      "printf '\\xff'; printf 'ok\\n' >&2",
+      4096u64,
+      "partial",
+    ),
+  ] {
+    let (task, _rx) = task_with(
+      sigil_protocol::rpc::methods::METHOD_SHELL_RUN,
+      json!({
+          "shell": "bash",
+          "command": command,
+          "workdir": dir.to_string_lossy(),
+          "timeout_ms": 5_000,
+          "program_bytes": program_bytes,
+      }),
+      10_000,
+    );
+    let terminal = start(task, &Shells::detect(), &Registry::new(), &streams, true).await;
+    let Terminal::Ok(value) = terminal else {
+      panic!("{id} must run: {terminal:?}");
+    };
+    assert_eq!(value["program"]["status"], json!(check), "{id}: {value}");
+    match id {
+      "p1" => {
+        assert_eq!(value["program"]["value"]["stdout"], json!("out\r\n"));
+        assert_eq!(value["program"]["value"]["stderr"], json!("err"));
+        assert_eq!(value["program"]["value"]["exit_code"], json!(0));
+        assert_eq!(value["program"]["value"]["signal"], json!(null));
+      }
+      "p2" => {
+        assert_eq!(value["program"]["value"]["stdout"], json!("x\n"));
+        assert_eq!(value["program"]["value"]["exit_code"], json!(7));
+      }
+      "p3" | "p4" => {
+        assert_eq!(value["program"]["reason"], json!("program_bytes"));
+        assert!(value["program"].get("value").is_none());
+      }
+      "p5" => {
+        assert_eq!(value["program"]["reason"], json!("non_utf8"));
+        assert_eq!(value["program"]["value"]["stdout"], json!(null));
+        assert_eq!(value["program"]["value"]["stderr"], json!("ok\n"));
+        assert_eq!(value["program"]["value"]["exit_code"], json!(0));
+      }
+      _ => unreachable!(),
+    }
+  }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_transport_deadline_kills_the_subprocess_tree_without_rerunning() {
+  let dir = temp_dir("shell-rpc-deadline");
+  let marker = dir.join("late");
+  let command = format!(
+    "sh -c 'sleep 0.7; touch \"{}\"' & sleep 30",
+    marker.display()
+  );
+  let (task, _rx) = task_with(
+    sigil_protocol::rpc::methods::METHOD_SHELL_RUN,
+    json!({
+        "shell": "bash",
+        "command": command,
+        "workdir": dir.to_string_lossy(),
+        "timeout_ms": 30_000,
+        "program_bytes": 1024,
+    }),
+    300,
+  );
+  let streams = streams();
+  let terminal = start(task, &Shells::detect(), &Registry::new(), &streams, true).await;
+  let Terminal::Err(error) = terminal else {
+    panic!("the transport deadline must fail the call");
+  };
+  assert_eq!(error.code, ErrorCode::Timeout);
+  assert!(
+    error
+      .data
+      .as_ref()
+      .is_none_or(|data| data.get("program").is_none()),
+    "protocol errors carry no program data"
+  );
+  tokio::time::sleep(Duration::from_millis(900)).await;
+  assert!(
+    !marker.exists(),
+    "the whole process group must be reaped at the RPC deadline"
+  );
+}
+
+#[cfg(unix)]
+async fn wait_until(path: &Path) {
+  for _ in 0..300 {
+    if path.exists() {
+      return;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  panic!("{} was never written", path.display());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_foreground_command_timeout_kills_the_child_tree_exactly_once() {
+  let dir = temp_dir("shell-timeout-once");
+  let ready = dir.join("ready");
+  let late = dir.join("late");
+  let count = dir.join("count");
+  let command = format!(
+    "printf run >> '{count}'; sh -c 'sleep 1.5; touch \"{late}\"' & printf ready > '{ready}'; sleep 30",
+    count = count.display(),
+    late = late.display(),
+    ready = ready.display()
+  );
+  let (task, _rx) = task_with(
+    sigil_protocol::rpc::methods::METHOD_SHELL_RUN,
+    json!({
+        "shell": "bash",
+        "command": command,
+        "workdir": dir.to_string_lossy(),
+        "timeout_ms": 1200,
+    }),
+    10_000,
+  );
+  let streams = streams();
+  let terminal = start(task, &Shells::detect(), &Registry::new(), &streams, true).await;
+  let Terminal::Err(error) = terminal else {
+    panic!("the command timeout must fail the call");
+  };
+  assert_eq!(error.code, ErrorCode::Timeout);
+  assert_eq!(error.reason(), Some("command_timeout"));
+  assert!(ready.exists(), "the command started before its timeout");
+  tokio::time::sleep(Duration::from_millis(1800)).await;
+  assert!(
+    !late.exists(),
+    "the child tree must not survive the timeout"
+  );
+  assert_eq!(
+    std::fs::read_to_string(&count).expect("count"),
+    "run",
+    "the command must have run exactly once"
+  );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_foreground_command_cancel_kills_the_child_tree_exactly_once() {
+  let dir = temp_dir("shell-cancel-once");
+  let ready = dir.join("ready");
+  let late = dir.join("late");
+  let count = dir.join("count");
+  let command = format!(
+    "printf run >> '{count}'; sh -c 'sleep 1.5; touch \"{late}\"' & printf ready > '{ready}'; sleep 30",
+    count = count.display(),
+    late = late.display(),
+    ready = ready.display()
+  );
+  let (out, _rx) = mpsc::channel(8);
+  let stop = StopSignal::new();
+  let task = StreamTask {
+    request: Request {
+      id: "cancel1".to_string(),
+      method: sigil_protocol::rpc::methods::METHOD_SHELL_RUN.to_string(),
+      params: json!({
+          "shell": "bash",
+          "command": command,
+          "workdir": dir.to_string_lossy(),
+          "timeout_ms": 60_000,
+      }),
+      agent: Some("caller".to_string()),
+      session: None,
+      binding: None,
+      deadline_ms: 65_000,
+    },
+    out,
+    stop: stop.clone(),
+    watch: crate::observe::Watch::new(),
+  };
+  let shells = Arc::new(Shells::detect());
+  let registry = Arc::new(Registry::new());
+  let streams = streams();
+  let handle = tokio::spawn(async move { start(task, &shells, &registry, &streams, true).await });
+  wait_until(&ready).await;
+  stop.stop();
+  let terminal = handle.await.expect("task joins");
+  let Terminal::Err(error) = terminal else {
+    panic!("the cancelled command must fail the call");
+  };
+  assert_eq!(error.code, ErrorCode::Cancelled);
+  tokio::time::sleep(Duration::from_millis(1800)).await;
+  assert!(
+    !late.exists(),
+    "the child tree must not survive cancellation"
+  );
+  assert_eq!(
+    std::fs::read_to_string(&count).expect("count"),
+    "run",
+    "the command must have run exactly once"
   );
 }

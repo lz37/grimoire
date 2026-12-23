@@ -114,6 +114,7 @@ const NODE_CASES: readonly NodeCase[] = [
         description: '',
         machine: 'desk-1',
         agents_root: 'C:\\Users\\dev\\.agents',
+        result_retention: { idle_ttl_ms: 3600000, max_lifetime_ms: 86400000 },
         shells: {
           pwsh: { available: true, path: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' },
           bash: { available: false },

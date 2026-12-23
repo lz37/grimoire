@@ -5,12 +5,13 @@
 /// This constant is the only place the version is written down: `hello`,
 /// `welcome`, the signed auth payload and the handshake check all read it.
 ///
-/// Version `3` replaced `2` because MCP list/resources changed their wire
-/// shapes: tool discovery is a bounded summary page and resource continuation is
-/// a selector over a node-owned snapshot, not upstream pagination. A version-`2`
-/// peer would parse those fields as a different contract, so it is refused at the
-/// handshake instead of being served a frame shape it cannot honour.
-pub const PROTOCOL_VERSION: &str = "3";
+/// Version `4` replaced `3` because the wire carries new handshake, request,
+/// workspace and result fields: authenticated request bindings, durable
+/// workspace registration identity, node result-retention advertisement, and
+/// opt-in bounded program data on read, search, LSP and MCP answers. A
+/// version-`3` peer does not parse or enforce those fields, so it is refused at
+/// the handshake instead of being served a frame shape it cannot honour.
+pub const PROTOCOL_VERSION: &str = "4";
 
 /// Exact WebSocket path served by the dsh plugin.
 pub const SIGIL_WS_PATH: &str = "/sigil";
@@ -93,7 +94,9 @@ mod tests {
 
   #[test]
   fn only_the_current_version_is_compatible() {
-    assert!(is_compatible_version("3"));
+    assert!(is_compatible_version("4"));
+    assert!(!is_compatible_version("3"));
+    assert!(!is_compatible_version("2"));
     assert!(!is_compatible_version("1"));
     assert!(!is_compatible_version("0"));
     assert!(!is_compatible_version(""));
@@ -102,7 +105,7 @@ mod tests {
   #[test]
   fn endpoint_and_heartbeat_are_frozen() {
     assert_eq!(SIGIL_WS_PATH, "/sigil");
-    assert_eq!(PROTOCOL_VERSION, "3");
+    assert_eq!(PROTOCOL_VERSION, "4");
     assert_eq!(HEARTBEAT_PING_INTERVAL_MS, 20_000);
     assert_eq!(HEARTBEAT_PONG_TIMEOUT_MS, 45_000);
     const { assert!(HEARTBEAT_PONG_TIMEOUT_MS > HEARTBEAT_PING_INTERVAL_MS) }

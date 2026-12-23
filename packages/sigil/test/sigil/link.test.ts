@@ -102,6 +102,7 @@ describe('node link over a real socket', () => {
     // A request the old link is still waiting for must not survive the takeover.
     const abandoned = expect(replaced!.ping(30_000)).rejects.toMatchObject({
       code: 'node_offline',
+      delivery: 'sent',
     })
 
     const second = connect({ url: sigil.url, keys })
@@ -177,14 +178,32 @@ describe('node link over a real socket', () => {
   it('refuses a trusted key whose owner cannot sign the challenge', async () => {
     const keys = keypair()
     const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust('alpha', keys))
+    const retention = { idle_ttl_ms: 1_234, max_lifetime_ms: 5_678 }
     const node = connect({
       url: sigil.url,
       keys,
+      resultRetention: retention,
       signedPayload: () => sign(null, Buffer.from('not the challenge'), keys.privateKey),
     })
 
     expect(await node.closed).toEqual({ code: CLOSE_UNAUTHORIZED, reason: 'unauthorized' })
     expect(sigil.registry.list()).toEqual([])
+    expect(sigil.registry.resultRetention('node-1')).toBeUndefined()
+  })
+
+  it('publishes the advertised retention only after the authenticated hello is admitted', async () => {
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust('alpha', keys))
+    const retention = { idle_ttl_ms: 1_234, max_lifetime_ms: 5_678 }
+    const node = connect({ url: sigil.url, keys, resultRetention: retention })
+    await node.welcome
+
+    expect(sigil.registry.resultRetention('node-1')).toEqual(retention)
+    expect(sigil.registry.get('node-1')).not.toHaveProperty('result_retention')
+
+    node.close()
+    await waitFor(() => sigil.registry.findByName('alpha')?.status === 'offline')
+    expect(sigil.registry.resultRetention('node-1')).toBeUndefined()
   })
 
   it('drops a peer that stops answering pings and fails its pending requests', async () => {
@@ -195,7 +214,10 @@ describe('node link over a real socket', () => {
     await node.welcome
     const link = sigil.links.get('node-1')
     expect(link).toBeDefined()
-    const inFlight = expect(link!.ping(30_000)).rejects.toMatchObject({ code: 'node_offline' })
+    const inFlight = expect(link!.ping(30_000)).rejects.toMatchObject({
+      code: 'node_offline',
+      delivery: 'sent',
+    })
 
     expect(await node.closed).toEqual({ code: 1006, reason: '' })
     await inFlight
@@ -232,6 +254,7 @@ describe('node link over a real socket', () => {
     await waitFor(() => link.pendingCount === MAX_IN_FLIGHT_REQUESTS)
     await expect(link.request(METHOD_NODE_PING, {}, { deadlineMs: 30_000 })).rejects.toMatchObject({
       code: 'overloaded',
+      delivery: 'unsent',
     })
     expect(link.pendingCount).toBe(MAX_IN_FLIGHT_REQUESTS)
 
@@ -239,7 +262,7 @@ describe('node link over a real socket', () => {
     node.close()
     await waitFor(() => link.pendingCount === 0)
     for (const outcome of await Promise.all(inFlight)) {
-      expect(outcome).toMatchObject({ code: 'node_offline' })
+      expect(outcome).toMatchObject({ code: 'node_offline', delivery: 'sent' })
     }
     expect(node.requests).toHaveLength(MAX_IN_FLIGHT_REQUESTS)
   })
@@ -273,8 +296,38 @@ describe('generic requests', () => {
       session: 'sess-2a1',
       deadline_ms: 2500,
     })
+    expect(node.requests[0]).not.toHaveProperty('binding')
     expect(node.requests[0].id).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/)
     expect(link.pendingCount).toBe(0)
+  })
+
+  it('sends an optional binding and refuses a different node identity before the wire', async () => {
+    const keys = keypair()
+    const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust('alpha', keys))
+    const node = connect({ url: sigil.url, keys })
+    await node.welcome
+    const link = sigil.links.get('node-1')!
+
+    const binding = {
+      node_id: 'node-1',
+      workspace: 'proj',
+      registration: 'reg-1',
+    }
+    await expect(
+      link.request(METHOD_FS_STAT, { path: '/tmp/a' }, { deadlineMs: 2500, binding }),
+    ).resolves.toEqual({})
+    expect(node.requests).toHaveLength(1)
+    expect(node.requests[0].binding).toEqual(binding)
+
+    await expect(
+      link.request(
+        METHOD_FS_STAT,
+        { path: '/tmp/a' },
+        { deadlineMs: 2500, binding: { node_id: 'node-2' } },
+      ),
+    ).rejects.toMatchObject({ code: 'node_offline', delivery: 'unsent' })
+    expect(node.requests).toHaveLength(1)
+    expect(node.cancels).toEqual([])
   })
 
   it('streams events in order to the call that asked for them, then settles', async () => {
@@ -327,7 +380,7 @@ describe('generic requests', () => {
 
     await expect(
       link.request(METHOD_FS_READ, { path: '/tmp/a' }, { deadlineMs: 25 }),
-    ).rejects.toMatchObject({ code: 'timeout' })
+    ).rejects.toMatchObject({ code: 'timeout', delivery: 'sent' })
     expect(link.pendingCount).toBe(0)
     await waitFor(() => node.cancels.length === 1)
     expect(node.cancels[0]).toMatchObject({
@@ -371,7 +424,7 @@ describe('generic requests', () => {
     await waitFor(() => asked !== undefined)
     controller.abort()
 
-    await expect(call).rejects.toMatchObject({ code: 'cancelled' })
+    await expect(call).rejects.toMatchObject({ code: 'cancelled', delivery: 'sent' })
     await waitFor(() => node.cancels.length === 1)
     expect(node.cancels[0]).toMatchObject({
       type: 'cancel',
@@ -398,7 +451,7 @@ describe('generic requests', () => {
           signal: controller.signal,
         },
       ),
-    ).rejects.toMatchObject({ code: 'cancelled' })
+    ).rejects.toMatchObject({ code: 'cancelled', delivery: 'unsent' })
 
     expect(node.requests).toEqual([])
     expect(node.cancels).toEqual([])
@@ -415,7 +468,11 @@ describe('generic requests', () => {
           type: 'response',
           id: request.id,
           ok: false,
-          error: { code: 'shell_unavailable', message: 'pwsh is not installed' },
+          error: {
+            code: 'shell_unavailable',
+            message: 'pwsh is not installed',
+            data: { delivery: 'unsent' },
+          },
         })
       },
     })
@@ -423,7 +480,11 @@ describe('generic requests', () => {
 
     await expect(
       sigil.links.get('node-1')!.request(METHOD_SHELL_RUN, { shell: 'pwsh' }, { deadlineMs: 5000 }),
-    ).rejects.toMatchObject({ code: 'shell_unavailable' })
+    ).rejects.toMatchObject({
+      code: 'shell_unavailable',
+      delivery: 'answered',
+      data: { delivery: 'unsent' },
+    })
     expect(node.cancels).toEqual([])
   })
 

@@ -8,7 +8,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,11 +21,16 @@ use super::Stream;
 #[derive(Debug)]
 pub struct FsStorage {
   dir: PathBuf,
+  namespace: String,
 }
 
 impl FsStorage {
+  #[cfg(test)]
   pub fn new(dir: PathBuf) -> Self {
-    Self { dir }
+    Self {
+      dir,
+      namespace: "1".into(),
+    }
   }
 
   /// The path one key names inside the result directory.
@@ -36,9 +41,59 @@ impl FsStorage {
 
 /// Open the node's result directory, creating it and sealing what a previous
 /// process left open.
+#[cfg(test)]
 pub fn open_store(dir: PathBuf, limits: Limits) -> io::Result<Arc<Store<FsStorage>>> {
   fs::create_dir_all(&dir)?;
   Store::open(FsStorage::new(dir), Arc::new(NativeHost), limits)
+}
+
+/// The directory incarnation is independent of both the node identity and boot epoch.
+/// Never invent a replacement for a damaged marker: that would strand live receipts.
+fn generation(dir: &Path) -> io::Result<String> {
+  let path = dir.join("generation");
+  match OpenOptions::new().write(true).create_new(true).open(&path) {
+    Ok(mut file) => {
+      let mut random = [0; 16];
+      getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+      let id = format!("{:032x}", u128::from_be_bytes(random));
+      file.write_all(id.as_bytes())?;
+      file.sync_all()?;
+      Ok(id)
+    }
+    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+      let id = fs::read_to_string(path)?;
+      if id.len() != 32
+        || !id
+          .bytes()
+          .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+      {
+        return Err(io::Error::new(
+          io::ErrorKind::InvalidData,
+          "invalid result store generation",
+        ));
+      }
+      Ok(id)
+    }
+    Err(error) => Err(error),
+  }
+}
+
+/// Include the authenticated node in the owner prefix. Untagged legacy files
+/// remain available to cleanup, never to a replacement node's recovery scan.
+pub(crate) fn open_for_node(
+  dir: PathBuf,
+  limits: Limits,
+  node_id: &str,
+) -> io::Result<(Arc<Store<FsStorage>>, String)> {
+  use sigil_protocol::keys::encode_lower_hex;
+  fs::create_dir_all(&dir)?;
+  let store_id = generation(&dir)?;
+  let storage = FsStorage {
+    dir,
+    namespace: format!("2{}.", encode_lower_hex(node_id.as_bytes())),
+  };
+  let store = Store::open(storage, Arc::new(NativeHost), limits)?;
+  Ok((store, store_id))
 }
 
 /// The file behind one result, when it has one: a test-only view of the node's
@@ -58,6 +113,30 @@ impl Host for NativeHost {
       .duration_since(UNIX_EPOCH)
       .map(|elapsed| elapsed.as_millis() as i64)
       .unwrap_or(0)
+  }
+
+  fn initial_epoch(&self) -> io::Result<u64> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|error| {
+      io::Error::other(format!(
+        "operating system randomness is unavailable: {error}"
+      ))
+    })?;
+    // 62 random bits with the high bit set: nonzero, never at u64::MAX (so a
+    // restart can still increment it), and never a predictable small epoch.
+    Ok((u64::from_le_bytes(bytes) >> 2) | (1u64 << 63))
+  }
+
+  fn next_epoch(&self, previous: u64) -> io::Result<u64> {
+    if previous < 1u64 << 63 {
+      return self.initial_epoch();
+    }
+    previous.checked_add(1).ok_or_else(|| {
+      io::Error::new(
+        io::ErrorKind::InvalidData,
+        "result epoch cannot be incremented",
+      )
+    })
   }
 
   fn warn(&self, message: &str) {
@@ -85,10 +164,8 @@ impl Append for AppendFile {
 }
 
 impl Storage for FsStorage {
-  // Neither the legacy base32 agent alphabet nor the anonymous sentinel `0`
-  // starts with `1`. Untagged files have no recoverable target provenance.
-  fn owner_namespace(&self) -> &'static str {
-    "1"
+  fn owner_namespace(&self) -> &str {
+    &self.namespace
   }
 
   fn create(&self, key: &Key) -> io::Result<Box<dyn Append>> {
@@ -156,5 +233,102 @@ impl Storage for FsStorage {
       });
     }
     Ok(entries)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use result_core::{Channel, EndReason, Limits, Stream};
+
+  use super::*;
+  use crate::test_support::temp_dir;
+
+  #[test]
+  fn upgrading_never_attributes_an_untagged_body_to_the_current_identity() {
+    let dir = temp_dir("unverified-owner");
+    let old = open_store(dir.clone(), Limits::default()).unwrap();
+    let result = Stream::create(Arc::clone(&old), Some("agent".into()), 0).unwrap();
+    result.write(Channel::Body, b"unverified\n");
+    result.finish(EndReason::SourceEnd);
+    let id = result.id().unwrap();
+    drop(result);
+    drop(old);
+    let (node, _) = open_for_node(dir.clone(), Limits::default(), "alpha").unwrap();
+    assert!(node.list(Some("agent")).unwrap().is_empty());
+    assert!(node.resolve(Some("agent"), &id).is_err());
+    assert_eq!(node.scan().unwrap()[0].id, id);
+    drop(node);
+    fs::write(dir.join("generation"), "corrupt").unwrap();
+    assert!(matches!(open_for_node(dir, Limits::default(), "alpha"),
+      Err(error) if error.kind() == io::ErrorKind::InvalidData));
+  }
+
+  #[test]
+  fn existing_directories_and_node_identities_have_independent_results() {
+    let a = temp_dir("stored-results-a");
+    let b = temp_dir("stored-results-b");
+    for dir in [&a, &b] {
+      fs::write(dir.join("epoch"), "1").expect("old epoch");
+    }
+    let open = |dir: &Path, node| open_for_node(dir.to_owned(), Limits::default(), node).unwrap();
+    let (store, first) = open(&a, "alpha");
+    let (other, second) = open(&b, "alpha");
+    assert_ne!(first, second);
+    assert_ne!(store.epoch(), other.epoch());
+    let result = Stream::create(Arc::clone(&store), Some("agent".into()), 0).unwrap();
+    result.write(Channel::Body, b"owned\n");
+    result.finish(EndReason::SourceEnd);
+    let id = result.id().unwrap();
+    drop(result);
+    drop(store);
+    let (rekeyed, _) = open(&a, "beta");
+    assert!(rekeyed.list(Some("agent")).unwrap().is_empty());
+    assert!(rekeyed.resolve(Some("agent"), &id).is_err());
+    drop(rekeyed);
+    let (restored, same) = open(&a, "alpha");
+    assert_eq!(first, same);
+    assert_eq!(restored.list(Some("agent")).unwrap()[0].id, id);
+  }
+
+  #[test]
+  fn fresh_stores_start_at_unpredictable_epochs_and_restarts_increment_them() {
+    let dir = temp_dir("native-fresh-epoch");
+    let store = open_store(dir.clone(), Limits::default()).expect("open fresh store");
+    let epoch = store.epoch();
+    assert!(
+      epoch >= 1u64 << 63,
+      "a fresh native store starts from an unpredictable epoch: {epoch}"
+    );
+    assert_ne!(epoch, u64::MAX, "the epoch still has room to increment");
+
+    let first =
+      Stream::create(Arc::clone(&store), Some("agent-a".to_string()), 0).expect("create result");
+    first.write(Channel::Stdout, b"old\n");
+    first.finish(EndReason::SourceEnd);
+    let id = first.id().expect("a created result has an id");
+    let key = first.key().expect("a created result has a key");
+    assert_eq!(id, format!("{}-1", result_core::base36(epoch)));
+    drop(first);
+    drop(store);
+
+    let restarted = open_store(dir, Limits::default()).expect("restart store");
+    assert_eq!(restarted.epoch(), epoch + 1);
+    assert_eq!(
+      restarted.resolve(Some("agent-a"), &id).expect("old id"),
+      key
+    );
+    let next = Stream::create(Arc::clone(&restarted), Some("agent-a".to_string()), 0)
+      .expect("create next result");
+    let next_id = next.id().expect("next id");
+    assert_eq!(next_id, format!("{}-1", result_core::base36(epoch + 1)));
+    assert_ne!(next_id, id, "a restart never reuses an old result id");
+
+    let other = open_store(temp_dir("native-fresh-epoch-other"), Limits::default())
+      .expect("open another fresh store");
+    assert_ne!(
+      other.epoch(),
+      epoch,
+      "two fresh stores do not share an initial epoch"
+    );
   }
 }

@@ -8,12 +8,13 @@ use serde_json::Value;
 use sigil_protocol::auth::auth_payload;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::frame::{
-  NOTIFY_MCP_IDLE_STOPPED, REASON_METHOD_UNKNOWN, Response, SigilToWeaved, WeavedToSigil,
+  NOTIFY_MCP_IDLE_STOPPED, REASON_METHOD_UNKNOWN, Response, ResultRetention, SigilToWeaved,
+  WeavedToSigil,
 };
 use sigil_protocol::keys::{decode_lower_hex, encode_lower_hex};
 use sigil_protocol::nonce::{AuthSignature, Nonce};
 use sigil_protocol::rpc::methods::METHOD_NODE_PING;
-use sigil_protocol::version::PROTOCOL_VERSION;
+use sigil_protocol::version::{PROTOCOL_VERSION, is_compatible_version};
 
 const HELLO: &str = include_str!("../fixtures/valid/hello.json");
 const CHALLENGE: &str = include_str!("../fixtures/valid/challenge.json");
@@ -81,6 +82,14 @@ fn hello_fixture_matches_the_handshake_contract() {
   // The agent state root is absolute and platform-defined, so a consumer can
   // address the node tier without knowing the node's account.
   assert_eq!(hello.agents_root.as_deref(), Some(r"C:\Users\dev\.agents"));
+  assert_eq!(
+    hello.result_retention,
+    Some(ResultRetention {
+      store_id: None,
+      idle_ttl_ms: 3_600_000,
+      max_lifetime_ms: 86_400_000,
+    })
+  );
   assert!(hello.capabilities.is_empty());
   assert_eq!(hello.shells.len(), 2);
   assert!(hello.shells["pwsh"].available);
@@ -259,6 +268,7 @@ fn auth_payload_fixture_matches_rust_construction() {
   let version = fixture["protocol_version"]
     .as_str()
     .expect("version string");
+  assert_eq!(version, PROTOCOL_VERSION);
   let expected_hex = fixture["payload_hex"].as_str().expect("payload_hex string");
 
   let payload = auth_payload(&nonce, node_id, version);
@@ -268,6 +278,26 @@ fn auth_payload_fixture_matches_rust_construction() {
     payload
   );
   assert_eq!(payload.len(), 32 + node_id.len() + version.len());
+}
+
+#[test]
+fn a_version_3_hello_is_refused_and_version_4_is_admitted() {
+  let current: WeavedToSigil = serde_json::from_str(HELLO).expect("hello parses");
+  let WeavedToSigil::Hello(current) = current else {
+    panic!("expected a hello frame");
+  };
+  assert_eq!(current.protocol_version, "4");
+  assert!(is_compatible_version(&current.protocol_version));
+
+  let mut previous: Value = serde_json::from_str(HELLO).expect("hello json");
+  previous["protocol_version"] = Value::from("3");
+  let WeavedToSigil::Hello(previous) =
+    serde_json::from_value(previous).expect("previous hello decodes as a frame")
+  else {
+    panic!("expected a hello frame");
+  };
+  assert_eq!(previous.protocol_version, "3");
+  assert!(!is_compatible_version(&previous.protocol_version));
 }
 
 #[test]

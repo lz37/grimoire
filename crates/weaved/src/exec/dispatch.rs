@@ -38,20 +38,50 @@ impl Backend for NodeBackend {
         );
         Ok(result)
       })),
-      InlineMethod::FsRead => encode(decode::<FsReadParams>(request).and_then(|mut params| {
-        let explicit = params.workspace.clone();
-        params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-        let model_root = model_root(&self.workspaces, explicit.as_deref())?;
-        let mut result = fs::read(&params, watch)?;
-        result.workspace = associated(explicit, &self.workspaces, &result.path);
-        result.path = model_path(model_root.as_deref(), result.path);
-        result.path = replayable_path(
-          model_root.as_deref(),
-          std::path::Path::new(&params.path),
-          result.path,
-        );
-        Ok(result)
-      })),
+      InlineMethod::FsRead => {
+        let pending = decode::<FsReadParams>(request).and_then(|mut params| {
+          let explicit = params.workspace.clone();
+          params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+          let model_root = model_root(&self.workspaces, explicit.as_deref())?;
+          let mut pending = fs::read_pending(&params)?;
+          pending.result.workspace = associated(explicit, &self.workspaces, &pending.result.path);
+          pending.result.path = model_path(model_root.as_deref(), pending.result.path);
+          pending.result.path = replayable_path(
+            model_root.as_deref(),
+            std::path::Path::new(&params.path),
+            pending.result.path,
+          );
+          Ok(pending)
+        });
+        let fs::PendingRead { result, proof } = match pending {
+          Ok(read) => read,
+          Err(error) => return Terminal::Err(error),
+        };
+        let value = match encode::<sigil_protocol::rpc::fs::FsReadResult>(Ok(result)) {
+          Terminal::Ok(value) => value,
+          Terminal::Err(error) => return Terminal::Err(error),
+        };
+        match crate::run::fit_answer(&request.id, value) {
+          Ok(crate::run::Fit::Fits(value)) => {
+            match read_evidence(&value) {
+              ReadEvidence::Ordinary => proof.publish(watch),
+              ReadEvidence::Program => proof.publish_program(watch),
+              ReadEvidence::None => {}
+            }
+            Terminal::Ok(value)
+          }
+          Ok(crate::run::Fit::Refused(error)) => Terminal::Err(error),
+          Err(error) => Terminal::Err(
+            ProtocolError::new(
+              sigil_protocol::error::ErrorCode::UpstreamError,
+              format!("cannot encode result: {error}"),
+            )
+            .with_data(serde_json::json!({
+                "reason": crate::exec::REASON_ENCODE_FAILED,
+            })),
+          ),
+        }
+      }
       // A write, its language-server sync and its formatter pass are one
       // critical section: the version queued for the server is the version
       // whose bytes this call put on disk, and no later write can slip between
@@ -152,9 +182,12 @@ impl Backend for NodeBackend {
       ),
       InlineMethod::WorkspaceReload => {
         encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
-          let reloaded = self
-            .workspaces
-            .reload_with_deadline(&params, Some(Duration::from_millis(request.deadline_ms)))?;
+          let expected = bound_registration(request, &params.name)?;
+          let reloaded = self.workspaces.reload_for(
+            &params,
+            Some(Duration::from_millis(request.deadline_ms)),
+            expected,
+          )?;
           self.lsp.stop_workspace(&params.name);
           // A reload is a new generation: the processes started from the
           // configuration it replaced belong to the previous one.
@@ -162,9 +195,12 @@ impl Backend for NodeBackend {
           Ok(self.decorate(reloaded.info))
         }))
       }
-      InlineMethod::WorkspaceStatus => encode(
-        decode::<WorkspaceStatusParams>(request).and_then(|params| self.workspace_status(params)),
-      ),
+      InlineMethod::WorkspaceStatus => {
+        encode(decode::<WorkspaceStatusParams>(request).and_then(|params| {
+          let expected = bound_registration(request, &params.name)?;
+          self.workspace_status(params, expected)
+        }))
+      }
       InlineMethod::WorkspaceList => {
         encode(decode::<WorkspaceListParams>(request).map(|_params| self.decorated_list()))
       }
@@ -204,8 +240,16 @@ impl Backend for NodeBackend {
       // A search streams no events but needs the stop latch and the relative
       // deadline: a tree walk cannot be interrupted from `execute`, which has
       // no way to ask whether the request still matters.
-      StreamMethod::SearchGlob => Some(search::glob(task, Arc::clone(&self.workspaces))),
-      StreamMethod::SearchGrep => Some(search::grep(task, Arc::clone(&self.workspaces))),
+      StreamMethod::SearchGlob => Some(search::glob(
+        task,
+        Arc::clone(&self.workspaces),
+        self.shells.node_cwd().clone(),
+      )),
+      StreamMethod::SearchGrep => Some(search::grep(
+        task,
+        Arc::clone(&self.workspaces),
+        self.shells.node_cwd().clone(),
+      )),
       // Diagnostics stream no events but need the stop latch and the relative
       // deadline: `wait_ms` bounds one server's wait inside a call whose
       // overall budget and cancellation are the request's own.
@@ -383,7 +427,10 @@ impl Backend for NodeBackend {
 
   fn admit(&self, request: &Request) -> Result<Option<crate::workspace::WorkGuard>, ProtocolError> {
     match crate::workspace::scoped(request) {
-      Some(name) => self.workspaces.begin_work(name),
+      Some(name) => {
+        let expected = bound_registration(request, name)?;
+        self.workspaces.begin_work_for(name, expected)
+      }
       None => Ok(None),
     }
   }
@@ -438,5 +485,27 @@ impl Backend for NodeBackend {
 
   fn drain_notices(&self) -> Vec<Ready> {
     self.notices.ready(std::time::Instant::now())
+  }
+}
+
+/// What a delivered `fs.read` answer may prove to a later mutation.
+enum ReadEvidence {
+  /// An ordinary paged read: normalized `Observed` or explicit version writes.
+  Ordinary,
+  /// A complete program read: explicit version only, never `Observed`.
+  Program,
+  /// A limited, partial, or stripped program read: no write authority.
+  None,
+}
+
+fn read_evidence(result: &serde_json::Value) -> ReadEvidence {
+  match result.get("program") {
+    None => ReadEvidence::Ordinary,
+    Some(program)
+      if program.get("status").and_then(serde_json::Value::as_str) == Some("complete") =>
+    {
+      ReadEvidence::Program
+    }
+    Some(_) => ReadEvidence::None,
   }
 }

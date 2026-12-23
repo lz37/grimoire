@@ -220,6 +220,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
       wait_ms: None,
       selector: None,
       facts: None,
+      program_bytes: None,
     }),
     json!({ "path": "/home/dev/proj/src/a.rs" })
   );
@@ -232,6 +233,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
       wait_ms: Some(2_000),
       selector: Some(vec!["1-5".to_string()]),
       facts: Some(true),
+      program_bytes: None,
     }),
     json!({
         "path": "src/a.rs",
@@ -255,6 +257,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
       wait_ms: None,
       selector: None,
       facts: None,
+      program_bytes: None,
     }),
     json!({ "path": "/home/dev/proj/src/a.rs", "version": 3 })
   );
@@ -268,6 +271,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
     wait_ms: None,
     selector: Some(vec!["raw".to_string()]),
     facts: None,
+    program_bytes: None,
   });
   assert_eq!(profiled["selector"], json!(["raw"]));
   assert!(profiled.get("selector_profile").is_none());
@@ -279,6 +283,7 @@ fn diagnostics_params_bind_a_workspace_or_an_absolute_path() {
   assert_eq!(params.wait_ms, None);
   assert_eq!(params.selector, None);
   assert_eq!(params.facts, None);
+  assert_eq!(params.program_bytes, None);
 }
 
 /// One rendered page, in the envelope every LSP read answer carries.
@@ -307,6 +312,7 @@ fn diagnostics_result_carries_the_version_and_one_document() {
     version: 3,
     page: page(),
     servers: None,
+    program: None,
   };
   assert_eq!(
     to_json(result.clone()),
@@ -344,6 +350,7 @@ fn diagnostics_result_carries_the_version_and_one_document() {
     version: 1,
     page: short,
     servers: None,
+    program: None,
   })
   .expect("serialises");
   assert!(!text.contains("next_selector"), "{text}");
@@ -375,6 +382,7 @@ fn a_version_pinned_diagnostics_answer_carries_its_facts() {
         )),
       },
     ]),
+    program: None,
   };
   let value = to_json(result.clone());
   assert_eq!(value["servers"][0]["server"], json!("rust-analyzer"));
@@ -405,6 +413,7 @@ fn every_read_result_carries_one_required_page() {
     path: "/w/a.rs".to_string(),
     page: page(),
     servers: None,
+    program: None,
   });
   assert_eq!(locations["page"]["total_lines"], json!(5));
   assert!(locations.get("servers").is_none());
@@ -413,6 +422,7 @@ fn every_read_result_carries_one_required_page() {
     path: "*".to_string(),
     page: page(),
     servers: None,
+    program: None,
   });
   assert_eq!(symbols["path"], json!("*"));
   assert!(symbols.get("servers").is_none());
@@ -421,6 +431,7 @@ fn every_read_result_carries_one_required_page() {
     path: "/w/a.rs".to_string(),
     page: page(),
     servers: None,
+    program: None,
   });
   assert!(hover.get("servers").is_none());
   assert!(hover.get("total").is_none());
@@ -495,6 +506,7 @@ fn facts_opt_in_is_optional_and_its_server_facts_elide_when_absent() {
     serde_json::from_str(r#"{"workspace":"proj","path":"src/a.rs","line":1,"column":2}"#)
       .expect("parses");
   assert_eq!(params.facts, None);
+  assert_eq!(params.program_bytes, None);
   let opted: LspPositionParams = serde_json::from_str(
     r#"{"workspace":"proj","path":"src/a.rs","line":1,"column":2,"facts":true}"#,
   )
@@ -520,6 +532,7 @@ fn facts_opt_in_is_optional_and_its_server_facts_elide_when_absent() {
       }],
       error: None,
     }]),
+    program: None,
   });
   assert_eq!(with_facts["servers"][0]["server"], json!("rust-analyzer"));
   assert_eq!(with_facts["servers"][0]["locations"][0]["column"], json!(5));
@@ -529,6 +542,7 @@ fn facts_opt_in_is_optional_and_its_server_facts_elide_when_absent() {
     path: "src/a.rs".to_string(),
     page: page(),
     servers: None,
+    program: None,
   });
   assert!(elided.get("servers").is_none());
   let hover = to_json(LspHoverResult {
@@ -541,6 +555,7 @@ fn facts_opt_in_is_optional_and_its_server_facts_elide_when_absent() {
       range: None,
       error: None,
     }]),
+    program: None,
   });
   assert_eq!(hover["servers"][0]["contents"], json!("fn main"));
   let symbols = to_json(LspSymbolsResult {
@@ -555,6 +570,7 @@ fn facts_opt_in_is_optional_and_its_server_facts_elide_when_absent() {
         "server exited",
       )),
     }]),
+    program: None,
   });
   assert_eq!(
     symbols["servers"][0]["error"]["code"],
@@ -565,6 +581,91 @@ fn facts_opt_in_is_optional_and_its_server_facts_elide_when_absent() {
     path: "*".to_string(),
     page: page(),
     servers: None,
+    program: None,
   });
   assert!(elided_symbols.get("servers").is_none());
+}
+
+#[test]
+fn program_opt_in_is_optional_and_the_reply_program_elides_when_absent() {
+  let params: LspDiagnosticsParams =
+    serde_json::from_str(r#"{"path":"a.rs","program_bytes":4096}"#).expect("parses");
+  assert_eq!(params.program_bytes, Some(4_096));
+  let positions: LspPositionParams = serde_json::from_str(
+    r#"{"workspace":"proj","path":"src/a.rs","line":1,"column":2,"program_bytes":0}"#,
+  )
+  .expect("parses");
+  assert_eq!(positions.program_bytes, Some(0));
+  let symbols: LspSymbolsParams =
+    serde_json::from_str(r#"{"workspace":"proj","path":"*","program_bytes":1024}"#)
+      .expect("parses");
+  assert_eq!(symbols.program_bytes, Some(1_024));
+
+  let value = to_json(LspLocationsResult {
+    workspace: "proj".to_string(),
+    path: "src/a.rs".to_string(),
+    page: page(),
+    servers: None,
+    program: Some(ProgramData::complete(json!({ "servers": [] }))),
+  });
+  assert_eq!(value["program"]["status"], json!("complete"));
+  assert_eq!(value["program"]["value"]["servers"], json!([]));
+  assert!(value["program"].get("reason").is_none());
+  let elided = to_json(LspLocationsResult {
+    workspace: "proj".to_string(),
+    path: "src/a.rs".to_string(),
+    page: page(),
+    servers: None,
+    program: None,
+  });
+  assert!(elided.get("program").is_none());
+}
+
+#[test]
+fn request_result_carries_sealed_size_only_when_it_has_a_result_id() {
+  let sealed = to_json(LspRequestResult {
+    workspace: "proj".to_string(),
+    server: "ra".to_string(),
+    method: "custom/long".to_string(),
+    result: json!(null),
+    page: page(),
+    result_id: Some("0-1".to_string()),
+    result_bytes: Some(4_096),
+    result_lines: Some(300),
+    result_created_s: None,
+  });
+  assert_eq!(sealed["result_id"], json!("0-1"));
+  assert_eq!(sealed["result_bytes"], json!(4_096));
+  assert_eq!(sealed["result_lines"], json!(300));
+  let inline = to_json(LspRequestResult {
+    workspace: "proj".to_string(),
+    server: "ra".to_string(),
+    method: "custom/short".to_string(),
+    result: json!({ "ok": true }),
+    page: page(),
+    result_id: None,
+    result_bytes: None,
+    result_lines: None,
+    result_created_s: None,
+  });
+  assert!(inline.get("result_id").is_none());
+  assert!(inline.get("result_bytes").is_none());
+  assert!(inline.get("result_lines").is_none());
+}
+
+#[test]
+fn a_reload_wait_budget_crosses_as_its_own_field() {
+  let params = to_json(LspReloadParams {
+    workspace: "proj".to_string(),
+    server: Some("ra".to_string()),
+    timeout_ms: Some(30_000),
+  });
+  assert_eq!(
+    params,
+    json!({ "workspace": "proj", "server": "ra", "timeout_ms": 30_000 })
+  );
+  let omitted: LspReloadParams =
+    serde_json::from_str(r#"{"workspace":"proj"}"#).expect("a budget is optional");
+  assert_eq!(omitted.timeout_ms, None);
+  assert_eq!(to_json(omitted), json!({ "workspace": "proj" }));
 }

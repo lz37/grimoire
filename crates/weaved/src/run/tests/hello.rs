@@ -1,3 +1,5 @@
+use sigil_protocol::frame::ResultRetention;
+
 use super::*;
 
 /// `hello` must describe what this node really answers.
@@ -50,6 +52,43 @@ async fn hello_advertises_the_shells_and_capabilities_that_exist() {
   });
 
   let end = drive(&config_for(address)).await;
+  assert!(!end.reconnects());
+  server.await.expect("server task");
+}
+
+/// The existing result-store retention settings travel in `hello`, so sigil
+/// mirrors the node's own policy without an operator setting of its own.
+#[tokio::test]
+async fn hello_advertises_the_configured_result_retention() {
+  let (listener, address) = bind().await;
+  let mut config = config_for(address);
+  config.streams.idle_ttl_ms = Some(7_000);
+  config.streams.max_lifetime_ms = Some(90_000);
+
+  let server = tokio::spawn(async move {
+    let (stream, _) = listener.accept().await.expect("connection");
+    let mut socket = accept_async(stream).await.expect("websocket handshake");
+    let WeavedToSigil::Hello(hello) = next_frame(&mut socket).await else {
+      panic!("hello must be the first frame");
+    };
+    assert_eq!(
+      hello.result_retention,
+      Some(ResultRetention {
+        store_id: None,
+        idle_ttl_ms: 7_000,
+        max_lifetime_ms: 90_000,
+      })
+    );
+    socket
+      .close(Some(CloseFrame {
+        code: CloseCode::from(CLOSE_REPLACED),
+        reason: "done".into(),
+      }))
+      .await
+      .expect("close sent");
+  });
+
+  let end = drive(&config).await;
   assert!(!end.reconnects());
   server.await.expect("server task");
 }

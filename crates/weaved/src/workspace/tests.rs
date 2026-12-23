@@ -1115,6 +1115,107 @@ async fn closing_drains_admitted_work_before_the_binding_is_removed() {
     .expect("drain task");
 }
 
+#[tokio::test]
+async fn drained_trusts_the_atomic_count_over_stale_watch_publications() {
+  let activity = Arc::new(Activity::default());
+  let guard = activity.enter();
+  // A stale zero publication while a guard is alive must not look drained.
+  activity.changed.send_replace(0);
+  assert!(
+    tokio::time::timeout(Duration::from_millis(50), activity.drained())
+      .await
+      .is_err(),
+    "a stale zero publication must not let the drain return early"
+  );
+  drop(guard);
+  // A stale nonzero publication after the last guard left must not hide that
+  // the active count is already zero.
+  activity.changed.send_replace(7);
+  tokio::time::timeout(Duration::from_millis(50), activity.drained())
+    .await
+    .expect("a stale nonzero publication must not strand the drain");
+  // With zero active work no further publication is needed.
+  tokio::time::timeout(Duration::from_millis(50), activity.drained())
+    .await
+    .expect("zero active work returns immediately");
+}
+
+#[tokio::test]
+async fn a_late_batch_release_reports_the_registration_it_closed() {
+  use sigil_protocol::rpc::workspace::WorkspaceReleaseOutcome;
+
+  let registry = Registry::new();
+  let x_dir = project("ws-release-batch-x", None, None);
+  let y_dir = project("ws-release-batch-y", None, None);
+  let x = registry
+    .open_for("agent-a", &open_as(&x_dir, "x"), None)
+    .expect("open x");
+  let y = registry
+    .open_for("agent-a", &open_as(&y_dir, "y"), None)
+    .expect("open y");
+  let x_token = x.registration.clone().expect("x registration token");
+  let y_token = y.registration.clone().expect("y registration token");
+  assert_ne!(x_token, y_token);
+
+  // Keep y draining so the batch answer arrives only after x has closed and
+  // its name has been reopened with a new registration.
+  let y_work = registry
+    .begin_work("y")
+    .expect("y registered")
+    .expect("y admits work");
+  let released = registry.release_agent("agent-a");
+  assert_eq!(released.len(), 2);
+  let x_index = released
+    .iter()
+    .position(|item| item.name == "x")
+    .expect("x released");
+  let y_index = released
+    .iter()
+    .position(|item| item.name == "y")
+    .expect("y released");
+  let x_admission = released[x_index].admission.as_ref().expect("x closes");
+  assert!(x_admission.start);
+  x_admission.job.finish(WorkspaceCloseReport {
+    name: "x".to_string(),
+    registration: x_admission.registration,
+    mcp: None,
+    complete: true,
+  });
+  assert!(registry.finish_close("x", x_admission.registration));
+  let reopened = registry
+    .open_for("agent-a", &open_as(&x_dir, "x"), None)
+    .expect("reopen x while y drains");
+  assert_ne!(reopened.registration.as_deref(), Some(x_token.as_str()));
+
+  let deadline = std::time::Instant::now() + Duration::from_millis(50);
+  let x_settled = super::close::settle(&released[x_index], deadline).await;
+  assert_eq!(x_settled.outcome, WorkspaceReleaseOutcome::Closed);
+  assert_eq!(
+    x_settled.registration.as_deref(),
+    Some(x_token.as_str()),
+    "the late reply names the registration it closed, not the reopened one"
+  );
+  let y_settled = super::close::settle(&released[y_index], deadline).await;
+  assert_eq!(y_settled.outcome, WorkspaceReleaseOutcome::Closing);
+  assert_eq!(y_settled.registration, None);
+  assert_eq!(
+    registry.registration_token("x").as_deref(),
+    reopened.registration.as_deref(),
+    "the stale batch answer left the reopened binding in place"
+  );
+
+  // Finish y's cleanup so the test leaves no pending close behind.
+  drop(y_work);
+  let y_admission = released[y_index].admission.as_ref().expect("y admission");
+  y_admission.job.finish(WorkspaceCloseReport {
+    name: "y".to_string(),
+    registration: y_admission.registration,
+    mcp: None,
+    complete: true,
+  });
+  assert!(registry.finish_close("y", y_admission.registration));
+}
+
 #[test]
 fn a_release_after_a_failed_close_resumes_it() {
   let dir = project("ws-lease-release-retry", None, None);
@@ -1326,6 +1427,178 @@ fn a_prepared_mcp_reload_cannot_install_into_a_reopened_workspace() {
     commands(&registry.mcp("proj").expect("mcp")),
     ["beta"],
     "the reopened registration keeps the configuration its own open read"
+  );
+}
+
+#[test]
+fn registration_tokens_distinguish_reopen_reload_and_restart() {
+  let dir = project("ws-registration-token", None, None);
+  let registry = Registry::new();
+  let opened = registry.open(&open_as(&dir, "proj")).expect("open");
+  let first = opened
+    .registration
+    .clone()
+    .expect("a wire registration token");
+
+  // Reopen the same name at the same root: same path, new registration.
+  registry.close(&named("proj")).expect("close");
+  let reopened = registry.open(&open_as(&dir, "proj")).expect("reopen");
+  let second = reopened
+    .registration
+    .clone()
+    .expect("reopened registration token");
+  assert_ne!(
+    first, second,
+    "same-name same-root reopen is a new registration"
+  );
+  assert!(second.starts_with(first.split(':').next().unwrap()));
+
+  // A service reload is a new generation too.
+  let reloaded = registry.reload(&named("proj")).expect("reload");
+  let third = reloaded
+    .info
+    .registration
+    .clone()
+    .expect("reloaded registration token");
+  assert_ne!(second, third, "reload is a new registration");
+
+  // A restarted process starts its counter at zero again; the process
+  // instance component must still distinguish the old token from the new one.
+  let restarted = Registry::new();
+  let after_restart = restarted
+    .open(&open_as(&dir, "proj"))
+    .expect("open after restart");
+  let fourth = after_restart
+    .registration
+    .clone()
+    .expect("restarted registration token");
+  assert_ne!(first, fourth);
+  assert_ne!(third, fourth);
+  assert_ne!(
+    first.split(':').next(),
+    fourth.split(':').next(),
+    "tokens carry a fresh process-instance component"
+  );
+}
+
+#[test]
+fn a_stale_registration_token_is_refused_for_work_after_reopen() {
+  let dir = project("ws-stale-work", None, None);
+  let registry = Registry::new();
+  let opened = registry.open(&open_as(&dir, "proj")).expect("open");
+  let old = opened.registration.clone().expect("token");
+  assert!(
+    registry
+      .begin_work_for("proj", Some(&old))
+      .expect("current binding")
+      .is_some()
+  );
+
+  registry.close(&named("proj")).expect("close");
+  let reopened = registry
+    .open(&open_as(&dir, "proj"))
+    .expect("reopen same name and root");
+  let current = reopened.registration.clone().expect("new token");
+  assert_ne!(old, current);
+
+  let error = registry
+    .begin_work_for("proj", Some(&old))
+    .expect_err("an old same-root binding must not run against the new registration");
+  assert_eq!(error.code.as_str(), "precondition_failed");
+  assert_eq!(error.reason(), Some(REASON_STALE_BINDING));
+  assert!(
+    registry
+      .begin_work_for("proj", Some(&current))
+      .expect("new binding")
+      .is_some(),
+    "the new registration accepts its own resolved token"
+  );
+
+  let error = registry
+    .status_snapshot_for("proj", None, Some(&old))
+    .expect_err("old token is stale");
+  assert_eq!(error.reason(), Some(REASON_STALE_BINDING));
+  registry
+    .status_snapshot_for("proj", None, Some(&current))
+    .expect("current token verifies");
+
+  // A service reload is another generation: work bound to the pre-reload
+  // token is stale, while the new token is admitted.
+  let reloaded = registry.reload(&named("proj")).expect("reload");
+  let reloaded_token = reloaded.info.registration.clone().expect("reloaded token");
+  assert_ne!(current, reloaded_token);
+  let error = registry
+    .begin_work_for("proj", Some(&current))
+    .expect_err("reload invalidates work bound to the old registration");
+  assert_eq!(error.reason(), Some(REASON_STALE_BINDING));
+  assert!(
+    registry
+      .begin_work_for("proj", Some(&reloaded_token))
+      .expect("reloaded binding")
+      .is_some()
+  );
+  assert_eq!(
+    registry
+      .status_snapshot_for("missing", None, Some(&current))
+      .expect_err("unknown stays unknown")
+      .code
+      .as_str(),
+    "ws_unknown"
+  );
+}
+
+#[test]
+fn a_delayed_close_or_reload_cannot_touch_a_reopened_registration() {
+  let dir = project("ws-stale-control", None, None);
+  let registry = Registry::new();
+  let opened = registry.open(&open_as(&dir, "proj")).expect("open");
+  let old = opened.registration.clone().expect("token");
+  registry.close(&named("proj")).expect("close");
+  let reopened = registry.open(&open_as(&dir, "proj")).expect("reopen");
+  let current = reopened.registration.clone().expect("new token");
+
+  let error = registry
+    .begin_close_for("proj", ANONYMOUS_AGENT, Some(&old))
+    .expect_err("an old close must not close the reopened registration");
+  assert_eq!(error.reason(), Some(REASON_STALE_BINDING));
+  assert_eq!(
+    registry
+      .status(&named("proj"))
+      .expect("still open")
+      .lifecycle,
+    WorkspaceLifecycle::Open,
+    "a refused stale close changed nothing"
+  );
+
+  let error = registry
+    .reload_for(&named("proj"), None, Some(&old))
+    .expect_err("an old reload must not replace the reopened configuration");
+  assert_eq!(error.reason(), Some(REASON_STALE_BINDING));
+  assert_eq!(
+    registry.registration_token("proj").as_deref(),
+    Some(current.as_str())
+  );
+
+  let error = registry
+    .status_snapshot_for("proj", None, Some(&old))
+    .expect_err("an old status answer must not describe the new registration");
+  assert_eq!(error.reason(), Some(REASON_STALE_BINDING));
+  let (snapshot, _) = registry
+    .status_snapshot_for("proj", None, Some(&current))
+    .expect("current status verifies");
+  assert_eq!(
+    snapshot.info.registration.as_deref(),
+    Some(current.as_str())
+  );
+
+  let admission = registry
+    .begin_close_for("proj", ANONYMOUS_AGENT, Some(&current))
+    .expect("current binding may close");
+  assert_eq!(admission.registration, registry.identity("proj").unwrap());
+  assert_eq!(
+    admission.info.registration.as_deref(),
+    Some(current.as_str()),
+    "the closing answer keeps the token it stopped admitting"
   );
 }
 

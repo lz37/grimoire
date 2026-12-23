@@ -22,8 +22,8 @@ use crate::frame::{
   FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_NOTIFY, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
   FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, NOTIFY_CONFIG_CHANGED,
   NOTIFY_JOB_FINISHED, NOTIFY_LSP_EXITED, NOTIFY_MCP_CATALOG_CHANGED, NOTIFY_MCP_IDLE_STOPPED,
-  Notify, REASON_METHOD_UNKNOWN, Request, Response, ResponseErrRef, ResponseOkRef, ShellInfo,
-  SigilToWeaved, WeavedToSigil, Welcome,
+  Notify, REASON_METHOD_UNKNOWN, Request, Response, ResponseErrRef, ResponseOkRef, ResultRetention,
+  ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
 };
 use crate::keys::{ED25519_PREFIX, PrivateKey, PublicKey};
 use crate::node::{MAX_DESCRIPTION_SUMMARY_BYTES, NODE_NAME_REGEX, NodeMeta, NodeStatus};
@@ -70,18 +70,18 @@ use crate::rpc::shared::{
   DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TRANSFORM_INVALID, DETAIL_IMAGE_TRANSFORM_UNSUPPORTED,
   DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE, DETAIL_NOT_ABSOLUTE, DETAIL_NOT_AN_IMAGE,
   DETAIL_NUL, DETAIL_UNSUPPORTED_IMAGE_TYPE, IMAGE_CHUNK_BYTES, MAX_DELETE_ENTRIES,
-  MAX_IMAGE_BYTES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, REASON_FILE_CHANGED, REASON_JOB_CAPACITY,
-  REASON_JOB_UNKNOWN, ReadPage,
+  MAX_IMAGE_BYTES, MAX_PROGRAM_BYTES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, ProgramData,
+  ProgramStatus, REASON_FILE_CHANGED, REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, ReadPage,
 };
 use crate::rpc::shell::{
   ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
 };
 use crate::rpc::workspace::{
-  ConfigChange, ConfigChangeFamily, ConfigChangeKind, EnvironmentStatus, WorkspaceCloseParams,
-  WorkspaceEnvironment, WorkspaceInfo, WorkspaceLifecycle, WorkspaceListResult,
-  WorkspaceNameParams, WorkspaceOpenParams, WorkspaceReleaseItem, WorkspaceReleaseOutcome,
-  WorkspaceReleaseParams, WorkspaceReleaseResult, WorkspaceService, WorkspaceStatus,
-  WorkspaceStatusParams, WorkspaceStatusResult, WorkspaceStatusView,
+  ConfigChange, ConfigChangeFamily, ConfigChangeKind, EnvironmentStatus, RequestBinding,
+  WorkspaceCloseParams, WorkspaceEnvironment, WorkspaceInfo, WorkspaceLifecycle,
+  WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceReleaseItem,
+  WorkspaceReleaseOutcome, WorkspaceReleaseParams, WorkspaceReleaseResult, WorkspaceService,
+  WorkspaceStatus, WorkspaceStatusParams, WorkspaceStatusResult, WorkspaceStatusView,
 };
 use crate::version::{
   CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -185,6 +185,7 @@ const CONSTANTS_AFTER_METHODS: &[Constant] = &[
   text("NOTIFY_MCP_CATALOG_CHANGED", NOTIFY_MCP_CATALOG_CHANGED),
   text("NOTIFY_CONFIG_CHANGED", NOTIFY_CONFIG_CHANGED),
   text("NOTIFY_JOB_FINISHED", NOTIFY_JOB_FINISHED),
+  number("MAX_PROGRAM_BYTES", MAX_PROGRAM_BYTES),
   documented(
     number("MAX_SEARCH_RESULTS", MAX_SEARCH_RESULTS),
     "Most results one `search.*` call may return.",
@@ -555,10 +556,12 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   // Handshake and frame payloads.
   push_type::<ShellInfo>(out, cfg);
   push_type::<Heartbeat>(out, cfg);
+  push_type::<ResultRetention>(out, cfg);
   push_tagged::<Hello>(out, cfg, FRAME_TYPE_HELLO);
   push_tagged::<Challenge>(out, cfg, FRAME_TYPE_CHALLENGE);
   push_tagged::<Auth>(out, cfg, FRAME_TYPE_AUTH);
   push_tagged::<Welcome>(out, cfg, FRAME_TYPE_WELCOME);
+  push_type::<RequestBinding>(out, cfg);
   push_tagged::<Request>(out, cfg, FRAME_TYPE_REQUEST);
   push_tagged::<Event>(out, cfg, FRAME_TYPE_EVENT);
   push_tagged::<Notify>(out, cfg, FRAME_TYPE_NOTIFY);
@@ -569,6 +572,8 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<NodeMeta>(out, cfg);
 
   // Per-call payloads.
+  push_type::<ProgramStatus>(out, cfg);
+  push_type::<ProgramData>(out, cfg);
   push_type::<FsStatParams>(out, cfg);
   push_type::<FsStatResult>(out, cfg);
   push_type::<FsListParams>(out, cfg);

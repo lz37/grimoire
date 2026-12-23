@@ -26,6 +26,25 @@ fn shell_requests_may_omit_the_shell_and_results_name_the_resolution() {
 }
 
 #[test]
+fn hello_result_retention_is_optional_and_typed() {
+  let module = protocol_ts();
+  let decl = declaration(&module, "Hello");
+  let (_, optional) = declared_fields(decl)
+    .into_iter()
+    .find(|(name, _)| name == "result_retention")
+    .unwrap_or_else(|| panic!("Hello has no result_retention field"));
+  assert!(
+    optional,
+    "Hello.result_retention is optional for nodes that advertised none"
+  );
+  assert_eq!(field_type(decl, "result_retention"), "ResultRetention");
+
+  let retention = declaration(&module, "ResultRetention");
+  assert_eq!(field_type(retention, "idle_ttl_ms"), "number");
+  assert_eq!(field_type(retention, "max_lifetime_ms"), "number");
+}
+
+#[test]
 fn nullable_fields_are_not_optional() {
   let module = protocol_ts();
   let decl = declaration(&module, "FsWriteResult");
@@ -99,6 +118,7 @@ fn json_passthrough_fields_stay_untyped() {
     tool: "status".to_string(),
     arguments: serde_json::Map::new(),
     max_bytes: None,
+    program_bytes: None,
   };
   assert_eq!(to_json(&call)["arguments"], serde_json::json!({}));
   let tools = McpServerTools {
@@ -159,4 +179,413 @@ fn large_integers_are_typescript_numbers() {
     lost: None,
   }));
   assert!(event["seq"].is_number(), "u64 travels as a JSON number");
+}
+
+#[test]
+fn program_data_keeps_complete_partial_and_limit_shapes() {
+  let module = protocol_ts();
+  let decl = declaration(&module, "ProgramData");
+  let fields = declared_fields(decl);
+  assert_eq!(field_type(decl, "status"), "ProgramStatus");
+  assert_eq!(field_type(decl, "value"), "unknown");
+  assert_eq!(field_type(decl, "reason"), "string");
+  for (field, optional) in &fields {
+    if field == "status" {
+      assert!(!optional, "ProgramData.status is always sent: {decl}");
+    } else {
+      assert!(
+        optional,
+        "ProgramData.{field} is omitted when absent: {decl}"
+      );
+    }
+  }
+  assert_eq!(
+    to_json(ProgramData::complete(serde_json::json!({ "ok": true }))),
+    serde_json::json!({
+      "status": "complete",
+      "value": { "ok": true },
+    })
+  );
+  assert_eq!(
+    to_json(ProgramData::partial(
+      serde_json::json!([1, 2]),
+      "server_error"
+    )),
+    serde_json::json!({
+      "status": "partial",
+      "value": [1, 2],
+      "reason": "server_error",
+    })
+  );
+  assert_eq!(
+    to_json(ProgramData::limit()),
+    serde_json::json!({
+      "status": "limit",
+      "reason": "program_bytes",
+    })
+  );
+  assert!(accepts::<ProgramData>(&serde_json::json!({
+    "status": "partial",
+    "value": null,
+  })));
+}
+
+#[test]
+fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
+  let module = protocol_ts();
+  let samples = samples();
+  for (object, field) in [
+    ("ShellRunParams", "workdir"),
+    ("ShellRunParams", "program_bytes"),
+    ("ShellStartParams", "workdir"),
+    ("ShellRunResult", "program"),
+    ("SearchGlobParams", "path"),
+    ("SearchGlobParams", "program_bytes"),
+    ("SearchGlobResult", "program"),
+    ("SearchGrepParams", "path"),
+    ("SearchGrepParams", "program_bytes"),
+    ("SearchGrepResult", "program"),
+    ("FsListParams", "program_bytes"),
+    ("FsListResult", "program"),
+    ("FsReadParams", "program_bytes"),
+    ("FsReadResult", "program"),
+    ("LspDiagnosticsParams", "program_bytes"),
+    ("LspDiagnosticsResult", "program"),
+    ("LspPositionParams", "program_bytes"),
+    ("LspLocationsResult", "program"),
+    ("LspHoverResult", "program"),
+    ("LspSymbolsParams", "program_bytes"),
+    ("LspSymbolsResult", "program"),
+    ("McpCallParams", "program_bytes"),
+    ("McpResult", "program"),
+    ("WorkspaceInfo", "registration"),
+    ("WorkspaceReleaseItem", "registration"),
+    ("Request", "binding"),
+    ("RequestBinding", "workspace"),
+    ("RequestBinding", "registration"),
+    ("ProgramData", "value"),
+    ("ProgramData", "reason"),
+  ] {
+    let sample = samples
+      .iter()
+      .find(|sample| sample.name == object)
+      .unwrap_or_else(|| panic!("no sample for {object}"));
+    let value = sample
+      .json
+      .get(field)
+      .unwrap_or_else(|| panic!("{object}.{field} is hidden from the sample"));
+    assert!(
+      !value.is_null(),
+      "{object}.{field} should exercise a present value: {value}"
+    );
+    let decl = declaration(&module, object);
+    let (_, optional) = declared_fields(decl)
+      .into_iter()
+      .find(|(name, _)| name == field)
+      .unwrap_or_else(|| panic!("{object} has no {field} field: {decl}"));
+    assert!(
+      optional,
+      "{object}.{field} must be emitted optional: {decl}"
+    );
+  }
+
+  let page = ReadPage {
+    text: String::new(),
+    first_line: 1,
+    last_line: 0,
+    total_lines: 0,
+    truncated: false,
+    next_selector: None,
+  };
+  macro_rules! assert_omitted {
+    ($value:expr, $($field:literal),+) => {{
+      let json = to_json($value);
+      $(
+        assert!(
+          json.get($field).is_none(),
+          "{} should be omitted when absent: {json}",
+          $field
+        );
+      )+
+    }};
+  }
+  assert_omitted!(
+    ShellRunParams {
+      shell: None,
+      command: "true".to_string(),
+      workdir: None,
+      timeout_ms: 1_000,
+      workspace: None,
+      max_bytes: None,
+      program_bytes: None,
+    },
+    "workdir",
+    "program_bytes"
+  );
+  assert_omitted!(
+    ShellStartParams {
+      shell: None,
+      command: "true".to_string(),
+      workdir: None,
+      workspace: None,
+      description: None,
+      max_bytes: None,
+    },
+    "workdir"
+  );
+  assert_omitted!(
+    ShellRunResult {
+      resolved_as: ShellKind::Bash,
+      tail: ShellTail {
+        stdout: String::new(),
+        stderr: String::new(),
+      },
+      id: None,
+      facts: Facts::default(),
+      program: None,
+    },
+    "program"
+  );
+  assert_omitted!(
+    SearchGlobParams {
+      path: None,
+      pattern: "*".to_string(),
+      workspace: None,
+      max_results: None,
+      selector: None,
+      program_bytes: None,
+    },
+    "path",
+    "program_bytes"
+  );
+  assert_omitted!(
+    SearchGlobResult {
+      path: ".".to_string(),
+      matches: Vec::new(),
+      total: 0,
+      page: page.clone(),
+      workspace: None,
+      program: None,
+    },
+    "program"
+  );
+  assert_omitted!(
+    SearchGrepParams {
+      path: None,
+      pattern: "x".to_string(),
+      include: None,
+      workspace: None,
+      mode: None,
+      ignore_case: None,
+      selector: None,
+      program_bytes: None,
+    },
+    "path",
+    "program_bytes"
+  );
+  assert_omitted!(
+    SearchGrepResult {
+      path: ".".to_string(),
+      rows: SearchGrepRows::Content {
+        matches: Vec::new()
+      },
+      total: 0,
+      page: page.clone(),
+      workspace: None,
+      program: None,
+    },
+    "program"
+  );
+  assert_omitted!(
+    FsListParams {
+      path: ".".to_string(),
+      workspace: None,
+      selector: None,
+      program_bytes: None,
+    },
+    "program_bytes"
+  );
+  assert_omitted!(
+    FsListResult {
+      path: ".".to_string(),
+      entries: Vec::new(),
+      total: 0,
+      page: page.clone(),
+      program: None,
+    },
+    "program"
+  );
+  assert_omitted!(
+    FsReadParams {
+      path: "/a".to_string(),
+      selector_fallback: None,
+      selector: None,
+      workspace: None,
+      program_bytes: None,
+    },
+    "program_bytes"
+  );
+  assert_omitted!(
+    FsReadResult {
+      path: "/a".to_string(),
+      text: String::new(),
+      first_line: 1,
+      last_line: 0,
+      total_lines: 0,
+      next_selector: None,
+      truncated: false,
+      version: "v1".to_string(),
+      resolved_as: ReadResolution::Literal,
+      workspace: None,
+      program: None,
+    },
+    "program"
+  );
+  assert_omitted!(
+    LspDiagnosticsParams {
+      path: "src/a.rs".to_string(),
+      workspace: None,
+      server: None,
+      version: None,
+      wait_ms: None,
+      selector: None,
+      facts: None,
+      program_bytes: None,
+    },
+    "program_bytes"
+  );
+  assert_omitted!(
+    LspDiagnosticsResult {
+      workspace: "proj".to_string(),
+      path: "src/a.rs".to_string(),
+      version: 1,
+      page: page.clone(),
+      servers: None,
+      program: None,
+    },
+    "program"
+  );
+  assert_omitted!(
+    LspPositionParams {
+      workspace: "proj".to_string(),
+      path: "src/a.rs".to_string(),
+      line: 1,
+      column: None,
+      symbol: None,
+      server: None,
+      include_declaration: None,
+      selector: None,
+      facts: None,
+      program_bytes: None,
+    },
+    "program_bytes"
+  );
+  assert_omitted!(
+    LspLocationsResult {
+      workspace: "proj".to_string(),
+      path: "src/a.rs".to_string(),
+      page: page.clone(),
+      servers: None,
+      program: None,
+    },
+    "program"
+  );
+  assert_omitted!(
+    LspHoverResult {
+      workspace: "proj".to_string(),
+      path: "src/a.rs".to_string(),
+      page: page.clone(),
+      servers: None,
+      program: None,
+    },
+    "program"
+  );
+  assert_omitted!(
+    LspSymbolsParams {
+      workspace: "proj".to_string(),
+      path: "*".to_string(),
+      server: None,
+      query: None,
+      selector: None,
+      facts: None,
+      program_bytes: None,
+    },
+    "program_bytes"
+  );
+  assert_omitted!(
+    LspSymbolsResult {
+      workspace: "proj".to_string(),
+      path: "*".to_string(),
+      page: page.clone(),
+      servers: None,
+      program: None,
+    },
+    "program"
+  );
+  assert_omitted!(
+    McpCallParams {
+      workspace: None,
+      server: "git".to_string(),
+      tool: "status".to_string(),
+      arguments: serde_json::Map::new(),
+      max_bytes: None,
+      program_bytes: None,
+    },
+    "program_bytes"
+  );
+  assert_omitted!(
+    McpResult {
+      value: serde_json::json!({}),
+      id: None,
+      facts: Facts::default(),
+      program: None,
+    },
+    "program"
+  );
+  let mut info = workspace_info();
+  info.registration = None;
+  assert_omitted!(info, "registration");
+  assert_omitted!(
+    WorkspaceReleaseItem {
+      name: "proj".to_string(),
+      outcome: WorkspaceReleaseOutcome::Closed,
+      holder_count: 0,
+      registration: None,
+      reason: None,
+    },
+    "registration"
+  );
+  assert_omitted!(
+    RequestBinding {
+      node_id: NODE_ID.to_string(),
+      workspace: None,
+      registration: None,
+    },
+    "workspace",
+    "registration"
+  );
+  assert_omitted!(
+    Request {
+      id: REQUEST_ID.to_string(),
+      method: "node.ping".to_string(),
+      params: serde_json::json!({}),
+      agent: None,
+      session: None,
+      deadline_ms: 5_000,
+      binding: None,
+    },
+    "binding"
+  );
+
+  let opted = to_json(ShellRunParams {
+    shell: None,
+    command: "true".to_string(),
+    workdir: Some("/work".to_string()),
+    timeout_ms: 1_000,
+    workspace: None,
+    max_bytes: None,
+    program_bytes: Some(65_536),
+  });
+  assert_eq!(opted["workdir"], "/work");
+  assert_eq!(opted["program_bytes"], 65_536);
 }

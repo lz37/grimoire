@@ -220,6 +220,7 @@ fn mcp_describe_and_call_name_one_tool_and_default_to_no_arguments() {
     tool: "status".to_string(),
     arguments,
     max_bytes: Some(4096),
+    program_bytes: None,
   };
   assert_eq!(
     to_json(supplied.clone()),
@@ -245,6 +246,7 @@ fn mcp_answers_keep_the_upstream_value_or_its_summary() {
     value: json!({ "content": [{ "type": "text", "text": "ok" }] }),
     id: None,
     facts: Facts::default(),
+    program: None,
   };
   assert_eq!(
     to_json(fitting),
@@ -277,6 +279,7 @@ fn mcp_answers_keep_the_upstream_value_or_its_summary() {
       source_complete: true,
       ..Facts::default()
     },
+    program: None,
   };
   assert_eq!(
     to_json(stored),
@@ -302,6 +305,78 @@ fn mcp_answers_keep_the_upstream_value_or_its_summary() {
             "source_complete": true,
         },
     })
+  );
+}
+
+#[test]
+fn mcp_call_program_data_is_opt_in_and_reports_complete_or_limit() {
+  let omitted: McpCallParams =
+    serde_json::from_str(r#"{"workspace":"proj","server":"git","tool":"status"}"#)
+      .expect("program_bytes is optional");
+  assert_eq!(omitted.program_bytes, None);
+  assert!(
+    !serde_json::to_string(&omitted)
+      .expect("serialises")
+      .contains("program_bytes"),
+    "an ordinary call requests no program data"
+  );
+
+  let requested = McpCallParams {
+    workspace: Some("proj".to_string()),
+    server: "git".to_string(),
+    tool: "status".to_string(),
+    arguments: serde_json::Map::new(),
+    max_bytes: None,
+    program_bytes: Some(128),
+  };
+  assert_eq!(
+    to_json(requested.clone()),
+    json!({
+        "workspace": "proj",
+        "server": "git",
+        "tool": "status",
+        "arguments": {},
+        "program_bytes": 128,
+    })
+  );
+  let text = serde_json::to_string(&requested).expect("serialises");
+  assert_eq!(
+    serde_json::from_str::<McpCallParams>(&text).expect("parses"),
+    requested
+  );
+
+  let answer = json!({
+      "content": [{ "type": "text", "text": "denied" }],
+      "isError": true,
+  });
+  let mut result = McpResult {
+    value: answer.clone(),
+    id: None,
+    facts: Facts::default(),
+    program: None,
+  };
+  assert!(
+    to_json(result.clone()).get("program").is_none(),
+    "the ordinary answer carries no program field"
+  );
+
+  result.program = Some(ProgramData::complete(answer.clone()));
+  assert_eq!(
+    to_json(result.clone())["program"],
+    json!({ "status": "complete", "value": answer }),
+    "complete program data keeps the raw upstream answer including isError"
+  );
+
+  result.program = Some(ProgramData::limit());
+  let limited = to_json(result);
+  assert_eq!(
+    limited["program"],
+    json!({ "status": "limit", "reason": "program_bytes" }),
+    "an over-budget answer is a limit, never a partial or fake value"
+  );
+  assert_eq!(
+    limited["value"]["isError"], true,
+    "the envelope keeps its own trusted isError answer"
   );
 }
 
@@ -377,6 +452,7 @@ fn an_omitted_workspace_selects_the_node_resident_scope() {
       tool: "status".to_string(),
       arguments: serde_json::Map::new(),
       max_bytes: None,
+      program_bytes: None,
     }),
     to_json(McpResourcesParams {
       workspace: None,

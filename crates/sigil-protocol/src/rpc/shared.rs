@@ -1,5 +1,103 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use ts_rs::TS;
+
+/// Hard ceiling per opted-in consumer, independent of the display window.
+pub const MAX_PROGRAM_BYTES: u64 = 1_048_576;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramStatus {
+  Complete,
+  Partial,
+  Limit,
+}
+
+/// Produced from the original answer, never reconstructed from a display page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProgramData {
+  pub status: ProgramStatus,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(type = "unknown", optional)]
+  pub value: Option<Value>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub reason: Option<String>,
+}
+
+impl ProgramData {
+  pub fn complete(value: Value) -> Self {
+    Self {
+      status: ProgramStatus::Complete,
+      value: Some(value),
+      reason: None,
+    }
+  }
+
+  pub fn partial(value: Value, reason: &str) -> Self {
+    Self {
+      status: ProgramStatus::Partial,
+      value: Some(value),
+      reason: Some(reason.into()),
+    }
+  }
+
+  pub fn limit() -> Self {
+    Self {
+      status: ProgramStatus::Limit,
+      value: None,
+      reason: Some("program_bytes".into()),
+    }
+  }
+
+  pub fn bounded(value: Value, max_bytes: u64) -> Self {
+    if Self::fits(&value, max_bytes) {
+      Self::complete(value)
+    } else {
+      Self::limit()
+    }
+  }
+
+  /// Measure the borrowed answer before duplicating any content for a second projection.
+  pub fn fits(value: &Value, max_bytes: u64) -> bool {
+    let limit = max_bytes.min(MAX_PROGRAM_BYTES);
+    limit > 0
+      && match value {
+        Value::String(text) => text.len() as u64 <= limit,
+        _ => encoded_size(value, limit).is_some(),
+      }
+  }
+
+  pub fn incomplete(mut self, reason: &str) -> Self {
+    if self.status == ProgramStatus::Complete {
+      self.status = ProgramStatus::Partial;
+      self.reason = Some(reason.into());
+    }
+    self
+  }
+}
+
+/// Count JSON bytes, stopping as soon as the value exceeds its remaining budget.
+pub fn encoded_size(value: &(impl Serialize + ?Sized), limit: u64) -> Option<u64> {
+  let mut writer = ByteBudget(limit);
+  serde_json::to_writer(&mut writer, value).ok()?;
+  Some(limit - writer.0)
+}
+struct ByteBudget(u64);
+
+impl std::io::Write for ByteBudget {
+  fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    self.0 = self
+      .0
+      .checked_sub(bytes.len() as u64)
+      .ok_or(std::io::ErrorKind::WriteZero)?;
+    Ok(bytes.len())
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
 
 /// A page of an already-laid-out reading document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -1,25 +1,85 @@
-use std::time::Instant;
+use std::future::Future;
 
 use serde_json::json;
 
 use super::*;
-use crate::exec::StopSignal;
+use crate::exec::{StopSignal, StreamTask, Terminal};
 use crate::workspace::lsp::REASON_STALE_LSP_VERSION;
 use crate::workspace::lsp::format::REASON_LSP_FORMAT_FAILED;
 use crate::workspace::lsp::test_server::{Hands, Peer};
 
-mod flat;
+mod code_actions;
+mod diagnostics;
 mod format;
 mod lifecycle;
+mod pagination;
 mod query;
+mod raw;
 mod reload;
-mod selector;
+mod rename;
+mod status;
 mod streaming;
+mod symbols;
+mod unicode;
 mod versions;
+mod workspace_edit;
 
 const SERVER: &str = "rust-analyzer";
 
 const OTHER: &str = "eslint";
+
+/// One call, under a ceiling far above the budget it was given.
+async fn answered(future: impl Future<Output = Terminal>) -> Terminal {
+  tokio::time::timeout(Duration::from_secs(10), future)
+    .await
+    .expect("the call answers")
+}
+
+/// A registered workspace whose two configured servers both handle `.rs`, each a
+/// controlled peer, so a call that must ask every server can be driven end to end.
+///
+/// The peers are returned by configured name: the workspace's own order is the
+/// configuration's, which is keyed by name.
+fn served_pair(label: &str) -> (PathBuf, Arc<LspRuntime>, Arc<Registry>, Peer, Peer) {
+  let (root, _file) = project(label);
+  let other = second();
+  std::fs::write(
+    root.join(".lsp.json"),
+    json!({ "servers": {
+        SERVER: {
+            "command": "/nonexistent/rust-analyzer",
+            "fileTypes": [".rs"],
+        },
+        OTHER: {
+            "command": "/nonexistent/eslint",
+            "fileTypes": [".rs"],
+        },
+    } })
+    .to_string(),
+  )
+  .expect("write the workspace configuration");
+  let registry = Registry::new();
+  registry
+    .open(&sigil_protocol::rpc::workspace::WorkspaceOpenParams {
+      path: path::display(&root),
+      name: Some("proj".to_string()),
+      direnv: None,
+      timeout_ms: None,
+    })
+    .expect("open the workspace");
+  let services = Arc::new(LspRuntime::new());
+  let (hands, peer) = Peer::pair();
+  services
+    .workspace("proj", &root, &environment())
+    .attach(&config(), hands.reader, hands.writer)
+    .expect("attach the peer");
+  let (other_hands, other_peer) = Peer::pair();
+  services
+    .workspace("proj", &root, &environment())
+    .attach(&other, other_hands.reader, other_hands.writer)
+    .expect("attach the second peer");
+  (root, services, Arc::new(registry), peer, other_peer)
+}
 
 fn environment() -> Environment {
   Environment::skipped()
@@ -162,6 +222,7 @@ fn diagnostics_task(
       params,
       agent: None,
       session: None,
+      binding: None,
       deadline_ms,
     },
     out,
@@ -249,6 +310,7 @@ fn stoppable_task(
       params,
       agent: None,
       session: None,
+      binding: None,
       deadline_ms,
     },
     out,

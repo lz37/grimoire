@@ -224,6 +224,10 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
   };
   let answer: McpResult = serde_json::from_value(value).expect("answer shape");
   assert!(answer.id.is_none(), "a small resource is answered whole");
+  assert!(
+    answer.program.is_none(),
+    "a resource never carries program data"
+  );
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
   assert_eq!(read.server, "alpha");
   assert_eq!(read.contents.len(), 1);
@@ -303,6 +307,10 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
   };
   let answer: McpResult = serde_json::from_value(value).expect("answer shape");
   assert!(answer.id.is_none(), "a small resource is answered whole");
+  assert!(
+    answer.program.is_none(),
+    "a resource never carries program data"
+  );
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
   assert_eq!(read.contents[0].mime_type.as_deref(), Some("image/png"));
   assert_eq!(
@@ -1219,6 +1227,11 @@ async fn a_deadline_bounds_a_slow_call_and_tells_the_upstream() {
   };
   assert_eq!(error.code.as_str(), "timeout");
   assert_eq!(error.reason(), Some("deadline"));
+  assert_eq!(
+    handle.calls(),
+    1,
+    "the call was accepted and reached upstream before the deadline"
+  );
   eventually("the upstream to be told the call was abandoned", || {
     handle.cancelled() >= 1
   })
@@ -1262,10 +1275,45 @@ async fn a_withdrawn_request_answers_cancelled_and_stops_the_call() {
     panic!("a withdrawn request must answer cancelled");
   };
   assert_eq!(error.code.as_str(), "cancelled");
+  assert_eq!(
+    handle.calls(),
+    1,
+    "a withdrawn in-flight call had already reached the upstream"
+  );
   eventually("the upstream to be told the call was cancelled", || {
     handle.cancelled() >= 1
   })
   .await;
+}
+
+#[tokio::test]
+async fn a_withdrawn_call_before_dispatch_never_reaches_the_upstream() {
+  let harness = Harness::new();
+  let handle = harness.server("alpha", Fixture::default());
+  let (registry, workspace) = project("mcp-cancel-before-call", &["alpha"]);
+  let runtime = Arc::clone(&harness.runtime);
+  runtime
+    .start(&workspace, &[&workspace.servers[0]])
+    .await
+    .expect("start");
+
+  let (stream, stop) = task(request(
+    "c0",
+    METHOD_MCP_CALL,
+    call_params(&workspace.name, json!({})),
+    5_000,
+  ));
+  stop.stop();
+  let terminal = call(stream, registry, runtime, Arc::clone(&harness.streams)).await;
+  let Terminal::Err(error) = terminal else {
+    panic!("a withdrawn call must answer cancelled");
+  };
+  assert_eq!(error.code.as_str(), "cancelled");
+  assert_eq!(
+    handle.calls(),
+    0,
+    "a call withdrawn before dispatch must not reach the upstream"
+  );
 }
 
 #[tokio::test]
@@ -1297,23 +1345,45 @@ async fn a_request_withdrawn_before_it_starts_never_runs_a_program() {
 #[test]
 fn a_budget_outside_the_retention_rules_is_refused() {
   let harness = Harness::new();
-  let error = bounded(
-    &harness.streams,
-    Default::default(),
-    Some(1 << 30),
-    json!({}),
-    &[Block {
-      kind: FactPartKind::Text,
-      mime: None,
-      bytes: 0,
-      text: Some(String::new()),
-    }],
-  )
-  .expect_err("a gigabyte budget cannot be stored");
+  let error = response_budget(&harness.streams, Some(1 << 30))
+    .expect_err("a gigabyte budget cannot be stored");
   assert_eq!(error.code.as_str(), "bad_frame");
   assert_eq!(
     error.data.as_ref().and_then(|data| data.get("reason")),
     Some(&json!("invalid_params"))
+  );
+}
+
+#[tokio::test]
+async fn an_invalid_inline_budget_is_refused_before_the_tool_runs() {
+  let harness = Harness::new();
+  let handle = harness.server("alpha", Fixture::default());
+  let (registry, workspace) = project("mcp-bad-budget", &["alpha"]);
+  let runtime = Arc::clone(&harness.runtime);
+  runtime
+    .start(&workspace, &[&workspace.servers[0]])
+    .await
+    .expect("start");
+
+  let mut params = call_params(&workspace.name, json!({}));
+  params["max_bytes"] = json!(1 << 30);
+  let (stream, _stop) = task(request("c1", METHOD_MCP_CALL, params, 5_000));
+  let terminal = call(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await;
+  let Terminal::Err(error) = terminal else {
+    panic!("an impossible budget must be refused");
+  };
+  assert_eq!(error.code.as_str(), "bad_frame");
+  assert_eq!(error.reason(), Some("invalid_params"));
+  assert_eq!(
+    handle.calls(),
+    0,
+    "a rejected request must not reach the upstream tool"
   );
 }
 
@@ -1406,6 +1476,253 @@ async fn a_large_call_is_stored_and_readable_through_result() {
   assert!(
     !page.text.contains("payload line 0000 ok"),
     "a tail page starts at the end, not the beginning"
+  );
+}
+
+#[tokio::test]
+async fn an_answer_whose_storage_fails_after_the_tool_answered_is_gone_and_execution_completed() {
+  let harness = Harness::new();
+  let handle = harness.server(
+    "alpha",
+    Fixture::default().answers(json!({
+        "isError": true,
+        "content": [{ "type": "text", "text": "x".repeat(10_000) }],
+    })),
+  );
+  let (registry, workspace) = project("mcp-storage-failed", &["alpha"]);
+  let runtime = Arc::clone(&harness.runtime);
+  runtime
+    .start(&workspace, &[&workspace.servers[0]])
+    .await
+    .expect("start");
+
+  let dir = crate::test_support::temp_dir("mcp-storage-failed");
+  let streams =
+    crate::stream::open_store(dir.clone(), result_core::Limits::default()).expect("stream store");
+  std::fs::remove_dir_all(&dir).expect("remove the result directory");
+  let mut params = call_params(&workspace.name, json!({}));
+  params["max_bytes"] = json!(4_096);
+  let (stream, _stop) = task(request("c1", METHOD_MCP_CALL, params, 5_000));
+  let terminal = call(stream, registry, runtime, streams).await;
+  let Terminal::Err(error) = terminal else {
+    panic!("a storage failure after the answer must be reported");
+  };
+  assert_eq!(error.code.as_str(), "gone");
+  assert_eq!(error.reason(), Some(REASON_RESULT_UNAVAILABLE));
+  let data = error.data.expect("structured data");
+  assert_eq!(data["reason"], "result_unavailable");
+  assert_eq!(data["execution_completed"], true);
+  assert!(
+    error.message.contains("do not repeat the tool call"),
+    "the message must stop a replay: {}",
+    error.message
+  );
+  assert_eq!(
+    handle.calls(),
+    1,
+    "the upstream tool ran once and must not be replayed"
+  );
+}
+
+#[tokio::test]
+async fn a_call_program_is_the_raw_upstream_answer_before_storage_or_display() {
+  let text = format!(
+    "{}\n",
+    (0..500)
+      .map(|line| format!("row {line:04} payload ok"))
+      .collect::<Vec<_>>()
+      .join("\n")
+  );
+  let harness = Harness::new();
+  let handle = harness.server(
+    "alpha",
+    Fixture::default().echoing_arguments().answers(json!({
+          "isError": true,
+          "content": [
+              { "type": "text", "text": text.clone() },
+              { "type": "image", "data": "iVBORw0KGgoAAAANSUhEUg==", "mimeType": "image/png" },
+          ],
+        "structuredContent": {
+            "cursor": "upstream-cursor-1",
+            "target": "business-target",
+            "selector": ["-200"],
+            "uri": "file:///business/uri",
+            "empty": null,
+        },
+        "x-native": { "uri": "file:///srv/x" },
+    })),
+  );
+  let (registry, workspace) = project("mcp-program", &["alpha"]);
+  let runtime = Arc::clone(&harness.runtime);
+  runtime
+    .start(&workspace, &[&workspace.servers[0]])
+    .await
+    .expect("start");
+
+  let args = json!({
+      "target": "result",
+      "selector": ["-200"],
+      "uri": "file:///business/uri",
+      "empty": null,
+      "nested": { "empty": null },
+  });
+  let mut params = call_params(&workspace.name, args.clone());
+  params["max_bytes"] = json!(4_096);
+  params["program_bytes"] = json!(65_536);
+  let (stream, _stop) = task(request("c1", METHOD_MCP_CALL, params, 5_000));
+  let Terminal::Ok(value) = call(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await
+  else {
+    panic!("call must succeed");
+  };
+
+  let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+  assert!(
+    answer.id.is_some(),
+    "the display answer crossed max_bytes and was stored"
+  );
+  let summary: McpSummary = serde_json::from_value(answer.value.clone()).expect("summary shape");
+  assert_eq!(summary.is_error, Some(true));
+  assert_eq!(
+    handle.calls(),
+    1,
+    "program data comes from the same upstream execution, not a second call"
+  );
+
+  let program = serde_json::to_value(answer.program.as_ref().expect("program requested"))
+    .expect("program shape");
+  assert_eq!(program["status"], "complete");
+  assert!(
+    program.get("reason").is_none(),
+    "complete has no reason field"
+  );
+  let raw = &program["value"];
+  assert_eq!(raw["isError"], true);
+  assert_eq!(raw["content"][0]["text"].as_str(), Some(text.as_str()));
+  assert_eq!(raw["content"][1]["type"], "image");
+  assert_eq!(
+    raw["structuredContent"],
+    json!({
+        "cursor": "upstream-cursor-1",
+        "target": "business-target",
+        "selector": ["-200"],
+        "uri": "file:///business/uri",
+        "empty": null,
+    }),
+    "the program keeps the upstream business fields, nulls and cursor verbatim"
+  );
+  assert_eq!(raw["x-native"]["uri"], "file:///srv/x");
+  assert_eq!(
+    raw["echoedArguments"], args,
+    "business arguments named target, selector and uri cross to the upstream unchanged"
+  );
+}
+
+#[tokio::test]
+async fn a_call_program_is_opt_in_and_bounds_oversize_without_touching_the_envelope() {
+  let harness = Harness::new();
+  let handle = harness.server(
+    "alpha",
+    Fixture::default().echoing_arguments().answers_with_error(),
+  );
+  let (registry, workspace) = project("mcp-program-limit", &["alpha"]);
+  let runtime = Arc::clone(&harness.runtime);
+  runtime
+    .start(&workspace, &[&workspace.servers[0]])
+    .await
+    .expect("start");
+
+  let args = json!({
+      "target": "result",
+      "selector": ["-200"],
+      "uri": "file:///x",
+      "empty": null,
+  });
+  let plain = call_params(&workspace.name, args.clone());
+  let (stream, _stop) = task(request("c1", METHOD_MCP_CALL, plain, 5_000));
+  let Terminal::Ok(value) = call(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await
+  else {
+    panic!("ordinary call must succeed");
+  };
+  let ordinary: McpResult = serde_json::from_value(value.clone()).expect("answer shape");
+  assert!(
+    ordinary.program.is_none(),
+    "an ordinary call carries no program data"
+  );
+  assert!(value.get("program").is_none());
+  assert_eq!(ordinary.value["isError"], true);
+  assert_eq!(ordinary.value["echoedArguments"], args);
+
+  let mut bounded = call_params(&workspace.name, args.clone());
+  bounded["program_bytes"] = json!(4_096);
+  let (stream, _stop) = task(request("c2", METHOD_MCP_CALL, bounded, 5_000));
+  let Terminal::Ok(value) = call(
+    stream,
+    Arc::clone(&registry),
+    Arc::clone(&runtime),
+    Arc::clone(&harness.streams),
+  )
+  .await
+  else {
+    panic!("program call must succeed");
+  };
+  let complete: McpResult = serde_json::from_value(value).expect("answer shape");
+  let program = serde_json::to_value(complete.program.as_ref().expect("program requested"))
+    .expect("program shape");
+  assert_eq!(program["status"], "complete");
+  assert_eq!(
+    complete.value, ordinary.value,
+    "program data does not change the ordinary display answer"
+  );
+  assert_eq!(complete.id, ordinary.id);
+  assert_eq!(complete.facts, ordinary.facts);
+
+  for budget in [0u64, 8] {
+    let mut params = call_params(&workspace.name, args.clone());
+    params["program_bytes"] = json!(budget);
+    let (stream, _stop) = task(request("c3", METHOD_MCP_CALL, params, 5_000));
+    let Terminal::Ok(value) = call(
+      stream,
+      Arc::clone(&registry),
+      Arc::clone(&runtime),
+      Arc::clone(&harness.streams),
+    )
+    .await
+    else {
+      panic!("a limited program call still answers the call");
+    };
+    let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+    let program = serde_json::to_value(answer.program.as_ref().expect("program requested"))
+      .expect("program shape");
+    assert_eq!(
+      program,
+      json!({ "status": "limit", "reason": "program_bytes" }),
+      "budget {budget} cannot hold the JSON answer"
+    );
+    assert!(
+      program.get("value").is_none(),
+      "a limit never pretends to carry a value"
+    );
+    assert_eq!(
+      answer.value["isError"], true,
+      "the envelope keeps its own trusted isError answer when program is limited"
+    );
+  }
+  assert_eq!(
+    handle.calls(),
+    4,
+    "one upstream call per request, never an extra program call"
   );
 }
 

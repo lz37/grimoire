@@ -13,12 +13,13 @@
 //!   two spellings of one file — through a symlink, `..`, or a workspace-relative
 //!   form — are one entry, and a write cannot satisfy a read of "the same" file
 //!   under another name.
-//! * **Entry is one version and one instant.** What was read is the opaque version
-//!   the read answered with, and the instant is when it was read; an entry older
-//!   than [`WATCH_TTL`] no longer authorises a write. The node records the version
-//!   a successful write produced too, so a chain of writes over one connection does
-//!   not need a re-read between each pair — each of those writes was itself
-//!   authorised, and the entry describes bytes the node just wrote.
+//! * **Each reading is one version and one instant.** What was read is the opaque
+//!   version the read answered with, and the instant is when it was read; a
+//!   reading older than [`WATCH_TTL`] no longer authorises a write. The node
+//!   records the version a successful write produced too, so a chain of writes
+//!   over one connection does not need a re-read between each pair — each of
+//!   those writes was itself authorised, and the reading describes bytes the
+//!   node just wrote.
 //! * **Memory is bounded.** Entries past the window are pruned on every record, and
 //!   the oldest is evicted if a session somehow exceeds [`MAX_ENTRIES`].
 //!
@@ -30,6 +31,16 @@
 //! to have read, and the create itself fails if something appears first. A stat is
 //! not a read: it answers metadata about a path, and this module only records
 //! content reads.
+//!
+//! **Program reads are a separate proof.** A complete program read answers the
+//! full program value, and a program mutation carries an explicit `Version`; it
+//! may therefore prove that version to an explicit-version write. It must not
+//! become ordinary `Observed` evidence: a caller that asked for program data may
+//! still have its aggregate program budget reject the answer after delivery, so
+//! an ordinary write can never rely on it. [`Watch::record_program`] stores that
+//! proof separately, [`Watch::probe`] ignores it, and [`Watch::confirm`] accepts
+//! the newest fresh reading from either channel. Only an ordinary paged read
+//! publishes plain evidence through [`ObservationProof::publish`].
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -63,16 +74,84 @@ pub enum Observation {
   Never,
 }
 
-/// One connection's reads: canonical path to the version read and when.
+/// One connection's reads: canonical path to the newest ordinary and program
+/// readings and when each happened.
 #[derive(Debug, Default)]
 pub struct Watch {
-  entries: Mutex<BTreeMap<PathBuf, Entry>>,
+  entries: Mutex<BTreeMap<PathBuf, Slot>>,
 }
 
 #[derive(Debug, Clone)]
 struct Entry {
   version: String,
   at: Instant,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Slot {
+  /// A read without program data, or a successful mutation.
+  ordinary: Option<Entry>,
+  /// A complete program read, usable only to confirm an explicit version.
+  program: Option<Entry>,
+}
+
+impl Slot {
+  fn is_empty(&self) -> bool {
+    self.ordinary.is_none() && self.program.is_none()
+  }
+
+  fn latest_at(&self) -> Option<Instant> {
+    match (&self.ordinary, &self.program) {
+      (Some(a), Some(b)) => Some(a.at.max(b.at)),
+      (Some(a), None) => Some(a.at),
+      (None, Some(b)) => Some(b.at),
+      (None, None) => None,
+    }
+  }
+
+  /// Drop any reading past the window.
+  fn prune(&mut self) {
+    if self
+      .ordinary
+      .as_ref()
+      .is_some_and(|entry| entry.at.elapsed() > WATCH_TTL)
+    {
+      self.ordinary = None;
+    }
+    if self
+      .program
+      .as_ref()
+      .is_some_and(|entry| entry.at.elapsed() > WATCH_TTL)
+    {
+      self.program = None;
+    }
+  }
+}
+
+/// A read whose version may be published once the answer is known deliverable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationProof {
+  path: PathBuf,
+  version: String,
+}
+
+impl ObservationProof {
+  pub fn new(path: &Path, version: &str) -> Self {
+    Self {
+      path: path.to_path_buf(),
+      version: version.to_string(),
+    }
+  }
+
+  /// Publish ordinary observation evidence, for `Observed` and explicit writes.
+  pub fn publish(self, watch: &Watch) {
+    watch.record(&self.path, &self.version);
+  }
+
+  /// Publish program-only proof, usable only to confirm the explicit version.
+  pub fn publish_program(self, watch: &Watch) {
+    watch.record_program(&self.path, &self.version);
+  }
 }
 
 impl Watch {
@@ -83,29 +162,50 @@ impl Watch {
 
   /// Record that `path` was read at `version`, or written to produce it.
   pub fn record(&self, path: &Path, version: &str) {
-    self.insert(path, version, Instant::now());
+    self.insert(path, version, Instant::now(), false);
   }
 
-  /// What this connection knows about `path`, without deciding what to do about it.
+  /// Record that a complete program read observed `path` at `version`.
+  ///
+  /// This proof confirms only an explicit `Version`; it never satisfies an
+  /// `Observed` write.
+  pub fn record_program(&self, path: &Path, version: &str) {
+    self.insert(path, version, Instant::now(), true);
+  }
+
+  /// What this connection's ordinary reads know about `path`, without deciding
+  /// what to do about it.
   ///
   /// The caller distinguishes the three cases: `Observed` may treat "never read"
   /// as a create when the target does not exist, while an expired reading is
-  /// always "read it again".
+  /// always "read it again". Program-only proof is deliberately invisible here.
   pub fn probe(&self, path: &Path) -> Observation {
     let mut entries = self.lock();
-    let Some(entry) = entries.get(path) else {
+    let Some(slot) = entries.get_mut(path) else {
       return Observation::Never;
     };
-    if entry.at.elapsed() > WATCH_TTL {
+    let expired = slot
+      .ordinary
+      .as_ref()
+      .is_some_and(|entry| entry.at.elapsed() > WATCH_TTL);
+    if expired {
       // Drop it as it is noticed: an expired entry can never be used again.
-      entries.remove(path);
+      slot.ordinary = None;
+      let empty = slot.is_empty();
+      if empty {
+        entries.remove(path);
+      }
       return Observation::Expired;
     }
-    Observation::Version(entry.version.clone())
+    match slot.ordinary.as_ref() {
+      Some(entry) => Observation::Version(entry.version.clone()),
+      None => Observation::Never,
+    }
   }
 
   /// The version this connection read at `path`, while the reading is still inside
   /// the window.
+  #[cfg(test)]
   pub fn fresh(&self, path: &Path) -> Result<String, ProtocolError> {
     match self.probe(path) {
       Observation::Version(version) => Ok(version),
@@ -122,27 +222,65 @@ impl Watch {
   /// stale on disk hears `stale_version` from the version guard before this check,
   /// because the file is the more interesting fact.
   pub fn confirm(&self, path: &Path, version: &str) -> Result<(), ProtocolError> {
-    let observed = self.fresh(path)?;
+    let mut entries = self.lock();
+    let Some(slot) = entries.get_mut(path) else {
+      return Err(not_observed(path));
+    };
+    let had_reading = !slot.is_empty();
+    slot.prune();
+    let observed = match (&slot.ordinary, &slot.program) {
+      (Some(ordinary), Some(program)) => {
+        if program.at >= ordinary.at {
+          Some(program.version.clone())
+        } else {
+          Some(ordinary.version.clone())
+        }
+      }
+      (Some(ordinary), None) => Some(ordinary.version.clone()),
+      (None, Some(program)) => Some(program.version.clone()),
+      (None, None) => None,
+    };
+    let empty = slot.is_empty();
+    let observed = match observed {
+      Some(observed) => observed,
+      None => {
+        if empty {
+          entries.remove(path);
+        }
+        return if had_reading {
+          Err(watch_expired(path))
+        } else {
+          Err(not_observed(path))
+        };
+      }
+    };
     if observed == version {
-      return Ok(());
+      Ok(())
+    } else {
+      Err(not_observed_version(path, version, &observed))
     }
-    Err(not_observed_version(path, version, &observed))
   }
 
-  fn insert(&self, path: &Path, version: &str, at: Instant) {
+  fn insert(&self, path: &Path, version: &str, at: Instant, program: bool) {
     let mut entries = self.lock();
-    entries.retain(|_, entry| entry.at.elapsed() <= WATCH_TTL);
-    entries.insert(
-      path.to_path_buf(),
-      Entry {
-        version: version.to_string(),
-        at,
-      },
-    );
+    for slot in entries.values_mut() {
+      slot.prune();
+    }
+    entries.retain(|_, slot| !slot.is_empty());
+    let slot = entries.entry(path.to_path_buf()).or_default();
+    let entry = Entry {
+      version: version.to_string(),
+      at,
+    };
+    if program {
+      slot.program = Some(entry);
+    } else {
+      slot.ordinary = Some(entry);
+    }
     while entries.len() > MAX_ENTRIES {
       let Some(oldest) = entries
         .iter()
-        .min_by_key(|(_, entry)| entry.at)
+        .min_by_key(|(_, slot)| slot.latest_at())
         .map(|(path, _)| path.clone())
       else {
         break;
@@ -151,7 +289,7 @@ impl Watch {
     }
   }
 
-  fn lock(&self) -> MutexGuard<'_, BTreeMap<PathBuf, Entry>> {
+  fn lock(&self) -> MutexGuard<'_, BTreeMap<PathBuf, Slot>> {
     self
       .entries
       .lock()
@@ -167,7 +305,7 @@ impl Watch {
   /// Record at an explicit instant, so a test can age an entry without waiting.
   #[cfg(test)]
   pub fn record_at(&self, path: &Path, version: &str, at: Instant) {
-    self.insert(path, version, at);
+    self.insert(path, version, at, false);
   }
 }
 

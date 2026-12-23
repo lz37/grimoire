@@ -25,6 +25,7 @@ use sigil_protocol::rpc::fs::{FsListEntry, FsListParams, FsListResult, ListEntry
 use vfs_core::FS_LIST;
 
 use super::path;
+use super::program::{ProgramItems, finish_object};
 
 /// `fs.list`: the immediate entries of one directory.
 ///
@@ -64,7 +65,33 @@ pub fn list(
     });
   }
 
+  entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
   let total = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+  let model = path::model(&canonical, workspace_root);
+  // Match the replayable path the executor projects after this call: a link
+  // that escaped a workspace keeps the workspace-relative spelling the caller
+  // sent, so the program wrapper names the same root the page does.
+  let shown = match workspace_root {
+    Some(root) if Path::new(&model).is_absolute() => {
+      path::model(Path::new(&params.path), Some(root))
+    }
+    _ => model,
+  };
+  let program = params.program_bytes.map(|max_bytes| {
+    let mut items = ProgramItems::new(max_bytes);
+    for entry in &entries {
+      if !items.push(entry) {
+        break;
+      }
+    }
+    finish_object(items, max_bytes, |rows| {
+      json!({
+        "path": shown.as_str(),
+        "entries": rows,
+        "total": total,
+      })
+    })
+  });
   let tokens = params.selector.clone().unwrap_or_default();
   let rendered = vfs_render::directory::read_directory(&entries, &tokens, FS_LIST)
     .map_err(|error| error.protocol(&FS_LIST.action))?;
@@ -74,10 +101,11 @@ pub fn list(
     .map(|index| entries[*index].clone())
     .collect();
   Ok(FsListResult {
-    path: path::model(&canonical, workspace_root),
+    path: shown,
     entries: served,
     total,
     page: rendered.page.into(),
+    program,
   })
 }
 
@@ -124,6 +152,7 @@ mod tests {
       path: path::display(dir),
       workspace: None,
       selector: None,
+      program_bytes: None,
     }
   }
 
@@ -344,10 +373,107 @@ mod tests {
         path: "relative/dir".to_string(),
         workspace: None,
         selector: None,
+        program_bytes: None,
       },
       None,
     )
     .expect_err("relative");
     assert_eq!(error.reason(), Some(path::REASON_ILLEGAL_ON_TARGET));
+  }
+
+  #[test]
+  fn program_list_returns_every_entry_unpaged_with_the_same_model_path() {
+    use sigil_protocol::rpc::shared::ProgramStatus;
+
+    let dir = temp_dir("list-program");
+    std::fs::write(dir.join("b.txt"), "12").expect("write");
+    std::fs::write(dir.join("a.txt"), "1").expect("write");
+    std::fs::create_dir(dir.join("sub")).expect("mkdir");
+
+    let mut chosen = params(&dir);
+    chosen.selector = Some(vec!["3-3".to_string()]);
+    chosen.program_bytes = Some(4_096);
+    let listed = list(&chosen, None).expect("list");
+    assert_eq!(names(&listed), vec!["a.txt"]);
+    assert!(listed.page.truncated);
+    let program = listed.program.expect("program data");
+    assert_eq!(program.status, ProgramStatus::Complete);
+    let root = path::display(&std::fs::canonicalize(&dir).expect("canonical"));
+    assert_eq!(
+      program.value,
+      Some(json!({
+          "path": root,
+          "entries": [
+              { "name": "a.txt", "kind": "file", "size": 1 },
+              { "name": "b.txt", "kind": "file", "size": 2 },
+              { "name": "sub", "kind": "dir" },
+          ],
+          "total": 3,
+      }))
+    );
+
+    // The workspace spelling in program.value matches the page's path.
+    let root_path = std::fs::canonicalize(&dir).expect("canonical root");
+    let nested = root_path.join("sub");
+    let mut chosen = params(&nested);
+    chosen.workspace = Some("proj".to_string());
+    chosen.program_bytes = Some(4_096);
+    let listed = list(&chosen, Some(&root_path)).expect("list workspace");
+    assert_eq!(listed.path, "sub");
+    assert_eq!(
+      listed
+        .program
+        .and_then(|program| program.value)
+        .and_then(|value| value["path"].as_str().map(str::to_string)),
+      Some("sub".to_string())
+    );
+
+    // An empty directory is a complete empty array.
+    let empty = temp_dir("list-program-empty");
+    let mut chosen = params(&empty);
+    chosen.program_bytes = Some(4_096);
+    let listed = list(&chosen, None).expect("list empty");
+    let program = listed.program.expect("program data");
+    assert_eq!(program.status, ProgramStatus::Complete);
+    assert_eq!(
+      program
+        .value
+        .and_then(|value| value["entries"].as_array().map(Vec::len)),
+      Some(0)
+    );
+
+    // A budget that cannot hold the wrapper answers limit with no value.
+    let mut small = params(&dir);
+    small.program_bytes = Some(10);
+    let limited = list(&small, None).expect("list limited");
+    let program = limited.program.expect("program data");
+    assert_eq!(program.status, ProgramStatus::Limit);
+    assert!(program.value.is_none());
+    assert_eq!(program.reason.as_deref(), Some("program_bytes"));
+
+    // No opt-in carries no program field.
+    let plain = list(&params(&dir), None).expect("list plain");
+    assert!(plain.program.is_none());
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn program_list_reports_links_as_links_without_a_size() {
+    let dir = temp_dir("list-program-links");
+    std::fs::write(dir.join("real.txt"), "abc").expect("write");
+    std::os::unix::fs::symlink(dir.join("real.txt"), dir.join("link")).expect("symlink");
+    let mut chosen = params(&dir);
+    chosen.program_bytes = Some(4_096);
+    let listed = list(&chosen, None).expect("list");
+    let entries = listed.program.unwrap().value.unwrap()["entries"]
+      .as_array()
+      .expect("entries")
+      .clone();
+    let link = entries
+      .iter()
+      .find(|entry| entry["name"] == "link")
+      .expect("the link entry");
+    assert_eq!(link["kind"], json!("link"));
+    assert!(link.get("size").is_none());
   }
 }

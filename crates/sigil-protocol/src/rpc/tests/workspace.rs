@@ -60,6 +60,7 @@ fn workspace_payloads_report_services_and_states() {
         name: "proj".to_string(),
         outcome: WorkspaceReleaseOutcome::Released,
         holder_count: 2,
+        registration: None,
         reason: None,
       }],
     }),
@@ -72,12 +73,28 @@ fn workspace_payloads_report_services_and_states() {
         }],
     })
   );
+  assert_eq!(
+    to_json(WorkspaceReleaseItem {
+      name: "proj".to_string(),
+      outcome: WorkspaceReleaseOutcome::Closed,
+      holder_count: 0,
+      registration: Some("6d2c9f7a-0e91-4f77-9a54-6b6f3d3a2c11:1".to_string()),
+      reason: None,
+    }),
+    json!({
+        "name": "proj",
+        "outcome": "closed",
+        "registration": "6d2c9f7a-0e91-4f77-9a54-6b6f3d3a2c11:1",
+        "holder_count": 0,
+    })
+  );
   let info = WorkspaceInfo {
     name: "proj".to_string(),
     path: "/home/dev/proj".to_string(),
     status: WorkspaceStatus::Degraded,
     lifecycle: WorkspaceLifecycle::Closing,
     holder_count: 0,
+    registration: Some("6d2c9f7a-0e91-4f77-9a54-6b6f3d3a2c11:1".to_string()),
     lsp: vec![WorkspaceService {
       server: "rust-analyzer".to_string(),
       status: WorkspaceStatus::Running,
@@ -99,6 +116,7 @@ fn workspace_payloads_report_services_and_states() {
         "status": "degraded",
         "lifecycle": "closing",
         "holder_count": 0,
+        "registration": "6d2c9f7a-0e91-4f77-9a54-6b6f3d3a2c11:1",
         "lsp": [{ "server": "rust-analyzer", "status": "running" }],
         "mcp": [{ "server": "codegraph", "status": "stopped" }],
         "environment": { "direnv": false, "status": "skipped" },
@@ -115,6 +133,7 @@ fn workspace_payloads_report_services_and_states() {
             "status": "degraded",
             "lifecycle": "closing",
             "holder_count": 0,
+            "registration": "6d2c9f7a-0e91-4f77-9a54-6b6f3d3a2c11:1",
             "lsp": [{ "server": "rust-analyzer", "status": "running" }],
             "mcp": [{ "server": "codegraph", "status": "stopped" }],
             "environment": { "direnv": false, "status": "skipped" },
@@ -137,10 +156,11 @@ fn absent_workspace_keeps_the_m1_json_byte_for_byte() {
     serde_json::to_string(&ShellRunParams {
       shell: Some(ShellKind::Bash),
       command: "ls".to_string(),
-      workdir: "/w".to_string(),
+      workdir: Some("/w".to_string()),
       timeout_ms: 1,
       workspace: None,
       max_bytes: None,
+      program_bytes: None,
     })
     .expect("serialises"),
     r#"{"shell":"bash","command":"ls","workdir":"/w","timeout_ms":1}"#
@@ -166,10 +186,11 @@ fn a_named_workspace_makes_paths_and_workdir_relative() {
     to_json(ShellRunParams {
       shell: Some(ShellKind::Bash),
       command: "pnpm build".to_string(),
-      workdir: "src".to_string(),
+      workdir: Some("src".to_string()),
       timeout_ms: 120_000,
       workspace: Some("proj".to_string()),
       max_bytes: Some(65_536),
+      program_bytes: None,
     }),
     json!({
         "shell": "bash",
@@ -227,6 +248,7 @@ fn results_report_the_workspace_the_node_resolved() {
       version: "v1".to_string(),
       resolved_as: ReadResolution::Literal,
       workspace: Some("proj".to_string()),
+      program: None,
     }),
     json!({
         "path": "src/a.ts",
@@ -275,6 +297,58 @@ fn results_report_the_workspace_the_node_resolved() {
     .get("workspace")
     .is_none()
   );
+}
+
+#[test]
+fn request_binding_carries_node_and_workspace_identity() {
+  assert_eq!(
+    to_json(RequestBinding {
+      node_id: "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string(),
+      workspace: None,
+      registration: None,
+    }),
+    json!({ "node_id": "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f" })
+  );
+  let bound = RequestBinding {
+    node_id: "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_string(),
+    workspace: Some("proj".to_string()),
+    registration: Some("6d2c9f7a-0e91-4f77-9a54-6b6f3d3a2c11:1".to_string()),
+  };
+  assert_eq!(
+    to_json(bound.clone()),
+    json!({
+        "node_id": "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f",
+        "workspace": "proj",
+        "registration": "6d2c9f7a-0e91-4f77-9a54-6b6f3d3a2c11:1",
+    })
+  );
+  let parsed: RequestBinding =
+    serde_json::from_str(r#"{"node_id":"n","workspace":"proj"}"#).expect("parses");
+  assert_eq!(parsed.node_id, "n");
+  assert_eq!(parsed.workspace.as_deref(), Some("proj"));
+  assert_eq!(parsed.registration, None);
+}
+
+#[test]
+fn an_absent_registration_omits_the_field_on_legacy_payloads() {
+  let info = WorkspaceInfo {
+    name: "proj".to_string(),
+    path: "/home/dev/proj".to_string(),
+    status: WorkspaceStatus::Stopped,
+    lifecycle: WorkspaceLifecycle::Open,
+    holder_count: 0,
+    registration: None,
+    lsp: Vec::new(),
+    mcp: Vec::new(),
+    environment: None,
+  };
+  let value = to_json(info);
+  assert!(value.get("registration").is_none());
+  let parsed: WorkspaceInfo = serde_json::from_str(
+    r#"{"name":"proj","path":"/home/dev/proj","status":"stopped","lsp":[],"mcp":[]}"#,
+  )
+  .expect("parses");
+  assert_eq!(parsed.registration, None);
 }
 
 #[test]

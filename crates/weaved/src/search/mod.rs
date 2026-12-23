@@ -50,7 +50,7 @@ use globset::{GlobBuilder, GlobMatcher};
 use ignore::{DirEntry, WalkBuilder};
 use regex::{Regex, RegexBuilder};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::fs::EntryKind;
 use sigil_protocol::rpc::search::{
@@ -58,7 +58,7 @@ use sigil_protocol::rpc::search::{
   SearchGrepResult, SearchGrepRows, SearchLineMatch, SearchPathMatch,
 };
 use sigil_protocol::rpc::shared::{
-  DETAIL_NOT_A_REGULAR_FILE, MAX_SEARCH_RESULTS, REASON_TASK_FAILED,
+  DETAIL_NOT_A_REGULAR_FILE, MAX_SEARCH_RESULTS, REASON_IO_ERROR, REASON_TASK_FAILED,
 };
 use vfs_core::{Capability, SEARCH_GLOB, SEARCH_GREP, SEARCH_GREP_COUNT, Selector};
 
@@ -66,7 +66,9 @@ use crate::exec::{
   StopSignal, StreamTask, Terminal, associated, cancelled, deadline_error, decode, encode,
   model_root, replayable_path, routed_path,
 };
+use crate::fs::program::{ProgramItems, finish_object};
 use crate::fs::{invalid_param, path};
+use crate::shell::NodeCwd;
 use crate::workspace::Registry;
 
 /// Longest single line `search.grep` keeps in memory.
@@ -84,7 +86,11 @@ const READ_CHUNK: usize = 64 * 1024;
 /// The request streams nothing: a search answers in one terminal frame, but it
 /// lives on the streaming side because it needs the stop latch and the relative
 /// deadline, and a tree walk cannot be interrupted from the outside otherwise.
-pub fn glob(task: StreamTask, workspaces: Arc<Registry>) -> BoxFuture<'static, Terminal> {
+pub fn glob(
+  task: StreamTask,
+  workspaces: Arc<Registry>,
+  node_cwd: NodeCwd,
+) -> BoxFuture<'static, Terminal> {
   Box::pin(async move {
     let StreamTask {
       request,
@@ -92,7 +98,7 @@ pub fn glob(task: StreamTask, workspaces: Arc<Registry>) -> BoxFuture<'static, T
       stop,
       ..
     } = task;
-    let params = match decode::<SearchGlobParams>(&request) {
+    let mut params = match decode::<SearchGlobParams>(&request) {
       Ok(params) => params,
       Err(error) => return Terminal::Err(error),
     };
@@ -101,8 +107,7 @@ pub fn glob(task: StreamTask, workspaces: Arc<Registry>) -> BoxFuture<'static, T
       stop,
       move |stop| {
         let explicit = params.workspace.clone();
-        let mut params = params;
-        params.path = routed_path(&workspaces, &explicit, &params.path)?;
+        resolve_search_path(&mut params.path, &explicit, &workspaces, &node_cwd)?;
         let plan = plan_glob(&params, &explicit, &workspaces)?;
         walk_glob(&plan, &stop)
       },
@@ -112,7 +117,11 @@ pub fn glob(task: StreamTask, workspaces: Arc<Registry>) -> BoxFuture<'static, T
 }
 
 /// `search.grep` as the dispatcher's streaming half.
-pub fn grep(task: StreamTask, workspaces: Arc<Registry>) -> BoxFuture<'static, Terminal> {
+pub fn grep(
+  task: StreamTask,
+  workspaces: Arc<Registry>,
+  node_cwd: NodeCwd,
+) -> BoxFuture<'static, Terminal> {
   Box::pin(async move {
     let StreamTask {
       request,
@@ -120,7 +129,7 @@ pub fn grep(task: StreamTask, workspaces: Arc<Registry>) -> BoxFuture<'static, T
       stop,
       ..
     } = task;
-    let params = match decode::<SearchGrepParams>(&request) {
+    let mut params = match decode::<SearchGrepParams>(&request) {
       Ok(params) => params,
       Err(error) => return Terminal::Err(error),
     };
@@ -129,14 +138,34 @@ pub fn grep(task: StreamTask, workspaces: Arc<Registry>) -> BoxFuture<'static, T
       stop,
       move |stop| {
         let explicit = params.workspace.clone();
-        let mut params = params;
-        params.path = routed_path(&workspaces, &explicit, &params.path)?;
+        resolve_search_path(&mut params.path, &explicit, &workspaces, &node_cwd)?;
         let plan = plan_grep(&params, &explicit, &workspaces)?;
         walk_grep(&plan, &stop)
       },
     )
     .await
   })
+}
+
+/// Resolve an omitted or explicit search root the way a filesystem call does.
+///
+/// A workspace call omits `path` to mean its own root; a bare node call asks the
+/// node's safe default cwd, never the host process environment. Once resolved,
+/// the path goes through the same workspace routing and validation as an
+/// explicit root.
+fn resolve_search_path(
+  path: &mut Option<String>,
+  explicit: &Option<String>,
+  workspaces: &Registry,
+  node_cwd: &NodeCwd,
+) -> Result<(), ProtocolError> {
+  let raw = match path.take() {
+    Some(raw) => raw,
+    None if explicit.is_some() => ".".to_string(),
+    None => path::display(&node_cwd.resolve_omitted_field("path")?),
+  };
+  *path = Some(routed_path(workspaces, explicit, &raw)?);
+  Ok(())
 }
 
 /// Run one search off the socket loop, answering `cancelled` or `timeout` as soon
@@ -199,6 +228,8 @@ struct GlobPlan {
   /// Most matches the walk keeps, when the caller asked for a bounded scan.
   limit: Option<usize>,
   selector: Vec<String>,
+  /// Raw program-data budget, when the call opted in.
+  program_bytes: Option<u64>,
   /// Workspace the node associated with `root`, when any.
   workspace: Option<String>,
 }
@@ -216,6 +247,8 @@ struct GrepPlan {
   include: Option<Pattern>,
   mode: GrepMode,
   selector: Vec<String>,
+  /// Raw program-data budget, when the call opted in.
+  program_bytes: Option<u64>,
   workspace: Option<String>,
 }
 
@@ -233,13 +266,17 @@ fn plan_glob(
   Selector::parse(selector.iter().map(String::as_str), SEARCH_GLOB)
     .map_err(|error| error.protocol(&SEARCH_GLOB.action))?;
   let pattern = Pattern::compile(&params.pattern, method, "pattern", false)?;
-  let root = resolve_root(&params.path)?;
+  let raw = params
+    .path
+    .as_deref()
+    .ok_or_else(|| invalid_param(method, "path", "is required"))?;
+  let root = resolve_root(raw)?;
   if !root.is_dir() {
     return Err(path::invalid(
-      format!("not a directory on this node: {}", params.path),
+      format!("not a directory on this node: {raw}"),
       json!({
           "reason": path::REASON_NOT_A_DIRECTORY,
-          "path": params.path,
+          "path": raw,
           "method": method,
       }),
     ));
@@ -249,7 +286,8 @@ fn plan_glob(
     pattern,
     limit,
     selector,
-    requested: PathBuf::from(&params.path),
+    program_bytes: params.program_bytes,
+    requested: PathBuf::from(raw),
     workspace_root: model_root(workspaces, explicit.as_deref())?,
     workspace: associated(explicit.clone(), workspaces, &display),
     root,
@@ -272,20 +310,23 @@ fn plan_grep(
     .as_deref()
     .map(|raw| Pattern::compile(raw, method, "include", true))
     .transpose()?;
-  let root = resolve_root(&params.path)?;
-  let metadata =
-    std::fs::metadata(&root).map_err(|error| path::from_io(&params.path, "stat", &error))?;
+  let raw = params
+    .path
+    .as_deref()
+    .ok_or_else(|| invalid_param(method, "path", "is required"))?;
+  let root = resolve_root(raw)?;
+  let metadata = std::fs::metadata(&root).map_err(|error| path::from_io(raw, "stat", &error))?;
   let single = if metadata.is_dir() {
     false
   } else if metadata.is_file() {
     true
   } else {
     return Err(path::invalid(
-      format!("not a regular file on this node: {}", params.path),
+      format!("not a regular file on this node: {raw}"),
       json!({
           "reason": path::REASON_ILLEGAL_ON_TARGET,
           "detail": DETAIL_NOT_A_REGULAR_FILE,
-          "path": params.path,
+          "path": raw,
           "method": method,
       }),
     ));
@@ -297,7 +338,8 @@ fn plan_grep(
     include,
     mode,
     selector,
-    requested: PathBuf::from(&params.path),
+    program_bytes: params.program_bytes,
+    requested: PathBuf::from(raw),
     workspace_root: model_root(workspaces, explicit.as_deref())?,
     workspace: associated(explicit.clone(), workspaces, &display),
     root,
@@ -467,13 +509,25 @@ fn walk_glob(plan: &GlobPlan, stop: &StopSignal) -> Result<SearchGlobResult, Pro
   let root = plan.workspace_root.as_deref();
   let shown_root = replayable_path(root, &plan.requested, path::model(&plan.root, root));
   let mut matches: Vec<SearchPathMatch> = Vec::new();
+  let mut io_failed = false;
   for entry in walker(&plan.root).build() {
     if stop.is_stopped() {
       break;
     }
     // An unreadable entry is skipped, not fatal: a search reports the tree it
-    // could read, like it reports the text it could read.
-    let Ok(entry) = entry else { continue };
+    // could read, like it reports the text it could read. Program data still
+    // marks the answer partial so a read failure is not reported as a
+    // complete zero-match walk.
+    let entry = match entry {
+      Ok(entry) => entry,
+      Err(_) => {
+        io_failed = true;
+        continue;
+      }
+    };
+    if entry.error().is_some_and(|error| error.is_io()) {
+      io_failed = true;
+    }
     if entry.depth() == 0 {
       continue;
     }
@@ -493,6 +547,33 @@ fn walk_glob(plan: &GlobPlan, stop: &StopSignal) -> Result<SearchGlobResult, Pro
     }
   }
   let total = u32::try_from(matches.len()).unwrap_or(u32::MAX);
+  let program = plan.program_bytes.map(|max_bytes| {
+    let mut order: Vec<usize> = (0..matches.len()).collect();
+    order.sort_unstable_by(|left, right| matches[*left].path.cmp(&matches[*right].path));
+    let mut items = ProgramItems::new(max_bytes);
+    for index in order {
+      if !items.push(&matches[index]) {
+        break;
+      }
+    }
+    let data = finish_object(items, max_bytes, |rows| {
+      json!({
+        "path": shown_root.as_str(),
+        "matches": rows,
+        "total": total,
+      })
+    });
+    let data = if plan.limit.is_some_and(|limit| matches.len() >= limit) {
+      data.incomplete("max_results")
+    } else {
+      data
+    };
+    if io_failed {
+      data.incomplete(REASON_IO_ERROR)
+    } else {
+      data
+    }
+  });
   let rendered = vfs_render::search::read_glob(&matches, &plan.selector)
     .map_err(|error| error.protocol(&SEARCH_GLOB.action))?;
   Ok(SearchGlobResult {
@@ -505,16 +586,40 @@ fn walk_glob(plan: &GlobPlan, stop: &StopSignal) -> Result<SearchGlobResult, Pro
     total,
     page: rendered.page.into(),
     workspace: plan.workspace.clone(),
+    program,
   })
 }
 
 fn walk_grep(plan: &GrepPlan, stop: &StopSignal) -> Result<SearchGrepResult, ProtocolError> {
   let root = plan.workspace_root.as_deref();
   let shown_root = replayable_path(root, &plan.requested, path::model(&plan.root, root));
-  let (rows, total, page) = match plan.mode {
+  let (rows, total, page, program) = match plan.mode {
     GrepMode::Content => {
-      let matches = grep_lines(plan, root, &shown_root, stop);
+      let mut program_items = plan.program_bytes.map(ProgramItems::new);
+      let (matches, io_failed) = grep_lines(plan, root, &shown_root, stop, &mut program_items);
       let total = u32::try_from(matches.len()).unwrap_or(u32::MAX);
+      let program = match (program_items, plan.program_bytes) {
+        (Some(items), Some(max_bytes)) => Some({
+          let data = finish_object(items, max_bytes, |mut rows| {
+            rows.sort_by(|left, right| {
+              row_path(left)
+                .cmp(row_path(right))
+                .then_with(|| row_line(left).cmp(&row_line(right)))
+            });
+            json!({
+              "path": shown_root.as_str(),
+              "matches": rows,
+              "total": total,
+            })
+          });
+          if io_failed {
+            data.incomplete(REASON_IO_ERROR)
+          } else {
+            data
+          }
+        }),
+        _ => None,
+      };
       let rendered = vfs_render::search::read_matches(&matches, &plan.selector)
         .map_err(|error| error.protocol(&SEARCH_GREP.action))?;
       let served = rendered
@@ -526,11 +631,34 @@ fn walk_grep(plan: &GrepPlan, stop: &StopSignal) -> Result<SearchGrepResult, Pro
         SearchGrepRows::Content { matches: served },
         total,
         rendered.page,
+        program,
       )
     }
     GrepMode::Count => {
-      let counts = grep_counts(plan, root, &shown_root, stop);
+      let (counts, io_failed) = grep_counts(plan, root, &shown_root, stop);
       let total = u32::try_from(counts.len()).unwrap_or(u32::MAX);
+      let program = plan.program_bytes.map(|max_bytes| {
+        let mut order: Vec<usize> = (0..counts.len()).collect();
+        order.sort_unstable_by(|left, right| counts[*left].path.cmp(&counts[*right].path));
+        let mut items = ProgramItems::new(max_bytes);
+        for index in order {
+          if !items.push(&counts[index]) {
+            break;
+          }
+        }
+        let data = finish_object(items, max_bytes, |rows| {
+          json!({
+            "path": shown_root.as_str(),
+            "counts": rows,
+            "total": total,
+          })
+        });
+        if io_failed {
+          data.incomplete(REASON_IO_ERROR)
+        } else {
+          data
+        }
+      });
       let rendered = vfs_render::search::read_counts(&counts, &plan.selector)
         .map_err(|error| error.protocol(&SEARCH_GREP_COUNT.action))?;
       let served = rendered
@@ -542,6 +670,7 @@ fn walk_grep(plan: &GrepPlan, stop: &StopSignal) -> Result<SearchGrepResult, Pro
         SearchGrepRows::Count { counts: served },
         total,
         rendered.page,
+        program,
       )
     }
   };
@@ -551,7 +680,16 @@ fn walk_grep(plan: &GrepPlan, stop: &StopSignal) -> Result<SearchGrepResult, Pro
     total,
     page: page.into(),
     workspace: plan.workspace.clone(),
+    program,
   })
+}
+
+fn row_path(row: &Value) -> &str {
+  row.get("path").and_then(Value::as_str).unwrap_or("")
+}
+
+fn row_line(row: &Value) -> u64 {
+  row.get("line").and_then(Value::as_u64).unwrap_or(0)
 }
 
 /// Every matching line the search keeps, in walk order.
@@ -560,8 +698,10 @@ fn grep_lines(
   root: Option<&Path>,
   shown_root: &str,
   stop: &StopSignal,
-) -> Vec<SearchLineMatch> {
+  program: &mut Option<ProgramItems>,
+) -> (Vec<SearchLineMatch>, bool) {
   let mut matches: Vec<SearchLineMatch> = Vec::new();
+  let mut io_failed = false;
   if plan.single {
     // An explicitly named file is read even when it is hidden or matches an
     // ignore rule: the caller asked for this file, not for a tree it lives in.
@@ -572,15 +712,32 @@ fn grep_lines(
       .unwrap_or_default();
     let relative = basename.clone();
     if include_allows(plan, &relative, &basename) {
-      collect_lines(plan, &plan.root, root, shown_root, stop, &mut matches);
+      io_failed |= collect_lines(
+        plan,
+        &plan.root,
+        root,
+        shown_root,
+        stop,
+        &mut matches,
+        program,
+      );
     }
-    return matches;
+    return (matches, io_failed);
   }
   for entry in walker(&plan.root).build() {
     if stop.is_stopped() {
       break;
     }
-    let Ok(entry) = entry else { continue };
+    let entry = match entry {
+      Ok(entry) => entry,
+      Err(_) => {
+        io_failed = true;
+        continue;
+      }
+    };
+    if entry.error().is_some_and(|error| error.is_io()) {
+      io_failed = true;
+    }
     if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_file()) {
       continue;
     }
@@ -591,9 +748,55 @@ fn grep_lines(
     if !include_allows(plan, &relative, &basename) {
       continue;
     }
-    collect_lines(plan, entry.path(), root, shown_root, stop, &mut matches);
+    io_failed |= collect_lines(
+      plan,
+      entry.path(),
+      root,
+      shown_root,
+      stop,
+      &mut matches,
+      program,
+    );
   }
-  matches
+  (matches, io_failed)
+}
+
+/// One matched line waiting for its next-line context.
+struct PendingProgramMatch {
+  line: u64,
+  column: u64,
+  text: String,
+  before: Option<String>,
+}
+
+/// One program grep row, borrowed while it is measured against the budget.
+#[derive(Serialize)]
+struct ProgramLineMatch<'a> {
+  path: &'a str,
+  line: u64,
+  column: u64,
+  text: &'a str,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  before: Option<Vec<&'a str>>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  after: Option<Vec<&'a str>>,
+}
+
+fn push_program_match(
+  items: &mut ProgramItems,
+  path: &str,
+  done: &PendingProgramMatch,
+  after: Option<&str>,
+) {
+  let row = ProgramLineMatch {
+    path,
+    line: done.line,
+    column: done.column,
+    text: &done.text,
+    before: done.before.as_deref().map(|text| vec![text]),
+    after: after.map(|text| vec![text]),
+  };
+  items.push(&row);
 }
 
 /// Append one file's matching lines, or nothing when the file is not text.
@@ -604,19 +807,75 @@ fn collect_lines(
   shown_root: &str,
   stop: &StopSignal,
   matches: &mut Vec<SearchLineMatch>,
-) {
+  program: &mut Option<ProgramItems>,
+) -> bool {
   let shown = match_path(&plan.root, shown_root, root, file);
   let mut hits: Vec<SearchLineMatch> = Vec::new();
-  let text = scan_file(file, &plan.regex, stop, |line, text| {
-    hits.push(SearchLineMatch {
-      path: shown.clone(),
-      line,
-      text: text.to_string(),
-    });
-    true
-  });
-  if text {
-    matches.append(&mut hits);
+  let checkpoint = program.as_ref().map(ProgramItems::checkpoint);
+  let mut pending: Option<PendingProgramMatch> = None;
+  let want_context = program.as_ref().is_some_and(|items| !items.is_over());
+  let scanned = {
+    let mut visit = |line: u64, text: &str, column: Option<u64>, previous: Option<&str>| {
+      if let Some(items) = program.as_mut() {
+        if let Some(done) = pending.take() {
+          push_program_match(items, &shown, &done, Some(text));
+        }
+        if let Some(column) = column
+          && !items.is_over()
+        {
+          let base = ProgramLineMatch {
+            path: &shown,
+            line,
+            column,
+            text,
+            before: previous.map(|line| vec![line]),
+            after: None,
+          };
+          if items.fits(&base) {
+            pending = Some(PendingProgramMatch {
+              line,
+              column,
+              text: text.to_string(),
+              before: previous.map(str::to_string),
+            });
+          }
+        }
+      }
+      if column.is_some() {
+        hits.push(SearchLineMatch {
+          path: shown.clone(),
+          line,
+          text: text.to_string(),
+        });
+      }
+      true
+    };
+    scan_file(file, &plan.regex, stop, want_context, &mut visit)
+  };
+  match scanned {
+    Ok(true) => {
+      if let (Some(items), Some(done)) = (program.as_mut(), pending.take()) {
+        push_program_match(items, &shown, &done, None);
+      }
+      matches.append(&mut hits);
+      false
+    }
+    Ok(false) => {
+      // Binary or otherwise non-text content is deliberately skipped; its
+      // earlier rows are rolled back exactly as before.
+      if let (Some(items), Some(checkpoint)) = (program.as_mut(), checkpoint) {
+        items.rollback(checkpoint);
+      }
+      false
+    }
+    Err(_) => {
+      // A real open/read failure hides whatever the file held; keep the
+      // partial display behavior but let program data report incompleteness.
+      if let (Some(items), Some(checkpoint)) = (program.as_mut(), checkpoint) {
+        items.rollback(checkpoint);
+      }
+      true
+    }
   }
 }
 
@@ -629,8 +888,9 @@ fn grep_counts(
   root: Option<&Path>,
   shown_root: &str,
   stop: &StopSignal,
-) -> Vec<SearchFileCount> {
+) -> (Vec<SearchFileCount>, bool) {
   let mut counts: Vec<SearchFileCount> = Vec::new();
+  let mut io_failed = false;
   if plan.single {
     let basename = plan
       .root
@@ -639,15 +899,24 @@ fn grep_counts(
       .unwrap_or_default();
     let relative = basename.clone();
     if include_allows(plan, &relative, &basename) {
-      collect_count(plan, &plan.root, root, shown_root, stop, &mut counts);
+      io_failed |= collect_count(plan, &plan.root, root, shown_root, stop, &mut counts);
     }
-    return counts;
+    return (counts, io_failed);
   }
   for entry in walker(&plan.root).build() {
     if stop.is_stopped() {
       break;
     }
-    let Ok(entry) = entry else { continue };
+    let entry = match entry {
+      Ok(entry) => entry,
+      Err(_) => {
+        io_failed = true;
+        continue;
+      }
+    };
+    if entry.error().is_some_and(|error| error.is_io()) {
+      io_failed = true;
+    }
     if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_file()) {
       continue;
     }
@@ -658,9 +927,9 @@ fn grep_counts(
     if !include_allows(plan, &relative, &basename) {
       continue;
     }
-    collect_count(plan, entry.path(), root, shown_root, stop, &mut counts);
+    io_failed |= collect_count(plan, entry.path(), root, shown_root, stop, &mut counts);
   }
-  counts
+  (counts, io_failed)
 }
 
 /// Append one file's count, or nothing when it is not text or never matched.
@@ -671,17 +940,25 @@ fn collect_count(
   shown_root: &str,
   stop: &StopSignal,
   counts: &mut Vec<SearchFileCount>,
-) {
+) -> bool {
   let mut found: u32 = 0;
-  let text = scan_file(file, &plan.regex, stop, |_, _| {
-    found = found.saturating_add(1);
+  match scan_file(file, &plan.regex, stop, false, |_, _, column, _| {
+    if column.is_some() {
+      found = found.saturating_add(1);
+    }
     true
-  });
-  if text && found > 0 {
-    counts.push(SearchFileCount {
-      path: match_path(&plan.root, shown_root, root, file),
-      count: found,
-    });
+  }) {
+    Ok(true) => {
+      if found > 0 {
+        counts.push(SearchFileCount {
+          path: match_path(&plan.root, shown_root, root, file),
+          count: found,
+        });
+      }
+      false
+    }
+    Ok(false) => false,
+    Err(_) => true,
   }
 }
 
@@ -738,67 +1015,97 @@ fn kind_of(entry: &DirEntry) -> EntryKind {
 
 // ---- line scanning -------------------------------------------------------
 
-/// Visit every line of one file the pattern matches.
+/// Visit every line of one file, passing its match column and optional previous
+/// line when context is requested.
 ///
-/// Returns `false` when the file is not text — unreadable, not UTF-8, carrying a
-/// NUL byte, or holding a line longer than [`MAX_LINE_BYTES`] — so the caller
-/// drops whatever the visit collected for it: a binary file's earlier lines are
-/// not text the caller could actually have read. A visit that answers `false`
-/// stops reading that file, and the lines already visited stay.
+/// `Ok(false)` means the file is not text — not UTF-8, carrying a NUL byte, or
+/// holding a line longer than [`MAX_LINE_BYTES`] — so the caller drops whatever
+/// the visit collected for it: a binary file's earlier lines are not text the
+/// caller could actually have read. `Err` is a real open or read failure, which
+/// a caller still skips for the display document but must not confuse with a
+/// complete scan. A visit that answers `false` stops reading that file, and the
+/// lines already visited stay.
 fn scan_file(
   path: &Path,
   regex: &Regex,
   stop: &StopSignal,
-  mut visit: impl FnMut(u64, &str) -> bool,
-) -> bool {
-  let file = match std::fs::File::open(path) {
-    Ok(file) => file,
-    // A file the node cannot open is skipped, like a binary one.
-    Err(_) => return false,
-  };
+  want_context: bool,
+  mut visit: impl FnMut(u64, &str, Option<u64>, Option<&str>) -> bool,
+) -> std::io::Result<bool> {
+  let file = std::fs::File::open(path)?;
   let mut reader = BufReader::new(file);
   let mut chunk = vec![0u8; READ_CHUNK];
   let mut pending: Vec<u8> = Vec::new();
+  let mut previous: Vec<u8> = Vec::new();
+  let mut has_previous = false;
   let mut number = 0u64;
   loop {
     if stop.is_stopped() {
-      return true;
+      return Ok(true);
     }
     let read = match reader.read(&mut chunk) {
       Ok(0) => break,
       Ok(read) => read,
-      Err(_) => return false,
+      Err(error) => return Err(error),
     };
     let mut rest = &chunk[..read];
     while let Some(index) = rest.iter().position(|byte| *byte == b'\n') {
       pending.extend_from_slice(&rest[..index]);
       number += 1;
       let Ok(text) = text_of(&pending) else {
-        return false;
+        return Ok(false);
       };
-      if regex.is_match(text) && !visit(number, text) {
-        return true;
+      let previous_text = if want_context && has_previous {
+        match text_of(&previous) {
+          Ok(text) => Some(text),
+          Err(()) => return Ok(false),
+        }
+      } else {
+        None
+      };
+      let column = column_of(regex, text);
+      if !visit(number, text, column, previous_text) {
+        return Ok(true);
       }
-      pending.clear();
+      if want_context {
+        std::mem::swap(&mut pending, &mut previous);
+        pending.clear();
+        has_previous = true;
+      } else {
+        pending.clear();
+      }
       rest = &rest[index + 1..];
     }
     pending.extend_from_slice(rest);
     if pending.len() > MAX_LINE_BYTES {
-      return false;
+      return Ok(false);
     }
   }
   // The last line may be unterminated; an empty tail is not a line.
   if !pending.is_empty() {
     number += 1;
-    match text_of(&pending) {
-      Ok(text) if regex.is_match(text) => {
-        visit(number, text);
+    let Ok(text) = text_of(&pending) else {
+      return Ok(false);
+    };
+    let previous_text = if want_context && has_previous {
+      match text_of(&previous) {
+        Ok(text) => Some(text),
+        Err(()) => return Ok(false),
       }
-      Ok(_) => {}
-      Err(()) => return false,
-    }
+    } else {
+      None
+    };
+    let column = column_of(regex, text);
+    visit(number, text, column, previous_text);
   }
-  true
+  Ok(true)
+}
+
+/// The 1-based character column of the first match on one line.
+fn column_of(regex: &Regex, text: &str) -> Option<u64> {
+  regex
+    .find(text)
+    .map(|found| text[..found.start()].chars().count() as u64 + 1)
 }
 
 /// One line's text without its terminator, or `Err` when the line is not text.

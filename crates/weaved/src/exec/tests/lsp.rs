@@ -72,7 +72,7 @@ async fn opening_reading_and_running_commands_never_start_a_server() {
         serde_json::json!({
             "shell": "bash",
             "command": "true",
-            "workdir": dir.to_string_lossy(),
+            "workspace": info.name,
             "timeout_ms": 5_000,
         }),
         10_000,

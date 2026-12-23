@@ -39,6 +39,7 @@ pub fn request(id: &str, method: &str, params: serde_json::Value, deadline_ms: u
     params,
     agent: None,
     session: None,
+    binding: None,
     deadline_ms,
   }
 }

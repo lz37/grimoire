@@ -20,6 +20,16 @@ fn result(
   workspace: Option<&str>,
   id: &str,
 ) -> Result<Value, ProtocolError> {
+  result_bound(backend, method, agent, workspace, id, None)
+}
+
+fn result_request(
+  method: &str,
+  agent: &str,
+  workspace: Option<&str>,
+  id: &str,
+  binding: Option<RequestBinding>,
+) -> Request {
   let mut params = json!({});
   if let Some(name) = workspace {
     params["workspace"] = json!(name);
@@ -29,6 +39,19 @@ fn result(
   }
   let mut rpc = request("result", method, params, 5_000);
   rpc.agent = Some(agent.to_owned());
+  rpc.binding = binding;
+  rpc
+}
+
+fn result_bound(
+  backend: &NodeBackend,
+  method: &str,
+  agent: &str,
+  workspace: Option<&str>,
+  id: &str,
+  binding: Option<RequestBinding>,
+) -> Result<Value, ProtocolError> {
+  let rpc = result_request(method, agent, workspace, id, binding);
   let _admission = backend.admit(&rpc)?;
   match backend.execute(&rpc, &Watch::default()) {
     Terminal::Ok(value) => Ok(value),
@@ -355,4 +378,229 @@ async fn reopening_an_alias_at_a_different_root_separates_results_until_the_same
       .unwrap()
       .contains("retained output")
   );
+}
+
+fn binding_for(workspace: &str, registration: Option<&str>) -> RequestBinding {
+  RequestBinding {
+    node_id: "node-a".to_string(),
+    workspace: Some(workspace.to_string()),
+    registration: registration.map(str::to_string),
+  }
+}
+
+#[tokio::test]
+async fn result_access_pins_the_current_registration_and_the_durable_root_owner() {
+  let storage = temp_dir("result-binding-store");
+  let root = temp_dir("result-binding-root");
+  let other_root = temp_dir("result-binding-other");
+  let writer = backend(&storage);
+
+  let opened = open_named(&writer, &root, "proj");
+  let old = opened.registration.clone().expect("registration token");
+  let id = produce(&writer, Some("proj"), &root, false).await;
+
+  // A bound result call while the workspace is absent is stale, not gone: the
+  // result itself is still held by its durable owner.
+  close_alias(&writer, "proj");
+  for method in [
+    METHOD_RESULT_READ,
+    METHOD_RESULT_LIST,
+    METHOD_RESULT_RELEASE,
+  ] {
+    let absent = result_bound(
+      &writer,
+      method,
+      "caller",
+      Some("proj"),
+      &id,
+      Some(binding_for("proj", Some(&old))),
+    )
+    .unwrap_err();
+    assert_eq!(absent.code.as_str(), "precondition_failed", "{method}");
+    assert_eq!(
+      absent.reason(),
+      Some(crate::workspace::REASON_STALE_BINDING),
+      "{method}"
+    );
+  }
+
+  // Same name and same root reopened: a new registration for the same durable
+  // result owner. Only the current token resolves the owner.
+  let reopened = open_named(&writer, &root, "proj");
+  let current = reopened.registration.clone().expect("registration token");
+  assert_ne!(old, current, "a reopen is a new working generation");
+  let stale = result_bound(
+    &writer,
+    METHOD_RESULT_READ,
+    "caller",
+    Some("proj"),
+    &id,
+    Some(binding_for("proj", Some(&old))),
+  )
+  .unwrap_err();
+  assert_eq!(stale.code.as_str(), "precondition_failed");
+  assert_eq!(stale.reason(), Some(crate::workspace::REASON_STALE_BINDING));
+  let page = result_bound(
+    &writer,
+    METHOD_RESULT_READ,
+    "caller",
+    Some("proj"),
+    &id,
+    Some(binding_for("proj", Some(&current))),
+  )
+  .expect("the current registration and durable owner read the result");
+  assert!(page["text"].as_str().unwrap().contains("retained output"));
+  let listed = result_bound(
+    &writer,
+    METHOD_RESULT_LIST,
+    "caller",
+    Some("proj"),
+    &id,
+    Some(binding_for("proj", Some(&current))),
+  )
+  .expect("the current registration lists the result");
+  assert_eq!(listed["total"], 1);
+
+  // A binding for another workspace alias cannot read this workspace's result.
+  let wrong_alias = result_bound(
+    &writer,
+    METHOD_RESULT_READ,
+    "caller",
+    Some("proj"),
+    &id,
+    Some(binding_for("other", Some(&current))),
+  )
+  .unwrap_err();
+  assert_eq!(wrong_alias.code.as_str(), "precondition_failed");
+  assert_eq!(
+    wrong_alias.reason(),
+    Some(crate::workspace::REASON_STALE_BINDING)
+  );
+
+  // A workspace result call cannot silently become node-scoped under a
+  // workspace binding.
+  let node_scoped = result_bound(
+    &writer,
+    METHOD_RESULT_READ,
+    "caller",
+    None,
+    &id,
+    Some(binding_for("proj", Some(&current))),
+  )
+  .unwrap_err();
+  assert_eq!(
+    node_scoped.reason(),
+    Some(crate::workspace::REASON_STALE_BINDING)
+  );
+
+  // The same alias rebound to another root is another owner: even with the
+  // current registration token, the old result is not read there.
+  close_alias(&writer, "proj");
+  let moved = open_named(&writer, &other_root, "proj");
+  let moved_token = moved.registration.clone().expect("registration token");
+  let unavailable = result_bound(
+    &writer,
+    METHOD_RESULT_READ,
+    "caller",
+    Some("proj"),
+    &id,
+    Some(binding_for("proj", Some(&moved_token))),
+  )
+  .unwrap_err();
+  assert_eq!(unavailable.code.as_str(), "gone");
+  assert_eq!(unavailable.reason(), Some(REASON_RESULT_UNAVAILABLE));
+}
+
+#[tokio::test]
+async fn a_real_dispatcher_refuses_bound_result_access_against_absent_or_stale_registration() {
+  let storage = temp_dir("result-dispatcher-store");
+  let root = temp_dir("result-dispatcher-root");
+  let other_root = temp_dir("result-dispatcher-other");
+  let writer = Arc::new(backend(&storage));
+  let opened = open_named(&writer, &root, "proj");
+  let old = opened.registration.clone().expect("registration token");
+  let id = produce(&writer, Some("proj"), &root, false).await;
+
+  let (mut dispatcher, mut answers) = linked(Arc::clone(&writer) as Arc<dyn Backend>);
+
+  // Absent workspace under a pinned registration: precondition_failed, never
+  // gone (which would tell the caller the result was retired).
+  close_alias(&writer, "proj");
+  let absent = dispatched(
+    &mut dispatcher,
+    &mut answers,
+    result_request(
+      METHOD_RESULT_READ,
+      "caller",
+      Some("proj"),
+      &id,
+      Some(binding_for("proj", Some(&old))),
+    ),
+  )
+  .await;
+  let Response::Err { error, .. } = absent else {
+    panic!("an absent bound workspace must refuse: {absent:?}");
+  };
+  assert_eq!(error.code.as_str(), "precondition_failed");
+  assert_eq!(error.reason(), Some(crate::workspace::REASON_STALE_BINDING));
+
+  // Same-root reopen: the old token stays stale, the current token reads the
+  // result at the durable owner.
+  let reopened = open_named(&writer, &root, "proj");
+  let current = reopened.registration.clone().expect("registration token");
+  let stale = dispatched(
+    &mut dispatcher,
+    &mut answers,
+    result_request(
+      METHOD_RESULT_READ,
+      "caller",
+      Some("proj"),
+      &id,
+      Some(binding_for("proj", Some(&old))),
+    ),
+  )
+  .await;
+  let Response::Err { error, .. } = stale else {
+    panic!("a stale bound result call must refuse: {stale:?}");
+  };
+  assert_eq!(error.code.as_str(), "precondition_failed");
+  assert_eq!(error.reason(), Some(crate::workspace::REASON_STALE_BINDING));
+  let fresh = dispatched(
+    &mut dispatcher,
+    &mut answers,
+    result_request(
+      METHOD_RESULT_READ,
+      "caller",
+      Some("proj"),
+      &id,
+      Some(binding_for("proj", Some(&current))),
+    ),
+  )
+  .await;
+  let Response::Ok { result, .. } = fresh else {
+    panic!("the current registration reads the result: {fresh:?}");
+  };
+  assert!(result["text"].as_str().unwrap().contains("retained output"));
+
+  // Another root under the same alias does not inherit the old owner.
+  close_alias(&writer, "proj");
+  let moved = open_named(&writer, &other_root, "proj");
+  let moved_token = moved.registration.clone().expect("registration token");
+  let unavailable = dispatched(
+    &mut dispatcher,
+    &mut answers,
+    result_request(
+      METHOD_RESULT_READ,
+      "caller",
+      Some("proj"),
+      &id,
+      Some(binding_for("proj", Some(&moved_token))),
+    ),
+  )
+  .await;
+  let Response::Err { error, .. } = unavailable else {
+    panic!("an unrelated root must not read the old result: {unavailable:?}");
+  };
+  assert_eq!(error.code.as_str(), "gone");
+  assert_eq!(error.reason(), Some(REASON_RESULT_UNAVAILABLE));
 }

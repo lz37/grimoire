@@ -17,11 +17,12 @@ fn page() -> ReadPage {
 fn search_params_carry_the_workspace_scan_bound_and_case_switch() {
   assert_eq!(
     to_json(SearchGlobParams {
-      path: "/home/dev/proj".to_string(),
+      path: Some("/home/dev/proj".to_string()),
       pattern: "src/**/*.ts".to_string(),
       workspace: None,
       max_results: Some(200),
       selector: None,
+      program_bytes: None,
     }),
     json!({
         "path": "/home/dev/proj",
@@ -32,11 +33,12 @@ fn search_params_carry_the_workspace_scan_bound_and_case_switch() {
   // An absent bound keeps every match, so the key is not written at all.
   assert_eq!(
     to_json(SearchGlobParams {
-      path: "/home/dev/proj".to_string(),
+      path: Some("/home/dev/proj".to_string()),
       pattern: "*.rs".to_string(),
       workspace: None,
       max_results: None,
       selector: Some(vec!["folded:1-200".to_string()]),
+      program_bytes: None,
     }),
     json!({
         "path": "/home/dev/proj",
@@ -46,13 +48,14 @@ fn search_params_carry_the_workspace_scan_bound_and_case_switch() {
   );
   assert_eq!(
     to_json(SearchGrepParams {
-      path: "src".to_string(),
+      path: Some("src".to_string()),
       pattern: "TODO|FIXME".to_string(),
       include: Some("*.rs".to_string()),
       workspace: Some("proj".to_string()),
       mode: Some(GrepMode::Count),
       ignore_case: Some(true),
       selector: Some(vec!["1-20".to_string()]),
+      program_bytes: None,
     }),
     json!({
         "path": "src",
@@ -67,13 +70,14 @@ fn search_params_carry_the_workspace_scan_bound_and_case_switch() {
   // `content` is the default mode, so it stays off the wire.
   assert_eq!(
     to_json(SearchGrepParams {
-      path: "src".to_string(),
+      path: Some("src".to_string()),
       pattern: "todo".to_string(),
       include: None,
       workspace: None,
       mode: None,
       ignore_case: None,
       selector: None,
+      program_bytes: None,
     }),
     json!({ "path": "src", "pattern": "todo" })
   );
@@ -95,6 +99,7 @@ fn search_results_carry_one_page_and_the_rows_it_served() {
       total: 2,
       page: page(),
       workspace: Some("proj".to_string()),
+      program: None,
     }),
     json!({
         "path": "/home/dev/proj",
@@ -124,6 +129,7 @@ fn search_results_carry_one_page_and_the_rows_it_served() {
       total: 1,
       page: page(),
       workspace: None,
+      program: None,
     }),
     json!({
         "path": "/home/dev/proj",
@@ -158,6 +164,7 @@ fn search_results_carry_one_page_and_the_rows_it_served() {
       total: 1,
       page: page(),
       workspace: None,
+      program: None,
     })["rows"],
     json!({
         "mode": "count",
@@ -173,26 +180,83 @@ fn search_results_carry_one_page_and_the_rows_it_served() {
     to_json(line),
     json!({ "path": "/work/crlf.txt", "line": 2, "text": "two" })
   );
+
+  let programmed = to_json(SearchGlobResult {
+    path: "/home/dev/proj".to_string(),
+    matches: Vec::new(),
+    total: 0,
+    page: page(),
+    workspace: None,
+    program: Some(ProgramData::complete(json!({
+        "path": "/home/dev/proj",
+        "matches": [],
+        "total": 0,
+    }))),
+  });
+  assert_eq!(programmed["program"]["status"], json!("complete"));
+  assert_eq!(
+    programmed["program"]["value"],
+    json!({ "path": "/home/dev/proj", "matches": [], "total": 0 })
+  );
 }
 
 #[test]
 fn search_params_parse_without_the_optional_keys() {
   let glob: SearchGlobParams =
     serde_json::from_str(r#"{"path":"/tmp","pattern":"*.rs","max_results":10}"#).expect("parses");
+  assert_eq!(glob.path.as_deref(), Some("/tmp"));
   assert_eq!(glob.workspace, None);
   assert_eq!(glob.max_results, Some(10));
+  assert_eq!(glob.program_bytes, None);
   let unbounded: SearchGlobParams =
     serde_json::from_str(r#"{"path":"/tmp","pattern":"*.rs"}"#).expect("parses");
   assert_eq!(
     unbounded.max_results, None,
     "an absent bound keeps every match"
   );
+  let omitted: SearchGlobParams =
+    serde_json::from_str(r#"{"pattern":"*.rs"}"#).expect("an omitted path decodes");
+  assert_eq!(omitted.path, None);
+  assert_eq!(
+    to_json(omitted),
+    json!({ "pattern": "*.rs" }),
+    "an omitted path is absent, never an empty-string sentinel"
+  );
 
   let grep: SearchGrepParams =
     serde_json::from_str(r#"{"path":"/tmp","pattern":"x"}"#).expect("parses");
+  assert_eq!(grep.path.as_deref(), Some("/tmp"));
   assert_eq!(grep.ignore_case, None);
   assert_eq!(grep.include, None);
   assert_eq!(grep.workspace, None);
   assert_eq!(grep.mode, None, "an absent mode is the content document");
   assert_eq!(grep.selector, None);
+  assert_eq!(grep.program_bytes, None);
+  let omitted: SearchGrepParams =
+    serde_json::from_str(r#"{"pattern":"x","program_bytes":2048}"#).expect("parses");
+  assert_eq!(omitted.path, None);
+  assert_eq!(omitted.program_bytes, Some(2048));
+}
+
+#[test]
+fn an_explicit_null_search_path_is_rejected_not_treated_as_omitted() {
+  for text in [
+    r#"{"pattern":"*.rs","path":null}"#,
+    r#"{"pattern":"x","path":null}"#,
+  ] {
+    assert!(
+      serde_json::from_str::<SearchGlobParams>(text).is_err(),
+      "glob path null must not decode as omitted: {text}"
+    );
+    assert!(
+      serde_json::from_str::<SearchGrepParams>(text).is_err(),
+      "grep path null must not decode as omitted: {text}"
+    );
+  }
+  let glob: SearchGlobParams =
+    serde_json::from_str(r#"{"pattern":"*.rs","path":""}"#).expect("empty is a supplied string");
+  assert_eq!(glob.path.as_deref(), Some(""), "empty is not omitted");
+  let grep: SearchGrepParams =
+    serde_json::from_str(r#"{"pattern":"x","path":""}"#).expect("empty is a supplied string");
+  assert_eq!(grep.path.as_deref(), Some(""), "empty is not omitted");
 }

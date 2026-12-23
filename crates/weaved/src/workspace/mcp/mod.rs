@@ -104,14 +104,16 @@ use sigil_protocol::rpc::mcp::{
 };
 use sigil_protocol::rpc::result::{FactPart, FactPartKind, Facts};
 use sigil_protocol::rpc::shared::{
-  DEFAULT_RESULT_BYTES, REASON_INVALID_PARAMS, REASON_TASK_FAILED,
+  DEFAULT_RESULT_BYTES, ProgramData, REASON_INVALID_PARAMS, REASON_TASK_FAILED,
 };
 
 pub use self::config::McpServer;
 pub(crate) use self::config::{McpTransport, discover};
 use self::manager::ReloadJob;
 pub use self::manager::{McpCloseReport, McpRuntime, REASON_MCP_RELOAD_IN_PROGRESS};
-use crate::exec::{StreamTask, Terminal, cancelled, deadline_error, decode, encode};
+use crate::exec::{
+  REASON_RESULT_UNAVAILABLE, StreamTask, Terminal, cancelled, deadline_error, decode, encode,
+};
 use crate::stream::{Channel, EndReason, GROUP_BYTES, Stream, StreamStore, Verdict};
 use crate::workspace::Registry;
 
@@ -706,6 +708,8 @@ pub fn resource(
           parts: facts_of(&answer.blocks, false),
           ..Facts::default()
         },
+        // Only a tool call opts into program data.
+        program: None,
       })
     },
   ))
@@ -731,17 +735,27 @@ pub fn call(
         }
         McpScope::Node => crate::stream::ResultOwner::node(agent.as_deref()),
       };
+      let program_bytes = params.program_bytes;
       let server = select_one(&workspace, &params.server)?;
+      // A budget the node cannot honour is a refused request, never something
+      // that runs the tool and fails afterwards.
+      let budget = response_budget(&streams, params.max_bytes)?;
       let answer = runtime
         .call(&workspace, server, &params.tool, params.arguments)
         .await?;
-      bounded(
-        &streams,
-        owner,
-        params.max_bytes,
-        answer.result,
-        &answer.blocks,
-      )
+      // Program data is the upstream answer's own JSON, measured before the
+      // inline result is folded or a display summary replaces it. No program
+      // request means no copy of that answer.
+      let program = program_bytes.map(|max_bytes| {
+        if ProgramData::fits(&answer.result, max_bytes) {
+          ProgramData::complete(answer.result.clone())
+        } else {
+          ProgramData::limit()
+        }
+      });
+      let mut result = bounded(&streams, owner, budget, answer.result, &answer.blocks)?;
+      result.program = program;
+      Ok(result)
     },
   ))
 }
@@ -788,11 +802,10 @@ fn response_budget(
 fn bounded(
   streams: &Arc<StreamStore>,
   owner: crate::stream::ResultOwner,
-  max_bytes: Option<u64>,
+  budget: u64,
   value: serde_json::Value,
   blocks: &[Block],
 ) -> Result<McpResult, ProtocolError> {
-  let budget = response_budget(streams, max_bytes)?;
   let stream = Stream::foreground(Arc::clone(streams), Some(owner.key()), budget);
   let mut truncated = false;
   'blocks: for block in blocks {
@@ -826,6 +839,11 @@ fn bounded(
   } else {
     EndReason::SourceEnd
   });
+  // A stream whose spill or close could not reach storage stays open; the
+  // upstream already answered, so the caller must not replay the tool call.
+  if !stream.closed() {
+    return Err(result_unavailable_after_execution());
+  }
   let id = stream.id();
   // `stored` describes the node-owned result, so it is only true when one exists:
   // a fitting answer carries its blocks in `value` and stores none of them.
@@ -842,10 +860,31 @@ fn bounded(
           && !facts.partial_first_line,
         parts: facts.parts.clone(),
       };
-      encode_value(summary)?
+      encode_value(summary).map_err(|_| result_unavailable_after_execution())?
     }
   };
-  Ok(McpResult { value, id, facts })
+  Ok(McpResult {
+    value,
+    id,
+    facts,
+    program: None,
+  })
+}
+
+/// The upstream answered, but the answer could not be boxed or stored.
+///
+/// This is deliberately distinct from a refusal before dispatch and from an
+/// upstream failure: the tool may already have had its effect, so a caller must
+/// not retry it to "recover" the result.
+fn result_unavailable_after_execution() -> ProtocolError {
+  ProtocolError::new(
+    ErrorCode::Gone,
+    "the MCP tool call completed, but its result could not be stored; do not repeat the tool call",
+  )
+  .with_data(json!({
+    "reason": REASON_RESULT_UNAVAILABLE,
+    "execution_completed": true,
+  }))
 }
 
 /// The per-block half of the facts, in response order.

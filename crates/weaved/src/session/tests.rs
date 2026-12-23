@@ -1,9 +1,11 @@
 use sigil_protocol::auth::auth_payload_current;
 use sigil_protocol::frame::{
-  Cancel, Challenge, Heartbeat, Request, SigilToWeaved, WeavedToSigil, Welcome,
+  Cancel, Challenge, Heartbeat, Request, Response, ResultRetention, SigilToWeaved, WeavedToSigil,
+  Welcome,
 };
 use sigil_protocol::nonce::{NONCE_BYTES, Nonce};
 use sigil_protocol::rpc::methods::METHOD_NODE_PING;
+use sigil_protocol::rpc::workspace::RequestBinding;
 use sigil_protocol::version::{
   CLOSE_BAD_FRAME, CLOSE_VERSION_MISMATCH, HEARTBEAT_PING_INTERVAL_MS, HEARTBEAT_PONG_TIMEOUT_MS,
   PROTOCOL_VERSION,
@@ -15,6 +17,14 @@ use crate::identity::{Identity, verify_auth};
 const NODE_ID: &str = "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f";
 const REQUEST_ID: &str = "01JBQ6Z3K8V7Q2N4M5X6P7R8S9";
 
+fn retention() -> ResultRetention {
+  ResultRetention {
+    store_id: None,
+    idle_ttl_ms: 3_600_000,
+    max_lifetime_ms: 86_400_000,
+  }
+}
+
 fn new_session() -> Session {
   Session::new(
     Identity::generate().expect("entropy available"),
@@ -22,6 +32,7 @@ fn new_session() -> Session {
     "win-box".to_string(),
     String::new(),
     String::new(),
+    retention(),
     Surface::default(),
   )
 }
@@ -60,6 +71,23 @@ fn request(method: &str) -> SigilToWeaved {
     params: serde_json::json!({}),
     agent: Some("agent-7f3".to_string()),
     session: Some("sess-2a1".to_string()),
+    binding: None,
+    deadline_ms: 5_000,
+  })
+}
+
+fn bound_request(node_id: &str) -> SigilToWeaved {
+  SigilToWeaved::Request(Request {
+    id: REQUEST_ID.to_string(),
+    method: METHOD_NODE_PING.to_string(),
+    params: serde_json::json!({}),
+    agent: Some("agent-7f3".to_string()),
+    session: Some("sess-2a1".to_string()),
+    binding: Some(RequestBinding {
+      node_id: node_id.to_string(),
+      workspace: None,
+      registration: None,
+    }),
     deadline_ms: 5_000,
   })
 }
@@ -108,6 +136,34 @@ fn start_emits_the_hello_identity() {
     hello.capabilities.is_empty(),
     "node.ping is not a capability"
   );
+  assert_eq!(hello.result_retention, Some(retention()));
+}
+
+#[test]
+fn the_result_retention_reaches_hello() {
+  let advertised = ResultRetention {
+    store_id: None,
+    idle_ttl_ms: 12_345,
+    max_lifetime_ms: 67_890,
+  };
+  let session = Session::new(
+    Identity::generate().expect("entropy available"),
+    NODE_ID.to_string(),
+    "win-box".to_string(),
+    String::new(),
+    String::new(),
+    advertised.clone(),
+    Surface::default(),
+  );
+  let WeavedToSigil::Hello(hello) = session.start() else {
+    panic!("hello must be the first frame");
+  };
+  assert_eq!(hello.result_retention, Some(advertised));
+  let value = serde_json::to_value(&hello).expect("serialises");
+  assert_eq!(
+    value["result_retention"],
+    serde_json::json!({ "idle_ttl_ms": 12_345, "max_lifetime_ms": 67_890 })
+  );
 }
 
 #[test]
@@ -137,6 +193,7 @@ fn the_surface_is_published_verbatim() {
     "win-box".to_string(),
     String::new(),
     String::new(),
+    retention(),
     surface.clone(),
   );
   let WeavedToSigil::Hello(hello) = session.start() else {
@@ -154,6 +211,7 @@ fn the_configured_machine_reaches_hello() {
     "win-box".to_string(),
     String::new(),
     "desk-1".to_string(),
+    retention(),
     Surface::default(),
   );
   let WeavedToSigil::Hello(hello) = session.start() else {
@@ -174,6 +232,7 @@ fn the_configured_description_reaches_hello() {
     "win-box".to_string(),
     "Line one.\nLine two.".to_string(),
     String::new(),
+    retention(),
     Surface::default(),
   );
   let WeavedToSigil::Hello(hello) = session.start() else {
@@ -237,14 +296,14 @@ fn welcome_must_match_version_and_node_id() {
   // The previous version is refused rather than served a frame shape this
   // build no longer honours.
   assert_eq!(
-    session.on_frame(welcome(NODE_ID, "2")),
+    session.on_frame(welcome(NODE_ID, "3")),
     Action::Close {
       code: CLOSE_VERSION_MISMATCH
     }
   );
   assert_eq!(session.phase(), Phase::AwaitWelcome);
   assert_eq!(
-    session.on_frame(welcome(NODE_ID, "4")),
+    session.on_frame(welcome(NODE_ID, "5")),
     Action::Close {
       code: CLOSE_VERSION_MISMATCH
     }
@@ -401,4 +460,36 @@ fn text_frames_drive_the_whole_handshake() {
     panic!("a ready request must reach the dispatcher");
   };
   assert_eq!(handed.id, REQUEST_ID);
+}
+
+#[test]
+fn a_request_bound_to_another_node_is_rejected_before_dispatch() {
+  let mut session = established();
+  let action = session.on_frame(bound_request("00000000-0000-0000-0000-000000000000"));
+  let Action::Send(frame) = action else {
+    panic!("a stale node binding must be answered, not dispatched: {action:?}");
+  };
+  let WeavedToSigil::Response(Response::Err { id, error }) = *frame else {
+    panic!("a rejected request answers with an error response");
+  };
+  assert_eq!(id, REQUEST_ID);
+  assert_eq!(error.code.as_str(), "precondition_failed");
+  assert_eq!(error.reason(), Some(crate::exec::REASON_STALE_NODE));
+  let data = error.data.expect("structured data");
+  assert_eq!(data["reason"], "stale_node");
+  assert!(
+    data.get("node_id").is_none(),
+    "the refusal never echoes a node identity"
+  );
+}
+
+#[test]
+fn a_request_bound_to_this_node_or_unbound_reaches_the_dispatcher() {
+  let mut session = established();
+  for frame in [bound_request(NODE_ID), request(METHOD_NODE_PING)] {
+    let Action::Request(handed) = session.on_frame(frame) else {
+      panic!("a current or unbound request must reach the dispatcher");
+    };
+    assert_eq!(handed.id, REQUEST_ID);
+  }
 }

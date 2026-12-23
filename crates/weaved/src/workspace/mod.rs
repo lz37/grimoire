@@ -127,6 +127,10 @@ pub const REASON_NAME_TAKEN: &str = "name_taken";
 /// `data.reason` for a name no registration on this node holds.
 pub const REASON_UNKNOWN_WORKSPACE: &str = "unknown_workspace";
 
+/// `data.reason` for work resolved against a workspace registration that has
+/// since been closed, reopened, or reloaded.
+pub const REASON_STALE_BINDING: &str = "stale_registration";
+
 /// `data.detail` for a workspace-relative path that is absolute instead.
 pub const DETAIL_ABSOLUTE: &str = "absolute";
 
@@ -247,8 +251,9 @@ pub fn begin_close(state: &mut WorkspaceState, caller: &str) -> Result<(), Close
 ///
 /// A guard is entered under the registry's read lock, which is the same lock a
 /// close takes to write `Closing`: either the guard exists before admission and
-/// is drained, or admission happened first and the guard is refused. The count
-/// is a `watch` channel so a close can wait for zero without a lost wakeup.
+/// is drained, or admission happened first and the guard is refused. The atomic
+/// count is the truth; the `watch` channel only wakes a waiter so concurrent
+/// enter/leave publications cannot decide whether the drain is complete.
 #[derive(Debug)]
 pub struct Activity {
   in_flight: AtomicUsize,
@@ -286,7 +291,9 @@ impl Activity {
   pub async fn drained(&self) {
     let mut changed = self.changed.subscribe();
     loop {
-      if *changed.borrow_and_update() == 0 {
+      // The watch value can be a stale publication from a racing enter/leave;
+      // only the atomic count says how many guards are actually alive.
+      if self.in_flight.load(Ordering::Acquire) == 0 {
         return;
       }
       if changed.changed().await.is_err() {
@@ -317,7 +324,7 @@ impl Drop for WorkGuard {
 ///
 /// The map is the whole state: nothing here is written to disk, and the lock is
 /// the only coordination between concurrent requests.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Registry {
   workspaces: RwLock<BTreeMap<String, Workspace>>,
   watches: std::sync::OnceLock<config_watch::WatchSet>,
@@ -329,6 +336,10 @@ pub struct Registry {
   /// The node-resident MCP scope: configured once, re-read only by an explicit
   /// node reload. It is not a workspace and never participates in one.
   node: RwLock<NodeMcp>,
+  /// Random identity of this registry instance. A restarted node process gets a
+  /// new one, so a registration token cannot repeat across restarts even when
+  /// its in-memory counter starts again at zero.
+  instance: String,
   next_registration: AtomicU64,
   environment: Arc<EnvironmentConfig>,
 }
@@ -365,6 +376,10 @@ struct Workspace {
   path: PathBuf,
   display: String,
   registration: u64,
+  /// Durable wire identity of this registration: `instance:registration`.
+  /// Unlike the in-memory `registration` counter, this is distinct across
+  /// process restarts as well as reopen and reload.
+  registration_token: String,
   /// Configured servers, with everything needed to start the one this slice
   /// runs. Their wire status is `stopped` here: this registry starts nothing.
   lsp: Vec<LspServer>,
@@ -393,6 +408,7 @@ impl Workspace {
       status: WorkspaceStatus::Stopped,
       lifecycle,
       holder_count,
+      registration: Some(self.registration_token.clone()),
       lsp: self.lsp.iter().map(LspServer::service).collect(),
       mcp: self.mcp.iter().map(McpServer::service).collect(),
       environment: Some(sigil_protocol::rpc::workspace::WorkspaceEnvironment {
@@ -479,6 +495,12 @@ fn merge_servers(
   merged
 }
 
+impl Default for Registry {
+  fn default() -> Self {
+    Self::with_node_mcp(EnvironmentConfig::default(), None, Vec::new())
+  }
+}
+
 impl Registry {
   /// An empty registry whose opens resolve no direnv.
   #[cfg(test)]
@@ -518,9 +540,20 @@ impl Registry {
         root,
         servers,
       }),
+      instance: uuid::Uuid::new_v4().to_string(),
       next_registration: AtomicU64::new(0),
       environment: Arc::new(environment),
     }
+  }
+
+  /// Allocate the next registration counter and its durable wire token.
+  ///
+  /// The token binds one registration to this process instance: a new open,
+  /// reopen, reload or process restart produces a different value, so a caller
+  /// cannot prove identity with the in-process counter alone.
+  fn allocate_registration(&self) -> (u64, String) {
+    let id = self.next_registration.fetch_add(1, Ordering::Relaxed);
+    (id, format!("{}:{id}", self.instance))
   }
 
   /// Register `params.path` under `params.name` (or its basename) as the
@@ -593,10 +626,12 @@ impl Registry {
       return lease(existing, &name, agent);
     }
     conflict(&guard, &name, &canonical)?;
+    let (registration, registration_token) = self.allocate_registration();
     let workspace = Workspace {
       path: canonical,
       display,
-      registration: self.next_registration.fetch_add(1, Ordering::Relaxed),
+      registration,
+      registration_token,
       lsp: services.lsp,
       mcp: services.mcp,
       environment,
@@ -634,11 +669,38 @@ impl Registry {
   ///
   /// `Ok(None)` means the name is not registered: the caller's own lookup then
   /// produces the `ws_unknown` answer every workspace method already gives.
+  #[cfg(test)]
   pub fn begin_work(&self, name: &str) -> Result<Option<WorkGuard>, ProtocolError> {
+    self.begin_work_for(name, None)
+  }
+
+  /// Admit workspace work only against the registration the caller resolved.
+  ///
+  /// A closing or reopened registration keeps the same name and possibly the
+  /// same root, so the durable token is what distinguishes the target the
+  /// caller resolved from a newer one. A stale token is refused before any
+  /// work starts, and before a closing check that might otherwise join a
+  /// different registration's state.
+  pub fn begin_work_for(
+    &self,
+    name: &str,
+    expected_registration: Option<&str>,
+  ) -> Result<Option<WorkGuard>, ProtocolError> {
     let guard = self.read();
     let Some(workspace) = guard.get(name) else {
+      // A pinned registration cannot be admitted against a name that no
+      // longer resolves: letting it through unguarded would let the work
+      // proceed and resolve against a reopened registration under the name.
+      if expected_registration.is_some() {
+        return Err(stale_binding(name));
+      }
       return Ok(None);
     };
+    if let Some(expected) = expected_registration
+      && workspace.registration_token != expected
+    {
+      return Err(stale_binding(name));
+    }
     match workspace.state {
       WorkspaceState::Open { .. } => Ok(Some(workspace.activity.enter())),
       WorkspaceState::Closing { .. } => Err(closing(name)),
@@ -651,13 +713,32 @@ impl Registry {
   /// nothing was touched, or the state is `Closing` before any caller can admit
   /// new work. A caller retrying a closing workspace joins or resumes the
   /// cleanup instead of being told it is already closing.
+  #[cfg(test)]
   pub fn begin_close(&self, name: &str, caller: &str) -> Result<CloseAdmission, ProtocolError> {
+    self.begin_close_for(name, caller, None)
+  }
+
+  /// Admit a graceful close only for the registration the caller resolved.
+  ///
+  /// A delayed close must not close a newer registration under the same name:
+  /// the token check and the state transition happen under one write lock.
+  pub fn begin_close_for(
+    &self,
+    name: &str,
+    caller: &str,
+    expected_registration: Option<&str>,
+  ) -> Result<CloseAdmission, ProtocolError> {
     let mut closers = self.closers();
     let mut guard = self.write();
     if !guard.contains_key(name) {
       return Err(unknown(name, &guard));
     }
     let workspace = guard.get_mut(name).expect("checked above");
+    if let Some(expected) = expected_registration
+      && workspace.registration_token != expected
+    {
+      return Err(stale_binding(name));
+    }
     match begin_close(&mut workspace.state, caller) {
       Ok(()) => {}
       Err(CloseError::InUse {
@@ -820,22 +901,32 @@ impl Registry {
   /// processes started from the configuration it replaced are not this one's.
   #[cfg(test)]
   pub fn reload(&self, params: &WorkspaceNameParams) -> Result<Registration, ProtocolError> {
-    self.reload_with_deadline(params, None)
+    self.reload_for(params, None, None)
   }
 
-  /// Re-read a workspace with an optional caller deadline, used by requests
-  /// whose direnv resolution can block.
-  pub fn reload_with_deadline(
+  /// Re-read a workspace only when it is still the registration the caller
+  /// resolved. A stale token is refused both before and after the file read.
+  pub fn reload_for(
     &self,
     params: &WorkspaceNameParams,
     request_deadline: Option<std::time::Duration>,
+    expected_registration: Option<&str>,
   ) -> Result<Registration, ProtocolError> {
-    let (root, registration) = {
+    let (root, registration, registration_token) = {
       let guard = self.read();
       let workspace = guard
         .get(&params.name)
         .ok_or_else(|| unknown(&params.name, &guard))?;
-      (workspace.path.clone(), workspace.registration)
+      if let Some(expected) = expected_registration
+        && workspace.registration_token != expected
+      {
+        return Err(stale_binding(&params.name));
+      }
+      (
+        workspace.path.clone(),
+        workspace.registration,
+        workspace.registration_token.clone(),
+      )
     };
 
     let services = Services::discover(&root)?;
@@ -846,11 +937,19 @@ impl Registry {
     let Some(workspace) = guard.get_mut(&params.name) else {
       return Err(unknown(&params.name, &guard));
     };
-    if workspace.path != root || workspace.registration != registration {
+    if workspace.path != root
+      || workspace.registration != registration
+      || workspace.registration_token != registration_token
+    {
       // Closed and reopened while the configuration was being read; that
       // parse does not describe the new registration, even when its root
       // is the same directory.
       return Err(unknown(&params.name, &guard));
+    }
+    if let Some(expected) = expected_registration
+      && workspace.registration_token != expected
+    {
+      return Err(stale_binding(&params.name));
     }
     // A reload is new business: the services it replaces are the ones a close
     // has already promised to end.
@@ -863,7 +962,9 @@ impl Registry {
     // A reload is a new generation: the processes started from the previous
     // configuration belong to an identity that no longer describes the
     // workspace, so a later stop of the old one cannot end the new one's.
-    workspace.registration = self.next_registration.fetch_add(1, Ordering::Relaxed);
+    let (registration, registration_token) = self.allocate_registration();
+    workspace.registration = registration;
+    workspace.registration_token = registration_token;
     if let Some(watches) = self.watches.get() {
       watches.remove(&params.name, &workspace.path);
       watches.subscribe(
@@ -996,6 +1097,34 @@ impl Registry {
     Ok(workspace.path.clone())
   }
 
+  /// The root of one workspace for a stored-result call, checking the bound
+  /// registration under the same lock that resolves the root.
+  ///
+  /// A pinned registration that no longer holds `name` — including a name that
+  /// is currently absent — is `stale_binding`, never `Ok(None)`: a bound result
+  /// call must not resolve its durable owner against a replacement. An unbound
+  /// call keeps the alias-only lookup, where a missing name has no owner.
+  pub fn result_root(
+    &self,
+    name: &str,
+    expected_registration: Option<&str>,
+  ) -> Result<Option<PathBuf>, ProtocolError> {
+    let guard = self.read();
+    let Some(workspace) = guard.get(name) else {
+      return if expected_registration.is_some() {
+        Err(stale_binding(name))
+      } else {
+        Ok(None)
+      };
+    };
+    if let Some(expected) = expected_registration
+      && workspace.registration_token != expected
+    {
+      return Err(stale_binding(name));
+    }
+    Ok(Some(workspace.path.clone()))
+  }
+
   /// The MCP servers one workspace configures, with the identity of the
   /// registration they belong to and the root every child is started in.
   pub fn mcp(&self, name: &str) -> Result<McpWorkspace, ProtocolError> {
@@ -1068,6 +1197,41 @@ impl Registry {
       .read()
       .get(name)
       .map(|workspace| workspace.registration)
+  }
+
+  /// The durable wire identity of one workspace's current registration.
+  ///
+  /// `None` means no registration holds the name. A stopped server, a result
+  /// or a notice compares this token to the registration it was resolved
+  /// against; the in-memory counter alone cannot survive a restart.
+  pub fn registration_token(&self, name: &str) -> Option<String> {
+    self
+      .read()
+      .get(name)
+      .map(|workspace| workspace.registration_token.clone())
+  }
+
+  /// One workspace status snapshot, refused when the registration it describes
+  /// is not the registration the caller resolved.
+  pub fn status_snapshot_for(
+    &self,
+    name: &str,
+    family: Option<sigil_protocol::rpc::workspace::ConfigChangeFamily>,
+    expected_registration: Option<&str>,
+  ) -> Result<
+    (
+      Registration,
+      Option<Vec<sigil_protocol::rpc::workspace::ConfigChange>>,
+    ),
+    ProtocolError,
+  > {
+    let snapshot = self.status_snapshot(name, family)?;
+    if let Some(expected) = expected_registration
+      && snapshot.0.info.registration.as_deref() != Some(expected)
+    {
+      return Err(stale_binding(name));
+    }
+    Ok(snapshot)
   }
 
   /// The LSP servers one workspace configures, in name order.
@@ -1458,6 +1622,22 @@ fn unknown(name: &str, workspaces: &BTreeMap<String, Workspace>) -> ProtocolErro
       "reason": REASON_UNKNOWN_WORKSPACE,
       "name": name,
       "known": workspaces.keys().collect::<Vec<_>>(),
+  }))
+}
+
+/// `precondition_failed` for a call resolved against a workspace registration
+/// that is no longer the current one under the same name.
+///
+/// The name and root may be identical after a reopen or reload; only the
+/// durable registration token proves the caller meant this registration.
+pub(crate) fn stale_binding(name: &str) -> ProtocolError {
+  ProtocolError::new(
+    ErrorCode::PreconditionFailed,
+    format!("workspace {name:?} was reopened or reloaded after this call was resolved"),
+  )
+  .with_data(json!({
+      "reason": REASON_STALE_BINDING,
+      "workspace": name,
   }))
 }
 

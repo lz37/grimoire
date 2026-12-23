@@ -37,9 +37,9 @@ async fn a_background_job_is_started_listed_read_and_killed() {
       Response::Ok { result, .. } => serde_json::from_value(result).expect("shape"),
       Response::Err { error, .. } => panic!("shell.start failed: {error:?}"),
     };
-    // The id is the result: two base-36 numbers, short enough to copy.
+    // The provider's job control id includes the store epoch.
     assert!(
-      started.id.contains('-') && started.id.len() <= 8,
+      result_core::is_id(&started.id),
       "the id names the result, got {}",
       started.id
     );
@@ -213,7 +213,7 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
 
   let server = tokio::spawn(async move {
     let mut socket = handshake(&listener, &node_id).await;
-    workspace_call(
+    let opened = workspace_call(
       &mut socket,
       "open",
       METHOD_WORKSPACE_OPEN,
@@ -221,6 +221,7 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
     )
     .await
     .expect("open a workspace covering the node job's directory");
+    let project_registration = opened.registration.expect("registration token");
     let mut started: Vec<(String, String, JobStatus)> = Vec::new();
     let mut notices = Vec::new();
 
@@ -273,6 +274,12 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
       let id = notify.data["id"].as_str().expect("id").to_string();
       let status = notify.data["status"].as_str().expect("status").to_string();
       assert!(notify.data["bytes"].as_u64().expect("bytes") > 0);
+      assert!(
+        notify.data["completed_ms"]
+          .as_i64()
+          .is_some_and(|ms| ms > 0),
+        "a finished notice carries its UTC completion time"
+      );
       let lines = notify.data["lines"].as_u64().expect("lines");
       if id == started[0].1 {
         assert_eq!(notify.data["workspace"], "project");
@@ -283,9 +290,15 @@ async fn a_finished_job_settles_with_its_exit_and_pushes_one_notice() {
             .to_string_lossy()
             .as_ref()
         );
+        assert_eq!(
+          notify.data["workspace_registration"],
+          serde_json::json!(project_registration),
+          "the notice names the registration that admitted the start"
+        );
       } else {
         assert!(notify.data.get("workspace").is_none());
         assert!(notify.data.get("workspace_root").is_none());
+        assert!(notify.data.get("workspace_registration").is_none());
       }
       assert_eq!(
         lines,

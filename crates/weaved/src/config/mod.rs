@@ -14,6 +14,7 @@
 //! [shells]                                       # optional, platform defaults
 //! bash = "/bin/bash"
 //! pwsh = "/opt/microsoft/powershell/7/pwsh"
+//! default_workdir = "/work"                      # optional node default directory
 //!
 //! [mcp]                                          # optional; idle reclamation off
 //! idle_ms = 900000
@@ -325,6 +326,12 @@ pub struct ShellConfig {
   pub pwsh: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub cmd: Option<String>,
+  /// Default working directory for node-scoped shell and search calls that
+  /// omit their path. Absent follows the node's execution-user home and
+  /// trusted startup directory; an explicit value is used strictly and never
+  /// silently replaced when it is unusable.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub default_workdir: Option<String>,
 }
 
 impl ShellConfig {
@@ -336,6 +343,7 @@ impl ShellConfig {
       && self.fish.is_none()
       && self.pwsh.is_none()
       && self.cmd.is_none()
+      && self.default_workdir.is_none()
   }
 
   pub fn get(&self, shell: ShellKind) -> Option<&str> {
@@ -374,6 +382,8 @@ pub enum ConfigError {
   BadNodeId(String),
   #[error("invalid {shell} shell path {path:?}: expected an absolute path")]
   BadShell { shell: String, path: String },
+  #[error("invalid shells.default_workdir {0:?}: expected a non-empty absolute path")]
+  BadDefaultWorkdir(String),
   #[error("invalid description: {0}")]
   BadDescription(String),
   #[error("invalid machine name: {0}")]
@@ -475,6 +485,11 @@ impl Config {
           path: path.to_string(),
         });
       }
+    }
+    if let Some(workdir) = &self.shells.default_workdir
+      && (workdir.is_empty() || workdir.contains('\0') || !Path::new(workdir).is_absolute())
+    {
+      return Err(ConfigError::BadDefaultWorkdir(workdir.clone()));
     }
     Ok(())
   }
