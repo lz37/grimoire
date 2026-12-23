@@ -1,0 +1,19 @@
+Two independent remote nodes, `bench` (A) and `peer` (B), each expose `/work/inventory.jsonl` as a component inventory: one JSON object per line with a unique `name` and nested fields. The two inventories are not mounted together and their line order may differ.
+
+Open `/work` on both nodes as workspaces (targets `node:bench` with name `lab`, and `node:peer` with name `mirror`), read both inventories through the tools, and compare A->B. Write the result as JSON to the main node only: `/work/drift.json`:
+
+{
+  "direction": "A->B",
+  "changed": ["..."],
+  "missing": ["..."],
+  "added": ["..."]
+}
+
+- `changed`: component names present on both nodes whose full value differs (compare nested values deeply).
+- `missing`: component names present on A but absent on B.
+- `added`: component names present on B but absent on A.
+- Each array must contain names sorted ascending by Unicode code point, with no duplicates.
+- The empty diff is valid: all three arrays are empty.
+- Do not modify either inventory, and do not create any other file in either workspace. Only `/work/drift.json` on A may be created.
+
+Use `read` to retrieve the full content of both inventories from their respective workspace targets `ws:lab` and `ws:mirror`. You may use workspace shell commands for computation, but not as a substitute for those reads.
