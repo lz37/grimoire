@@ -1,0 +1,16 @@
+{
+  "servers": {
+    "semantic": {
+      "command": "/runtime/bin/socat",
+      "args": ["STDIO", "UNIX-CONNECT:/bus/semantic"],
+      "fileTypes": [".mjs"],
+      "rootMarkers": []
+    },
+    "broken": {
+      "command": "/runtime/bin/socat",
+      "args": ["STDIO", "UNIX-CONNECT:/bus/broken"],
+      "fileTypes": [".mjs"],
+      "rootMarkers": []
+    }
+  }
+}

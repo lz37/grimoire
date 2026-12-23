@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "owner": {
+      "command": "/runtime/bin/socat",
+      "args": ["STDIO", "UNIX-CONNECT:/bus/owner"]
+    }
+  }
+}

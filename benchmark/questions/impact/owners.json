@@ -1,0 +1,9 @@
+{
+  "export const OWNER_KEY = 'ref-key:registry'": "impact-registry-decl",
+  "return OWNER_KEY": "impact-registry-read",
+  "import { OWNER_KEY } from './registry.mjs'": "impact-consumer-import",
+  "export const first = OWNER_KEY + ':first'": "impact-consumer-first",
+  "export const second = OWNER_KEY + ':second'": "impact-consumer-second",
+  "export const OWNER_KEY = 'ref-key:decoy'": "impact-decoy",
+  "// OWNER_KEY in this unrelated module is not a reference": "impact-decoy"
+}
