@@ -1,0 +1,135 @@
+import "../shared/Tool.pkl"
+
+import* "../*.pkl" as catalog
+
+// Kept outside the active catalog until a sandbox executor exists.
+tool = new Tool.Tool {
+  name = "code_mode"
+  description =
+    """
+    Run one async JavaScript function body in a cloud sandbox. Use `await` and return a JSON value.
+    Select `target("global")`, `target("node:name")` or `target("ws:name")` before each tool operation.
+    Use the target's `fs` for files. Other methods take one object with the tool's business arguments, without target or display selectors.
+    Methods return data, not display pages. Use `result_read` with the original target, id and selector to read a stored page.
+    Each call uses this Agent's current permissions. No recursive code_mode calls.
+    No local filesystem or network access. Use `mcp_tool_call` on a chosen target or `shell` on a node or workspace.
+    Network failures apply to that route only. LSP methods require a workspace.
+    For oversized script output, follow the returned `result_read` instructions instead of rerunning the script.
+    """
+  adapter = "code_mode.run"
+  resultable = true
+
+  parameters {
+    ["code"] =
+      Tool.string(
+        "JavaScript body, for example: return await target(\"ws:repo\").fs.readFile({path: \"README.md\"})",
+      )
+    ["timeout"] =
+      Tool.integer(
+        "Total budget in milliseconds, including tool calls. Inner timeouts keep their own units.",
+        1,
+      )
+  }
+
+  required {
+    "code"
+    "timeout"
+  }
+}
+
+// The default target is Agent state, not the receiver of a tool operation.
+local function accepts(source: Tool.Tool, kind: String): Boolean =
+  let (route = source.parameters.getOrNull("target"))
+    source.name != tool.name
+      && source.adapter != tool.adapter
+      && source.name != "set_default_target"
+      && route is Tool.TargetParameter
+      && route.kinds.toList().contains(kind)
+
+// Project only the JS inputs, not model-facing descriptions, paging flags or
+// storage policy. Fields inside MCP arguments are never routing instructions.
+local function acceptsField(source: Tool.Tool, key: String): Boolean =
+  key != "target" && (key != "selector" || source.adapter == "result.read")
+
+local function signature(source: Tool.Tool): Tool.ObjectParameter =
+  Tool.shape(
+    null,
+    new Mapping {
+      for (key, field in source.parameters) {
+        when (acceptsField(source, key)) {
+          [key] = field
+        }
+      }
+    },
+    new Listing {
+      for (key in source.required) {
+        when (acceptsField(source, key)) {
+          key
+        }
+      }
+    },
+  )
+
+local contracts: Listing<Tool.Tool> = new Listing {
+  for (_, entry in catalog) {
+    entry.output.value as Tool.Tool
+  }
+}
+
+// A receiver is not a permission grant. Check the caller on each operation,
+// reject an extra target and refuse re-entry at the trusted dispatcher.
+methods: Mapping<String, Mapping<String, Tool.ObjectParameter>> = new Mapping {
+  for (kind in Tool.allTargetKinds) {
+    [kind] = new Mapping {
+      for (source in contracts) {
+        when (accepts(source, kind) && !source.adapter.startsWith("fs.")) {
+          [source.name] = signature(source)
+        }
+      }
+    }
+  }
+}
+
+// Proposed data operations, never aliases for the display-oriented file tools.
+// The target owns paths, observations and mutation preconditions. No host fs.
+local pathFields: Mapping<String, Tool.Parameter> = new Mapping {
+  ["path"] =
+    Tool.string("Virtual on global, absolute on a node, relative to the workspace root on ws")
+}
+
+local pathRequired = new Listing { "path" }
+
+fs: Mapping<String, Mapping<String, Tool.ObjectParameter>> = new Mapping {
+  for (kind in Tool.allTargetKinds) {
+    [kind] = new Mapping {
+      ["readFile"] =
+        Tool.shape("Read the full UTF-8 text without display formatting", pathFields, pathRequired)
+      ["readdir"] = Tool.shape("List directory entries as data", pathFields, pathRequired)
+      ["writeFile"] =
+        Tool.shape(
+          "Create or replace a file subject to the target's version checks",
+          (pathFields) { ["content"] = Tool.string("Complete UTF-8 text") },
+          new Listing { "path"; "content" },
+        )
+      ["rm"] =
+        Tool.shape(
+          "Remove an entry on this target",
+          (pathFields) {
+            when (kind != "global") {
+              ["recursive"] = Tool.boolean("Allow removing a non-empty tree")
+            }
+          },
+          pathRequired,
+        )
+      for (source in contracts) {
+        when (accepts(source, kind) && (source.adapter == "fs.glob" || source.adapter == "fs.grep")) {
+          [source.name] = signature(source)
+        }
+      }
+    }
+  }
+}
+
+output {
+  value = tool
+}

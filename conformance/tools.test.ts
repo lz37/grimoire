@@ -412,6 +412,106 @@ void test('advisory producers, kinds, payloads, delivery, and wake policy are ex
   assert.deepEqual(getContract('wait').advisories, [])
 })
 
+const codeModeDraft = join(toolsDirectory, 'drafts', 'code_mode.pkl')
+
+function draftValue(expression: string): unknown {
+  const rendered = execFileSync(
+    getExePath(),
+    ['eval', '-f', 'json', '-x', `output.renderer.renderValue(${expression})`, codeModeDraft],
+    { encoding: 'utf8' },
+  )
+  return JSON.parse(rendered)
+}
+
+function assertMap(value: unknown): asserts value is Record<string, unknown> {
+  assert.ok(value && typeof value === 'object' && !Array.isArray(value))
+}
+
+void test('Code Mode declares stored output, not a selector that would rerun the script', () => {
+  const outer = draftValue('output.value')
+  assert.ok(isContract(outer))
+  assert.equal(outer.name, 'code_mode')
+  assert.equal(outer.resultable, true)
+  assert.equal(outer.next_selectable, false)
+  assert.deepEqual(Object.keys(outer.parameters).toSorted(), ['code', 'timeout'])
+  assert.equal(byName.has(outer.name), false)
+})
+
+void test('only stored result reads keep paging; ordinary JS methods keep business arguments', () => {
+  const signatures = draftValue('methods')
+  assertMap(signatures)
+  const excluded = new Set([
+    'read',
+    'write',
+    'edit',
+    'delete',
+    'get_default_target',
+    'glob',
+    'grep',
+    'set_default_target',
+  ])
+  for (const kind of ALL_TARGETS) {
+    const methods: unknown = signatures[kind]
+    assertMap(methods)
+    assert.equal(Object.hasOwn(methods, 'get_default_target'), false, kind)
+    const expected = contracts.filter(
+      ({ name, parameters }) => !excluded.has(name) && parameters.target?.kinds?.includes(kind),
+    )
+    assert.deepEqual(
+      Object.keys(methods).toSorted(),
+      expected.map(({ name }) => name),
+      kind,
+    )
+    for (const direct of expected) {
+      const method: unknown = methods[direct.name]
+      assertMap(method)
+      const { target: _, ...properties } = direct.parameters
+      if (direct.name !== 'result_read') delete properties.selector
+      assert.equal(method.additionalProperties, false)
+      assert.deepEqual(method.properties, properties, `${kind}.${direct.name}`)
+      assert.deepEqual(
+        method.required,
+        direct.required.filter((key) => key !== 'target'),
+      )
+    }
+  }
+})
+
+void test('target.fs exposes file data without display selectors or global tree operations', () => {
+  const signatures = draftValue('fs')
+  assertMap(signatures)
+  for (const kind of ALL_TARGETS) {
+    const fsMethods: unknown = signatures[kind]
+    assertMap(fsMethods)
+    const inputs: Record<string, string[]> = {
+      readFile: ['path'],
+      readdir: ['path'],
+      rm: ['path'],
+      writeFile: ['path', 'content'],
+    }
+    if (kind !== 'global') {
+      inputs.glob = ['path', 'pattern']
+      inputs.grep = ['path', 'pattern']
+    }
+    assert.deepEqual(Object.keys(fsMethods).toSorted(), Object.keys(inputs).toSorted())
+    for (const [name, required] of Object.entries(inputs)) {
+      const method: unknown = fsMethods[name]
+      assertMap(method)
+      assertMap(method.properties)
+      const fields = [...required]
+      if (name === 'rm' && kind !== 'global') fields.push('recursive')
+      if (name === 'grep') fields.push('mode')
+      assert.equal(method.additionalProperties, false)
+      assert.deepEqual(
+        Object.keys(method.properties).toSorted(),
+        fields.toSorted(),
+        `${kind}.fs.${name}`,
+      )
+      assert.deepEqual(method.required, required)
+    }
+  }
+})
+
 void test('all LSP tools are workspace-only and require a bounded second timeout', () => {
   const lspTools = contracts.filter(({ name }) => name.startsWith('lsp_'))
   assert.equal(lspTools.length, 15)
