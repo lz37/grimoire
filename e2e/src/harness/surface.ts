@@ -4,14 +4,42 @@ import path from 'node:path'
 
 import { REPO_ROOT } from './context.ts'
 import { readNdjson } from './events.ts'
+import { messageText } from './scripted.ts'
 
 import type { ProviderEntry } from './events.ts'
+import type { RawMessage } from './scripted.ts'
+
+export function lastMessages(dir: string, runId: string, delegated: boolean) {
+  const entry = readNdjson<ProviderEntry>(path.join(dir, runId + '-requests.ndjson')).findLast(
+    (item) => item.kind !== 'title' && Boolean(item.delegated) === delegated,
+  )
+  assert(entry, delegated ? 'missing final child request' : 'missing final parent request')
+  const file = path.join(dir, `${runId}-request-${String(entry.index)}.json`)
+  const body = JSON.parse(fs.readFileSync(file, 'utf8')) as { messages: RawMessage[] }
+  return body.messages
+}
+
+// A long result has only a prefix in dsh's JSON stream. Check its tail on
+// the actual provider request, not the preview or the host spill file.
+export function providerToolText(dir: string, runId: string, callId: string) {
+  const replies = lastMessages(dir, runId, false).filter(
+    (item) => item.role === 'tool' && item.tool_call_id === callId,
+  )
+  assert.equal(replies.length, 1, 'missing or ambiguous provider reply for ' + callId)
+  return messageText(replies[0])
+}
 
 // conformance/tools.test.ts enforces one declaration per same-named file.
 const names = fs
   .readdirSync(path.join(REPO_ROOT, 'conformance', 'tools'))
   .filter((name) => name.endsWith('.pkl'))
   .map((name) => path.basename(name, '.pkl'))
+const catalog = new Set(names)
+
+export function publicTool(tool: string) {
+  return catalog.has(tool) ? tool : 'other'
+}
+
 const anchor = 'Grimoire tools address one target:'
 const markers = [
   'Discover before calling.',

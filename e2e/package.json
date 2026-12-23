@@ -10,7 +10,7 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node --test src/full/checks.test.ts",
+    "test": "node --test src/*/*.test.ts",
     "e2e:recovery": "node src/bin/recovery.ts",
     "e2e:mode": "node src/bin/mode.ts",
     "e2e:net": "node src/bin/net.ts",

@@ -1,4 +1,5 @@
 import type { DshEvent, ToolRow } from '../harness/events.ts'
+import type { ScriptCall } from '../harness/scripted.ts'
 
 /** One assertion: the outcome, and the line printed when it fails. */
 export type Check = readonly [ok: boolean, detail: string]
@@ -9,6 +10,13 @@ export interface Step {
   readonly text?: string
   readonly delay_ms?: number
   readonly args?: Record<string, unknown> | '$FINISHED_JOB'
+  /** Several flat tool_calls in one assistant message. */
+  readonly calls?: readonly ScriptCall[]
+  /** Name of a trusted transform loaded by harness code; never code from this JSON. */
+  readonly transform?: string
+  readonly input?: unknown
+  /** Sticky phase for request accounting: solve, review or feedback. */
+  readonly phase?: string
 }
 
 export type NodeKey = 'a' | 'b'

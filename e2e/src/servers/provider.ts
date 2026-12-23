@@ -3,39 +3,69 @@ import http from 'node:http'
 import path from 'node:path'
 
 import { toolArguments } from '../harness/arguments.ts'
+import {
+  BYTE_ATTRIBUTION,
+  createRequestMeasurement,
+  measureRequest,
+  toolSurface,
+} from '../harness/metrics.ts'
+import {
+  loadTransforms,
+  messageText,
+  transformContext,
+  validateTransformResult,
+} from '../harness/scripted.ts'
 
-import type { Scenario } from '../mode/scenario.ts'
+import type { RequestMeasurementState } from '../harness/metrics.ts'
+import type { ScriptStep, ScriptedTransforms, TransformContext } from '../harness/scripted.ts'
 
-const [scenarioPath, logDir, runId, portText] = process.argv.slice(2)
+interface ProviderScenario {
+  readonly steps: readonly ScriptStep[]
+  readonly child?: { readonly task: string; readonly steps: readonly ScriptStep[] }
+}
+
+const [scenarioPath, logDir, runId, portText, transformModule] = process.argv.slice(2)
 if (
   scenarioPath === undefined ||
   logDir === undefined ||
   runId === undefined ||
   portText === undefined
 ) {
-  throw new Error('usage: provider.ts <scenario.json> <log-dir> <run-id> <port>')
+  throw new Error(
+    'usage: provider.ts <scenario.json> <log-dir> <run-id> <port> [trusted-transform-module]',
+  )
 }
 
 const port = Number(portText)
 const gate = process.env.E2E_GATE
-const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8')) as Pick<
-  Scenario,
-  'steps' | 'child'
->
+const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8')) as ProviderScenario
+// Runtime plugin loading: the trusted module path comes from harness code, never
+// from scenario JSON, request bodies or model output. A scenario only names an
+// entry in this table.
+const transforms: ScriptedTransforms =
+  transformModule === undefined ? {} : await loadTransforms(transformModule)
 const steps = [...scenario.steps]
 const childSteps = [...(scenario.child?.steps ?? [])]
 fs.mkdirSync(logDir, { recursive: true })
 const logPath = path.join(logDir, `${runId}-requests.ndjson`)
+const measurements: Record<'parent' | 'child', RequestMeasurementState> = {
+  parent: createRequestMeasurement(),
+  child: createRequestMeasurement(),
+}
+const surfaceRecorded = { parent: false, child: false }
 
 function record(entry: Record<string, unknown>): void {
   fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`)
 }
 
-function readBody(req: http.IncomingMessage): Promise<string> {
-  const { promise, resolve } = Promise.withResolvers<string>()
+function readBody(req: http.IncomingMessage): Promise<{ text: string; bytes: number }> {
+  const { promise, resolve } = Promise.withResolvers<{ text: string; bytes: number }>()
   const chunks: Buffer[] = []
   req.on('data', (chunk: Buffer) => chunks.push(chunk))
-  req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+  req.on('end', () => {
+    const buffer = Buffer.concat(chunks)
+    resolve({ text: buffer.toString('utf8'), bytes: buffer.length })
+  })
   return promise
 }
 
@@ -74,12 +104,13 @@ function base(model: string): Record<string, unknown> {
   return { id: 'chatcmpl-e2e', object: 'chat.completion.chunk', created: 0, model }
 }
 
-function toolCallChunks(
-  model: string,
-  name: string,
-  args: unknown,
-  callId: string,
-): Record<string, unknown>[] {
+interface OutgoingCall {
+  readonly tool: string
+  readonly args: unknown
+  readonly callId: string
+}
+
+function toolCallsChunks(model: string, calls: readonly OutgoingCall[]): Record<string, unknown>[] {
   return [
     {
       ...base(model),
@@ -88,14 +119,12 @@ function toolCallChunks(
           index: 0,
           delta: {
             role: 'assistant',
-            tool_calls: [
-              {
-                index: 0,
-                id: callId,
-                type: 'function',
-                function: { name, arguments: JSON.stringify(args) },
-              },
-            ],
+            tool_calls: calls.map((call, index) => ({
+              index,
+              id: call.callId,
+              type: 'function',
+              function: { name: call.tool, arguments: JSON.stringify(call.args) },
+            })),
           },
           finish_reason: null,
         },
@@ -118,12 +147,9 @@ function textChunks(model: string, text: string): Record<string, unknown>[] {
 interface Message {
   readonly role: string
   readonly content: string | readonly { text?: string }[] | null
-}
-
-function messageText(message: Message): string {
-  return typeof message.content === 'string'
-    ? message.content
-    : (message.content ?? []).map((block) => block.text).join('\n')
+  readonly tool_call_id?: string
+  readonly name?: string
+  readonly tool_calls?: unknown
 }
 
 /** Only a tool result or an actual completion message can supply a continuation. */
@@ -182,13 +208,15 @@ function substitute(value: unknown, messages: readonly Message[]): unknown {
       case '$RESULT_ID':
       case '$NEXT_SELECTOR': {
         const [, target, id, selector] = lastMatch(
-          /result_read \{ target: "([^"]+)", id: "([^"]+)", selector: (\[[^\]]*\])/u,
+          // A stored rejection wraps its readable text in a JSON string. dsh
+          // may clip the middle while preserving the tail and escaping quotes.
+          /result_read \{ target: \\?"([^"\\]+)\\?", id: \\?"([^"\\]+)\\?", selector: (\[[^\]]*\])/u,
         )
         return input === '$RESULT_TARGET'
           ? target
           : input === '$RESULT_ID'
             ? id
-            : JSON.parse(selector)
+            : JSON.parse(selector.replaceAll('\\"', '"'))
       }
       default:
         return input.includes('$JOB_ID')
@@ -204,12 +232,93 @@ function substitute(value: unknown, messages: readonly Message[]): unknown {
   return resolve(value)
 }
 
+interface ResolvedCall {
+  readonly tool: string
+  readonly args: unknown
+}
+
+type ResolvedStep =
+  | { readonly kind: 'calls'; readonly calls: readonly ResolvedCall[]; readonly multi: boolean }
+  | { readonly kind: 'text'; readonly text: string }
+
+function checkedCalls(value: unknown, label: string): readonly ResolvedCall[] {
+  if (!Array.isArray(value) || value.length === 0)
+    throw new Error(`${label} must be a non-empty array`)
+  return value.map((call, position) => {
+    if (typeof call !== 'object' || call === null)
+      throw new Error(`${label}[${position}] requires a string tool`)
+    const tool = 'tool' in call ? call.tool : undefined
+    if (typeof tool !== 'string') throw new Error(`${label}[${position}] requires a string tool`)
+    const args = 'args' in call ? call.args : undefined
+    return { tool, args }
+  })
+}
+
+async function resolveStep(
+  step: ScriptStep,
+  messages: readonly Message[],
+  context: () => TransformContext,
+  registry: ScriptedTransforms,
+): Promise<ResolvedStep> {
+  if (step.transform !== undefined) {
+    if (typeof step.transform !== 'string') throw new Error('step transform must be a string')
+    const transform = registry[step.transform]
+    if (transform === undefined) throw new Error(`unknown scripted transform: ${step.transform}`)
+    const result = validateTransformResult(await transform(context()))
+    if ('text' in result) return { kind: 'text', text: String(substitute(result.text, messages)) }
+    if ('calls' in result) {
+      const calls = checkedCalls(result.calls, 'transform calls')
+      return {
+        kind: 'calls',
+        multi: true,
+        calls: calls.map((call) => ({
+          tool: call.tool,
+          args: substitute(call.args ?? {}, messages),
+        })),
+      }
+    }
+    return {
+      kind: 'calls',
+      multi: false,
+      calls: [{ tool: result.tool, args: substitute(result.args ?? {}, messages) }],
+    }
+  }
+  if (step.calls !== undefined) {
+    const calls = checkedCalls(step.calls, 'step calls')
+    return {
+      kind: 'calls',
+      multi: true,
+      calls: calls.map((call) => ({
+        tool: call.tool,
+        args: substitute(call.args ?? {}, messages),
+      })),
+    }
+  }
+  if (step.tool !== undefined) {
+    if (typeof step.tool !== 'string') throw new Error('step tool must be a string')
+    return {
+      kind: 'calls',
+      multi: false,
+      calls: [{ tool: step.tool, args: substitute(step.args ?? {}, messages) }],
+    }
+  }
+  return { kind: 'text', text: String(substitute(step.text ?? 'ok', messages)) }
+}
+
 let received = 0
+let parentStep = 0
+let childStep = 0
+let parentPhase = 'solve'
+let childPhase = 'solve'
+let parentFinished = false
+let childFinished = false
 
 /**
  * The deterministic OpenAI-completions stub. Each non-title chat request
- * consumes one step: a `tool` step streams one tool call, a `text` step streams
- * one text answer, and `delay_ms` pauses before answering.
+ * consumes one step: a `tool` step streams one tool call, `calls` streams
+ * several flat tool_calls in one assistant message, a `text` step streams one
+ * text answer, a `transform` step derives its output from actual prior tool
+ * results, and `delay_ms` pauses before answering.
  */
 const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/v1/models') {
@@ -222,7 +331,7 @@ const server = http.createServer(async (req, res) => {
     return
   }
   const started = performance.now()
-  const bodyText = await readBody(req)
+  const { text: bodyText, bytes: bodyBytes } = await readBody(req)
   let body: Record<string, unknown>
   try {
     const parsed: unknown = JSON.parse(bodyText)
@@ -251,44 +360,121 @@ const server = http.createServer(async (req, res) => {
   const delegated =
     child !== undefined &&
     messages.some((m) => m.role === 'user' && messageText(m).includes(child.task))
-  const step = (delegated ? childSteps : steps).shift() ?? {
+  const branchSteps = delegated ? childSteps : steps
+  const stepIndex = delegated ? childStep : parentStep
+  const rawStep = branchSteps.shift()
+  const step: ScriptStep = rawStep ?? {
     text: `SCRIPT_EXHAUSTED after ${index} requests`,
   }
+  if (rawStep !== undefined) {
+    if (delegated) childStep += 1
+    else parentStep += 1
+  }
+  const priorPhase = delegated ? childPhase : parentPhase
+  const finished = delegated ? childFinished : parentFinished
+  let phase = priorPhase
+  if (typeof step.phase === 'string') phase = step.phase
+  else if (!delegated && finished && priorPhase === 'solve') phase = 'review'
+  if (delegated) childPhase = phase
+  else parentPhase = phase
+
   const observe = process.env.E2E_CALL_SHAPES === '1'
+  const measurement = observe
+    ? measureRequest(measurements[delegated ? 'child' : 'parent'], body, bodyBytes)
+    : undefined
+  let resolved: ResolvedStep
+  try {
+    resolved = await resolveStep(
+      step,
+      messages,
+      () =>
+        transformContext(messages, {
+          request: index,
+          step: stepIndex,
+          delegated,
+          phase,
+          input: step.input,
+        }),
+      transforms,
+    )
+  } catch (error) {
+    record({
+      index,
+      runId,
+      kind: 'script_error',
+      delegated,
+      phase,
+      error: error instanceof Error ? error.name : 'Error',
+    })
+    res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }).end('script error')
+    return
+  }
+  const callCount = resolved.kind === 'calls' ? resolved.calls.length : 0
+  const branch = delegated ? 'child' : 'parent'
+  const surface = observe && !surfaceRecorded[branch] ? toolSurface(body.tools) : undefined
+  const measured = measurement ?? {}
   record({
     index,
     runId,
-    kind: step.tool ? 'tool' : 'text',
+    kind: resolved.kind === 'calls' ? 'tool' : 'text',
     delegated,
+    phase,
     ...(observe
       ? {
           priorAssistant: messages.some((m) => m.role === 'assistant'),
           feedbackVisible: bodyText.includes('blame'),
+          ...measured,
+          toolCalls: callCount,
+          dedupKey: BYTE_ATTRIBUTION.dedupKey,
+          ...(surface === undefined ? {} : { surface }),
         }
       : { step }),
     tools,
     messageCount: Array.isArray(body.messages) ? body.messages.length : 0,
   })
+  if (surface !== undefined) surfaceRecorded[branch] = true
   if (!observe) fs.writeFileSync(path.join(logDir, `${runId}-request-${index}.json`), bodyText)
   if (step.delay_ms) await sleep(step.delay_ms)
 
-  if (step.tool) {
-    const args = substitute(step.args ?? {}, messages)
-    const callId = `call_${index}`
+  if (resolved.kind === 'calls') {
+    const callIds = resolved.multi
+      ? resolved.calls.map((_, position) => `call_${index}_${position}`)
+      : [`call_${index}`]
     if (observe) {
-      const call = {
-        request: index,
-        callId,
-        tool: step.tool,
-        ...toolArguments(step.tool, args),
-        elapsedMs: performance.now() - started,
+      const elapsedMs = performance.now() - started
+      for (const [position, call] of resolved.calls.entries()) {
+        const callId = callIds[position]
+        if (callId === undefined) continue
+        const entry = {
+          request: index,
+          callId,
+          tool: call.tool,
+          ...toolArguments(call.tool, call.args),
+          elapsedMs,
+          delegated,
+          phase,
+        }
+        fs.appendFileSync(path.join(logDir, `${runId}-calls.ndjson`), `${JSON.stringify(entry)}\n`)
       }
-      fs.appendFileSync(path.join(logDir, `${runId}-calls.ndjson`), `${JSON.stringify(call)}\n`)
     }
-    sse(res, toolCallChunks(model, step.tool, args, callId))
+    if (delegated) childFinished = false
+    else parentFinished = false
+    sse(
+      res,
+      toolCallsChunks(
+        model,
+        resolved.calls.map((call, position) => ({
+          tool: call.tool,
+          args: call.args,
+          callId: callIds[position] ?? `call_${index}_${position}`,
+        })),
+      ),
+    )
     return
   }
-  sse(res, textChunks(model, String(substitute(step.text ?? 'ok', messages))))
+  if (delegated) childFinished = true
+  else parentFinished = true
+  sse(res, textChunks(model, resolved.text))
 })
 
 server.listen(port, '127.0.0.1', () => {

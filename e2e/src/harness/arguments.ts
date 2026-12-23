@@ -45,4 +45,6 @@ export interface ProviderCall {
   input: Shape
   arguments: Shape | null
   elapsedMs: number
+  delegated?: boolean
+  phase?: string
 }

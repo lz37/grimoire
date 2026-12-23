@@ -21,6 +21,12 @@ export interface ToolRow {
   result: string
 }
 
+export interface ProviderSurface {
+  readonly name: string
+  readonly bytes: number
+  readonly digest: string
+}
+
 /** One request the loopback stub answered; it writes this log, not dsh. */
 export interface ProviderEntry {
   readonly kind?: unknown
@@ -30,6 +36,22 @@ export interface ProviderEntry {
   readonly tools?: unknown
   readonly step?: unknown
   readonly messageCount?: unknown
+  readonly phase?: unknown
+  readonly priorAssistant?: unknown
+  readonly feedbackVisible?: unknown
+  readonly toolCalls?: unknown
+  readonly totalBytes?: unknown
+  readonly toolBytes?: unknown
+  readonly messageBytes?: unknown
+  readonly appendedBytes?: unknown
+  readonly appendedCount?: unknown
+  readonly firstResultBytes?: unknown
+  readonly firstResultCount?: unknown
+  readonly historyResultBytes?: unknown
+  readonly historyResultCount?: unknown
+  readonly historyBytes?: unknown
+  readonly dedupKey?: unknown
+  readonly surface?: readonly ProviderSurface[]
 }
 
 /** Read an ndjson log, ignoring a partially written last line. */
