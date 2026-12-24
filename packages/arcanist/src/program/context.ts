@@ -18,5 +18,6 @@ export type ProgramOptions = NonNullable<CallContext['program']> & {
 }
 
 export function programFs(call: CallContext | undefined): ProgramFs | undefined {
-  return (call?.program)?.[PROGRAM_FS]
+  const program: ProgramOptions | undefined = call?.program
+  return program?.[PROGRAM_FS]
 }

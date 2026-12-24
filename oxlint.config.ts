@@ -79,7 +79,7 @@ export default defineConfig({
   },
   options: {
     typeAware: true,
-    typeCheck: false,
+    typeCheck: true,
   },
   ignorePatterns: ['**/lib/**', '**/node_modules/**'],
   jsPlugins: [{ name: 'deps', specifier: '@omnicajs/eslint-plugin-dependencies' }],
