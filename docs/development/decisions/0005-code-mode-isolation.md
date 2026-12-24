@@ -10,7 +10,7 @@ without creating a second path to Grimoire files, tools, or stored results.
 
 ## Decision
 
-Run [Familiar's QuickJS executor](../../../familiar/crates/kernel/src/engine.rs)
+Run [Familiar's QuickJS executor](../../../crates/familiar-kernel/src/engine.rs)
 under [bubblewrap](../../../packages/dsh-grimoire/src/kernel/platform.ts) on
 Linux. Give the child a private filesystem and network namespace, mount only
 its trusted binary and required libraries from the host, and clear inherited

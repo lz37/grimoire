@@ -3,7 +3,7 @@
  *
  * This package carries no schema rule. Names, fields, JSDoc, the raw-schema
  * fallback, degradation reasons, the depth bound and the byte budgets are decided
- * by `familiar-schema-ts`; the WASM module generated from `schema-ts-wasm` forwards
+ * by `familiar-schema-ts`; the WASM module generated from `familiar-schema-ts` forwards
  * the same JSON envelope the node's native call renders. The loader only:
  *
  * 1. initializes one WASM instance from a caller-supplied URL or bytes;
@@ -14,13 +14,13 @@
  * access, no assumed HTTP server. Nothing is callable until `loadSchemaTs` resolves.
  *
  * ```ts
- * const bytes = await readFile(new URL('../lib/wasm/schema_ts_wasm_bg.wasm', import.meta.url))
+ * const bytes = await readFile(new URL('../lib/wasm/familiar_schema_ts_bg.wasm', import.meta.url))
  * const schema = await loadSchemaTs({ wasm: bytes })
  * schema.renderTool({ server: 'e2e', name: 'read_file', inputSchema })
  * ```
  *
  * A browser consumer passes a URL instead — for example the asset URL its bundler
- * resolved from the package's `lib/wasm/schema_ts_wasm_bg.wasm` — and gets the
+ * resolved from the package's `lib/wasm/familiar_schema_ts_bg.wasm` — and gets the
  * same instance shape.
  */
 
@@ -29,7 +29,7 @@
 // a build. Importing it initializes nothing; `loadSchemaTs` calls its default
 // export explicitly, which is why a static import is enough and keeps bundlers
 // able to resolve the WASM asset URL beside it.
-import * as generated from '../lib/wasm/schema_ts_wasm.js'
+import * as generated from '../lib/wasm/familiar_schema_ts.js'
 
 /** Lossless JSON, as the envelope and the MCP catalog speak it. */
 export type Json = null | boolean | number | string | Json[] | { readonly [key: string]: Json }
@@ -98,7 +98,7 @@ export type WasmSource = ArrayBuffer | Uint8Array | URL | string
 
 /** What `loadSchemaTs` needs. */
 export interface LoadSchemaTsOptions {
-  /** The built `schema_ts_wasm_bg.wasm`, as bytes or as a URL to fetch. */
+  /** The built `familiar_schema_ts_bg.wasm`, as bytes or as a URL to fetch. */
   readonly wasm: WasmSource
 }
 
@@ -112,13 +112,6 @@ export interface SchemaTs {
   renderMcpDescribe(tool: ToolSchemaInput): string
   /** Render the code-mode SDK declaration for the caller's tool order. */
   renderCodeModeSdk(tools: readonly ToolSchemaInput[]): string
-}
-
-/** The generated `--target web` module, as this loader uses it. */
-interface WasmBindings {
-  readonly default: (input: { readonly module_or_path: WasmSource }) => Promise<unknown>
-  readonly render_json: (input: string) => string
-  readonly envelope_version: () => number
 }
 
 /** One raw response envelope; every field is validated at the boundary. */
@@ -135,7 +128,7 @@ function envelopeOf(text: string): Envelope {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new SchemaTsError('bad_frame', 'the schema-ts wasm module returned no envelope')
   }
-  return parsed as Envelope
+  return parsed
 }
 
 function readEnvelope(text: string): Envelope {
@@ -220,10 +213,8 @@ export async function loadSchemaTs(options: LoadSchemaTsOptions | undefined): Pr
     throw new SchemaTsError('invalid_request', 'loadSchemaTs requires a wasm source')
   }
 
-  const bindings = generated as unknown as WasmBindings
-
   try {
-    await bindings.default({ module_or_path: options.wasm })
+    await generated.default({ module_or_path: options.wasm })
   } catch (thrown) {
     throw new SchemaTsError(
       'bad_frame',
@@ -233,11 +224,11 @@ export async function loadSchemaTs(options: LoadSchemaTsOptions | undefined): Pr
     )
   }
 
-  const version = bindings.envelope_version()
+  const version = generated.envelope_version()
   const call = (request: unknown): Envelope => {
     let text: string
     try {
-      text = bindings.render_json(JSON.stringify(request))
+      text = generated.render_json(JSON.stringify(request))
     } catch (thrown) {
       throw new SchemaTsError(
         'bad_frame',

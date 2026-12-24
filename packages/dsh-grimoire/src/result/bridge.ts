@@ -37,7 +37,7 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
-import type { ResultHostBridge, ScannedEntry } from 'result-core-wasm'
+import type { ResultHostBridge, ScannedEntry } from '#dsh-grimoire/result/core'
 
 /** The root every key lives in, and the platform inputs the core may not read. */
 export interface ResultBridgeOptions {

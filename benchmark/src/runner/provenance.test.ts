@@ -11,20 +11,30 @@ function write(file: string, content: string) {
   fs.writeFileSync(file, content)
 }
 
+function manifest(base: string, name: string, dependencies: string[], files = ['lib']) {
+  write(
+    path.join(base, 'packages', name, 'package.json'),
+    JSON.stringify({
+      files,
+      dependencies: Object.fromEntries(
+        dependencies.map((dependency) => [dependency, 'workspace:*']),
+      ),
+    }),
+  )
+}
+
+const runtime = ['arcanist', 'sigil', 'schema-ts']
+
 function createBuild(base: string) {
   write(path.join(base, 'target/debug/weaved'), 'weaved')
   write(path.join(base, 'packages/dsh-grimoire/lib/index.js'), 'plugin')
   write(path.join(base, 'packages/dsh-grimoire/cordis.patch.yml'), 'patch')
-  write(path.join(base, 'packages/dsh-grimoire/package.json'), '{}')
-  for (const name of ['arcanist', 'sigil', 'vfs-core-wasm']) {
-    write(path.join(base, 'packages', name, 'package.json'), '{}')
+  manifest(base, 'dsh-grimoire', runtime)
+  for (const name of runtime) {
+    manifest(base, name, [], name === 'schema-ts' ? ['dist', 'lib'] : ['lib'])
     write(path.join(base, 'packages', name, 'lib/index.js'), name)
   }
-  for (const name of ['result-core-wasm', 'schema-ts']) {
-    write(path.join(base, 'packages', name, 'package.json'), '{}')
-    write(path.join(base, 'packages', name, 'lib/index.js'), name)
-    write(path.join(base, 'packages', name, 'dist/index.js'), name)
-  }
+  write(path.join(base, 'packages/schema-ts/dist/index.js'), 'renderer')
   write(path.join(base, 'packages/dsh-grimoire/lib/kernel/familiar-kernel'), 'kernel-v1')
   write(path.join(base, 'packages/dsh-grimoire/lib/kernel/familiar-kernel.libs'), '{"libs":[]}\n')
   return {
@@ -39,18 +49,29 @@ await test('runtime identity tracks the split command catalog without requiring 
   createBuild(base)
   const before = buildFacts(base)
   const entry = path.join(base, 'packages/magehand/lib/index.js')
-  write(path.join(base, 'packages/magehand/package.json'), '{}')
+  manifest(base, 'dsh-grimoire', [...runtime, 'magehand'])
+  manifest(base, 'magehand', [])
   write(entry, 'catalog-v1')
   const split = buildFacts(base)
   assert.notEqual(split.runtimeSha256, before.runtimeSha256)
   write(entry, 'catalog-v2')
   assert.notEqual(buildFacts(base).runtimeSha256, split.runtimeSha256)
   const wasm = path.join(base, 'packages/magehand-core-wasm/lib/magehand_core_wasm_bg.wasm')
-  write(path.join(base, 'packages/magehand-core-wasm/package.json'), '{}')
+  manifest(base, 'magehand', ['magehand-core-wasm'])
+  manifest(base, 'magehand-core-wasm', [])
   write(wasm, 'grammar-v1')
   const shared = buildFacts(base)
   write(wasm, 'grammar-v2')
   assert.notEqual(buildFacts(base).runtimeSha256, shared.runtimeSha256)
+
+  manifest(base, 'magehand', [])
+  const embedded = path.join(base, 'packages/magehand/lib/wasm/magehand_bg.wasm')
+  write(embedded, 'grammar-v2')
+  const merged = buildFacts(base)
+  write(wasm, 'stale, unreferenced artifact')
+  assert.equal(buildFacts(base).runtimeSha256, merged.runtimeSha256)
+  write(embedded, 'grammar-v3')
+  assert.notEqual(buildFacts(base).runtimeSha256, merged.runtimeSha256)
 })
 
 await test('build facts fingerprint the packed kernel and sidecar in paired snapshots', (t) => {

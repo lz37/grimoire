@@ -17,8 +17,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { createHostResultProvider } from '#dsh-grimoire/result/provider'
 
 import type { ResultEntry } from 'arcanist'
-import type { ResultLimitOverrides } from 'result-core-wasm'
 
+import type { ResultLimitOverrides } from '#dsh-grimoire/result/core'
 import type { HostResultProvider } from '#dsh-grimoire/result/provider'
 
 /** Every directory a test created, so each one is removed afterwards. */

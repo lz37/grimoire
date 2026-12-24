@@ -15,10 +15,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
-    "./wasm": "./lib/wasm/schema_ts_wasm_bg.wasm"
+    "./wasm": "./lib/wasm/familiar_schema_ts_bg.wasm"
   },
   "scripts": {
-    "build": "node ../../conformance/check-wasm-toolchain.ts && cargo build -p schema-ts-wasm --target wasm32-unknown-unknown --release --target-dir ../../target && wasm-bindgen --target web --out-dir lib/wasm ../../target/wasm32-unknown-unknown/release/schema_ts_wasm.wasm && tsc -p tsconfig.build.json",
+    "build": "node ../../conformance/build-wasm.ts familiar-schema-ts web && tsc -p tsconfig.build.json",
     "pretest": "pnpm build",
     "test": "node --test test/init.test.ts test/loader.test.ts test/parity.test.ts",
     "typecheck": "pnpm build && tsc -p tsconfig.json"

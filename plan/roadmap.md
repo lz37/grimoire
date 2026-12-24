@@ -9,7 +9,7 @@
 
 ## 优先复用 Familiar
 
-[既有设计](plan.md)第 23 节和 [SDK 样例](../familiar/crates/schema-ts/tests/golden.rs)区分类型描述与执行。Familiar 从 MCP `inputSchema` 生成参数类型、字段文档及工具成员声明。`mcp_tool_describe` 保留完整说明和原始 Schema；不支持的类型降级为 `unknown`，不猜参数或返回值。
+[既有设计](plan.md)第 23 节和 [SDK 样例](../crates/familiar-schema-ts/tests/golden.rs)区分类型描述与执行。Familiar 从 MCP `inputSchema` 生成参数类型、字段文档及工具成员声明。`mcp_tool_describe` 保留完整说明和原始 Schema；不支持的类型降级为 `unknown`，不猜参数或返回值。
 
 建议按已授权的 `(target, server)` 提供一组成员。例如 `const tools = target("ws:repo").mcp.github` 后使用 `tools.search_code({ query })`，特殊名称用 `tools["search-code"](...)`。保留 `mcp_tool_call` 作为显式入口。类型名去重不能解决跨服务同名工具的路由问题；不要把所有服务拍平成一个全局 `tools`。
 

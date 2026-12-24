@@ -11,6 +11,7 @@
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "imports": {
+    "#wasm": "./lib/wasm/result_core.js",
     "#dsh-grimoire/*": {
       "types": "./src/*.ts",
       "default": "./lib/*.js"
@@ -27,9 +28,10 @@
     }
   },
   "scripts": {
+    "prebuild": "node ../../conformance/build-wasm.ts result-core",
     "build": "tsc -p tsconfig.build.json && node scripts/build.ts",
     "typecheck": "pnpm build && tsc -p tsconfig.json",
-    "pretest": "pnpm --filter magehand-core-wasm build && pnpm --filter sigil --filter magehand build && pnpm build",
+    "pretest": "pnpm --filter 'dsh-grimoire...' run build",
     "test": "vitest run"
   },
   "dependencies": {
@@ -39,10 +41,8 @@
     "arcanist": "workspace:*",
     "diff": "^9.0.0",
     "magehand": "workspace:*",
-    "result-core-wasm": "workspace:*",
     "schema-ts": "workspace:*",
     "sigil": "workspace:*",
-    "vfs-core-wasm": "workspace:*",
     "zod": "^4.6.7"
   },
   "devDependencies": {

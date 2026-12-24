@@ -15,6 +15,7 @@ retention. The native node and WASM host must use the same decisions.
 - The janitor deletes closed files only. Count bytes freed only after a successful deletion. A read
   may refresh the idle clock but cannot move the absolute expiry. Listing is not a read.
 
-Keep [Rust bindings](../result-core-wasm/) and the [host loader](../../packages/result-core-wasm/src/index.ts)
-thin. Run `cargo test --locked -p result-core` and `pnpm --filter result-core-wasm test` for shared
-behavior. For write or seal failures, include [host closure cases](../../packages/dsh-grimoire/test/result/provider-closure.test.ts).
+Keep [Rust bindings](src/wasm/) and the [host loader](../../packages/dsh-grimoire/src/result/core.ts)
+thin. Run `cargo test --locked -p result-core`, and after building run
+`pnpm --filter dsh-grimoire exec vitest run test/result/wasm` for shared behavior. For write or seal
+failures, include [host closure cases](../../packages/dsh-grimoire/test/result/provider-closure.test.ts).

@@ -1,4 +1,4 @@
-import core from 'magehand-core-wasm'
+import core from '#wasm'
 
 import type { CommandEntry, CommandView, SchemaResolver } from '#magehand/types'
 

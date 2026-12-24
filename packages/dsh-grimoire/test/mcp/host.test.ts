@@ -16,13 +16,13 @@ import { ENDPOINT, factoryOf, linkedFactoryOf, linkServer } from './support.js'
 
 import type { CallToolResult } from '@modelcontextprotocol/client'
 import type { McpServer } from '@modelcontextprotocol/server'
-import type { ResultLimitOverrides } from 'result-core-wasm'
 import type { McpResult } from 'sigil'
 import type { LogLine } from 'sigil/testing'
 
 import type { HostMcpAdapter } from '#dsh-grimoire/mcp/host'
 import type { HostMcpRuntime } from '#dsh-grimoire/mcp/runtime'
 import type { McpTransportFactory } from '#dsh-grimoire/mcp/transport'
+import type { ResultLimitOverrides } from '#dsh-grimoire/result/core'
 import type { HostResultProvider } from '#dsh-grimoire/result/index'
 
 import type { RestartableServers, ServerTemplate, TestServer } from './support.js'

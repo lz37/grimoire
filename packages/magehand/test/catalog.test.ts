@@ -183,6 +183,24 @@ describe('MageHand discovery and aliases', () => {
     expect(globalRun.calls[0].entry).toBe(globalGithub)
   })
 
+  it('matches literal objects with binary64 numbers and JavaScript key order', async () => {
+    const value = { '2': 'two', '1': 'one', z: 1, a: 0 }
+    const catalog = new MageHand([{ ...globalGithub, schema: schema({ arg: { const: value } }) }])
+    const { calls, invoke } = recorder()
+    const run = (raw: string) => catalog.execute('mcp__github_search_code', ['--arg', raw], invoke)
+    const accepted = await run('{"z":1.0,"2":"two","1":"one","a":-0}')
+    expect(accepted.exit_code).toBe(0)
+    expect(calls[0].input.arg).toMatchObject({ z: 1 })
+
+    const reordered = '{"a":0,"2":"two","1":"one","z":1}'
+    const rejected = await run(reordered)
+    expect(rejected.exit_code).toBe(2)
+    expect(rejected.stderr).toContain(
+      `--arg must be one of [${JSON.stringify(value)}], got ${JSON.stringify(reordered)}`,
+    )
+    expect(calls).toHaveLength(1)
+  })
+
   it('invokes through toolcall <alias>, toolcall mcp and toolcall lsp original names', async () => {
     const catalog = new MageHand([globalGithub, wsGithub, lspHover])
     const viaAlias = recorder()

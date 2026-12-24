@@ -98,7 +98,7 @@ export default defineConfig({
       rules: {
         'no-restricted-imports': restrict(
           {
-            regex: '^magehand(?:-core-wasm)?(?:/|$)',
+            regex: '^magehand(?:/|$)',
             message: 'Command syntax belongs to MageHand, not Arcanist.',
           },
           ...noDshDependency('arcanist'),
@@ -123,7 +123,7 @@ export default defineConfig({
       rules: {
         'no-restricted-imports': restrict(
           {
-            regex: '^(?:arcanist|magehand(?:-core-wasm)?)(?:/|$)',
+            regex: '^(?:arcanist|magehand)(?:/|$)',
             message:
               'sigil is the protocol SDK; arcanist and magehand sit above it. Keep shared types in sigil/protocol.gen.ts.',
           },
@@ -168,8 +168,7 @@ export default defineConfig({
       files: ['e2e/**/*.ts', 'benchmark/**/*.ts'],
       rules: {
         'no-restricted-imports': restrict({
-          regex:
-            '^(?:arcanist|magehand(?:-core-wasm)?|sigil|dsh-grimoire)(?:/|$)|^@deepseek-ai/|^cordis$',
+          regex: '^(?:arcanist|magehand|sigil|dsh-grimoire)(?:/|$)|^@deepseek-ai/|^cordis$',
           message:
             'Harnesses drive dsh and weaved as processes; reach the product through the wire, not an import.',
         }),

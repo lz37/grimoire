@@ -14,8 +14,8 @@ and stored segments in [result-core](../result-core/AGENTS.md).
 - Report selector refusals using the capability's action and the protocol error shape. Keep the
   shared continuation spelling in Sigil Protocol.
 
-[WASM exports](../vfs-core-wasm/) serve host callers through
+[WASM exports](../vfs-render/src/wasm/) serve host callers through
 [Arcanist selection](../../packages/arcanist/src/selection/core.ts). Use the
 [shared selector cases](../../conformance/selector-cases.json), `cargo test --locked -p vfs-core`
 and the [selection tests](../../packages/arcanist/test/selection/selection.test.ts) after rebuilding
-`vfs-core-wasm`.
+with `pnpm --filter arcanist build`.

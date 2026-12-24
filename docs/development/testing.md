@@ -13,7 +13,7 @@ shape. A test of the parser does not cover delivery to the server.
 | Target policy                        | `pnpm --filter arcanist exec vitest run test/runtime/default-target.test.ts test/runtime/target-authorization.test.ts` | Explicit override, missing default, denied and ambiguous targets.                     |
 | Tool declaration or adapter boundary | `pnpm test:contracts`                                                                                                  | Also test the operation and the surface installed in the built host.                  |
 | Wire schema                          | `cargo test --locked -p sigil-protocol`                                                                                | Regenerate declarations, rebuild Sigil and check affected senders and receivers.      |
-| Shared command grammar               | `cargo test --locked -p magehand-core` and `cargo test --locked -p magehand-core --no-default-features`                | Check the built host catalog as well as the node-only feature set.                    |
+| Shared command grammar               | `cargo test --locked -p magehand` and `pnpm --filter magehand test`                                                    | Exercise native input handling and the catalog's actual WASM parser.                  |
 | Shell transport                      | `cargo test --locked -p weaved --test command_bridge`                                                                  | Check executable selection, input, cancellation and the parent process's lifetime.    |
 
 [hk](../../hk.pkl) selects steps from changed paths. `hk check --unstaged --check --no-stage` is a

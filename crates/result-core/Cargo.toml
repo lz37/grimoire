@@ -12,3 +12,11 @@ serde.workspace = true
 serde_json.workspace = true
 sigil-protocol = { path = "../sigil-protocol" }
 vfs-core = { path = "../vfs-core" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+
+[dev-dependencies]
+js-sys.workspace = true
+wasm-bindgen.workspace = true

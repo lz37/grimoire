@@ -2,7 +2,7 @@
 
 Render supplied facts as deterministic Markdown line sources. Do not discover files, contact
 services or decide authority. Keep selector grammar, numbering, folding and continuation in
-[vfs-core](../vfs-core/AGENTS.md). The [WASM binding](../vfs-core-wasm/) translates inputs and
+[vfs-core](../vfs-core/AGENTS.md). The [WASM binding](src/wasm/) translates inputs and
 outputs; it must not implement a second layout.
 
 ## Keep rows and facts aligned
@@ -16,5 +16,6 @@ outputs; it must not implement a second layout.
 - Keep empty-state text addressable as a line. Do not let an empty listing disappear into a
   zero-line document.
 
-Run `cargo test --locked -p vfs-render`. When changing the host layout, rebuild `vfs-core-wasm`
-and check the consuming tool's rendered page, selected facts and continuation together.
+Run `cargo test --locked -p vfs-render`. When changing the host layout, rebuild with
+`pnpm --filter arcanist build` and check the consuming tool's rendered page, selected facts and
+continuation together.

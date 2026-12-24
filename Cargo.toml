@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "familiar/crates/*"]
+members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
@@ -49,3 +49,5 @@ uuid = { version = "1", features = ["v4"] }
 # flake 从这里读取 wasm-bindgen-cli 的精确版本；升级后更新 Cargo.lock，
 # 由 conformance/check-wasm-toolchain.ts 校验两者一致。
 wasm-bindgen = "=0.2.129"
+# Keep the JS host bindings in step with the wasm-bindgen pin.
+js-sys = "=0.3.106"

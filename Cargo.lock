@@ -459,6 +459,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1130,7 +1131,6 @@ name = "magehand"
 version = "0.0.0"
 dependencies = [
  "libc",
- "magehand-core",
  "process-wrap",
  "serde",
  "serde_json",
@@ -1138,22 +1138,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
-]
-
-[[package]]
-name = "magehand-core"
-version = "0.0.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "magehand-core-wasm"
-version = "0.0.0"
-dependencies = [
- "magehand-core",
- "serde_json",
  "wasm-bindgen",
 ]
 
@@ -1658,21 +1642,11 @@ dependencies = [
 name = "result-core"
 version = "0.0.0"
 dependencies = [
+ "js-sys",
  "serde",
  "serde_json",
  "sigil-protocol",
  "vfs-core",
-]
-
-[[package]]
-name = "result-core-wasm"
-version = "0.0.0"
-dependencies = [
- "js-sys",
- "result-core",
- "serde",
- "serde_json",
- "sigil-protocol",
  "wasm-bindgen",
 ]
 
@@ -1808,15 +1782,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
-]
-
-[[package]]
-name = "schema-ts-wasm"
-version = "0.0.0"
-dependencies = [
- "familiar-schema-ts",
- "serde_json",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -2770,24 +2735,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "vfs-core-wasm"
+name = "vfs-render"
 version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
  "sigil-protocol",
  "vfs-core",
- "vfs-render",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "vfs-render"
-version = "0.0.0"
-dependencies = [
- "serde_json",
- "sigil-protocol",
- "vfs-core",
 ]
 
 [[package]]

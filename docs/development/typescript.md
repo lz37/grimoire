@@ -36,6 +36,8 @@ resolve an interrupted operation as an empty successful result.
   [shared Pkl model](../../conformance/tools/shared/Tool.pkl). The actual tool definitions are
   evaluated separately by [the catalog macro](../../packages/arcanist/src/contracts/pkl.macro.ts).
   Regenerating the types alone does not refresh a built tool catalog.
+- In Node packages, map `#wasm` to the package's own generated binding. Load it only in the
+  [owning adapter](decisions/0004-rust-core-and-wasm.md). Use its generated types for the JS ABI.
 - Rebuild the owning package when a macro, generated declaration or WASM export changes. A test
   resolving source directly does not prove that a built plugin is current.
 

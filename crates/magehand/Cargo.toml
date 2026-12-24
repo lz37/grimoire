@@ -7,14 +7,25 @@ license-file.workspace = true
 description = "MageHand shell command bridge"
 
 [dependencies]
-magehand-core = { path = "../magehand-core", default-features = false }
+serde.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 process-wrap.workspace = true
 sigil-protocol = { path = "../sigil-protocol" }
 tokio.workspace = true
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
 libc.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Keep schema properties in declared order and match the host's JSON number parsing.
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+wasm-bindgen.workspace = true
+
+[dev-dependencies]
+# Host key ordering is exercised through WASM. Enabling preserve_order here would
+# also change JSON rendering for unrelated native crates in the same test build.
+serde_json.workspace = true

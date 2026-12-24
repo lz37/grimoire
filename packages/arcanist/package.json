@@ -10,6 +10,7 @@
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "imports": {
+    "#wasm": "./lib/wasm/vfs_render.js",
     "#arcanist/*": {
       "types": "./src/*.ts",
       "default": "./lib/*.js"
@@ -23,17 +24,16 @@
   },
   "scripts": {
     "gen:contracts": "pkl-gen-typescript ../../conformance/tools/shared/Tool.pkl -o src/contracts/generated",
-    "prebuild": "pnpm --filter vfs-core-wasm run build && pnpm gen:contracts",
+    "prebuild": "node ../../conformance/build-wasm.ts vfs-render && pnpm gen:contracts",
     "build": "tsc -p tsconfig.build.json && node scripts/build.ts",
     "inspect:tools": "node scripts/inspect.ts",
     "typecheck": "pnpm build && tsc -p tsconfig.json",
     "pretest": "pnpm build",
     "test": "vitest run",
-    "precheck": "pnpm --filter vfs-core-wasm run build && pnpm gen:contracts",
+    "precheck": "pnpm prebuild",
     "check": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "sigil": "workspace:*",
-    "vfs-core-wasm": "workspace:*"
+    "sigil": "workspace:*"
   }
 }

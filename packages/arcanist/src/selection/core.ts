@@ -1,13 +1,12 @@
+import { CoreError } from '#arcanist/domain/errors'
+import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 /**
  * The shared Rust core, reached through its generated WASM binding.
  *
  * The core owns selectors, line rendering, folding, continuation, and image grammar.
  * This module passes typed facts and capabilities through the WASM JSON boundary.
  */
-import vfsCore from 'vfs-core-wasm'
-
-import { CoreError } from '#arcanist/domain/errors'
-import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
+import vfsCore from '#wasm'
 
 import type { FsListEntry, JobInfo, ReadPage, ResultInfo, ResultListResult } from 'sigil'
 
@@ -74,22 +73,6 @@ const {
   read_results: readResultsCore,
   validate_selector: validateSelectorCore,
 } = vfsCore
-
-/**
- * The catalog renderers the shared core publishes for host-owned listings.
- *
- * The generated binding is rebuilt by the Rust build, so this one narrowing is
- * where the agreed ABI is stated: each renderer takes one declared fact array
- * plus the tokens, and answers the page with the indices of the rows it served.
- */
-interface CatalogCore {
-  readonly read_global_entries: (inputJson: string) => string
-  readonly read_node_catalog: (inputJson: string) => string
-  readonly read_node_detail: (inputJson: string) => string
-  readonly read_workspace_catalog: (inputJson: string) => string
-}
-
-const catalogCore = vfsCore as unknown as CatalogCore
 
 /**
  * Project one core failure into the host's typed error.
@@ -299,7 +282,7 @@ export function readGlobalEntries(
 ): CatalogPage {
   const capability = READ_CAPABILITIES['global.list']
   return invoke(capability, () =>
-    catalogCore.read_global_entries(JSON.stringify({ entries, tokens: tokens ?? [] })),
+    vfsCore.read_global_entries(JSON.stringify({ entries, tokens: tokens ?? [] })),
   )
 }
 
@@ -317,7 +300,7 @@ export function readNodeCatalog(
 ): CatalogPage {
   const capability = READ_CAPABILITIES['node.list']
   return invoke(capability, () =>
-    catalogCore.read_node_catalog(JSON.stringify({ nodes, tokens: tokens ?? [] })),
+    vfsCore.read_node_catalog(JSON.stringify({ nodes, tokens: tokens ?? [] })),
   )
 }
 
@@ -333,7 +316,7 @@ export function readNodeCatalog(
 export function readNodeDetail(node: NodeInfo, tokens: readonly string[] | undefined): ReadPage {
   const capability = READ_CAPABILITIES['node.info']
   return invoke(capability, () =>
-    catalogCore.read_node_detail(JSON.stringify({ node, tokens: tokens ?? [] })),
+    vfsCore.read_node_detail(JSON.stringify({ node, tokens: tokens ?? [] })),
   )
 }
 
@@ -351,7 +334,7 @@ export function readWorkspaceCatalog(
 ): CatalogPage {
   const capability = READ_CAPABILITIES['workspace.list']
   return invoke(capability, () =>
-    catalogCore.read_workspace_catalog(JSON.stringify({ workspaces, tokens: tokens ?? [] })),
+    vfsCore.read_workspace_catalog(JSON.stringify({ workspaces, tokens: tokens ?? [] })),
   )
 }
 

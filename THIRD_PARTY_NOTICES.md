@@ -39,7 +39,7 @@ SOFTWARE.
 
 ## incurs-codemode 0.12.1 TypeScript conversion semantics
 
-`familiar/crates/schema-ts` adapts the JSON Schema conversion semantics from
+`crates/familiar-schema-ts` adapts the JSON Schema conversion semantics from
 `incurs-codemode` 0.12.1, `src/typescript.rs`, published under the MIT license at
 `https://crates.io/crates/incurs-codemode/0.12.1`. The renderer here is a
 rewrite: names, JSDoc, raw-schema fencing, degradation reporting, and the
@@ -69,7 +69,7 @@ SOFTWARE.
 
 ## Cloudflare codemode JSON Schema TypeScript emitter
 
-The emitter structure in `familiar/crates/schema-ts/src/render.rs` follows
+The emitter structure in `crates/familiar-schema-ts/src/render.rs` follows
 `packages/codemode/src/json-schema-types.ts` and `utils.ts` from
 `https://github.com/cloudflare/agents`, commit
 `f07ef51e163364570f5fbfa9e5c867b13634c6a7`. The Rust implementation is local;

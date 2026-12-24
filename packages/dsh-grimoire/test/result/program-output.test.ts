@@ -17,8 +17,7 @@ import {
   storeProgramOutput,
 } from '#dsh-grimoire/result/index'
 
-import type { ResultLimitOverrides } from 'result-core-wasm'
-
+import type { ResultLimitOverrides } from '#dsh-grimoire/result/core'
 import type { HostResultProvider } from '#dsh-grimoire/result/index'
 
 const temporary: string[] = []

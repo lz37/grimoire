@@ -30,14 +30,9 @@ const SOURCES = [
   ...sources('packages/magehand/src'),
   ...sources('packages/dsh-grimoire/src'),
   ...sources('packages/schema-ts/src'),
-  ...sources('packages/result-core-wasm/src'),
 ]
 
-function imports(path: string, specifier: string): boolean {
-  return readFileSync(path, 'utf8').includes(`'${specifier}'`)
-}
-
-test('the grouped tool surface is gone from production source', () => {
+void test('the grouped tool surface is gone from production source', () => {
   const legacy = [
     'packages/arcanist/src/domain/anchor.ts',
     'packages/arcanist/src/tools/anchor.ts',
@@ -68,7 +63,7 @@ test('the grouped tool surface is gone from production source', () => {
   }
 })
 
-test('the item-selection surface is gone from production source', () => {
+void test('the item-selection surface is gone from production source', () => {
   assert.equal(
     statSafe('packages/arcanist/src/selection/items.ts'),
     false,
@@ -90,39 +85,18 @@ test('the item-selection surface is gone from production source', () => {
   }
 })
 
-test('selector and text paging enter through the vfs-core adapter', () => {
-  const adapter = 'packages/arcanist/src/selection/core.ts'
-  for (const path of SOURCES) {
-    if (!imports(path, 'vfs-core-wasm')) continue
-    assert.equal(
-      path,
-      adapter,
-      `${path} imports vfs-core-wasm directly; the one adapter owns the selector implementation`,
-    )
-  }
-})
-
-test('schema rendering has one WASM loader', () => {
-  const adapters = new Set(['packages/schema-ts/src/index.ts'])
+void test('only the owning adapter loads each generated WASM binding', () => {
+  const adapters = new Set([
+    'packages/arcanist/src/selection/core.ts',
+    'packages/dsh-grimoire/src/result/core.ts',
+    'packages/magehand/src/core.ts',
+    'packages/schema-ts/src/index.ts',
+  ])
   for (const path of SOURCES) {
     const text = readFileSync(path, 'utf8')
-    if (!text.includes('schema_ts_wasm')) continue
-    assert.ok(
-      adapters.has(path),
-      `${path} loads the schema-ts WASM module directly; the package loader is the only allowed entry`,
-    )
-  }
-})
-
-test('result storage has one WASM loader', () => {
-  const adapters = new Set(['packages/result-core-wasm/src/index.ts'])
-  for (const path of SOURCES) {
-    const text = readFileSync(path, 'utf8')
-    if (!text.includes('result_core_wasm')) continue
-    assert.ok(
-      adapters.has(path),
-      `${path} loads the result-core WASM module directly; the provider is the only allowed entry`,
-    )
+    if (text.includes('#wasm') || text.includes('/lib/wasm/')) {
+      assert.ok(adapters.has(path), `${path} loads a binding outside its adapter`)
+    }
   }
 })
 

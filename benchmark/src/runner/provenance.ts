@@ -26,8 +26,8 @@ export interface Provenance {
   readonly arms?: Readonly<Record<string, ArmSnapshot>>
 }
 
-function sha256(file: string) {
-  return createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+function sha256(bytes: Uint8Array) {
+  return createHash('sha256').update(bytes).digest('hex')
 }
 
 export function buildFacts(base: string): BuildFacts {
@@ -38,24 +38,24 @@ export function buildFacts(base: string): BuildFacts {
   // Fingerprint the local runtime, not just the re-exporting JS entry points.
   const runtimeHash = createHash('sha256')
   const include = (relative: string) => {
-    runtimeHash.update(relative + '\0').update(sha256(path.join(base, 'packages', relative)))
+    const bytes = fs.readFileSync(path.join(base, 'packages', relative))
+    runtimeHash.update(relative + '\0').update(sha256(bytes))
+    return bytes
   }
   include('dsh-grimoire/cordis.patch.yml')
-  for (const name of [
-    'dsh-grimoire',
-    'arcanist',
-    // Older builds shipped neither the standalone catalog nor its WASM binding.
-    ...['magehand', 'magehand-core-wasm'].filter((packageName) =>
-      fs.existsSync(path.join(base, 'packages', packageName, 'package.json')),
-    ),
-    'sigil',
-    'vfs-core-wasm',
-    'result-core-wasm',
-    'schema-ts',
-  ]) {
-    include(`${name}/package.json`)
-    const roots = name === 'result-core-wasm' || name === 'schema-ts' ? ['dist', 'lib'] : ['lib']
-    for (const root of roots) {
+  // Follow each build's own runtime graph. A frozen baseline may ship a binding
+  // in a standalone dependency that a newer package builds into its own lib/.
+  const packages = new Set(['dsh-grimoire'])
+  for (const name of packages) {
+    const manifest = JSON.parse(include(`${name}/package.json`).toString('utf8')) as {
+      dependencies?: Record<string, string>
+      files: string[]
+    }
+    for (const [dependency, version] of Object.entries(manifest.dependencies ?? {})) {
+      if (version.startsWith('workspace:')) packages.add(dependency)
+    }
+    for (const root of manifest.files) {
+      if (root !== 'lib' && root !== 'dist') continue
       const lib = path.join(base, 'packages', name, root)
       for (const file of fs.readdirSync(lib, { recursive: true, encoding: 'utf8' }).toSorted()) {
         if (/\.(?:[cm]?js|wasm|json)$/u.test(file)) include(`${name}/${root}/${file}`)
@@ -72,17 +72,17 @@ export function buildFacts(base: string): BuildFacts {
   let kernelSha256: string | null = null
   let kernelLibsSha256: string | null = null
   if (kernelPath !== null) {
-    kernelSha256 = sha256(path.join(base, kernelPath))
+    kernelSha256 = sha256(fs.readFileSync(path.join(base, kernelPath)))
     runtimeHash.update('kernel\0').update(kernelSha256)
     const sidecar = path.join(base, `${kernelPath}.libs`)
     if (fs.existsSync(sidecar) && fs.statSync(sidecar).isFile()) {
-      kernelLibsSha256 = sha256(sidecar)
+      kernelLibsSha256 = sha256(fs.readFileSync(sidecar))
       runtimeHash.update('kernel-libs\0').update(kernelLibsSha256)
     }
   }
   return {
-    weavedSha256: sha256(weaved),
-    pluginMainSha256: sha256(plugin),
+    weavedSha256: sha256(fs.readFileSync(weaved)),
+    pluginMainSha256: sha256(fs.readFileSync(plugin)),
     runtimeSha256: runtimeHash.digest('hex'),
     kernelPath,
     kernelSha256,

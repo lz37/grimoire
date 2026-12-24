@@ -14,12 +14,12 @@ lifetime of the shell that launched them.
 ## Decision
 
 Broker `toolcall` through the shell's existing authenticated link. On a
-supported node, [the Unix broker](../../../crates/magehand/src/unix.rs) injects
+supported node, [the Unix broker](../../../crates/magehand/src/native/unix.rs) injects
 applets for the shell process session. Require a verified peer from that session
 and bind each channel to its shell or registered background job and original
 link. Do not give the applet credentials, a host channel ID, or a second connection.
 
-Keep [grammar and validation](../../../crates/magehand-core/src/lib.rs) pure;
+Keep [grammar and validation](../../../crates/magehand/src/route.rs) pure;
 use [the Rust/WASM boundary](0004-rust-core-and-wasm.md) on the host. The native
 applet reads complete-object `@file` or stdin input locally and forwards argv.
 [The host channel](../../../packages/dsh-grimoire/src/host/commands.ts) retains

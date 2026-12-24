@@ -40,16 +40,17 @@ flowchart LR
 | Target and grant semantics             | [Target stages](../../packages/arcanist/src/runtime/target-stages.ts)       | [Permissions](../../packages/arcanist/src/domain/permissions.ts), Agent registration and operation-specific checks |
 | Node RPC or frame                      | [Rust protocol](../../crates/sigil-protocol/src/)                           | Exporter, [Sigil](../../packages/sigil/), [daemon](../../crates/weaved/) and consuming source                      |
 | A Code Mode method                     | [Program methods](../../packages/arcanist/src/program/methods.ts)           | [Program session](../../packages/arcanist/src/program/session.ts), SDK exposure and worker transport               |
-| Shell command syntax                   | [Shared grammar](../../crates/magehand-core/)                               | Node CLI input handling and the [host adapter](../../packages/magehand/src/core.ts)                                |
+| Shell command syntax                   | [Shared grammar](../../crates/magehand/)                                    | Node CLI input handling and the [host adapter](../../packages/magehand/src/core.ts)                                |
 | Command visibility                     | [Host command scope](../../packages/dsh-grimoire/src/host/command-scope.ts) | Live catalog, alias resolution and invocation authority                                                            |
 | Result visibility                      | [Result index](../../packages/arcanist/src/runtime/result-index.ts)         | Publication, provider identity, reconnect and read authorization                                                   |
 
 ## Shared engines
 
-The Cargo workspace includes both `crates/` and `familiar/crates/`. The pnpm workspace includes
-`packages/`, `e2e/` and `benchmark/`. A matching crate and package name does not mean two engines.
-For example, the Rust `magehand-core-wasm` crate exports bindings; the pnpm package builds and
-ships them. Change the engine first, then follow the [binding map](decisions/0004-rust-core-and-wasm.md).
+All Rust packages live directly under `crates/`. The pnpm workspace includes `packages/`, `e2e/`
+and `benchmark/`. Keep one implementation and use modules to separate its responsibilities.
+A new compilation target usually needs a module, not a new package. For example,
+the MageHand crate owns both the native CLI and the WASM exports; the catalog package builds and
+ships the latter. Change the engine first, then follow the [binding map](decisions/0004-rust-core-and-wasm.md).
 
 [Dependency rules](../../oxlint.config.ts) and [architecture checks](../../conformance/architecture.test.ts)
 cover imports and selected adapter boundaries. They cannot prove a request was authorized, arrived

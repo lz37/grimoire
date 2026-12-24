@@ -26,6 +26,8 @@ mod port;
 mod read;
 mod record;
 mod store;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod wasm;
 mod writer;
 
 pub use janitor::{SweepReport, seal, sweep};
@@ -97,6 +99,8 @@ mod tests {
         "crate::lsp",
         "weaved",
         "dsh",
+        "crate::wasm",
+        "super::wasm",
       ] {
         assert!(
           !source.contains(forbidden),

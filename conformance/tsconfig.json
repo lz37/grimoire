@@ -1,7 +1,8 @@
 {
   "extends": "../tsconfig.base.json",
   "compilerOptions": {
-    "noEmit": true
+    "noEmit": true,
+    "allowImportingTsExtensions": true
   },
-  "include": ["tools.test.ts", "check-wasm-toolchain.ts"]
+  "include": ["tools.test.ts", "architecture.test.ts", "build-wasm.ts", "check-wasm-toolchain.ts"]
 }

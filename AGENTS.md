@@ -16,6 +16,8 @@ cross-module change, follow both ends of the interface. Paths in commands start 
   and affected assertions together. Do not maintain a second list of schemas in prompts or adapters.
 - Define wire types in [Sigil Protocol](crates/sigil-protocol/AGENTS.md). Generate the TS view.
   Never patch generated declarations, generated Pkl bindings, `lib/` or `target/` by hand.
+- Prefer modules within one implementation. Split a crate or package only for a concrete dependency,
+  reuse, distribution or build constraint. A different compilation target alone is not a reason.
 - Reuse the Rust core for shared native and WASM behavior. Bindings translate values; they do not
   reinterpret selectors, parse flags again, or implement a fallback when the core fails.
 - Keep dsh composition out of the domain and transport packages. Keep the command catalog out of
@@ -46,16 +48,15 @@ cross-module change, follow both ends of the interface. Paths in commands start 
 - Host and policy: [dsh plugin](packages/dsh-grimoire/AGENTS.md), [Arcanist](packages/arcanist/AGENTS.md).
 - Transport and execution: [Sigil](packages/sigil/AGENTS.md), [protocol](crates/sigil-protocol/AGENTS.md),
   [weaved](crates/weaved/AGENTS.md).
-- Command bridge: [catalog](packages/magehand/AGENTS.md), [native CLI](crates/magehand/AGENTS.md),
-  [shared grammar](crates/magehand-core/AGENTS.md).
+- Command bridge: [catalog](packages/magehand/AGENTS.md), [grammar and native CLI](crates/magehand/AGENTS.md).
 - Data: [VFS](crates/vfs-core/AGENTS.md), [rendering](crates/vfs-render/AGENTS.md),
   [images](crates/image-core/AGENTS.md), [results](crates/result-core/AGENTS.md).
-- Kernel and schemas: [Familiar](familiar/AGENTS.md), [schema loader](packages/schema-ts/AGENTS.md).
+- Familiar: [kernel](crates/familiar-kernel/AGENTS.md), [schema renderer](crates/familiar-schema-ts/AGENTS.md),
+  [schema loader](packages/schema-ts/AGENTS.md).
 - Acceptance: [E2E](e2e/AGENTS.md), [benchmark](benchmark/AGENTS.md).
 
-For `crates/*-core-wasm` and `packages/*-core-wasm`, read the matching Rust core guide. The VFS
-binding also covers rendering. For `familiar/crates/schema-ts-wasm`, read the Familiar and schema
-loader guides. Do not duplicate a core's rules in each binding.
+For a WASM boundary, read both the engine and its [host adapter](docs/development/decisions/0004-rust-core-and-wasm.md)
+guides. Do not duplicate a core's rules in each binding.
 
 ## Where decisions live
 

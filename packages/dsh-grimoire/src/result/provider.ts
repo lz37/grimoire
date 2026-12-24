@@ -22,6 +22,9 @@
  * promise in this module is the one `HostResultPort` requires.
  */
 import { CoreError, readResultPage } from 'arcanist'
+
+import { createResultFileBridge } from '#dsh-grimoire/result/bridge'
+import { openResultIndex } from '#dsh-grimoire/result/catalog'
 import {
   ResultCoreError,
   openStore,
@@ -37,24 +40,21 @@ import {
   streamState,
   streamTail,
   streamWrite,
-} from 'result-core-wasm'
-
-import { createResultFileBridge } from '#dsh-grimoire/result/bridge'
-import { openResultIndex } from '#dsh-grimoire/result/catalog'
+} from '#dsh-grimoire/result/core'
 
 import type { Logger } from '@deepseek-ai/cordis'
 import type { FailureCode, HostResultPort, ResultReadInput } from 'arcanist'
+import type { Facts, IncompleteReason, ResultInfo, ResultListResult, ResultReadResult } from 'sigil'
+
+import type { ResultFileBridge } from '#dsh-grimoire/result/bridge'
+import type { ResultIndexCatalog } from '#dsh-grimoire/result/catalog'
 import type {
   ResultFacts,
   ResultLimitOverrides,
   ResultPage,
   ResultTail,
   SweepReport,
-} from 'result-core-wasm'
-import type { Facts, IncompleteReason, ResultInfo, ResultListResult, ResultReadResult } from 'sigil'
-
-import type { ResultFileBridge } from '#dsh-grimoire/result/bridge'
-import type { ResultIndexCatalog } from '#dsh-grimoire/result/catalog'
+} from '#dsh-grimoire/result/core'
 
 /**
  * Bytes one core write carries: the writer's own group size.

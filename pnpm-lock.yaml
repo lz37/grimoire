@@ -272,9 +272,6 @@ importers:
       sigil:
         specifier: workspace:*
         version: link:../sigil
-      vfs-core-wasm:
-        specifier: workspace:*
-        version: link:../vfs-core-wasm
 
   packages/dsh-grimoire:
     dependencies:
@@ -296,18 +293,12 @@ importers:
       magehand:
         specifier: workspace:*
         version: link:../magehand
-      result-core-wasm:
-        specifier: workspace:*
-        version: link:../result-core-wasm
       schema-ts:
         specifier: workspace:*
         version: link:../schema-ts
       sigil:
         specifier: workspace:*
         version: link:../sigil
-      vfs-core-wasm:
-        specifier: workspace:*
-        version: link:../vfs-core-wasm
       zod:
         specifier: 4.6.7
         version: 4.6.7
@@ -352,15 +343,7 @@ importers:
         specifier: 2.4.0
         version: 2.4.0
 
-  packages/magehand:
-    dependencies:
-      magehand-core-wasm:
-        specifier: workspace:*
-        version: link:../magehand-core-wasm
-
-  packages/magehand-core-wasm: {}
-
-  packages/result-core-wasm: {}
+  packages/magehand: {}
 
   packages/schema-ts: {}
 
@@ -373,8 +356,6 @@ importers:
       '@types/ws':
         specifier: ^8.5.12
         version: 8.18.2
-
-  packages/vfs-core-wasm: {}
 
 packages:
 

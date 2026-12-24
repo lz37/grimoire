@@ -9,7 +9,7 @@ import type {
   CommandResult,
 } from '#magehand/index'
 
-const lspSchema: Record<string, unknown> = {
+const lspSchema = {
   type: 'object',
   additionalProperties: false,
   properties: {
@@ -382,8 +382,12 @@ describe('MageHand validation and errors', () => {
   it('rejects unknown flags, options, positional arguments and missing values', async () => {
     const unknown = await run('lsp_hover', ['--path', 'a.ts', '--bogus', '1'])
     expect(unknown.result.exit_code).toBe(2)
-    expect(unknown.result.stderr).toContain("unknown argument '--bogus'")
-    expect(unknown.result.stderr).toContain('--path')
+    expect(unknown.result.stderr).toContain(
+      "unknown argument '--bogus'; allowed arguments: --path, --line, --column, --symbol, --apply, --include_declaration, --selector, --tags, --config, --data",
+    )
+
+    const lateHelp = await run('lsp_hover', ['--bogus', '--help'])
+    expect(lateHelp.result).toEqual(unknown.result)
 
     const nestedUnknown = await run('lsp_hover', ['--path', 'a.ts', '--config.bogus', '1'])
     expect(nestedUnknown.result.exit_code).toBe(2)
@@ -474,13 +478,16 @@ describe('MageHand validation and errors', () => {
 
     const helpJson = await run('lsp_hover', ['--help', '--json'])
     expect(helpJson.result.exit_code).toBe(0)
-    const document = JSON.parse(helpJson.result.stdout) as Record<string, unknown>
+    const document = JSON.parse(helpJson.result.stdout) as { arguments: Record<string, unknown> }
     expect(document).toMatchObject({
       name: 'lsp_hover',
       kind: 'lsp',
       target: 'ws:proj',
     })
-    expect((document.arguments as Record<string, unknown>).path).toMatchObject({
+    expect(Object.keys(document.arguments)).toEqual(
+      Object.keys(lspSchema.properties).filter((key) => key !== 'target'),
+    )
+    expect(document.arguments.path).toMatchObject({
       flag: '--path',
       type: 'string',
       required: true,

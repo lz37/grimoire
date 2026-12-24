@@ -2,7 +2,7 @@
  * The typed loader against the real WASM build.
  *
  * Every expectation here is a fact the native renderer already owns: the golden
- * `read_file` type from `familiar/crates/schema-ts/tests/golden.rs`, the stable
+ * `read_file` type from `crates/familiar-schema-ts/tests/golden.rs`, the stable
  * error codes, and the degradation list. The test reads the built WASM bytes
  * explicitly — the package never reads a file on import.
  */
@@ -65,7 +65,7 @@ function core(): Promise<SchemaTs> {
   const pending =
     loaded ??
     loadSchemaTs({
-      wasm: readFileSync(new URL('../lib/wasm/schema_ts_wasm_bg.wasm', import.meta.url)),
+      wasm: readFileSync(new URL('../lib/wasm/familiar_schema_ts_bg.wasm', import.meta.url)),
     })
   loaded = pending
   return pending

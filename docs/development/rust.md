@@ -29,10 +29,11 @@ can express the contract.
 
 ## Native and WASM builds
 
-For changes crossing the [shared core boundary](decisions/0004-rust-core-and-wasm.md), check both
-feature sets and the built JS consumer. Cargo workspace builds can enable features absent from a
-single-package build. For example, the node uses the MageHand route grammar without the host's
-catalog feature. Keep both builds usable; do not silence a workspace-only warning.
+Keep [WASM exports](decisions/0004-rust-core-and-wasm.md) in the owning crate. Gate platform modules
+and their dependencies by target; enable adapter tests on the host without pulling JS bindings into
+native production builds. The [package build](../../conformance/build-wasm.ts) requests a `cdylib`
+only for WASM. Check the native consumer and the built JS consumer: test or workspace builds can
+enable dependencies and features that neither production target needs on its own.
 
 The workspace pins `wasm-bindgen`; the development environment derives its CLI version from that
 pin. When changing it, update the lockfile and use `pnpm check:wasm-toolchain` before rebuilding

@@ -15,6 +15,9 @@ Keep host services independent of which tools an Agent sees.
   and cancellation into Arcanist, then project the outcome once. Keep argument
   and selector semantics in Arcanist; use the adapter to collect advice at the
   result boundary without changing the operation's value.
+- Use [the result binding](src/result/core.ts) for storage operations. Keep
+  host filesystem access in [the bridge](src/result/bridge.ts) and record
+  semantics in [the Rust core](../../crates/result-core/AGENTS.md).
 - Own Code Mode process launch, bounded framing, queues, state-loss notices and
   result publication in the host [worker](src/kernel/worker.ts) and
   [pool](src/kernel/pool.ts). Keep guest execution in Familiar and tool dispatch
