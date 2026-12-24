@@ -13,6 +13,7 @@ import { assertStarts, script as networkScript, serve, workspaceConfig } from '.
 import { lifecycleCases } from '../net/lifecycle.ts'
 import { logRoot, nodeTarget, requests, scenario } from '../net/profile.ts'
 
+import type { ToolRow } from '../harness/events.ts'
 import type { Case } from '../net/profile.ts'
 
 const timeout = 10000
@@ -77,8 +78,42 @@ async function matrix(test: Case, target: string) {
     const stdio = server === 'local'
     const marker = stdio ? '' : `${owner}_${server} `
     const uri = stdio ? 'memo://text' : 'memo://two'
+    const describeArgs = { ...args, tool: 'echo' }
+    const typeName = `${server.charAt(0).toUpperCase()}${server.slice(1)}_EchoArgs`
+    const description = stdio ? 'Echo the text back' : `${owner}_${server} echo`
+    let coldDescribe: string | undefined
+    const describe = (row: ToolRow) => {
+      assert.equal(row.status, 'completed', `${target}/${server}: ${row.result.slice(0, 350)}`)
+      for (const piece of [
+        '## echo',
+        description,
+        `type ${typeName} = {`,
+        '  text: string;',
+        `server: "${server}"`,
+        '  tool: "echo"',
+        'mcp_tool_call({',
+        '"properties"',
+        '"text"',
+      ])
+        assert(
+          row.result.includes(piece),
+          `${target}/${server}: describe missing ${piece}: ${row.result.slice(0, 350)}`,
+        )
+      return row.result
+    }
+    // Cold: the server is running but has not been listed in this process yet.
+    // Node and workspace describe lazily; the global runtime already discovers
+    // on every call.
+    plan.step('mcp_tool_describe', describeArgs, (row) => {
+      coldDescribe = describe(row)
+    })
+    // Repeating describe on the current snapshot must not walk tools/list again
+    // on node or workspace; the walk counts below prove it.
+    plan.step('mcp_tool_describe', describeArgs, (row) => {
+      assert.equal(describe(row), coldDescribe, `${target}/${server}: repeated describe changed`)
+    })
+    // A normal unselected list still refreshes the catalog.
     plan.step('mcp_ls', args, [`| ${server} | echo |`])
-    plan.step('mcp_tool_describe', { ...args, tool: 'echo' }, ['## echo', '"properties"', '"text"'])
     plan.echo(target, server, marker)
     plan.step('mcp_res_ls', args, [
       `| ${server} | resource | ${uri} |`,
@@ -91,6 +126,15 @@ async function matrix(test: Case, target: string) {
       stdio ? ['memo line 001', 'memo line 002'] : [`${marker}resource`, 'second line'],
     )
     plan.reload(target, server)
+    // Reload starts a fresh process with an empty catalog: describe must walk
+    // without a preceding list and answer the same document.
+    plan.step('mcp_tool_describe', describeArgs, (row) => {
+      assert.equal(
+        describe(row),
+        coldDescribe,
+        `${target}/${server}: describe changed after reload`,
+      )
+    })
     plan.echo(target, server, marker)
   }
   if (target === workspace) plan.close('proj')
@@ -103,6 +147,13 @@ async function matrix(test: Case, target: string) {
       `${peer.marker}: missing second page`,
     )
     assert.equal(rows.filter((r) => r.tool === 'echo').length, 2)
+    if (target !== 'global') {
+      assert.equal(
+        rows.filter((r) => r.method === 'tools/list').length,
+        3,
+        `${peer.marker}: expected one walk per cold describe and unselected list`,
+      )
+    }
     if (peer.transport === 'stream') {
       assert(
         rows.some((r) => r.verb === 'DELETE'),
@@ -116,6 +167,7 @@ async function matrix(test: Case, target: string) {
     const methods = rows.filter((row) => row.direction === 'in').map((row) => row.message?.method)
     fs.writeFileSync(path.join(logRoot, test.id, 'stdio-methods.json'), JSON.stringify(methods))
     assert.equal(methods.filter((method) => method === 'initialize').length, 2)
+    assert.equal(methods.filter((method) => method === 'tools/list').length, 3)
     assert.equal(methods.filter((method) => method === 'tools/call').length, 2)
   }
 }

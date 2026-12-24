@@ -47,12 +47,14 @@ export async function serve(
   marker: string,
   transport: Transport,
   onEcho?: () => void | Promise<void>,
+  inspectInputSchema?: Record<string, unknown>,
 ) {
   const peer = await endpoint(
     path.join(logRoot, test.id, `${marker}.ndjson`),
     marker,
     transport,
     onEcho,
+    inspectInputSchema,
   )
   test.endpoints.push(peer)
   return peer

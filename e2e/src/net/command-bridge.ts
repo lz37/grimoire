@@ -1,0 +1,427 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+
+import { PACKAGE_ROOT } from '../harness/context.ts'
+import { readNdjson } from '../harness/events.ts'
+import { isResultPath, parseResultReadHint } from '../harness/result-hints.ts'
+import { CONTEXT } from '../mode/config.ts'
+import { LSP_SERVER } from '../semantic/fixtures.ts'
+
+import { inputOf, providerResults } from './assertions.ts'
+import { shellQuote } from './child-proof.ts'
+import { script, serve, workspaceConfig } from './kit.ts'
+import { logRoot, nodeTarget } from './profile.ts'
+
+import type { Endpoint } from './endpoint.ts'
+import type { Case } from './profile.ts'
+
+const workspace = 'ws:proj'
+const sibling = 'ws:other'
+const unicodeTool = '\u5de5\u5177'
+const childTask = 'Use the workspace and global bridge commands but skip the ungranted node layer.'
+const rich = {
+  target: sibling,
+  text: 'stdin: "quote" \\ newline\n snow \u96ea',
+  nested: { enabled: false, count: 0, items: ['one', 'two words'] },
+  selector: ['1-2', { inner: null }],
+}
+const inspectInput = {
+  type: 'object',
+  required: ['target', 'text', 'nested', 'selector'],
+  additionalProperties: false,
+  properties: {
+    target: { type: 'string' },
+    text: { type: 'string' },
+    nested: {
+      type: 'object',
+      required: ['enabled', 'count', 'items'],
+      additionalProperties: false,
+      properties: {
+        enabled: { type: 'boolean' },
+        count: { type: 'integer' },
+        items: { type: 'array', items: { type: 'string' } },
+      },
+    },
+    selector: { type: 'array' },
+  },
+}
+const negative = `expect_failure() {
+  label=$1; shift
+  status=0
+  "$@" >".$label.out" 2>".$label.err" || status=$?
+  test "$status" -ne 0 && test ! -s ".$label.out" && test -s ".$label.err" || return 1
+  printf '%s: ' "$label"
+  cat ".$label.err"
+}`
+
+function argsWith(text: string) {
+  return { ...rich, text }
+}
+
+function asJson(value: unknown) {
+  return shellQuote(JSON.stringify(value))
+}
+
+function awaitFile(file: string) {
+  return [
+    `i=0; while test "$i" -lt 200; do test -s ${file} && break; sleep 0.05; i=$((i+1)); done`,
+    `test -s ${file}`,
+  ].join('\n')
+}
+
+function calls(peer: Endpoint, expected: readonly (readonly [string, unknown])[]) {
+  assert(
+    peer.receipts.every(({ auth, valid }) => auth && valid),
+    `${peer.marker}: bad wire receipt`,
+  )
+  const requests = peer.receipts.filter(({ method }) => method === 'tools/call')
+  assert.deepEqual(
+    requests.map(({ tool, arguments: input }) => [tool, input]),
+    expected,
+    `${peer.marker}: duplicate, denied, or misrouted command reached MCP`,
+  )
+}
+
+/** Real shells keep their own command scope; upstream receipts prove successful and denied routes. */
+export async function commandBridge(test: Case) {
+  const host = await serve(test, 'host_bridge', 'json')
+  const node = await serve(test, 'node_bridge', 'stream')
+  const other = await serve(test, 'other_bridge', 'json')
+  const collision = await serve(test, 'ws_collision_bridge', 'json')
+  const replacement = await serve(test, 'ws_bridge_reloaded', 'json')
+  let rewrites = 0
+  const original = await serve(
+    test,
+    'ws_bridge_original',
+    'json',
+    () => {
+      const last = original.receipts.at(-1)?.arguments
+      if (
+        typeof last === 'object' &&
+        last !== null &&
+        'text' in last &&
+        last.text === 'job-before'
+      ) {
+        rewrites += 1
+        workspaceConfig(test, 'proj', { bridge: replacement.config, ws__bridge: collision.config })
+      }
+    },
+    inspectInput,
+  )
+  test.host.bridge = host.config
+  test.host.policy = host.config
+  test.node = { bridge: node.config, policy: node.config }
+  workspaceConfig(test, 'proj', { bridge: original.config, ws__bridge: collision.config })
+  workspaceConfig(test, 'other', { bridge: other.config })
+
+  const project = path.join(test.dir, 'proj')
+  const projectFile = (file: string) => path.join(project, file)
+  const lspTrace = path.join(logRoot, test.id, 'lsp-wire.ndjson')
+  const brokenTrace = path.join(logRoot, test.id, 'lsp-broken.ndjson')
+  fs.mkdirSync(projectFile('src'))
+  fs.writeFileSync(projectFile('src/sample.rs'), 'fn main() {}\n')
+  fs.writeFileSync(projectFile('src/lib.rs'), '// \u{1f600}x\n')
+  fs.writeFileSync(
+    projectFile('.lsp.json'),
+    JSON.stringify({
+      servers: {
+        fixture: {
+          command: CONTEXT.nodeBin,
+          args: [path.join(PACKAGE_ROOT, 'src', 'servers', 'lsp.ts'), lspTrace],
+          fileTypes: ['.rs'],
+        },
+        broken: {
+          command: CONTEXT.nodeBin,
+          args: [LSP_SERVER, 'broken', project, brokenTrace],
+          fileTypes: ['.rs'],
+        },
+      },
+    }),
+  )
+  fs.writeFileSync(projectFile('bridge args.json'), JSON.stringify(argsWith('file')))
+
+  const plan = script(test, { childTask })
+  plan.open('proj')
+  plan.open('other')
+  const shell = (target: string, command: string) => ({
+    target,
+    command: `set -eu\n${command}`,
+    shell: 'sh',
+    timeout: 20000,
+  })
+  const pipeFilter = shellQuote(`
+    const result = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+    const data = JSON.parse(result.content[0].text);
+    if (data.marker !== ${JSON.stringify(original.marker)} || data.arguments.text !== ${JSON.stringify(rich.text)}) process.exit(8);
+    process.stdout.write('stdin-json-delivered\\n');
+  `)
+  plan.step(
+    'shell',
+    shell(
+      workspace,
+      `
+command -v "$TOOLCALL_BIN" > .bridge-fg-cli
+PATH="\${TOOLCALL_BIN%/*}" toolcall ls --json > bridge-catalog.json
+"$TOOLCALL_BIN" mcp ws bridge inspect --help --json @ignored-after-help > bridge-help.json
+mcp__bridge_echo --text workspace-short
+mcp__node__bridge_echo --text node-qualified
+mcp__global__bridge_echo --text global-qualified
+sh -c '"$TOOLCALL_BIN" mcp ws bridge a-b --text original-name'
+"$TOOLCALL_BIN" mcp ws bridge ${shellQuote(unicodeTool)} --text original-unicode
+"$TOOLCALL_BIN" mcp ws bridge inspect --target ${sibling} --text named --no-nested.enabled --nested.count=0 \\
+  --nested.items one --nested.items 'two words' --selector ${asJson(rich.selector)} --json > bridge-named.json
+"$TOOLCALL_BIN" mcp ws bridge inspect -j ${asJson(argsWith('inline'))} --json > bridge-inline.json
+"$TOOLCALL_BIN" --json mcp ws bridge inspect -j '@bridge args.json' > bridge-file.json
+printf '%s' ${asJson(rich)} | "$TOOLCALL_BIN" mcp ws bridge inspect - --json | ${shellQuote(CONTEXT.nodeBin)} -e ${pipeFilter}
+lsp_diagnostics --path src/sample.rs --json > bridge-diagnostics.json
+lsp_definition --path src/sample.rs --line 1 --column 4 --json > bridge-definition.json
+${negative}
+lsp_references --path src/sample.rs --line 1 --column 4 --json > bridge-refs.json 2> bridge-refs.err
+expect_failure broken-only lsp_references --server broken --path src/sample.rs --line 1 --column 4 --json
+expect_failure ambiguous mcp__ws__bridge_echo --text must-not-run --json
+expect_failure horizontal "$TOOLCALL_BIN" mcp ${sibling} bridge echo --text must-not-run --json
+expect_failure route-lsp lsp_definition --target ${sibling} --path src/sample.rs --line 1 --column 4 --json
+expect_failure bad-input "$TOOLCALL_BIN" mcp ws bridge inspect -j ${asJson({ ...rich, nested: { ...rich.nested, count: '0' } })} --json
+expect_failure no-fallback mcp__bridge_refuse --json
+expect_failure no-reentry "$TOOLCALL_BIN" code_mode -j '{"code":"return 0"}' --json
+`,
+    ),
+    [
+      '[exit 0]',
+      `${original.marker} echo: workspace-short`,
+      `${node.marker} echo: node-qualified`,
+      `${host.marker} echo: global-qualified`,
+      `${original.marker} a-b: original-name`,
+      `${original.marker} ${unicodeTool}: original-unicode`,
+      'stdin-json-delivered',
+      'broken-only:',
+      'upstream_error',
+      'ambiguous:',
+      'ambiguous command',
+      'horizontal:',
+      'invalid layer',
+      'route-lsp:',
+      'fixed by the command route',
+      'bad-input:',
+      'nested.count',
+      'no-fallback:',
+      'user input rejected',
+      'no-reentry:',
+      "unknown command 'code_mode'",
+    ],
+  )
+  plan.step(
+    'shell',
+    shell(
+      nodeTarget,
+      `
+mcp__bridge_echo --text node-short
+${negative}
+expect_failure no-workspace "$TOOLCALL_BIN" mcp ws bridge echo --text must-not-run --json
+`,
+    ),
+    ['[exit 0]', `${node.marker} echo: node-short`, 'no-workspace:', 'no MCP tool'],
+  )
+  plan.step('shell', shell(sibling, 'mcp__bridge_echo --text sibling-control'), [
+    '[exit 0]',
+    `${other.marker} echo: sibling-control`,
+  ])
+  plan.step(
+    'subagent',
+    {
+      description: 'Check the command bridge without a node grant',
+      prompt: childTask,
+      default_target: workspace,
+      permissions: { allow: [workspace, 'global'] },
+    },
+    ['started subagent'],
+  )
+  plan.childStep(
+    'shell',
+    shell(
+      workspace,
+      `
+"$TOOLCALL_BIN" ls --json > bridge-child-catalog.json
+mcp__bridge_echo --text child-workspace
+mcp__policy_echo --text child-skip-node
+${negative}
+expect_failure no-node "$TOOLCALL_BIN" mcp node policy echo --text must-not-run --json
+`,
+    ),
+  )
+  plan.childText('Scoped bridge commands finished.')
+  plan.step('wait', { subagents: ['$CHILD_ID'], timeout: 20000 }, (row) => {
+    assert.equal(row.status, 'completed')
+  })
+
+  let job: string | undefined
+  let jobResult: string | undefined
+  plan.step(
+    'shell',
+    {
+      ...shell(
+        workspace,
+        `
+command -v "$TOOLCALL_BIN" > .bridge-bg-cli
+sh -c 'mcp__bridge_echo --text job-before'
+printf 'ready\\n' > .bridge-bg-ready
+${awaitFile('.bridge-bg-release')}
+mcp__bridge_echo --text job-after
+printf 'done\\n' > .bridge-bg-done
+`,
+      ),
+      run_in_background: true,
+      timeout: 30000,
+    },
+    (row) => {
+      assert.equal(row.status, 'completed')
+      job = /^started (\S+) \(/mu.exec(row.result)?.[1]
+      jobResult = parseResultReadHint(row.result)?.path
+      assert(job && isResultPath(jobResult) && job !== jobResult, 'bad job registration receipt')
+    },
+  )
+  plan.step('shell', shell(workspace, `${awaitFile('.bridge-bg-ready')}\nprintf 'job-parked\\n'`), [
+    '[exit 0]',
+    'job-parked',
+  ])
+  plan.reload(workspace, 'bridge')
+  plan.step('set_default_target', { target: sibling }, [`default target: ${sibling}`])
+  plan.step(
+    'shell',
+    shell(
+      workspace,
+      `
+"$TOOLCALL_BIN" mcp ws bridge inspect --help --json > bridge-help-reloaded.json
+printf 'resume\\n' > .bridge-bg-release
+${awaitFile('.bridge-bg-done')}
+printf 'job-ran-after-reload\\n'
+`,
+    ),
+    ['[exit 0]', 'job-ran-after-reload'],
+  )
+  plan.step('wait', { jobs: [{ target: workspace, id: '$JOB_ID' }], timeout: 10000 }, (row) => {
+    assert.equal(row.status, 'completed')
+    assert.deepEqual(inputOf(row).jobs, [{ target: workspace, id: job }])
+  })
+  plan.step('read', { target: 'result', path: '$RESULT_PATH', selector: ['-6'] }, (row) => {
+    assert.equal(row.status, 'completed')
+    assert.equal(inputOf(row).path, jobResult)
+    assert(row.result.includes(`${original.marker} echo: job-before`))
+    assert(row.result.includes(`${replacement.marker} echo: job-after`))
+  })
+  plan.step(
+    'shell',
+    shell(
+      workspace,
+      `
+for capture in .bridge-fg-cli .bridge-bg-cli; do
+  old=$(cat "$capture")
+  test -n "$old"
+  i=0; while test "$i" -lt 60; do test ! -e "$old" && break; sleep 0.05; i=$((i+1)); done
+  test ! -e "$old"
+done
+printf 'both bridge lifetimes ended\\n'
+mcp__bridge_echo --text fresh-after-lifetimes
+`,
+    ),
+    [
+      '[exit 0]',
+      'both bridge lifetimes ended',
+      `${replacement.marker} echo: fresh-after-lifetimes`,
+    ],
+  )
+  await plan.verify()
+
+  const [restricted] = providerResults(test, true)
+  assert.equal(restricted?.tool, 'shell')
+  for (const expected of [
+    '[exit 0]',
+    `${original.marker} echo: child-workspace`,
+    `${host.marker} echo: child-skip-node`,
+    'no-node:',
+    'no MCP tool',
+  ]) {
+    assert(restricted.content.includes(expected), `scoped child command missing: ${expected}`)
+  }
+  const load = (file: string) => JSON.parse(fs.readFileSync(projectFile(file), 'utf8'))
+  type Listing = { name: string; layer: string; target: string; ambiguous?: boolean }
+  const catalog: Listing[] = load('bridge-catalog.json')
+  assert.equal(catalog.find(({ name }) => name === 'mcp__bridge_echo')?.target, workspace)
+  assert.equal(catalog.find(({ name }) => name === 'mcp__ws__bridge_echo')?.ambiguous, true)
+  assert(catalog.every(({ target }) => [workspace, nodeTarget, 'global'].includes(target)))
+  assert(catalog.some(({ name, target }) => name === 'lsp_definition' && target === workspace))
+  const scoped: Listing[] = load('bridge-child-catalog.json')
+  assert(scoped.every(({ target }) => target === workspace || target === 'global'))
+  assert.equal(scoped.find(({ name }) => name === 'mcp__policy_echo')?.target, 'global')
+
+  const help = load('bridge-help.json')
+  assert.equal(help.description, `${original.marker} inspect`)
+  assert.deepEqual(help.schema, inspectInput)
+  const reloadedHelp = load('bridge-help-reloaded.json')
+  assert.equal(reloadedHelp.description, `${replacement.marker} inspect`)
+  assert(!Object.hasOwn(reloadedHelp.arguments, 'nested'), 'help kept the old active schema')
+  for (const text of ['named', 'inline', 'file']) {
+    const output = load(`bridge-${text}.json`)
+    assert.deepEqual(JSON.parse(output.content[0].text), {
+      marker: original.marker,
+      tool: 'inspect',
+      arguments: argsWith(text),
+    })
+  }
+  // Navigation only consults servers that are already tracking the file.
+  assert(JSON.stringify(load('bridge-diagnostics.json')).includes('E2E001'))
+  const definition = load('bridge-definition.json')
+  assert(
+    JSON.stringify(definition).includes('src/lib.rs'),
+    'LSP bridge lost its definition location',
+  )
+  const messages = readNdjson<{
+    message?: { method?: string; params?: { textDocument?: { uri?: string } } }
+  }>(lspTrace)
+  const definitions = messages.filter(
+    ({ message }) => message?.method === 'textDocument/definition',
+  )
+  assert.equal(definitions.length, 1, 'denied and successful LSP calls were not separated')
+  assert(definitions[0].message?.params?.textDocument?.uri?.endsWith('/proj/src/sample.rs'))
+
+  type References = { server: string; locations: { path: string }[]; error?: { code: string } }
+  const refs = readNdjson<{ servers: References[] }>(projectFile('bridge-refs.json'))
+  assert.equal(refs.length, 1)
+  const { servers } = refs[0]
+  assert.equal(servers.find((s) => s.server === 'fixture')?.locations[0]?.path, 'src/lib.rs')
+  assert.equal(servers.find((s) => s.server === 'broken')?.error?.code, 'upstream_error')
+  assert.match(fs.readFileSync(projectFile('bridge-refs.err'), 'utf8'), /broken/u)
+  const references = 'textDocument/references'
+  assert.equal(messages.filter(({ message }) => message?.method === references).length, 1)
+  const failed = readNdjson<{ method?: string }>(brokenTrace)
+  assert.equal(failed.filter(({ method }) => method === references).length, 2)
+
+  assert.equal(rewrites, 1)
+  calls(original, [
+    ['echo', { text: 'workspace-short' }],
+    ['a-b', { text: 'original-name' }],
+    [unicodeTool, { text: 'original-unicode' }],
+    ['inspect', argsWith('named')],
+    ['inspect', argsWith('inline')],
+    ['inspect', argsWith('file')],
+    ['inspect', rich],
+    ['refuse', {}],
+    ['echo', { text: 'child-workspace' }],
+    ['echo', { text: 'job-before' }],
+  ])
+  calls(node, [
+    ['echo', { text: 'node-qualified' }],
+    ['echo', { text: 'node-short' }],
+  ])
+  calls(host, [
+    ['echo', { text: 'global-qualified' }],
+    ['echo', { text: 'child-skip-node' }],
+  ])
+  calls(other, [['echo', { text: 'sibling-control' }]])
+  calls(collision, [])
+  calls(replacement, [
+    ['echo', { text: 'job-after' }],
+    ['echo', { text: 'fresh-after-lifetimes' }],
+  ])
+}

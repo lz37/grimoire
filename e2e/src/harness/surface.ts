@@ -52,7 +52,7 @@ const hostTools = new Set([
   'wait_agent',
   'web_fetch',
 ])
-const anchor = 'Grimoire tools address one execution target:'
+const anchor = 'Tools address one execution target:'
 const markers = [
   'read-only resource target',
   'Discover before calling.',
@@ -129,6 +129,7 @@ export function checkRequest(body: Request, mode: 'standard' | 'grimoire' | 'ptc
     `${mode}: retired result tools must not be exposed`,
   )
   if (!remote) {
+    assert(!tools.has('code_mode'), `${mode}: unexpected Grimoire executor`)
     for (const name of names) {
       const tool = tools.get(name)
       if (!tool) continue
@@ -163,7 +164,15 @@ export function checkRequest(body: Request, mode: 'standard' | 'grimoire' | 'ptc
   for (const name of tools.keys()) {
     assert(catalog.has(name) || hostTools.has(name), `unexpected tool: ${name}`)
   }
-  assert.equal(names.length, 40, 'Grimoire exposes 40 catalog tools')
+  assert.equal(names.length, 41, 'Grimoire exposes 41 catalog tools')
+  const executor = tools.get('code_mode')
+  const executorSchema = executor?.parameters ?? executor?.input_schema
+  assert.deepEqual(executorSchema?.required, ['code'], 'code_mode requires only code')
+  const executorFields = executorSchema?.properties
+  assert.deepEqual(Object.keys(executorFields ?? {}).sort(), ['code', 'reset', 'timeout'])
+  assert.equal(executorFields?.code?.type, 'string')
+  assert.equal(executorFields?.reset?.type, 'boolean')
+  assert.match(executorFields?.timeout?.type ?? '', /^(integer|number)$/u)
   const requiredOf = (name: string): readonly string[] => {
     const tool = tools.get(name)
     return (tool?.parameters ?? tool?.input_schema)?.required ?? []
@@ -172,6 +181,9 @@ export function checkRequest(body: Request, mode: 'standard' | 'grimoire' | 'ptc
     assert(!requiredOf(name).includes('timeout'), `remote ${name} must not require timeout`)
   }
   assert.deepEqual(requiredOf('shell').toSorted(), ['command'], 'shell requires only command')
+  assert.match(tools.get('shell')?.description ?? '', /\btoolcall ls\b/u)
+  assert.match(system, /\btoolcall ls\b/u)
+  assert(system.includes('"$TOOLCALL_BIN"'), 'missing shell command collision guidance')
   assert.deepEqual(requiredOf('glob').toSorted(), ['pattern'], 'glob requires only pattern')
   assert.deepEqual(requiredOf('grep').toSorted(), ['pattern'], 'grep requires only pattern')
   assert.deepEqual(

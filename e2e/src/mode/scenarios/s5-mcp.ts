@@ -79,7 +79,7 @@ export const s5Mcp: Scenario = {
         list.result.includes('| e2e | bulk | Return more text than one inline budget holds |') &&
         list.result.includes('| e2e | tool-39 | Synthetic tool 39 |') &&
         !list.result.includes('next: mcp_ls'),
-      `mcp_ls reads the whole 40-tool catalog page: ${list.result.slice(0, 400)}`,
+      `mcp_ls reads through the final tool of the stdio MCP fixture: ${list.result.slice(0, 400)}`,
     ])
     checks.push([
       expand.result === list.result,

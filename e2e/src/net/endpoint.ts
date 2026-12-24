@@ -57,6 +57,7 @@ export async function endpoint(
   marker: string,
   transport: Transport,
   onEcho?: () => void | Promise<void>,
+  inspectInputSchema?: Record<string, unknown>,
 ): Promise<Endpoint> {
   const version = versions[transport]
   const modern = transport === 'json'
@@ -143,15 +144,17 @@ export async function endpoint(
     name,
     description: `${marker} ${name}`,
     inputSchema:
-      name === 'echo' || dynamicTools.some((dynamic) => dynamic === name)
-        ? { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }
-        : name === 'gated'
-          ? {
-              type: 'object',
-              properties: { gate: { type: 'string' }, text: { type: 'string' } },
-              additionalProperties: true,
-            }
-          : { type: 'object', properties: {} },
+      name === 'inspect' && inspectInputSchema !== undefined
+        ? inspectInputSchema
+        : name === 'echo' || dynamicTools.some((dynamic) => dynamic === name)
+          ? { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }
+          : name === 'gated'
+            ? {
+                type: 'object',
+                properties: { gate: { type: 'string' }, text: { type: 'string' } },
+                additionalProperties: true,
+              }
+            : { type: 'object', properties: {} },
   }))
 
   function answer(rpc: Rpc) {

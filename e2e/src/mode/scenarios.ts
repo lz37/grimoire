@@ -14,6 +14,7 @@ import { s12Wait } from './scenarios/s12-wait.ts'
 import { s13Delegation } from './scenarios/s13-delegation.ts'
 import { s14Config } from './scenarios/s14-config.ts'
 import { s15Semantic } from './scenarios/s15-semantic.ts'
+import { s16CodeMode } from './scenarios/s16-code-mode.ts'
 
 import type { Scenario } from './scenario.ts'
 
@@ -35,4 +36,5 @@ export const SCENARIOS: readonly Scenario[] = [
   s13Delegation,
   s14Config,
   s15Semantic,
+  s16CodeMode,
 ]

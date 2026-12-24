@@ -49,6 +49,10 @@ export interface Scenario {
   readonly steps: readonly Step[]
   /** A separately scripted child; parent and child requests can interleave. */
   readonly child?: { readonly task: string; readonly steps: readonly Step[] }
+  /** Trusted scripted provider transform module, resolved by the harness. */
+  readonly transforms?: string
+  /** Add scenario-specific files after the common workspace fixtures. */
+  prepare?(logDir: string): void
   /**
    * A hook for a scenario that has to touch the live link itself (a raw
    * WebSocket probe, say): the server is up, every node is authenticated, and

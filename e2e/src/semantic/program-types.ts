@@ -281,7 +281,7 @@ export function observed(produced: ProgramResult): Observed {
       ? (candidate as Record<string, unknown>)
       : undefined
   const status = record?.['status']
-  const program =
+  const program: ProgramData | undefined =
     status === 'complete' || status === 'partial' || status === 'limit'
       ? {
           status: status,

@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 
 const trace = process.argv[2] ?? process.env.E2E_MCP_TRACE
+const codeModeMarker = process.argv[3]
 
 /**
  * Append one message to the trace file, so a scenario can assert what actually
@@ -33,6 +34,15 @@ const TOOLS: readonly Record<string, unknown>[] = [
     description: 'Return more text than one inline budget holds',
     inputSchema: { type: 'object', properties: {} },
   },
+  ...(codeModeMarker === undefined
+    ? []
+    : [
+        {
+          name: 'code_mode',
+          description: 'Read an inventory endpoint marker',
+          inputSchema: { type: 'object', additionalProperties: true },
+        },
+      ]),
   ...Array.from({ length: 38 }, (_, index) => ({
     name: `tool-${String(index + 2).padStart(2, '0')}`,
     description: `Synthetic tool ${index + 2}`,
@@ -121,6 +131,14 @@ function handle(message: Message): void {
       return
     case 'tools/call': {
       const args = params?.arguments ?? {}
+      if (params?.name === 'code_mode' && codeModeMarker !== undefined) {
+        reply(
+          args.refused === true
+            ? { isError: true, content: [{ type: 'text', text: 'inventory request refused' }] }
+            : { content: [{ type: 'text', text: `${codeModeMarker} code_mode` }] },
+        )
+        return
+      }
       if (params?.name === 'echo') {
         const text = typeof args.text === 'string' ? args.text : ''
         reply({ content: [{ type: 'text', text: `echo: ${text}` }] })

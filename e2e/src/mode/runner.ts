@@ -47,6 +47,7 @@ export async function runScenario(scenario: Scenario): Promise<ScenarioInput> {
   fs.mkdirSync(logDir, { recursive: true })
   seedRoots(logDir)
   if (scenario.standard === true) seedStandard()
+  scenario.prepare?.(logDir)
 
   const scenarioFile = path.join(logDir, 'scenario.json')
   fs.writeFileSync(
@@ -65,7 +66,14 @@ export async function runScenario(scenario: Scenario): Promise<ScenarioInput> {
 
   const provider = start(
     CONTEXT.nodeBin,
-    [PROVIDER, scenarioFile, logDir, scenario.id, String(PROVIDER_PORT)],
+    [
+      PROVIDER,
+      scenarioFile,
+      logDir,
+      scenario.id,
+      String(PROVIDER_PORT),
+      ...(scenario.transforms === undefined ? [] : [scenario.transforms]),
+    ],
     {
       env: { ...process.env, E2E_GATE: gate },
     },
