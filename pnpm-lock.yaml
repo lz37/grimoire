@@ -349,6 +349,14 @@ importers:
         specifier: 2.4.0
         version: 2.4.0
 
+  packages/magehand:
+    dependencies:
+      magehand-core-wasm:
+        specifier: workspace:*
+        version: link:../magehand-core-wasm
+
+  packages/magehand-core-wasm: {}
+
   packages/result-core-wasm: {}
 
   packages/schema-ts: {}

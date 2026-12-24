@@ -1,0 +1,14 @@
+{
+  "name": "magehand-core-wasm",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Node binding for the shared Rust magehand-core (generated wasm-bindgen CommonJS output)",
+  "files": [
+    "lib"
+  ],
+  "main": "lib/magehand_core_wasm.js",
+  "types": "lib/magehand_core_wasm.d.ts",
+  "scripts": {
+    "build": "node ../../conformance/check-wasm-toolchain.ts && cargo build -p magehand-core-wasm --target wasm32-unknown-unknown --release --target-dir ../../target && wasm-bindgen --target nodejs --out-dir lib ../../target/wasm32-unknown-unknown/release/magehand_core_wasm.wasm"
+  }
+}

@@ -27,6 +27,7 @@ function sources(packageRoot: string): string[] {
 /** Every production TypeScript source in the packages that carry core adapters. */
 const SOURCES = [
   ...sources('packages/arcanist/src'),
+  ...sources('packages/magehand/src'),
   ...sources('packages/dsh-grimoire/src'),
   ...sources('packages/schema-ts/src'),
   ...sources('packages/result-core-wasm/src'),

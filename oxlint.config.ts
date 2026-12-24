@@ -47,10 +47,7 @@ const noModeInternals: Pattern = {
 const noPackageWide: readonly Pattern[] = [noRelativeJsSuffix, noOwnSocket]
 
 /**
- * The three ways a package that sits below the adapter could reach dsh. Both
- * packages under the adapter carry all three; only the SDK below arcanist adds a
- * fourth. Naming the owner keeps the message useful without letting the two lists
- * drift.
+ * Keep the protocol, domain core and command catalog independent of dsh.
  */
 const noDshDependency = (owner: string): Pattern[] => [
   {
@@ -99,18 +96,36 @@ export default defineConfig({
       // dependency as one in `src`.
       files: ['packages/arcanist/**/*.ts'],
       rules: {
-        'no-restricted-imports': restrict(...noDshDependency('arcanist')),
+        'no-restricted-imports': restrict(
+          {
+            regex: '^magehand(?:-core-wasm)?(?:/|$)',
+            message: 'Command syntax belongs to MageHand, not Arcanist.',
+          },
+          ...noDshDependency('arcanist'),
+        ),
       },
     },
     {
-      // The protocol SDK: the same three, plus the core that sits above it.
+      files: ['packages/magehand/**/*.ts'],
+      rules: {
+        'no-restricted-imports': restrict(
+          {
+            regex: '^(?:arcanist|sigil)(?:/|$)',
+            message: 'MageHand takes a catalog and an invocation callback from the host.',
+          },
+          ...noDshDependency('magehand'),
+        ),
+      },
+    },
+    {
+      // The protocol SDK sits below both the core and the command catalog.
       files: ['packages/sigil/**/*.ts'],
       rules: {
         'no-restricted-imports': restrict(
           {
-            regex: '^arcanist$|^arcanist/',
+            regex: '^(?:arcanist|magehand(?:-core-wasm)?)(?:/|$)',
             message:
-              'sigil is the protocol SDK; arcanist and its runtime sit above it. Keep shared types in sigil/protocol.gen.ts.',
+              'sigil is the protocol SDK; arcanist and magehand sit above it. Keep shared types in sigil/protocol.gen.ts.',
           },
           ...noDshDependency('sigil'),
         ),
@@ -153,7 +168,8 @@ export default defineConfig({
       files: ['e2e/**/*.ts', 'benchmark/**/*.ts'],
       rules: {
         'no-restricted-imports': restrict({
-          regex: '^(?:arcanist|sigil|dsh-grimoire)(?:/|$)|^@deepseek-ai/|^cordis$',
+          regex:
+            '^(?:arcanist|magehand(?:-core-wasm)?|sigil|dsh-grimoire)(?:/|$)|^@deepseek-ai/|^cordis$',
           message:
             'Harnesses drive dsh and weaved as processes; reach the product through the wire, not an import.',
         }),

@@ -1,0 +1,752 @@
+import { describe, expect, it } from 'vitest'
+
+import { MageHand } from '#magehand/index'
+
+import type {
+  CommandEntry,
+  CommandInvoke,
+  CommandInvokeResult,
+  SchemaResolver,
+} from '#magehand/index'
+
+function schema(
+  properties: Record<string, unknown> = {},
+  required: readonly string[] = [],
+): Record<string, unknown> {
+  return { type: 'object', additionalProperties: false, properties, required }
+}
+
+const mcpSchema = schema(
+  {
+    query: { type: 'string', description: 'Search query' },
+    per_page: {
+      type: 'integer',
+      description: 'Page size',
+      minimum: 1,
+      maximum: 100,
+      default: 30,
+    },
+  },
+  ['query'],
+)
+
+const lspSchema = schema(
+  {
+    target: { type: 'string', description: 'Workspace target: ws:<workspace>' },
+    path: { type: 'string', description: 'File path' },
+    line: { type: 'integer', description: 'One-based line number', minimum: 1 },
+    column: { type: 'integer', description: 'One-based column', minimum: 1 },
+    selector: { type: 'array', items: { type: 'string' }, description: 'Line ranges' },
+    timeout: { type: 'integer', minimum: 5, maximum: 300, default: 30 },
+    apply: { type: 'boolean', description: 'Apply the edit' },
+  },
+  ['path'],
+)
+
+const globalGithub: CommandEntry = {
+  target: 'global',
+  server: 'github',
+  name: 'search_code',
+  description: 'Search global GitHub code',
+  schema: mcpSchema,
+}
+const nodeGithub: CommandEntry = {
+  target: 'node:dev',
+  server: 'github',
+  name: 'search_code',
+  description: 'Search node GitHub code',
+  schema: mcpSchema,
+}
+const wsGithub: CommandEntry = {
+  target: 'ws:repo',
+  server: 'github',
+  name: 'search_code',
+  description: 'Search workspace GitHub code',
+  schema: mcpSchema,
+}
+const lspHover: CommandEntry = {
+  target: 'ws:repo',
+  name: 'lsp_hover',
+  description: 'Hover documentation for a symbol',
+  schema: lspSchema,
+}
+
+interface Call {
+  readonly entry: CommandEntry
+  readonly input: Record<string, unknown>
+}
+
+function recorder(response: Partial<CommandInvokeResult> = {}): {
+  readonly calls: Call[]
+  readonly invoke: CommandInvoke
+} {
+  const calls: Call[] = []
+  const invoke: CommandInvoke = async (entry, input) => {
+    calls.push({ entry, input })
+    return {
+      value: { ok: true, tool: entry.name, input },
+      text: `result:${entry.name}`,
+      ...response,
+    }
+  }
+  return { calls, invoke }
+}
+
+describe('MageHand discovery and aliases', () => {
+  it('exposes sorted unique aliases excluding toolcall', () => {
+    const catalog = new MageHand([globalGithub, nodeGithub, wsGithub, lspHover])
+    expect(catalog.names).toEqual([
+      'lsp_hover',
+      'mcp__github_search_code',
+      'mcp__global__github_search_code',
+      'mcp__node__github_search_code',
+      'mcp__ws__github_search_code',
+    ])
+    expect(catalog.names).not.toContain('toolcall')
+  })
+
+  it('normalizes an LSP entry without the lsp_ prefix', () => {
+    const catalog = new MageHand([
+      { target: 'ws:proj', name: 'hover', description: 'Hover', schema: schema({}) },
+    ])
+    expect(catalog.names).toEqual(['lsp_hover'])
+  })
+
+  it('deduplicates identical descriptors and accepts empty catalogs', async () => {
+    const catalog = new MageHand([globalGithub, { ...globalGithub }])
+    expect(catalog.names).toEqual(['mcp__github_search_code', 'mcp__global__github_search_code'])
+    const empty = new MageHand([])
+    expect(empty.names).toEqual([])
+    expect(await empty.execute('toolcall', ['ls'], recorder().invoke)).toEqual({
+      stdout: '',
+      stderr: '',
+      exit_code: 0,
+    })
+    expect(await empty.execute('toolcall', ['ls', '--json'], recorder().invoke)).toEqual({
+      stdout: '[]\n',
+      stderr: '',
+      exit_code: 0,
+    })
+  })
+
+  it('rejects malformed descriptors at construction', () => {
+    expect(
+      () => new MageHand([{ target: 'bad', server: 's', name: 't', description: 'd', schema: {} }]),
+    ).toThrow(/invalid target/)
+    expect(
+      () => new MageHand([{ target: 'global', name: '', description: 'd', schema: {} }]),
+    ).toThrow(/name/)
+    expect(
+      () =>
+        new MageHand([
+          {
+            target: 'global',
+            server: 's',
+            name: 't',
+            description: 'd',
+            schema: [] as unknown as Record<string, unknown>,
+          },
+        ]),
+    ).toThrow(/schema/)
+  })
+
+  it('resolves short aliases ws -> node -> global and full aliases exactly', async () => {
+    const catalog = new MageHand([globalGithub, nodeGithub, wsGithub])
+
+    const ws = recorder()
+    const wsResult = await catalog.execute(
+      'mcp__github_search_code',
+      ['--query', 'rust'],
+      ws.invoke,
+    )
+    expect(wsResult.exit_code).toBe(0)
+    expect(ws.calls).toEqual([{ entry: wsGithub, input: { query: 'rust' } }])
+
+    const node = recorder()
+    await catalog.execute('mcp__node__github_search_code', ['--query', 'rust'], node.invoke)
+    expect(node.calls).toEqual([{ entry: nodeGithub, input: { query: 'rust' } }])
+
+    const global = recorder()
+    await catalog.execute('mcp__global__github_search_code', ['--query', 'rust'], global.invoke)
+    expect(global.calls).toEqual([{ entry: globalGithub, input: { query: 'rust' } }])
+  })
+
+  it('falls back to node and then global when nearer layers are absent', async () => {
+    const nodeOnly = new MageHand([globalGithub, nodeGithub])
+    const nodeRun = recorder()
+    await nodeOnly.execute('mcp__github_search_code', ['--query', 'x'], nodeRun.invoke)
+    expect(nodeRun.calls[0].entry).toBe(nodeGithub)
+
+    const globalOnly = new MageHand([globalGithub])
+    const globalRun = recorder()
+    await globalOnly.execute('mcp__github_search_code', ['--query', 'x'], globalRun.invoke)
+    expect(globalRun.calls[0].entry).toBe(globalGithub)
+  })
+
+  it('invokes through toolcall <alias>, toolcall mcp and toolcall lsp original names', async () => {
+    const catalog = new MageHand([globalGithub, wsGithub, lspHover])
+    const viaAlias = recorder()
+    await catalog.execute(
+      'toolcall',
+      ['mcp__global__github_search_code', '--query', 'x'],
+      viaAlias.invoke,
+    )
+    expect(viaAlias.calls[0].entry).toBe(globalGithub)
+
+    const viaMcp = recorder()
+    await catalog.execute(
+      'toolcall',
+      ['mcp', 'global', 'github', 'search_code', '--query', 'y'],
+      viaMcp.invoke,
+    )
+    expect(viaMcp.calls).toEqual([{ entry: globalGithub, input: { query: 'y' } }])
+
+    const viaMethod = recorder()
+    await catalog.execute('toolcall', ['lsp', 'hover', '--path', 'a.ts'], viaMethod.invoke)
+    expect(viaMethod.calls).toEqual([{ entry: lspHover, input: { path: 'a.ts' } }])
+
+    const viaToolName = recorder()
+    await catalog.execute('toolcall', ['lsp', 'lsp_hover', '--path', 'b.ts'], viaToolName.invoke)
+    expect(viaToolName.calls).toEqual([{ entry: lspHover, input: { path: 'b.ts' } }])
+  })
+
+  it('never rebinds a captured alias to a more distant layer after revocation', async () => {
+    const initial = new MageHand([globalGithub, wsGithub])
+    const updated = new MageHand([globalGithub], undefined, initial)
+    const run = recorder()
+    const alias = 'mcp__github_search_code'
+    const args = ['--query', 'new']
+    for (const [command, flags] of [
+      [alias, args],
+      ['toolcall', ['--json', alias, ...args]],
+    ] as const) {
+      const result = await updated.execute(command, flags, run.invoke)
+      expect(result.exit_code).toBe(2)
+      expect(result.stderr).toContain('Alias changed')
+    }
+    expect(run.calls).toEqual([])
+    expect(
+      (
+        await updated.execute(
+          'toolcall',
+          ['mcp', 'global', 'github', 'search_code', ...args],
+          run.invoke,
+        )
+      ).exit_code,
+    ).toBe(0)
+    expect(run.calls).toEqual([{ entry: globalGithub, input: { query: 'new' } }])
+  })
+
+  it('preserves original server and tool names that aliases cannot express', async () => {
+    const weird: CommandEntry = {
+      target: 'global',
+      server: 'my-server.v2',
+      name: 'do thing',
+      description: 'Odd names',
+      schema: schema({}),
+    }
+    const catalog = new MageHand([weird])
+    expect(catalog.names).toEqual([])
+    const run = recorder()
+    const out = await catalog.execute(
+      'toolcall',
+      ['mcp', 'global', 'my-server.v2', 'do thing'],
+      run.invoke,
+    )
+    expect(out.exit_code).toBe(0)
+    expect(run.calls).toEqual([{ entry: weird, input: {} }])
+  })
+
+  it('excludes invalid Unix aliases but keeps toolcall route names', async () => {
+    const slash: CommandEntry = {
+      target: 'global',
+      server: 'bad/name',
+      name: 'tool',
+      description: 'Slash server',
+      schema: schema({}),
+    }
+    const space: CommandEntry = {
+      target: 'global',
+      server: 's',
+      name: 'has space',
+      description: 'Space tool',
+      schema: schema({}),
+    }
+    const valid: CommandEntry = {
+      target: 'global',
+      server: 'ok',
+      name: 'tool',
+      description: 'Valid',
+      schema: schema({}),
+    }
+    const slashLsp: CommandEntry = {
+      target: 'ws:proj',
+      name: 'lsp_a/b',
+      description: 'Slash LSP',
+      schema: schema({}),
+    }
+    const catalog = new MageHand([
+      slash,
+      space,
+      valid,
+      slashLsp,
+      { ...valid, name: 'tool:internal' },
+      { ...valid, name: 'x'.repeat(256) },
+    ])
+    expect(catalog.names).toEqual(['mcp__global__ok_tool', 'mcp__ok_tool'])
+    expect(() => catalog.resolveAlias('mcp__global__bad/name_tool')).toThrow(/unknown command/)
+
+    const slashRun = recorder()
+    const slashOut = await catalog.execute(
+      'toolcall',
+      ['mcp', 'global', 'bad/name', 'tool'],
+      slashRun.invoke,
+    )
+    expect(slashOut.exit_code).toBe(0)
+    expect(slashRun.calls[0].entry).toBe(slash)
+
+    const spaceRun = recorder()
+    const spaceOut = await catalog.execute(
+      'toolcall',
+      ['mcp', 'global', 's', 'has space'],
+      spaceRun.invoke,
+    )
+    expect(spaceOut.exit_code).toBe(0)
+    expect(spaceRun.calls[0].entry).toBe(space)
+
+    const lspRun = recorder()
+    const lspOut = await catalog.execute('toolcall', ['lsp', 'a/b'], lspRun.invoke)
+    expect(lspOut.exit_code).toBe(0)
+    expect(lspRun.calls[0].entry).toBe(slashLsp)
+  })
+
+  it('resolves one PATH alias to its current entry for host identity checks', () => {
+    const catalog = new MageHand([globalGithub, nodeGithub, wsGithub, lspHover])
+    expect(catalog.resolveAlias('mcp__github_search_code')).toBe(wsGithub)
+    expect(catalog.resolveAlias('mcp__node__github_search_code')).toBe(nodeGithub)
+    expect(catalog.resolveAlias('mcp__global__github_search_code')).toBe(globalGithub)
+    expect(catalog.resolveAlias('lsp_hover')).toBe(lspHover)
+    expect(() => catalog.resolveAlias('toolcall')).toThrow(/unknown command/)
+    expect(() => catalog.resolveAlias('nope')).toThrow(/unknown command/)
+
+    const ambiguous = new MageHand([
+      { target: 'ws:a', server: 'fs', name: 'read', description: 'A', schema: {} },
+      { target: 'ws:b', server: 'fs', name: 'read', description: 'B', schema: {} },
+    ])
+    expect(() => ambiguous.resolveAlias('mcp__fs_read')).toThrow(/ambiguous/)
+  })
+
+  it('accepts an invoked alias with a filesystem path as argv0', async () => {
+    const catalog = new MageHand([globalGithub])
+    const run = recorder()
+    const out = await catalog.execute(
+      '/tmp/toolcall-bin/mcp__global__github_search_code',
+      ['--query', 'x'],
+      run.invoke,
+    )
+    expect(out.exit_code).toBe(0)
+    expect(run.calls[0].entry).toBe(globalGithub)
+  })
+
+  it('reports ambiguity instead of silently choosing a target or splitting names', async () => {
+    const wsA: CommandEntry = {
+      target: 'ws:a',
+      server: 'fs',
+      name: 'read',
+      description: 'Read A',
+      schema: schema({}),
+    }
+    const wsB: CommandEntry = {
+      target: 'ws:b',
+      server: 'fs',
+      name: 'read',
+      description: 'Read B',
+      schema: schema({}),
+    }
+    const catalog = new MageHand([wsA, wsB])
+    for (const command of ['mcp__fs_read', 'mcp__ws__fs_read']) {
+      const run = recorder()
+      const out = await catalog.execute(command, [], run.invoke)
+      expect(out.exit_code).toBe(2)
+      expect(out.stdout).toBe('')
+      expect(out.stderr).toContain('ambiguous')
+      expect(run.calls).toHaveLength(0)
+    }
+    const original = recorder()
+    const out = await catalog.execute('toolcall', ['mcp', 'ws', 'fs', 'read'], original.invoke)
+    expect(out.exit_code).toBe(2)
+    expect(out.stderr).toContain('ambiguous')
+    expect(original.calls).toHaveLength(0)
+
+    const splitA: CommandEntry = {
+      target: 'global',
+      server: 'a_b',
+      name: 'c',
+      description: 'Split A',
+      schema: schema({}),
+    }
+    const splitB: CommandEntry = {
+      target: 'global',
+      server: 'a',
+      name: 'b_c',
+      description: 'Split B',
+      schema: schema({}),
+    }
+    const splitCatalog = new MageHand([splitA, splitB])
+    expect((await splitCatalog.execute('mcp__a_b_c', [], recorder().invoke)).exit_code).toBe(2)
+    expect(
+      (await splitCatalog.execute('mcp__global__a_b_c', [], recorder().invoke)).exit_code,
+    ).toBe(2)
+    const exact = recorder()
+    const exactOut = await splitCatalog.execute(
+      'toolcall',
+      ['mcp', 'global', 'a', 'b_c'],
+      exact.invoke,
+    )
+    expect(exactOut.exit_code).toBe(0)
+    expect(exact.calls[0].entry).toBe(splitB)
+  })
+
+  it('reports unknown commands and bad routes on stderr only', async () => {
+    const catalog = new MageHand([globalGithub, lspHover])
+    const unknown = await catalog.execute('nope', [], recorder().invoke)
+    expect(unknown.exit_code).toBe(2)
+    expect(unknown.stdout).toBe('')
+    expect(unknown.stderr).toContain("unknown command 'nope'")
+
+    const subcommand = await catalog.execute('toolcall', ['nope'], recorder().invoke)
+    expect(subcommand.exit_code).toBe(2)
+    expect(subcommand.stdout).toBe('')
+    expect(subcommand.stderr).toContain("unknown command 'nope'")
+
+    const layer = await catalog.execute(
+      'toolcall',
+      ['mcp', 'other', 'github', 'search_code'],
+      recorder().invoke,
+    )
+    expect(layer.exit_code).toBe(2)
+    expect(layer.stderr).toContain("invalid layer 'other'")
+
+    const missingTool = await catalog.execute(
+      'toolcall',
+      ['mcp', 'global', 'github', 'missing'],
+      recorder().invoke,
+    )
+    expect(missingTool.exit_code).toBe(2)
+    expect(missingTool.stderr).toContain("no MCP tool 'github/missing'")
+
+    const missingLsp = await catalog.execute('toolcall', ['lsp', 'missing'], recorder().invoke)
+    expect(missingLsp.exit_code).toBe(2)
+    expect(missingLsp.stderr).toContain("no LSP tool 'missing'")
+
+    const missingMcpArgs = await catalog.execute('toolcall', ['mcp', 'global'], recorder().invoke)
+    expect(missingMcpArgs.exit_code).toBe(2)
+    expect(missingMcpArgs.stderr).toContain('mcp expects <layer> <server> <tool>')
+
+    const missingLspArgs = await catalog.execute('toolcall', ['lsp'], recorder().invoke)
+    expect(missingLspArgs.exit_code).toBe(2)
+    expect(missingLspArgs.stderr).toContain('lsp expects <method>')
+  })
+})
+
+describe('MageHand discovery output', () => {
+  it('lists aliases with descriptions and JSON metadata', async () => {
+    const catalog = new MageHand([globalGithub, nodeGithub, wsGithub, lspHover])
+    const text = await catalog.execute('toolcall', ['ls'], recorder().invoke)
+    expect(text.exit_code).toBe(0)
+    expect(text.stderr).toBe('')
+    const lines = text.stdout.trimEnd().split('\n')
+    expect(lines).toContain('mcp__github_search_code  Search workspace GitHub code')
+    expect(lines).toContain('mcp__node__github_search_code  Search node GitHub code')
+    expect(lines).toContain('mcp__global__github_search_code  Search global GitHub code')
+    expect(lines).toContain('lsp_hover  Hover documentation for a symbol')
+
+    const json = await catalog.execute('toolcall', ['ls', '--json'], recorder().invoke)
+    const rows = JSON.parse(json.stdout) as Array<Record<string, unknown>>
+    expect(rows).toHaveLength(5)
+    expect(rows.find((row) => row.name === 'mcp__github_search_code')).toMatchObject({
+      kind: 'mcp',
+      layer: 'ws',
+      target: 'ws:repo',
+      server: 'github',
+      tool: 'search_code',
+    })
+    expect(rows.find((row) => row.name === 'lsp_hover')).toMatchObject({
+      kind: 'lsp',
+      layer: 'ws',
+      target: 'ws:repo',
+      method: 'hover',
+      tool: 'lsp_hover',
+    })
+
+    const leading = await catalog.execute('toolcall', ['--json', 'ls'], recorder().invoke)
+    expect(JSON.parse(leading.stdout)).toEqual(rows)
+  })
+
+  it('marks ambiguous short aliases in listings', async () => {
+    const catalog = new MageHand([
+      { target: 'ws:a', server: 'fs', name: 'read', description: 'Read A', schema: {} },
+      { target: 'ws:b', server: 'fs', name: 'read', description: 'Read B', schema: {} },
+    ])
+    const out = await catalog.execute('toolcall', ['ls', '--json'], recorder().invoke)
+    const rows = JSON.parse(out.stdout) as Array<Record<string, unknown>>
+    expect(rows.find((row) => row.name === 'mcp__fs_read')).toMatchObject({ ambiguous: true })
+    expect(rows.find((row) => row.name === 'mcp__ws__fs_read')).toMatchObject({
+      ambiguous: true,
+    })
+  })
+
+  it('renders help without executing tools', async () => {
+    const catalog = new MageHand([globalGithub, lspHover])
+    const invoke = recorder().invoke
+
+    const main = await catalog.execute('toolcall', ['help'], invoke)
+    expect(main.exit_code).toBe(0)
+    expect(main.stdout).toContain('Usage: toolcall <command> [options]')
+    expect(main.stdout).toContain('mcp <layer> <server> <tool>')
+    expect(main.stdout).toContain('--json')
+    expect((await catalog.execute('toolcall', [], invoke)).stdout).toBe(main.stdout)
+
+    const mainJson = await catalog.execute('toolcall', ['help', '--json'], invoke)
+    expect(JSON.parse(mainJson.stdout)).toMatchObject({ name: 'toolcall' })
+    expect((await catalog.execute('toolcall', ['--help'], invoke)).stdout).toBe(main.stdout)
+    expect((await catalog.execute('toolcall', ['--json', '--help'], invoke)).stdout).toBe(
+      mainJson.stdout,
+    )
+
+    for (const topic of ['ls', 'help', 'mcp', 'lsp']) {
+      const text = await catalog.execute('toolcall', ['help', topic], invoke)
+      expect(text.exit_code).toBe(0)
+      expect(text.stdout).toContain('Usage:')
+      const json = await catalog.execute('toolcall', ['help', topic, '--json'], invoke)
+      expect(JSON.parse(json.stdout)).toMatchObject({ name: topic })
+      expect((await catalog.execute('toolcall', [topic, '--help'], invoke)).stdout).toContain(
+        'Usage:',
+      )
+    }
+
+    const unknown = await catalog.execute('toolcall', ['help', 'nope'], invoke)
+    expect(unknown.exit_code).toBe(2)
+    expect(unknown.stdout).toBe('')
+    expect(unknown.stderr).toContain("unknown command 'nope'")
+  })
+
+  it('renders schema-derived command help for aliases and original forms', async () => {
+    const catalog = new MageHand([globalGithub, lspHover])
+    const invoke = recorder().invoke
+
+    const byHelp = await catalog.execute(
+      'toolcall',
+      ['help', 'mcp__global__github_search_code'],
+      invoke,
+    )
+    expect(byHelp.exit_code).toBe(0)
+    expect(byHelp.stdout).toContain('mcp__global__github_search_code [options]')
+    expect(byHelp.stdout).toContain('mcp__github_search_code [options]')
+    expect(byHelp.stdout).toContain('toolcall mcp global github search_code [options]')
+    expect(byHelp.stdout).toContain('--query <string>  (required)  Search query')
+    expect(byHelp.stdout).toContain('default: 30')
+    expect(byHelp.stdout).toContain('minimum: 1')
+    expect(byHelp.stdout).toContain('maximum: 100')
+
+    const byAlias = await catalog.execute('mcp__github_search_code', ['--help', '--json'], invoke)
+    const helpJson = JSON.parse(byAlias.stdout) as Record<string, unknown>
+    expect(helpJson).toMatchObject({
+      name: 'mcp__github_search_code',
+      kind: 'mcp',
+      layer: 'global',
+      target: 'global',
+      server: 'github',
+      tool: 'search_code',
+      aliases: ['mcp__global__github_search_code', 'mcp__github_search_code'],
+    })
+    expect(helpJson.arguments).toMatchObject({
+      query: { flag: '--query', type: 'string', required: true },
+      per_page: {
+        flag: '--per_page',
+        type: 'integer',
+        required: false,
+        default: 30,
+        minimum: 1,
+        maximum: 100,
+      },
+    })
+
+    const viaMcp = await catalog.execute(
+      'toolcall',
+      ['mcp', 'global', 'github', 'search_code', '--help'],
+      invoke,
+    )
+    expect(viaMcp.exit_code).toBe(0)
+    expect(viaMcp.stdout).toContain('--query <string>')
+    const viaMcpJson = await catalog.execute(
+      'toolcall',
+      ['mcp', 'global', 'github', 'search_code', '--help', '--json'],
+      invoke,
+    )
+    expect(JSON.parse(viaMcpJson.stdout)).toMatchObject({
+      name: 'mcp__global__github_search_code',
+    })
+
+    const lsp = await catalog.execute('toolcall', ['help', 'lsp', 'hover'], invoke)
+    expect(lsp.exit_code).toBe(0)
+    expect(lsp.stdout).toContain('toolcall lsp hover [options]')
+    expect(lsp.stdout).toContain('--path <string>')
+    expect(lsp.stdout).not.toContain('--target')
+    expect(lsp.stdout).toContain('The target is fixed by the command route.')
+
+    const lspJson = await catalog.execute('lsp_hover', ['--help', '--json'], invoke)
+    const parsed = JSON.parse(lspJson.stdout) as {
+      name: string
+      method: string
+      target: string
+      arguments: Record<string, unknown>
+      schema: { properties: Record<string, unknown> }
+    }
+    expect(parsed.name).toBe('lsp_hover')
+    expect(parsed.method).toBe('hover')
+    expect(parsed.target).toBe('ws:repo')
+    expect(parsed.arguments.path).toMatchObject({ required: true })
+    expect(parsed.arguments.target).toBeUndefined()
+    expect(parsed.schema.properties.target).toBeUndefined()
+  })
+
+  it('uses the optional schema resolver only for a selected entry', async () => {
+    const calls: CommandEntry[] = []
+    const placeholders: CommandEntry[] = [
+      { ...globalGithub, schema: {} },
+      { ...lspHover, schema: {} },
+    ]
+    const resolveSchema: SchemaResolver = async (entry) => {
+      calls.push(entry)
+      return entry.server === undefined ? lspSchema : mcpSchema
+    }
+    const catalog = new MageHand(placeholders, resolveSchema)
+
+    expect((await catalog.execute('toolcall', ['ls'], recorder().invoke)).exit_code).toBe(0)
+    expect((await catalog.execute('toolcall', ['ls', '--json'], recorder().invoke)).exit_code).toBe(
+      0,
+    )
+    expect(calls).toHaveLength(0)
+
+    const run = recorder()
+    const executed = await catalog.execute(
+      'mcp__global__github_search_code',
+      ['--query', 'resolved'],
+      run.invoke,
+    )
+    expect(executed.exit_code).toBe(0)
+    expect(run.calls).toEqual([{ entry: placeholders[0], input: { query: 'resolved' } }])
+    expect(calls).toEqual([placeholders[0]])
+
+    const help = await catalog.execute('lsp_hover', ['--help'], recorder().invoke)
+    expect(help.exit_code).toBe(0)
+    expect(help.stdout).toContain('--path <string>')
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).toBe(placeholders[1])
+  })
+
+  it('reports resolver and invocation failures without polluting stdout', async () => {
+    const entry: CommandEntry = { ...globalGithub, schema: {} }
+    const throwingResolver = new MageHand([entry], async () => {
+      throw new Error('stale descriptor')
+    })
+    const stale = await throwingResolver.execute(
+      'mcp__github_search_code',
+      ['--query', 'x'],
+      recorder().invoke,
+    )
+    expect(stale).toEqual({
+      stdout: '',
+      stderr: 'mcp__github_search_code: stale descriptor\n',
+      exit_code: 1,
+    })
+
+    const badResolver = new MageHand(
+      [entry],
+      async () => null as unknown as Record<string, unknown>,
+    )
+    const bad = await badResolver.execute(
+      'mcp__github_search_code',
+      ['--query', 'x'],
+      recorder().invoke,
+    )
+    expect(bad.exit_code).toBe(1)
+    expect(bad.stdout).toBe('')
+    expect(bad.stderr).toContain('schema resolver returned no schema object')
+
+    const catalog = new MageHand([globalGithub])
+    const failing: CommandInvoke = async () => {
+      throw new Error('permission revoked')
+    }
+    const failed = await catalog.execute('mcp__github_search_code', ['--query', 'x'], failing)
+    expect(failed).toEqual({
+      stdout: '',
+      stderr: 'mcp__github_search_code: permission revoked\n',
+      exit_code: 1,
+    })
+  })
+
+  it('preserves tool error and structured output semantics', async () => {
+    const catalog = new MageHand([globalGithub])
+
+    const text = recorder({ text: 'bad query' })
+    const textRun = await catalog.execute('mcp__github_search_code', ['--query', 'x'], text.invoke)
+    expect(textRun).toEqual({ stdout: 'bad query\n', stderr: '', exit_code: 0 })
+
+    const errorRun = recorder({ value: { reason: 'nope' }, text: 'bad query', isError: true })
+    const errorText = await catalog.execute(
+      'mcp__github_search_code',
+      ['--query', 'x'],
+      errorRun.invoke,
+    )
+    expect(errorText).toEqual({ stdout: '', stderr: 'bad query\n', exit_code: 1 })
+
+    const errorJson = await catalog.execute(
+      'mcp__github_search_code',
+      ['--query', 'x', '--json'],
+      recorder({ value: { reason: 'nope' }, text: 'bad query', isError: true }).invoke,
+    )
+    expect(errorJson).toEqual({
+      stdout: '',
+      stderr: 'bad query\n',
+      exit_code: 1,
+    })
+
+    const errorValueOnly = await catalog.execute(
+      'mcp__github_search_code',
+      ['--query', 'x', '--json'],
+      recorder({ value: { reason: 'nope' }, text: '', isError: true }).invoke,
+    )
+    expect(errorValueOnly).toEqual({
+      stdout: '',
+      stderr: '{"reason":"nope"}\n',
+      exit_code: 1,
+    })
+
+    const json = await catalog.execute(
+      'mcp__github_search_code',
+      ['--query', 'x', '--json'],
+      recorder().invoke,
+    )
+    expect(json.exit_code).toBe(0)
+    expect(json.stderr).toBe('')
+    expect(JSON.parse(json.stdout)).toEqual({
+      ok: true,
+      tool: 'search_code',
+      input: { query: 'x' },
+    })
+  })
+
+  it('rejects an invalid invoke result as a runtime failure', async () => {
+    const catalog = new MageHand([globalGithub])
+    const bad = await catalog.execute(
+      'mcp__github_search_code',
+      ['--query', 'x'],
+      async () => null as unknown as CommandInvokeResult,
+    )
+    expect(bad.exit_code).toBe(1)
+    expect(bad.stdout).toBe('')
+    expect(bad.stderr).toContain('returned an invalid result')
+  })
+})

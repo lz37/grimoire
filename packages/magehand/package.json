@@ -1,0 +1,33 @@
+{
+  "name": "magehand",
+  "version": "0.0.0",
+  "private": true,
+  "description": "TypeScript host for the CLI command catalog, argument parsing, schema-derived help, and result rendering (no dsh dependency)",
+  "files": [
+    "lib"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "imports": {
+    "#magehand/*": {
+      "types": "./src/*.ts",
+      "default": "./lib/*.js"
+    }
+  },
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "pnpm build && tsc -p tsconfig.json",
+    "pretest": "pnpm --filter magehand-core-wasm build",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "magehand-core-wasm": "workspace:*"
+  }
+}
