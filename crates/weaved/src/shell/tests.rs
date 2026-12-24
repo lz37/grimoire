@@ -19,6 +19,13 @@ fn notices() -> Arc<Notices> {
   Notices::new()
 }
 
+fn unbridged(task: StreamTask) -> Invocation {
+  Invocation {
+    task,
+    channel: None,
+  }
+}
+
 fn with_bash(path: Option<&Path>) -> ShellConfig {
   ShellConfig {
     bash: path.map(|path| path.to_string_lossy().into_owned()),
@@ -254,7 +261,14 @@ async fn a_shell_outside_every_workspace_needs_global_shell() {
   let dir = temp_dir("shell-global-closed");
   let (task, _rx) = run_task(Some("bash"), "true", &dir);
   let streams = streams();
-  let terminal = start(task, &Shells::detect(), &Registry::new(), &streams, false).await;
+  let terminal = start(
+    unbridged(task),
+    &Shells::detect(),
+    &Registry::new(),
+    &streams,
+    false,
+  )
+  .await;
   let Terminal::Err(error) = terminal else {
     panic!("global shell is closed");
   };
@@ -280,7 +294,14 @@ async fn a_node_shell_inside_a_workspace_does_not_inherit_workspace_shell_access
     .expect("open");
   let (task, _rx) = run_task(Some("bash"), "true", &root);
   let streams = streams();
-  let terminal = start(task, &Shells::detect(), &registry, &streams, false).await;
+  let terminal = start(
+    unbridged(task),
+    &Shells::detect(),
+    &registry,
+    &streams,
+    false,
+  )
+  .await;
   let Terminal::Err(error) = terminal else {
     panic!("node shell must still obey global_shell");
   };
@@ -320,7 +341,14 @@ async fn a_shell_child_receives_the_resolved_direnv_environment() {
   task.request.params["workspace"] = json!(info.name);
   task.request.params["workdir"] = json!(".");
   let streams = streams();
-  let terminal = start(task, &Shells::detect(), &registry, &streams, false).await;
+  let terminal = start(
+    unbridged(task),
+    &Shells::detect(),
+    &registry,
+    &streams,
+    false,
+  )
+  .await;
   let Terminal::Ok(value) = terminal else {
     panic!("the shell must run: {terminal:?}");
   };
@@ -410,7 +438,7 @@ async fn start_with(
   let (task, _rx) = start_task_with(shell, command, workdir, StopSignal::new());
   let streams = streams();
   background(
-    task,
+    unbridged(task),
     shells,
     &Registry::new(),
     jobs,
@@ -425,7 +453,7 @@ async fn start_with(
 async fn run_with(shells: &Shells, shell: Option<&str>, command: &str, workdir: &Path) -> Terminal {
   let (task, _rx) = run_task(shell, command, workdir);
   let streams = streams();
-  start(task, shells, &Registry::new(), &streams, true).await
+  start(unbridged(task), shells, &Registry::new(), &streams, true).await
 }
 
 /// A `pwsh` stand-in that runs its `-Command` argument through `/bin/sh`, so
@@ -533,7 +561,7 @@ async fn start_in(
 ) -> Terminal {
   let (task, _rx) = start_task(command, workdir, StopSignal::new());
   background(
-    task,
+    unbridged(task),
     &Shells::detect(),
     &Registry::new(),
     jobs,
@@ -629,13 +657,16 @@ async fn a_kill_before_the_group_is_attached_still_reaches_it() {
       64 * 1024,
     )
     .expect("a free slot");
-  let mut line = command_for(
+  let (mut line, _) = command_for(
     program,
     ShellKind::Bash,
     &command,
     &dir,
     &std::collections::BTreeMap::new(),
-  );
+    None,
+    None,
+  )
+  .expect("prepare command");
   let mut child = line.spawn().expect("the command starts");
   let tree = Tree::new(&*child);
 
@@ -650,7 +681,7 @@ async fn a_kill_before_the_group_is_attached_still_reaches_it() {
   assert_eq!(killed.outcome, JobKillOutcome::CancellationRequested);
   assert_eq!(job.status(), JobStatus::Stopping);
 
-  job.attach_tree(tree);
+  job.attach_tree(tree, || None);
   let status = tokio::time::timeout(Duration::from_secs(5), wait_leader(&mut *child))
     .await
     .expect("attach must deliver the stop the kill could not")
@@ -843,7 +874,7 @@ async fn an_omitted_workdir_uses_the_configured_node_default() {
     10_000,
   );
   let streams = streams();
-  let terminal = start(task, &shells, &Registry::new(), &streams, true).await;
+  let terminal = start(unbridged(task), &shells, &Registry::new(), &streams, true).await;
   let Terminal::Ok(value) = terminal else {
     panic!("the command runs: {terminal:?}");
   };
@@ -872,7 +903,7 @@ async fn background_omitted_workdir_uses_the_same_configured_default() {
     5_000,
   );
   let terminal = background(
-    task,
+    unbridged(task),
     &shells,
     &Registry::new(),
     &jobs,
@@ -923,7 +954,7 @@ async fn a_finished_workspace_job_notice_keeps_the_original_registration_and_com
     5_000,
   );
   let terminal = background(
-    task,
+    unbridged(task),
     &Shells::detect(),
     &registry,
     &jobs,
@@ -1007,7 +1038,7 @@ async fn an_unusable_configured_default_fails_before_running() {
     10_000,
   );
   let streams = streams();
-  let terminal = start(task, &shells, &Registry::new(), &streams, true).await;
+  let terminal = start(unbridged(task), &shells, &Registry::new(), &streams, true).await;
   assert!(
     matches!(terminal, Terminal::Err(_)),
     "invalid config must fail"
@@ -1048,7 +1079,14 @@ async fn shell_run_program_data_preserves_exact_channels_and_exit() {
       }),
       10_000,
     );
-    let terminal = start(task, &Shells::detect(), &Registry::new(), &streams, true).await;
+    let terminal = start(
+      unbridged(task),
+      &Shells::detect(),
+      &Registry::new(),
+      &streams,
+      true,
+    )
+    .await;
     let Terminal::Ok(value) = terminal else {
       panic!("{id} must run: {terminal:?}");
     };
@@ -1100,7 +1138,14 @@ async fn a_transport_deadline_kills_the_subprocess_tree_without_rerunning() {
     300,
   );
   let streams = streams();
-  let terminal = start(task, &Shells::detect(), &Registry::new(), &streams, true).await;
+  let terminal = start(
+    unbridged(task),
+    &Shells::detect(),
+    &Registry::new(),
+    &streams,
+    true,
+  )
+  .await;
   let Terminal::Err(error) = terminal else {
     panic!("the transport deadline must fail the call");
   };
@@ -1154,7 +1199,14 @@ async fn a_foreground_command_timeout_kills_the_child_tree_exactly_once() {
     10_000,
   );
   let streams = streams();
-  let terminal = start(task, &Shells::detect(), &Registry::new(), &streams, true).await;
+  let terminal = start(
+    unbridged(task),
+    &Shells::detect(),
+    &Registry::new(),
+    &streams,
+    true,
+  )
+  .await;
   let Terminal::Err(error) = terminal else {
     panic!("the command timeout must fail the call");
   };
@@ -1210,7 +1262,8 @@ async fn a_foreground_command_cancel_kills_the_child_tree_exactly_once() {
   let shells = Arc::new(Shells::detect());
   let registry = Arc::new(Registry::new());
   let streams = streams();
-  let handle = tokio::spawn(async move { start(task, &shells, &registry, &streams, true).await });
+  let handle =
+    tokio::spawn(async move { start(unbridged(task), &shells, &registry, &streams, true).await });
   wait_until(&ready).await;
   stop.stop();
   let terminal = handle.await.expect("task joins");

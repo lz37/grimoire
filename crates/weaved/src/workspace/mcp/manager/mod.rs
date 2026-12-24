@@ -80,8 +80,8 @@ pub use self::reload::REASON_MCP_RELOAD_IN_PROGRESS;
 pub(crate) use self::reload::ReloadJob;
 #[cfg(test)]
 pub(super) use super::{
-  IdleStop, REASON_MCP_FRAME_UNAVAILABLE, REASON_MCP_IDLE_STOPPED, REASON_MCP_NOT_LISTED,
-  REASON_MCP_STOPPED, REASON_MCP_UNKNOWN_TOOL,
+  IdleStop, REASON_MCP_FRAME_UNAVAILABLE, REASON_MCP_IDLE_STOPPED, REASON_MCP_STOPPED,
+  REASON_MCP_UNKNOWN_TOOL,
 };
 
 /// How long one stop waits for a child to end before it settles for cancellation.

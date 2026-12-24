@@ -48,6 +48,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use sigil_protocol::error::{ProtocolError, REASON_NOT_OBSERVED, REASON_WATCH_EXPIRED};
+use sigil_protocol::rpc::shared::FS_WATCH_TTL_MS;
 
 use crate::fs::path;
 
@@ -55,10 +56,8 @@ use crate::fs::path;
 ///
 /// Ten minutes is long enough for a model to read a file, think, and write it back,
 /// and short enough that a version from a previous edit session is not mistaken for
-/// a current one. The threshold is a node constant for now; when it becomes
-/// configuration it belongs next to `[mcp] idle_ms`, because both answer "how long
-/// may the node remember something it did on its own".
-pub const WATCH_TTL: Duration = Duration::from_secs(10 * 60);
+/// a current one. The host's session-owned program observations use the same window.
+pub const WATCH_TTL: Duration = Duration::from_millis(FS_WATCH_TTL_MS);
 
 /// Entries one connection may hold before the oldest is evicted.
 const MAX_ENTRIES: usize = 4096;

@@ -36,11 +36,9 @@
 //!   then pages it. It requires those servers to be running and never starts one;
 //!   an empty catalog is a valid answer. A continuation selector reads the catalog
 //!   this scope last published, so a second page describes the same rows.
-//! * `mcp.describe` answers one tool's own JSON from the catalog the server last
-//!   enumerated, without enumerating, plus one page of the schema-ts document.
-//!   Before that enumeration, and after a `tools/list_changed`, there is no current
-//!   catalog and the answer is `mcp_unavailable`; a name that is not in it is
-//!   `path_invalid`.
+//! * `mcp.describe` answers one tool's own JSON plus a page of the schema-ts
+//!   document. It enumerates only the named running server, and only on first
+//!   use or after `tools/list_changed`. An unknown name is `path_invalid`.
 //! * `mcp.resources` lays the selected servers' resources and templates out as one
 //!   Markdown table, with the servers that could not answer after it, and pages
 //!   that one document.
@@ -123,10 +121,6 @@ pub const REASON_MCP_STOPPED: &str = "mcp_stopped";
 /// `data.reason` for an operation that needs a server the node's idle ticker
 /// ended because `[mcp] idle_ms` passed without a request touching it.
 pub const REASON_MCP_IDLE_STOPPED: &str = "idle_stopped";
-
-/// `data.reason` for a describe before the server listed its tools, and for one
-/// after a `tools/list_changed` invalidated the catalog.
-pub const REASON_MCP_NOT_LISTED: &str = "mcp_not_listed";
 
 /// `data.reason` for a describe naming a tool the current catalog does not hold.
 pub const REASON_MCP_UNKNOWN_TOOL: &str = "mcp_unknown_tool";
@@ -309,6 +303,8 @@ pub struct ResourceAnswer {
   pub result: McpResourceResult,
   pub blocks: Vec<Block>,
   pub page: ResourcePage,
+  /// The server's own `ReadResourceResult`, retained for an opted-in program reply.
+  pub raw: Option<serde_json::Value>,
 }
 
 /// What one resource page covered, for the answer's facts.
@@ -553,7 +549,7 @@ fn reload_in_progress(params: &McpReloadParams, budget: Duration) -> ProtocolErr
   ProtocolError::new(
     ErrorCode::Timeout,
     format!(
-      "the MCP reload of {described} is still running after {timeout} ms; it continues, so observe it with mcp.list"
+      "the MCP reload of {described} is still running after {timeout} ms; it continues, so observe it with mcp_ls"
     ),
   )
   .with_data(data)
@@ -680,7 +676,9 @@ pub fn resources(
 /// `next_selector`, and the response carries no `id` however large the resource
 /// is. A multipart answer is that one document in response order, so its page can
 /// cross a part boundary; the facts still name every part with the bytes the
-/// server sent.
+/// server sent. When `program_bytes` is present, `program` carries the raw
+/// upstream `ReadResourceResult`, including every text and base64 blob part,
+/// bounded by that budget without being replaced by the page.
 pub fn resource(
   task: StreamTask,
   registry: Arc<Registry>,
@@ -692,8 +690,18 @@ pub fn resource(
       let workspace = target(&registry, params.workspace.as_deref())?;
       let server = select_one(&workspace, &params.server)?;
       let answer = runtime
-        .resource(&workspace, server, &params.uri, params.selector.as_deref())
+        .resource(
+          &workspace,
+          server,
+          &params.uri,
+          params.selector.as_deref(),
+          params.program_bytes.is_some(),
+        )
         .await?;
+      let program = match (params.program_bytes, answer.raw.as_ref()) {
+        (Some(max_bytes), Some(raw)) => Some(bounded_program(raw, max_bytes)),
+        _ => None,
+      };
       Ok(McpResult {
         value: encode_value(answer.result)?,
         id: None,
@@ -708,8 +716,7 @@ pub fn resource(
           parts: facts_of(&answer.blocks, false),
           ..Facts::default()
         },
-        // Only a tool call opts into program data.
-        program: None,
+        program,
       })
     },
   ))
@@ -746,13 +753,7 @@ pub fn call(
       // Program data is the upstream answer's own JSON, measured before the
       // inline result is folded or a display summary replaces it. No program
       // request means no copy of that answer.
-      let program = program_bytes.map(|max_bytes| {
-        if ProgramData::fits(&answer.result, max_bytes) {
-          ProgramData::complete(answer.result.clone())
-        } else {
-          ProgramData::limit()
-        }
-      });
+      let program = program_bytes.map(|max_bytes| bounded_program(&answer.result, max_bytes));
       let mut result = bounded(&streams, owner, budget, answer.result, &answer.blocks)?;
       result.program = program;
       Ok(result)
@@ -869,6 +870,17 @@ fn bounded(
     facts,
     program: None,
   })
+}
+
+/// The raw upstream object as program data, or an explicit limit when it does
+/// not fit the opted-in budget; a limit never carries a rendered page in place
+/// of the payload.
+fn bounded_program(value: &serde_json::Value, max_bytes: u64) -> ProgramData {
+  if ProgramData::fits(value, max_bytes) {
+    ProgramData::complete(value.clone())
+  } else {
+    ProgramData::limit()
+  }
 }
 
 /// The upstream answered, but the answer could not be boxed or stored.

@@ -480,11 +480,27 @@ impl LspRuntime {
     }];
     let page = read_actions(&rows, selector, capability.clone())
       .map_err(|error| error.protocol(&capability.action))?;
+    let model = path::model(document, Some(root));
+    // The complete listing, before any page selection: every action the server
+    // offered is a selectable choice in its own order, so a program can choose
+    // one and pass its title or 1-based position back as `query` on an apply.
+    let program = super::program::produce(params.program_bytes, false, || {
+      let mut data = json!({
+          "workspace": workspace,
+          "path": &model,
+          "actions": &listed,
+      });
+      if let Some(applied) = &applied {
+        data["applied"] = json!(applied);
+      }
+      data
+    });
     Ok(LspCodeActionsResult {
       workspace: workspace.to_string(),
-      path: path::model(document, Some(root)),
+      path: model,
       page: super::page::read(Ok(page.page), capability.action.as_ref())?,
       applied,
+      program,
     })
   }
 

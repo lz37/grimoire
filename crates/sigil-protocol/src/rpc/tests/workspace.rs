@@ -161,6 +161,7 @@ fn absent_workspace_keeps_the_m1_json_byte_for_byte() {
       workspace: None,
       max_bytes: None,
       program_bytes: None,
+      commands: None,
     })
     .expect("serialises"),
     r#"{"shell":"bash","command":"ls","workdir":"/w","timeout_ms":1}"#
@@ -191,6 +192,7 @@ fn a_named_workspace_makes_paths_and_workdir_relative() {
       workspace: Some("proj".to_string()),
       max_bytes: Some(65_536),
       program_bytes: None,
+      commands: None,
     }),
     json!({
         "shell": "bash",

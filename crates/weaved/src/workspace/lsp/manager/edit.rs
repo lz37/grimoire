@@ -500,7 +500,7 @@ fn prepare_own_move(
 struct Failed {
   error: ProtocolError,
   /// Set when this very step left a change no `Undo` can describe.
-  landed: Option<String>,
+  landed: Option<Box<str>>,
 }
 
 impl Failed {
@@ -584,7 +584,7 @@ impl Applying<'_> {
           return Err(if tree && std::fs::symlink_metadata(&path).is_ok() {
             Failed {
               error: failed,
-              landed: Some(display),
+              landed: Some(display.into_boxed_str()),
             }
           } else {
             Failed::clean(failed)
@@ -645,11 +645,11 @@ impl Applying<'_> {
   fn stop(
     &self,
     done: Vec<Undo>,
-    current: Option<String>,
+    current: Option<Box<str>>,
     error: ProtocolError,
   ) -> (Outcome, Option<ProtocolError>) {
     let mut remaining = self.rollback(done);
-    remaining.extend(current);
+    remaining.extend(current.map(String::from));
     let outcome = stopped(&remaining);
     (outcome, Some(partial(error, remaining)))
   }

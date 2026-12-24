@@ -5,6 +5,9 @@ use ts_rs::TS;
 /// Hard ceiling per opted-in consumer, independent of the display window.
 pub const MAX_PROGRAM_BYTES: u64 = 1_048_576;
 
+/// How long a complete file observation may authorize a guarded mutation.
+pub const FS_WATCH_TTL_MS: u64 = 10 * 60 * 1_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ProgramStatus {

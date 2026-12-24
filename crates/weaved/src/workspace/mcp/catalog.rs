@@ -11,16 +11,16 @@
 //!   and dropped with it, so a stopped, restarted or replaced server can never
 //!   answer `mcp.describe` from a previous process's enumeration.
 //! * **`tools/list_changed` invalidates, it does not refresh.** The notification
-//!   clears the catalog and bumps the generation; the next `mcp.list` enumerates
-//!   again. [`Catalog::publish`] refuses to store a snapshot whose enumeration
-//!   began before the last invalidation.
+//!   clears the catalog and bumps the generation; the next `mcp.list` or
+//!   `mcp.describe` enumerates again. [`Catalog::publish`] refuses a snapshot
+//!   whose enumeration began before the last invalidation.
 //!
 //! The generation and the published tools live behind one lock and are only ever
 //! read or written together: an invalidation that could be observed between a
 //! "generation unchanged" check and the store would let a list response that raced
 //! the notification publish stale tools as current.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::Value;
 
@@ -110,6 +110,9 @@ impl Resources {
   }
 }
 
+/// Readers share the native schemas and only copy the tool they return.
+pub(crate) type ToolSnapshot = Arc<Vec<Value>>;
+
 /// One server's enumerated tools and the generation they describe.
 #[derive(Debug, Default)]
 pub(crate) struct Catalog {
@@ -122,7 +125,7 @@ struct CatalogState {
   /// generation its enumeration started at.
   generation: u64,
   /// `None` until a complete enumeration has been published.
-  tools: Option<Vec<Value>>,
+  tools: Option<ToolSnapshot>,
 }
 
 impl Catalog {
@@ -140,22 +143,19 @@ impl Catalog {
   }
 
   /// The published tools, when they still describe the current generation.
-  pub(crate) fn snapshot(&self) -> Option<Vec<Value>> {
+  pub(crate) fn snapshot(&self) -> Option<ToolSnapshot> {
     self.lock().tools.clone()
   }
 
-  /// Publish `tools` for `generation`, unless the catalog was invalidated while
-  /// they were being enumerated.
-  ///
-  /// Returns whether the snapshot was stored. `false` means the answer is not
-  /// fit to describe later and the caller may enumerate again.
-  pub(crate) fn publish(&self, generation: u64, tools: &[Value]) -> bool {
+  /// Return the published snapshot, or `None` if invalidated during the walk.
+  pub(crate) fn publish(&self, generation: u64, tools: Vec<Value>) -> Option<ToolSnapshot> {
     let mut state = self.lock();
     if state.generation != generation {
-      return false;
+      return None;
     }
-    state.tools = Some(tools.to_vec());
-    true
+    let snapshot = Arc::new(tools);
+    state.tools = Some(Arc::clone(&snapshot));
+    Some(snapshot)
   }
 
   fn lock(&self) -> MutexGuard<'_, CatalogState> {
@@ -217,12 +217,10 @@ mod tests {
     assert_eq!(catalog.snapshot(), None);
 
     let generation = catalog.generation();
-    assert!(catalog.publish(generation, &[json!({ "name": "one" })]));
-    assert_eq!(
-      catalog.snapshot(),
-      Some(vec![json!({ "name": "one" })]),
-      "an empty catalog is published too, and is not the same as none"
-    );
+    catalog
+      .publish(generation, vec![json!({ "name": "one" })])
+      .unwrap();
+    assert_eq!(*catalog.snapshot().unwrap(), vec![json!({ "name": "one" })]);
 
     catalog.invalidate();
     assert_eq!(catalog.snapshot(), None);
@@ -240,12 +238,14 @@ mod tests {
     catalog.invalidate();
 
     assert!(
-      !catalog.publish(stale, &[json!({ "name": "stale" })]),
+      catalog
+        .publish(stale, vec![json!({ "name": "stale" })])
+        .is_none(),
       "a list response that raced the notification must not resurrect its tools"
     );
     assert_eq!(catalog.snapshot(), None);
-    assert!(catalog.publish(catalog.generation(), &[]));
-    assert_eq!(catalog.snapshot(), Some(Vec::new()));
+    catalog.publish(catalog.generation(), Vec::new()).unwrap();
+    assert!(catalog.snapshot().unwrap().is_empty());
   }
 
   #[test]
@@ -256,7 +256,11 @@ mod tests {
     // interleaving the generation is for.
     let generation = catalog.generation();
     catalog.invalidate();
-    assert!(!catalog.publish(generation, &[json!({ "name": "raced" })]));
+    assert!(
+      catalog
+        .publish(generation, vec![json!({ "name": "raced" })])
+        .is_none()
+    );
     assert_eq!(catalog.snapshot(), None);
   }
 }

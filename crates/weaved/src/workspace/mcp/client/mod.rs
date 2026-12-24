@@ -103,9 +103,7 @@ impl CatalogWatcher {
 }
 
 impl ClientHandler for CatalogWatcher {
-  /// The upstream invalidated its own catalog. The previous enumeration no
-  /// longer describes it, so `mcp.describe` must answer `mcp_unavailable` until
-  /// a `mcp.list` enumerates again.
+  /// Drop the snapshot now; the next list or describe will enumerate again.
   fn on_tool_list_changed(
     &self,
     _context: NotificationContext<RoleClient>,

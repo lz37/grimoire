@@ -440,8 +440,10 @@ fn every_read_result_carries_one_required_page() {
     path: "/w/a.rs".to_string(),
     page: page(),
     applied: None,
+    program: None,
   });
   assert!(actions.get("applied").is_none());
+  assert!(actions.get("program").is_none());
   // An apply is a receipt about the call, carried beside — never inside — the page.
   let applied = to_json(LspCodeActionsResult {
     workspace: "proj".to_string(),
@@ -456,6 +458,7 @@ fn every_read_result_carries_one_required_page() {
       command: None,
       error: None,
     }),
+    program: None,
   });
   assert_eq!(applied["applied"]["applied"], json!(true));
   assert_eq!(applied["page"]["last_line"], json!(5));
@@ -600,6 +603,10 @@ fn program_opt_in_is_optional_and_the_reply_program_elides_when_absent() {
     serde_json::from_str(r#"{"workspace":"proj","path":"*","program_bytes":1024}"#)
       .expect("parses");
   assert_eq!(symbols.program_bytes, Some(1_024));
+  let actions: LspCodeActionsParams =
+    serde_json::from_str(r#"{"workspace":"proj","path":"src/a.rs","line":1,"program_bytes":2048}"#)
+      .expect("parses");
+  assert_eq!(actions.program_bytes, Some(2_048));
 
   let value = to_json(LspLocationsResult {
     workspace: "proj".to_string(),
@@ -619,6 +626,22 @@ fn program_opt_in_is_optional_and_the_reply_program_elides_when_absent() {
     program: None,
   });
   assert!(elided.get("program").is_none());
+  let actions = to_json(LspCodeActionsResult {
+    workspace: "proj".to_string(),
+    path: "src/a.rs".to_string(),
+    page: page(),
+    applied: None,
+    program: Some(ProgramData::complete(json!({
+        "workspace": "proj",
+        "path": "src/a.rs",
+        "actions": [{ "title": "Organize imports", "has_edit": true }],
+    }))),
+  });
+  assert_eq!(actions["program"]["status"], json!("complete"));
+  assert_eq!(
+    actions["program"]["value"]["actions"][0]["title"],
+    json!("Organize imports")
+  );
 }
 
 #[test]

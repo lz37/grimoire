@@ -1,4 +1,25 @@
+use std::time::Instant;
+
+use sigil_protocol::frame::NOTIFY_MCP_CATALOG_CHANGED;
+
 use super::*;
+use crate::notices::Ready;
+
+async fn wait_for_tools_changed(notices: &Notices, workspace: &McpWorkspace, server: &McpServer) {
+  eventually("tools catalog change notice", || notices.len() != 0).await;
+  assert_eq!(
+    notices.ready(Instant::now()),
+    vec![Ready {
+      kind: NOTIFY_MCP_CATALOG_CHANGED,
+      data: json!({
+        "workspace": workspace.name,
+        "server": server.name,
+        "tools": true,
+        "resources": false,
+      }),
+    }]
+  );
+}
 
 #[tokio::test]
 async fn start_initializes_lists_describes_and_calls_the_native_objects() {
@@ -109,21 +130,18 @@ async fn a_tool_field_this_crate_never_heard_of_survives_list_and_describe() {
 
 #[tokio::test]
 async fn a_large_catalog_is_paged_by_one_document_window() {
-  let harness = Harness::new();
+  let fixtures = Arc::new(Fixtures::new());
+  let notices = Notices::with_window(Duration::ZERO);
+  let runtime = fixtures.runtime_with(Arc::clone(&notices));
   let names: Vec<String> = (0..40).map(|index| format!("tool-{index:02}")).collect();
   let borrowed: Vec<&str> = names.iter().map(String::as_str).collect();
-  let handle = harness.server("alpha", Fixture::tools(&borrowed));
+  let handle = fixtures.server("alpha", Fixture::tools(&borrowed));
   let (_registry, workspace) = project("mcp-batch", &["alpha"]);
   let server = &workspace.servers[0];
-  harness
-    .runtime
-    .start(&workspace, &[server])
-    .await
-    .expect("start");
+  runtime.start(&workspace, &[server]).await.expect("start");
 
   // The default window is 2000 folded lines, so a 40-tool catalog reads whole.
-  let whole = harness
-    .runtime
+  let whole = runtime
     .list(&workspace, &[server], None)
     .await
     .expect("whole catalog");
@@ -140,8 +158,7 @@ async fn a_large_catalog_is_paged_by_one_document_window() {
 
   // Two header lines then one row per tool: 32 folded lines hold 30 rows.
   let first_window = vec!["folded:1-32".to_string()];
-  let first = harness
-    .runtime
+  let first = runtime
     .list(&workspace, &[server], Some(&first_window))
     .await
     .expect("first window");
@@ -154,8 +171,7 @@ async fn a_large_catalog_is_paged_by_one_document_window() {
   );
 
   let next = first.1.next_selector.clone().expect("a continuation");
-  let second = harness
-    .runtime
+  let second = runtime
     .list(&workspace, &[server], Some(&next))
     .await
     .expect("second window");
@@ -164,8 +180,7 @@ async fn a_large_catalog_is_paged_by_one_document_window() {
   assert_eq!(second.1.next_selector, None);
   assert!(second.1.text.starts_with("33:| alpha | tool-30 |"));
 
-  let described = harness
-    .runtime
+  let described = runtime
     .describe(&workspace, server, "tool-39", None)
     .await
     .expect("describe");
@@ -178,45 +193,71 @@ async fn a_large_catalog_is_paged_by_one_document_window() {
   );
   assert!(described.page.text.contains("```json"));
 
+  assert_eq!(
+    handle.lists(),
+    1,
+    "selected pages reuse the published catalog"
+  );
   // A `list_changed` clears the catalog, and the grammar cannot tell this
   // continuation from a first read: the selected listing enumerates again and
   // serves the same window from the current catalog.
   handle.list_changed();
-  tokio::time::sleep(Duration::from_millis(400)).await;
-  let refreshed = harness
-    .runtime
+  wait_for_tools_changed(&notices, &workspace, server).await;
+  let refreshed = runtime
     .list(&workspace, &[server], Some(&next))
     .await
     .expect("a selected listing re-enumerates instead of reading a cleared catalog");
   assert_eq!(refreshed.0[0].total, 40);
   assert_eq!(refreshed.0[0].tools.len(), 10);
   assert!(refreshed.1.text.starts_with("33:| alpha | tool-30 |"));
+  assert_eq!(handle.lists(), 2);
 }
 
 #[tokio::test]
-async fn describe_before_enumeration_is_unavailable() {
+async fn concurrent_cold_describes_share_one_paginated_walk_of_the_named_server() {
   let harness = Harness::new();
-  let handle = harness.server("alpha", Fixture::default());
-  let (_registry, workspace) = project("mcp-describe", &["alpha"]);
+  let alpha = harness.server("alpha", Fixture::tools(&["first", "second"]).paged(1));
+  let beta = harness.server("beta", Fixture::default());
+  let (_registry, workspace) = project("mcp-describe", &["alpha", "beta"]);
   let server = &workspace.servers[0];
-  harness
-    .runtime
-    .start(&workspace, &[server])
+  let runtime = &harness.runtime;
+  let states = runtime
+    .start(&workspace, &[server, &workspace.servers[1]])
     .await
     .expect("start");
-
-  let error = harness
-    .runtime
-    .describe(&workspace, server, "echo", None)
-    .await
-    .expect_err("nothing was enumerated yet");
-  assert_eq!(error.code.as_str(), "mcp_unavailable");
-  assert_eq!(error.reason(), Some(REASON_MCP_NOT_LISTED));
   assert_eq!(
-    handle.calls(),
-    0,
-    "a describe is not a hidden list and calls nothing"
+    states,
+    vec![
+      state("alpha", WorkspaceStatus::Running),
+      state("beta", WorkspaceStatus::Running),
+    ]
   );
+  assert_eq!(alpha.lists(), 0, "start does not enumerate");
+
+  let (first, second) = tokio::join!(
+    runtime.describe(&workspace, server, "first", None),
+    runtime.describe(&workspace, server, "second", None),
+  );
+  assert_eq!(first.expect("first tool").tool["name"], "first");
+  assert_eq!(
+    second.expect("tool on the next page").tool["name"],
+    "second"
+  );
+  assert_eq!(
+    alpha.lists(),
+    2,
+    "one request per page across both describes"
+  );
+
+  let cached = runtime
+    .describe(&workspace, server, "second", None)
+    .await
+    .expect("cached describe");
+  assert_eq!(cached.tool["name"], "second");
+  assert_eq!(alpha.lists(), 2, "no new walk for a valid catalog");
+  assert_eq!(beta.lists(), 0, "describe only enumerates its own server");
+  assert_eq!(alpha.calls(), 0);
+  assert_eq!(beta.calls(), 0);
 }
 
 #[tokio::test]
@@ -258,40 +299,24 @@ async fn a_selected_first_list_enumerates_instead_of_asking_for_a_list() {
 }
 
 #[tokio::test]
-async fn list_changed_invalidates_the_catalog_until_the_next_list() {
-  let harness = Harness::new();
-  let handle = harness.server("alpha", Fixture::default());
+async fn describe_enumerates_again_after_tools_list_changed() {
+  let fixtures = Arc::new(Fixtures::new());
+  let notices = Notices::with_window(Duration::ZERO);
+  let runtime = fixtures.runtime_with(Arc::clone(&notices));
+  let handle = fixtures.server("alpha", Fixture::default());
   let (_registry, workspace) = project("mcp-list-changed", &["alpha"]);
   let server = &workspace.servers[0];
-  harness
-    .runtime
-    .start(&workspace, &[server])
-    .await
-    .expect("start");
-  harness
-    .runtime
+  runtime.start(&workspace, &[server]).await.expect("start");
+  runtime
     .list(&workspace, &[server], None)
     .await
     .expect("list");
-  harness
-    .runtime
-    .describe(&workspace, server, "echo", None)
-    .await
-    .expect("the catalog is current");
+  assert_eq!(handle.lists(), 1);
 
   handle.list_changed();
-  let error = describe_error(&harness.runtime, &workspace, server, "echo").await;
-  assert_eq!(error.code.as_str(), "mcp_unavailable");
-  assert_eq!(
-    error.reason(),
-    Some(REASON_MCP_NOT_LISTED),
-    "an invalidated catalog answers unavailable until it is enumerated again"
-  );
+  wait_for_tools_changed(&notices, &workspace, server).await;
 
-  // A call reads no catalog, so the invalidation never stands between it and the
-  // upstream; nothing stale is consumed either.
-  let answer = harness
-    .runtime
+  let answer = runtime
     .call(
       &workspace,
       server,
@@ -301,48 +326,30 @@ async fn list_changed_invalidates_the_catalog_until_the_next_list() {
     .await
     .expect("a call does not read the catalog");
   assert_eq!(answer.result["content"][0]["text"], "ok");
-
-  // The selector cannot read the cleared catalog; the grammar cannot tell it
-  // from a first read either, so the listing enumerates again and publishes.
-  let window = vec!["folded:1-2".to_string()];
-  let (catalog, page) = harness
-    .runtime
-    .list(&workspace, &[server], Some(&window))
-    .await
-    .expect("a selected listing re-enumerates after invalidation");
-  assert_eq!(catalog[0].server, "alpha");
-  assert_eq!(catalog[0].total, 1);
   assert_eq!(
-    page.next_selector,
-    Some(vec!["folded:3-3".to_string()]),
-    "the published catalog's row follows the header window"
+    handle.lists(),
+    1,
+    "neither the notification nor the call lists"
   );
-  harness
-    .runtime
+
+  let described = runtime
     .describe(&workspace, server, "echo", None)
     .await
-    .expect("the catalog is current again");
+    .expect("describe re-enumerates the invalidated catalog");
+  assert_eq!(described.tool["name"], "echo");
+  assert_eq!(handle.lists(), 2);
 }
 
 #[tokio::test]
-async fn an_unknown_tool_is_path_invalid_once_the_catalog_is_current() {
+async fn an_unknown_tool_is_path_invalid_even_with_a_cold_catalog() {
   let harness = Harness::new();
-  harness.server("alpha", Fixture::default());
+  let handle = harness.server("alpha", Fixture::default());
   let (_registry, workspace) = project("mcp-unknown-tool", &["alpha"]);
   let server = &workspace.servers[0];
-  harness
-    .runtime
-    .start(&workspace, &[server])
-    .await
-    .expect("start");
-  harness
-    .runtime
-    .list(&workspace, &[server], None)
-    .await
-    .expect("list");
+  let runtime = &harness.runtime;
+  runtime.start(&workspace, &[server]).await.expect("start");
 
-  let error = harness
-    .runtime
+  let error = runtime
     .describe(&workspace, server, "missing", None)
     .await
     .expect_err("no such tool");
@@ -351,6 +358,7 @@ async fn an_unknown_tool_is_path_invalid_once_the_catalog_is_current() {
   let data = error.data.expect("structured data");
   assert_eq!(data["tool"], "missing");
   assert_eq!(data["known"], json!(["echo"]));
+  assert_eq!(handle.lists(), 1);
 }
 
 #[tokio::test]
@@ -386,7 +394,7 @@ async fn every_page_of_a_paginated_catalog_is_enumerated() {
 #[tokio::test]
 async fn a_repeated_list_is_answered_from_the_server_not_a_cached_page() {
   let harness = Harness::new();
-  harness.server("alpha", tool_with_extras().cacheable_list(60_000));
+  let handle = harness.server("alpha", tool_with_extras().cacheable_list(60_000));
   let (_registry, workspace) = project("mcp-cached-pages", &["alpha"]);
   let server = &workspace.servers[0];
   harness
@@ -400,6 +408,7 @@ async fn a_repeated_list_is_answered_from_the_server_not_a_cached_page() {
     .list(&workspace, &[server], None)
     .await
     .expect("the first walk");
+  assert_eq!(handle.lists(), 1);
   // A cacheable page would let the SDK answer this walk without a frame on
   // the wire, and an answer with no frame behind it cannot be reproduced.
   let second = harness
@@ -407,6 +416,11 @@ async fn a_repeated_list_is_answered_from_the_server_not_a_cached_page() {
     .list(&workspace, &[server], None)
     .await
     .expect("the second walk is answered from the server");
+  assert_eq!(
+    handle.lists(),
+    2,
+    "an unselected list always makes a fresh walk"
+  );
   assert_eq!(first, second);
   assert_eq!(second.0[0].tools[0].name, "echo");
   assert_eq!(

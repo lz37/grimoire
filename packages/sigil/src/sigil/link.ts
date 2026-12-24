@@ -7,6 +7,8 @@ import {
   CLOSE_REPLACED,
   CLOSE_SHUTDOWN,
   CLOSE_UNAUTHORIZED,
+  MAX_COMMAND_CLIENTS,
+  MAX_RETAINED_JOBS,
   METHOD_NODE_PING,
   PROTOCOL_VERSION,
   closeReason,
@@ -21,7 +23,7 @@ import {
 } from '#sigil/sigil/auth'
 import { decodeNodeMessage } from '#sigil/sigil/frame'
 import { evaluateHello } from '#sigil/sigil/handshake'
-import { PendingRequests } from '#sigil/sigil/pending'
+import { PendingRequests, isCommandControl } from '#sigil/sigil/pending'
 import { createUlid } from '#sigil/sigil/ulid'
 
 import type { RawData } from 'ws'
@@ -50,6 +52,10 @@ const SHUTDOWN_GRACE_MS = 1000
  * a node the model should retry later, not a node to build a backlog against.
  */
 export const MAX_IN_FLIGHT_REQUESTS = 64
+
+// A request can wait on its CLI's reply, and an agent can release every active
+// shell and registered job while those replies are still on the link.
+const MAX_COMMAND_CONTROL = MAX_COMMAND_CLIENTS + MAX_IN_FLIGHT_REQUESTS + MAX_RETAINED_JOBS
 
 /**
  * Liveness budget for one link, in milliseconds.
@@ -243,12 +249,11 @@ export class SigilLink {
       }
     }
     checkDispatch()
-    if (this.#pending.size >= MAX_IN_FLIGHT_REQUESTS) {
-      throw new SigilError(
-        'overloaded',
-        `the node already has ${MAX_IN_FLIGHT_REQUESTS} requests in flight`,
-        { delivery: 'unsent' },
-      )
+    const limit = isCommandControl(method) ? MAX_COMMAND_CONTROL : MAX_IN_FLIGHT_REQUESTS
+    if (this.#pending.countFor(method) >= limit) {
+      throw new SigilError('overloaded', `the node already has ${limit} requests in flight`, {
+        delivery: 'unsent',
+      })
     }
     // A call cancelled before it starts must never reach the wire: sending it and
     // then cancelling would let the node begin work it can no longer be stopped,

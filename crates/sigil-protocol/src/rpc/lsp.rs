@@ -511,6 +511,10 @@ pub struct LspCodeActionsParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
+  /// Ask for the complete, unpaged action list as bounded program data.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program_bytes: Option<u64>,
 }
 
 /// One code action a server offered, as the rendered listing needs it.
@@ -572,6 +576,10 @@ pub struct LspCodeActionsResult {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub applied: Option<LspAppliedAction>,
+  /// Complete unpaged action choices and metadata, present only when requested.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program: Option<ProgramData>,
 }
 
 /// `lsp.rename` parameters.

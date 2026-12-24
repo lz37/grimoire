@@ -294,6 +294,7 @@ fn resource_shapes_carry_pages_templates_and_text_only() {
       server: "docs".to_string(),
       uri: "file:///a".to_string(),
       selector: None,
+      program_bytes: None,
     }),
     json!({ "workspace": "proj", "server": "docs", "uri": "file:///a" })
   );
@@ -497,6 +498,7 @@ fn delete_shapes_report_what_left_and_what_stayed() {
       path: "/home/dev/proj/tmp".to_string(),
       recursive: None,
       workspace: None,
+      guard: None,
     }),
     json!({ "path": "/home/dev/proj/tmp" })
   );
@@ -505,11 +507,16 @@ fn delete_shapes_report_what_left_and_what_stayed() {
       path: "tmp".to_string(),
       recursive: Some(true),
       workspace: Some("proj".to_string()),
+      guard: Some(DeleteGuard {
+        version: None,
+        descendants: None,
+      }),
     }),
     json!({
         "path": "tmp",
         "recursive": true,
         "workspace": "proj",
+        "guard": {},
     })
   );
   assert_eq!(
@@ -563,6 +570,10 @@ fn delete_shapes_round_trip_through_the_wire() {
     path: "tmp".to_string(),
     recursive: Some(false),
     workspace: Some("proj".to_string()),
+    guard: Some(DeleteGuard {
+      version: None,
+      descendants: Some([("tmp/child.txt".into(), "v42".into())].into()),
+    }),
   };
   let text = serde_json::to_string(&params).expect("serialises");
   assert_eq!(
@@ -576,6 +587,7 @@ fn delete_shapes_round_trip_through_the_wire() {
       path: "/tmp/x".to_string(),
       recursive: None,
       workspace: None,
+      guard: None,
     }
   );
 

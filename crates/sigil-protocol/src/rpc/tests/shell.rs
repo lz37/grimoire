@@ -11,6 +11,7 @@ fn shell_shapes_carry_a_tail_facts_and_an_optional_id() {
       workspace: None,
       max_bytes: None,
       program_bytes: None,
+      commands: None,
     }),
     json!({
         "shell": "bash",
@@ -91,6 +92,7 @@ fn an_omitted_shell_is_absent_from_the_wire_and_decodes_as_none() {
     workspace: None,
     max_bytes: None,
     program_bytes: None,
+    commands: None,
   };
   assert_eq!(
     to_json(omitted.clone()),
@@ -114,6 +116,7 @@ fn an_omitted_shell_is_absent_from_the_wire_and_decodes_as_none() {
     workspace: None,
     description: None,
     max_bytes: None,
+    commands: None,
   };
   assert_eq!(to_json(omitted.clone()), json!({ "command": "pnpm dev" }));
   let decoded: ShellStartParams = serde_json::from_value(json!({
@@ -161,6 +164,7 @@ fn shell_program_bytes_and_program_are_optional_wire_fields() {
     workspace: Some("proj".to_string()),
     max_bytes: None,
     program_bytes: Some(65_536),
+    commands: None,
   };
   assert_eq!(
     to_json(params.clone()),

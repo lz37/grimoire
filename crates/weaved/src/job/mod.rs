@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::BoxFuture;
+use magehand::Channel as CommandChannel;
 use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::job::{
@@ -150,6 +151,7 @@ struct State {
   /// lock as the status, so a kill and the attach of a group it raced cannot
   /// both miss each other.
   tree: Tree,
+  commands: Option<CommandChannel>,
 }
 
 impl Default for JobManager {
@@ -515,6 +517,7 @@ impl Job {
         refused: false,
         incomplete: false,
         tree: Tree::default(),
+        commands: None,
       }),
       settled: watch::channel(false).0,
       progress,
@@ -584,7 +587,11 @@ impl Job {
   /// group that did not exist yet; it moved the job to `stopping` instead. That
   /// stop is applied here, so a cancelled or refused start never leaves a
   /// running process behind.
-  pub(crate) fn attach_tree(self: &Arc<Self>, tree: Tree) {
+  pub(crate) fn attach_tree(
+    self: &Arc<Self>,
+    tree: Tree,
+    commands: impl FnOnce() -> Option<CommandChannel>,
+  ) {
     let mut state = lock(&self.state);
     state.tree = tree;
     let terminal = state.status.is_terminal();
@@ -598,8 +605,8 @@ impl Job {
       state.tree.kill();
       false
     } else {
-      // `running`, or `stopping` only because the leader was reaped: no
-      // signal is owed, so the group keeps running.
+      // Only a job that is still running may start accepting command clients.
+      state.commands = commands();
       false
     };
     drop(state);
@@ -640,6 +647,7 @@ impl Job {
   /// status says.
   pub(crate) fn begin_drain(&self) {
     let mut state = lock(&self.state);
+    drop(state.commands.take());
     if state.status == JobStatus::Running {
       state.status = JobStatus::Stopping;
     }
@@ -658,6 +666,7 @@ impl Job {
     }
     state.status = JobStatus::Stopping;
     state.kill_requested = true;
+    drop(state.commands.take());
     if reason.is_some() {
       state.kill_reason = reason;
     }
@@ -739,6 +748,7 @@ impl Job {
   /// group can be trusted to have exited.
   pub(crate) fn kill_group(&self) {
     let mut state = lock(&self.state);
+    drop(state.commands.take());
     state.tree.kill();
   }
 

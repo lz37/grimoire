@@ -226,7 +226,7 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
   assert!(answer.id.is_none(), "a small resource is answered whole");
   assert!(
     answer.program.is_none(),
-    "a resource never carries program data"
+    "an ordinary resource read carries no program data"
   );
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
   assert_eq!(read.server, "alpha");
@@ -309,7 +309,7 @@ async fn resources_answer_a_page_templates_and_both_content_kinds() {
   assert!(answer.id.is_none(), "a small resource is answered whole");
   assert!(
     answer.program.is_none(),
-    "a resource never carries program data"
+    "an ordinary resource read carries no program data"
   );
   let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
   assert_eq!(read.contents[0].mime_type.as_deref(), Some("image/png"));
@@ -639,6 +639,91 @@ async fn a_multipart_text_resource_pages_as_one_document() {
   let page = read.page.text.clone();
   assert_eq!(page, "101:part two line 101 with some payload text");
   assert!(!answer.facts.source_complete);
+}
+
+#[tokio::test]
+async fn a_resource_program_is_the_raw_unpaged_answer_including_binary_and_text() {
+  const URI: &str = "file:///srv/long-mixed.txt";
+  const BLOB_URI: &str = "file:///srv/logo.png";
+  let text = (1..=2100)
+    .map(|line| format!("payload line {line:04} ok"))
+    .collect::<Vec<_>>()
+    .join("\n");
+  let harness = Harness::new();
+  harness.server(
+    "alpha",
+    Fixture::default()
+      .listing(&[json!({ "uri": URI, "name": "long", "mimeType": "text/plain" })])
+      .reading_parts(
+        URI,
+        &[
+          json!({ "uri": URI, "mimeType": "text/plain", "text": text }),
+          json!({ "uri": BLOB_URI, "mimeType": "image/png", "blob": "AAAABBBB" }),
+        ],
+      ),
+  );
+  let (registry, workspace) = project("mcp-resource-program", &["alpha"]);
+  let runtime = Arc::clone(&harness.runtime);
+  started(&registry, &runtime, &workspace.name).await;
+
+  let raw = json!({
+      "contents": [
+          { "uri": URI, "mimeType": "text/plain", "text": text },
+          { "uri": BLOB_URI, "mimeType": "image/png", "blob": "AAAABBBB" },
+      ],
+  });
+  let size = serde_json::to_vec(&raw).expect("raw JSON").len() as u64;
+
+  // The default display window stops at line 2000, but the program gets every
+  // part and byte from the upstream answer, never the placeholder page.
+  for (id, budget, expected) in [
+    (
+      "p1",
+      size,
+      json!({ "status": "complete", "value": raw.clone() }),
+    ),
+    (
+      "p2",
+      size - 1,
+      json!({ "status": "limit", "reason": "program_bytes" }),
+    ),
+    (
+      "p3",
+      0,
+      json!({ "status": "limit", "reason": "program_bytes" }),
+    ),
+  ] {
+    let (stream, _stop) = task(request(
+      id,
+      METHOD_MCP_RESOURCE,
+      json!({
+          "workspace": workspace.name,
+          "server": "alpha",
+          "uri": URI,
+          "program_bytes": budget,
+      }),
+      5_000,
+    ));
+    let Terminal::Ok(value) = resource(stream, Arc::clone(&registry), Arc::clone(&runtime)).await
+    else {
+      panic!("a resource with program data must answer");
+    };
+    let answer: McpResult = serde_json::from_value(value).expect("answer shape");
+    assert!(answer.id.is_none(), "a resource never stores a result");
+    assert!(harness.streams.scan().expect("the store scans").is_empty());
+    let program = serde_json::to_value(answer.program.as_ref().expect("program requested"))
+      .expect("program shape");
+    assert_eq!(program, expected, "program budget {budget}");
+    let read: McpResourceResult = serde_json::from_value(answer.value).expect("resource shape");
+    assert!(read.page.truncated);
+    assert_eq!(read.page.last_line, 2000);
+    assert_eq!(read.page.total_lines, 2101);
+    assert!(read.page.next_selector.is_some());
+    assert!(
+      !read.page.text.contains("[Binary content:"),
+      "the blob line is beyond this window"
+    );
+  }
 }
 
 #[tokio::test]

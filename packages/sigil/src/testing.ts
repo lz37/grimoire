@@ -75,6 +75,7 @@ export interface FakeNodeOptions {
   readonly keys: KeyMaterial
   readonly nodeId?: string
   readonly name?: string
+  readonly capabilities?: string[]
   /** Notes the node publishes in `hello`; omitted means it has none. */
   readonly description?: string
   /** Machine grouping the node publishes in `hello`; omitted means it has none. */
@@ -130,7 +131,7 @@ export function connectFakeNode(options: FakeNodeOptions): FakeNode {
     os: 'linux',
     arch: 'x86_64',
     shells: { bash: { available: true, path: '/bin/bash' } },
-    capabilities: ['node.ping'],
+    capabilities: options.capabilities ?? ['node.ping'],
     description: options.description ?? '',
     machine: options.machine ?? '',
     ...(options.resultRetention === undefined ? {} : { result_retention: options.resultRetention }),

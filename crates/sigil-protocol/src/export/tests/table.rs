@@ -311,11 +311,22 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample(
+      "DeleteGuard",
+      DeleteGuard {
+        version: None,
+        descendants: Some([("tmp/child.txt".into(), "v42".into())].into()),
+      },
+    ),
+    sample(
       "FsDeleteParams",
       FsDeleteParams {
         path: "tmp".to_string(),
         recursive: Some(true),
         workspace: Some("proj".to_string()),
+        guard: Some(DeleteGuard {
+          version: None,
+          descendants: None,
+        }),
       },
     ),
     sample(
@@ -355,6 +366,52 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample(
+      "ShellCommands",
+      ShellCommands {
+        channel: "channel-1".to_string(),
+        names: vec!["lookup".to_string()],
+      },
+    ),
+    sample(
+      "CommandRequest",
+      CommandRequest {
+        channel: "channel-1".to_string(),
+        id: "1".to_string(),
+        command: "toolcall".to_string(),
+        args: vec!["ls".to_string()],
+        stdin: Some("{}".to_string()),
+      },
+    ),
+    sample(
+      "CommandChannelClosed",
+      CommandChannelClosed {
+        channel: "channel-1".to_string(),
+      },
+    ),
+    sample(
+      "CommandCancelled",
+      CommandCancelled {
+        channel: "channel-1".to_string(),
+        id: "1".to_string(),
+      },
+    ),
+    sample(
+      "CommandRevokeParams",
+      CommandRevokeParams {
+        channel: "channel-1".to_string(),
+      },
+    ),
+    sample(
+      "CommandReplyParams",
+      CommandReplyParams {
+        channel: "channel-1".to_string(),
+        id: "1".to_string(),
+        stdout: "files\n".to_string(),
+        stderr: String::new(),
+        exit_code: 0,
+      },
+    ),
+    sample(
       "ShellRunParams",
       ShellRunParams {
         // Omitted: the node picks the default for its own OS.
@@ -365,6 +422,10 @@ pub(super) fn samples() -> Vec<Sample> {
         workspace: None,
         max_bytes: Some(DEFAULT_RESULT_BYTES),
         program_bytes: Some(65_536),
+        commands: Some(ShellCommands {
+          channel: "channel-1".to_string(),
+          names: vec!["lookup".to_string()],
+        }),
       },
     ),
     sample(
@@ -434,6 +495,10 @@ pub(super) fn samples() -> Vec<Sample> {
         workspace: Some("proj".to_string()),
         description: Some("dev server".to_string()),
         max_bytes: None,
+        commands: Some(ShellCommands {
+          channel: "background".to_string(),
+          names: vec!["mcp__account_lookup".to_string()],
+        }),
       },
     ),
     sample(
@@ -1140,6 +1205,7 @@ pub(super) fn samples() -> Vec<Sample> {
         query: Some("import".to_string()),
         apply: Some(true),
         selector: Some(vec!["1-20".to_string()]),
+        program_bytes: Some(4_096),
       },
     ),
     sample(
@@ -1161,6 +1227,11 @@ pub(super) fn samples() -> Vec<Sample> {
         path: "/home/dev/proj/src/a.rs".to_string(),
         applied: None,
         page: page("1:| Action | Title | Kind |"),
+        program: Some(ProgramData::complete(serde_json::json!({
+            "workspace": "proj",
+            "path": "/home/dev/proj/src/a.rs",
+            "actions": [{ "title": "Organize imports", "has_edit": true }],
+        }))),
       },
     ),
     sample(
@@ -1366,6 +1437,7 @@ pub(super) fn samples() -> Vec<Sample> {
         server: "docs".to_string(),
         uri: "file:///srv/docs/README.md".to_string(),
         selector: Some(vec!["1-10".to_string()]),
+        program_bytes: Some(65_536),
       },
     ),
     sample(

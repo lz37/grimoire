@@ -1,0 +1,19 @@
+[package]
+name = "magehand-core"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "Pure MageHand command grammar, argument validation and help"
+
+[features]
+default = ["catalog"]
+catalog = ["dep:serde_json"]
+
+[dependencies]
+serde.workspace = true
+# Schema properties appear in the order declared by the tool.
+serde_json = { workspace = true, optional = true, features = ["preserve_order", "float_roundtrip"] }
+
+[dev-dependencies]
+serde_json.workspace = true

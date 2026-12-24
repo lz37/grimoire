@@ -2,6 +2,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
+use crate::workspace::mcp::REASON_MCP_LIST_FAILED;
 
 // Use the production connector and an ephemeral loopback listener. The test
 // peer owns one HTTP exchange per socket, independent of the SDK's framing.
@@ -126,7 +127,7 @@ async fn stale_stdio_snapshot_cannot_expose_network_errors() {
     assert!(!page.text.contains("test-value"));
     sanitized(
       runtime
-        .resource(&current, &stale, "demo://text", None)
+        .resource(&current, &stale, "demo://text", None, false)
         .await
         .unwrap_err(),
     );
@@ -142,8 +143,10 @@ async fn modern_http_keeps_native_frames_and_invalidates_the_catalog_on_stop() {
   let (runtime, workspace, listener) = remote().await;
   let server = &workspace.servers[0];
   let peer = tokio::spawn(async move {
+    let mut refuse_first_list = true;
     for method in [
       "server/discover",
+      "tools/list",
       "tools/list",
       "tools/call",
       "resources/list",
@@ -155,7 +158,9 @@ async fn modern_http_keeps_native_frames_and_invalidates_the_catalog_on_stop() {
       assert_eq!(request["method"], method);
       assert!(request["params"]["_meta"].is_object());
       let mut reply = json!({"jsonrpc":"2.0", "id":request["id"]});
-      if request["params"]["name"] == "refuse" {
+      if (method == "tools/list" && std::mem::take(&mut refuse_first_list))
+        || request["params"]["name"] == "refuse"
+      {
         reply["error"] =
           json!({"code":-32602, "message":"Bearer test-value", "data":"private-path"});
       } else {
@@ -182,11 +187,23 @@ async fn modern_http_keeps_native_frames_and_invalidates_the_catalog_on_stop() {
       let states = runtime.start(&workspace, &[server]).await.unwrap();
       assert_eq!(states, vec![state("remote", WorkspaceStatus::Running)]);
     }
-    runtime.list(&workspace, &[server], None).await.unwrap();
+    let error = runtime
+      .describe(&workspace, server, "echo", None)
+      .await
+      .expect_err("the upstream refused the cold catalog walk");
+    assert_eq!(error.code, ErrorCode::UpstreamError);
+    assert_eq!(error.reason(), Some(REASON_MCP_LIST_FAILED));
+    assert_eq!(
+      error.data.as_ref().unwrap()["upstream"],
+      json!({"code": -32602})
+    );
+    let wire = serde_json::to_string(&error).unwrap();
+    assert!(!wire.contains("test-value") && !wire.contains("private-path"));
+
     let description = runtime
       .describe(&workspace, server, "echo", None)
       .await
-      .unwrap();
+      .expect("a second describe can enumerate after the failed walk");
     assert_eq!(description.tool["x-native"]["keep"], true);
     let answer = runtime
       .call(&workspace, server, "echo", arguments(&[]))
@@ -205,6 +222,7 @@ async fn modern_http_keeps_native_frames_and_invalidates_the_catalog_on_stop() {
         server,
         "demo://text",
         Some(&["2-2".to_string()]),
+        false,
       )
       .await
       .unwrap();
@@ -221,12 +239,11 @@ async fn modern_http_keeps_native_frames_and_invalidates_the_catalog_on_stop() {
     assert!(!wire.contains("test-value") && !wire.contains("private-path"));
     let states = runtime.stop(&workspace, &[server]).await.unwrap();
     assert_eq!(states, vec![state("remote", WorkspaceStatus::Stopped)]);
-    assert_eq!(
-      describe_error(&runtime, &workspace, server, "echo")
-        .await
-        .reason(),
-      Some(REASON_MCP_STOPPED)
-    );
+    let error = runtime
+      .describe(&workspace, server, "echo", None)
+      .await
+      .expect_err("a stopped server cannot describe a tool");
+    assert_eq!(error.reason(), Some(REASON_MCP_STOPPED));
     peer.await.unwrap();
   })
   .await

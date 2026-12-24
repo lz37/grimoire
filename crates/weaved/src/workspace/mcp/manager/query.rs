@@ -6,7 +6,7 @@
 use familiar_schema_ts::{ToolSchema, render_mcp_describe};
 use rmcp::model::{
   CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest,
-  ReadResourceRequestParams, RequestId, ServerResult,
+  ReadResourceRequest, ReadResourceRequestParams, RequestId, ServerResult,
 };
 use rmcp::service::{Peer, PeerRequestOptions, RequestHandle, RoleClient, ServiceError};
 use serde_json::{Map, Value, json};
@@ -24,20 +24,18 @@ use vfs_render::mcp::{
 use super::content::{PartBody, call_blocks, content_of, encode_failure, encoded};
 use super::process::{Active, Instance, Slot};
 use super::{Absent, McpRuntime};
-use crate::workspace::mcp::catalog::ResourceSnapshot;
+use crate::workspace::mcp::catalog::{ResourceSnapshot, ToolSnapshot};
 use crate::workspace::mcp::config::McpServer;
 use crate::workspace::mcp::tap::Tap;
 use crate::workspace::mcp::{
   CallAnswer, McpWorkspace, REASON_MCP_CALL_FAILED, REASON_MCP_CATALOG_CHANGED,
   REASON_MCP_FRAME_UNAVAILABLE, REASON_MCP_IDLE_STOPPED, REASON_MCP_LIST_FAILED,
-  REASON_MCP_NOT_LISTED, REASON_MCP_RESOURCE_FAILED, REASON_MCP_RESOURCES_FAILED,
-  REASON_MCP_START_FAILED, REASON_MCP_STOPPED, REASON_MCP_UNKNOWN_TOOL, REASON_MCP_UNSUPPORTED,
-  ResourceAnswer, ResourcePage, client,
+  REASON_MCP_RESOURCE_FAILED, REASON_MCP_RESOURCES_FAILED, REASON_MCP_START_FAILED,
+  REASON_MCP_STOPPED, REASON_MCP_UNKNOWN_TOOL, REASON_MCP_UNSUPPORTED, ResourceAnswer,
+  ResourcePage, client,
 };
 
-/// How many times one enumeration may restart because the upstream kept
-/// invalidating its catalog. Beyond this the answer is returned without being
-/// published, so a later describe cannot mistake it for current.
+/// Fail rather than return an unpublished catalog if every walk is invalidated.
 const LIST_ATTEMPTS: u32 = 3;
 
 impl McpRuntime {
@@ -63,18 +61,9 @@ impl McpRuntime {
     for config in selected {
       claims.push((*config, self.enter(workspace, config)?));
     }
-    let mut catalogs: Vec<(&McpServer, Vec<Value>)> = Vec::with_capacity(claims.len());
+    let mut catalogs = Vec::with_capacity(claims.len());
     for (config, active) in claims {
-      let instance = active.instance();
-      let _walk = instance.walk.lock().await;
-      // A selector may read the catalog this scope published. With none to read
-      // it is a first page — an invalidation also leaves none — so the walk
-      // happens here rather than an error.
-      let published = selector.and_then(|_| instance.catalog.snapshot());
-      let tools = match published {
-        Some(tools) => tools,
-        None => enumerate(instance, config).await?,
-      };
+      let tools = tool_catalog(active.instance(), config, selector.is_none()).await?;
       catalogs.push((config, tools));
     }
     let rows: Vec<Vec<ToolRow<'_>>> = catalogs
@@ -106,11 +95,7 @@ impl McpRuntime {
     Ok((tools, ReadPage::from(page.page)))
   }
 
-  /// One tool's own JSON, from the catalog this server last enumerated.
-  ///
-  /// This does not enumerate: a server that was never listed, or whose
-  /// `tools/list_changed` invalidated the catalog, answers `mcp_unavailable`
-  /// rather than making this call a hidden `mcp.list`.
+  /// Describe one tool without waiting on a refresh of a still-current catalog.
   pub async fn describe(
     &self,
     workspace: &McpWorkspace,
@@ -120,8 +105,9 @@ impl McpRuntime {
   ) -> Result<McpDescribeResult, ProtocolError> {
     let active = self.enter(workspace, config)?;
     let instance = active.instance();
-    let Some(tools) = instance.catalog.snapshot() else {
-      return Err(not_listed(workspace, config));
+    let tools = match instance.catalog.snapshot() {
+      Some(tools) => tools,
+      None => tool_catalog(instance, config, false).await?,
     };
     let Some(tool) = tools
       .iter()
@@ -190,7 +176,7 @@ impl McpRuntime {
     })?;
     match reply {
       ServerResult::CallToolResult(result) => {
-        let result_frame = recorded_call(&instance.tap, &id, &config.name)?;
+        let result_frame = recorded_result(&instance.tap, &id, &config.name, "tools/call")?;
         Ok(CallAnswer {
           result: result_frame,
           blocks: call_blocks(&result),
@@ -238,14 +224,22 @@ impl McpRuntime {
   }
 }
 
-/// Walk every page of one server's catalog, publishing it only when the upstream
-/// did not invalidate it while the walk was running.
+/// Only an explicit list without a selector forces a fresh walk.
 ///
 /// The walk is the SDK's, and it is also the authority on which tools exist. The
 /// recorded frames decide how each of those tools is spelled, so an unknown tool
 /// field survives. A walk whose pages are not available is an explicit failure, not
 /// a fall back to the SDK's normalized models.
-async fn enumerate(instance: &Instance, config: &McpServer) -> Result<Vec<Value>, ProtocolError> {
+async fn tool_catalog(
+  instance: &Instance,
+  config: &McpServer,
+  refresh: bool,
+) -> Result<ToolSnapshot, ProtocolError> {
+  let _walk = instance.walk.lock().await;
+  // A concurrent list or cold describe may have published while we waited.
+  if !refresh && let Some(tools) = instance.catalog.snapshot() {
+    return Ok(tools);
+  }
   let mut attempt = 1;
   loop {
     let generation = instance.catalog.generation();
@@ -267,16 +261,12 @@ async fn enumerate(instance: &Instance, config: &McpServer) -> Result<Vec<Value>
     // verdict: a walk that cannot build its answer retains nothing for a later
     // caller to mistake for its own.
     instance.tap.release_pages_since(mark);
-    let tools = tools?;
-    if instance.catalog.publish(generation, &tools) {
-      return Ok(tools);
+    if let Some(snapshot) = instance.catalog.publish(generation, tools?) {
+      return Ok(snapshot);
     }
     if attempt == LIST_ATTEMPTS {
       return Err(catalog_changed(&config.name));
     }
-    // The catalog kept changing under the walk. Enumerating again is what makes
-    // the answer describe the current generation; after the last attempt the
-    // caller must ask for a fresh list rather than receive an unpublished one.
     attempt += 1;
   }
 }
@@ -323,17 +313,25 @@ fn native(
   }
 }
 
-/// The server's own result object for one call, by the id the SDK sent it with.
-fn recorded_call(tap: &Tap, id: &RequestId, server: &str) -> Result<Value, ProtocolError> {
+/// The server's own result object for one request, by the id the SDK sent it with.
+fn recorded_result(
+  tap: &Tap,
+  id: &RequestId,
+  server: &str,
+  method: &str,
+) -> Result<Value, ProtocolError> {
   let key = serde_json::to_value(id).map_err(|error| {
     frame_unavailable(
       server,
       &format!("its request id cannot be encoded: {error}"),
     )
   })?;
-  tap
-    .call_result(&key)
-    .ok_or_else(|| frame_unavailable(server, "the tools/call result is no longer retained"))
+  tap.call_result(&key).ok_or_else(|| {
+    frame_unavailable(
+      server,
+      &format!("the {method} result is no longer retained"),
+    )
+  })
 }
 
 /// Await one request's answer, telling the upstream when the caller stops waiting.
@@ -423,7 +421,7 @@ fn stopped(workspace: &McpWorkspace, config: &McpServer, absent: Absent) -> Prot
         Absent::Stopped => ProtocolError::new(
             ErrorCode::McpUnavailable,
             format!(
-                "MCP server {} is not running in {}; mcp.list, mcp.describe and mcp.call never start one",
+                "MCP server {} is not running in {}; use mcp_reload to start it",
                 config.name,
                 workspace.described()
             ),
@@ -438,7 +436,7 @@ fn stopped(workspace: &McpWorkspace, config: &McpServer, absent: Absent) -> Prot
         Absent::IdleStopped => ProtocolError::new(
             ErrorCode::McpUnavailable,
             format!(
-                "MCP server {} in {} was stopped after being idle for longer than the node's [mcp] idle_ms; run mcp.start to start it again",
+                "MCP server {} in {} was stopped after being idle for longer than the node's [mcp] idle_ms; use mcp_reload to start it again",
                 config.name,
                 workspace.described()
             ),
@@ -450,32 +448,15 @@ fn stopped(workspace: &McpWorkspace, config: &McpServer, absent: Absent) -> Prot
     }
 }
 
-fn not_listed(workspace: &McpWorkspace, config: &McpServer) -> ProtocolError {
-  ProtocolError::new(
-    ErrorCode::McpUnavailable,
-    format!(
-      "MCP server {} in {} has no current tool catalog; call mcp.list first",
-      config.name,
-      workspace.described()
-    ),
-  )
-  .with_data(workspace.error_data(&[
-    ("reason", json!(REASON_MCP_NOT_LISTED)),
-    ("server", json!(config.name)),
-  ]))
-}
-
 fn catalog_changed(server: &str) -> ProtocolError {
   ProtocolError::new(
-        ErrorCode::McpUnavailable,
-        format!(
-            "MCP server {server} kept changing its tool catalog while it was being listed; call mcp.list again"
-        ),
-    )
-    .with_data(json!({
-        "reason": REASON_MCP_CATALOG_CHANGED,
-        "server": server,
-    }))
+    ErrorCode::McpUnavailable,
+    format!("MCP server {server} kept changing its tool catalog; retry when it is stable"),
+  )
+  .with_data(json!({
+    "reason": REASON_MCP_CATALOG_CHANGED,
+    "server": server,
+  }))
 }
 
 fn unknown_tool(
@@ -647,15 +628,19 @@ impl McpRuntime {
     config: &McpServer,
     uri: &str,
     selector: Option<&[String]>,
+    program: bool,
   ) -> Result<ResourceAnswer, ProtocolError> {
     let active = self.enter(workspace, config)?;
     let instance = active.instance();
     if instance.resources.capability().is_none() {
       return Err(capability_unsupported(workspace, config));
     }
-    let read = instance
+    let request = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
+      ReadResourceRequestParams::new(uri.to_string()),
+    ));
+    let handle = instance
       .peer
-      .read_resource(ReadResourceRequestParams::new(uri.to_string()))
+      .send_cancellable_request(request, PeerRequestOptions::no_options())
       .await
       .map_err(|error| {
         client::service_failure(
@@ -665,6 +650,35 @@ impl McpRuntime {
           &error,
         )
       })?;
+    // The SDK's own request id is this read's identity: the recorded frame is
+    // looked up by it, so the raw result and its contents stay the server's own.
+    let id = handle.id.clone();
+    let reply = answer(&instance.peer, handle).await.map_err(|error| {
+      client::service_failure(
+        REASON_MCP_RESOURCE_FAILED,
+        &config.name,
+        instance.transport,
+        &error,
+      )
+    })?;
+    let read = match reply {
+      ServerResult::ReadResourceResult(result) => result,
+      ServerResult::InputRequiredResult(_) => {
+        return Err(unsupported(workspace, config, uri, "input_required"));
+      }
+      ServerResult::CreateTaskResult(_) => return Err(unsupported(workspace, config, uri, "task")),
+      _ => return Err(unsupported(workspace, config, uri, "unrecognized")),
+    };
+    let raw = if program {
+      Some(recorded_result(
+        &instance.tap,
+        &id,
+        &config.name,
+        "resources/read",
+      )?)
+    } else {
+      None
+    };
     let mut contents = Vec::new();
     let mut blocks = Vec::new();
     let mut bodies = Vec::new();
@@ -714,6 +728,7 @@ impl McpRuntime {
       },
       blocks,
       page: facts,
+      raw,
     })
   }
 }

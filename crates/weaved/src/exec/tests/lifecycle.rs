@@ -186,6 +186,7 @@ async fn aborting_latches_every_in_flight_signal() {
     fn stream(
       &self,
       task: StreamTask,
+      _command_channel: Option<magehand::Channel>,
     ) -> Option<futures_util::future::BoxFuture<'static, Terminal>> {
       *self.seen.lock().unwrap() = Some(task.stop.clone());
       Some(Box::pin(async move {

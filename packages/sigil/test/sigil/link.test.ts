@@ -6,14 +6,19 @@ import {
   CLOSE_NAME_CONFLICT,
   CLOSE_REPLACED,
   CLOSE_UNAUTHORIZED,
+  METHOD_COMMAND_REPLY,
   METHOD_FS_READ,
   METHOD_FS_STAT,
   METHOD_NODE_PING,
   METHOD_SHELL_RUN,
+  NOTIFY_COMMAND_CANCELLED,
+  NOTIFY_COMMAND_CHANNEL_CLOSED,
+  NOTIFY_COMMAND_REQUEST,
   NOTIFY_MCP_IDLE_STOPPED,
   PROTOCOL_VERSION,
 } from '#sigil/protocol.gen'
 import { parseTrustedKeys } from '#sigil/sigil/auth'
+import { decodeCommandNotice } from '#sigil/sigil/frame'
 import { MAX_IN_FLIGHT_REQUESTS } from '#sigil/sigil/link'
 import { connectFakeNode, keypair, sleep, startSigil, waitFor } from '#sigil/testing'
 
@@ -258,13 +263,54 @@ describe('node link over a real socket', () => {
     })
     expect(link.pendingCount).toBe(MAX_IN_FLIGHT_REQUESTS)
 
+    // A CLI reply cannot wait for an ordinary request slot: those calls may
+    // all be shells waiting for their replies before they can release a slot.
+    const params = { channel: 'shell-1', id: '0', stdout: 'ok\n', stderr: '', exit_code: 0 }
+    const reply = link.request(METHOD_COMMAND_REPLY, params, { deadlineMs: 5000 })
+    await waitFor(() => node.requests.some((request) => request.method === METHOD_COMMAND_REPLY))
+    const received = node.requests.find((request) => request.method === METHOD_COMMAND_REPLY)!
+    expect(received.params).toEqual(params)
+    node.send({ type: 'response', id: received.id, ok: true, result: {} })
+    await expect(reply).resolves.toEqual({})
+
     // Dropping the link fails every accepted request; none of them were replayed.
     node.close()
     await waitFor(() => link.pendingCount === 0)
     for (const outcome of await Promise.all(inFlight)) {
       expect(outcome).toMatchObject({ code: 'node_offline', delivery: 'sent' })
     }
-    expect(node.requests).toHaveLength(MAX_IN_FLIGHT_REQUESTS)
+    expect(node.requests).toHaveLength(MAX_IN_FLIGHT_REQUESTS + 1)
+  })
+})
+
+describe('shell command notices', () => {
+  it('decodes invocations and closes without granting a malformed invocation', () => {
+    const data = { channel: 'shell-1', id: '2', command: 'toolcall', args: ['mcp', '--help'] }
+    expect(decodeCommandNotice({ type: 'notify', kind: NOTIFY_COMMAND_REQUEST, data })).toEqual({
+      kind: NOTIFY_COMMAND_REQUEST,
+      data,
+    })
+    expect(
+      decodeCommandNotice({
+        type: 'notify',
+        kind: NOTIFY_COMMAND_REQUEST,
+        data: { ...data, args: ['mcp', {}] },
+      }),
+    ).toBeUndefined()
+    expect(
+      decodeCommandNotice({
+        type: 'notify',
+        kind: NOTIFY_COMMAND_CHANNEL_CLOSED,
+        data: { channel: data.channel },
+      }),
+    ).toEqual({ kind: NOTIFY_COMMAND_CHANNEL_CLOSED, data: { channel: data.channel } })
+    expect(
+      decodeCommandNotice({
+        type: 'notify',
+        kind: NOTIFY_COMMAND_CANCELLED,
+        data: { channel: data.channel, id: data.id },
+      }),
+    ).toEqual({ kind: NOTIFY_COMMAND_CANCELLED, data: { channel: data.channel, id: data.id } })
   })
 })
 

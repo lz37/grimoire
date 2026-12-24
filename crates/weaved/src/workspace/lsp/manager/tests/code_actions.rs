@@ -83,6 +83,10 @@ async fn a_code_action_listing_reports_what_an_apply_would_do() {
   let answer: LspCodeActionsResult = serde_json::from_value(value).expect("actions shape");
   assert_eq!(answer.path, path::model(&canonical, Some(&root)));
   assert!(answer.applied.is_none(), "a listing is not an apply");
+  assert!(
+    answer.program.is_none(),
+    "a listing without program_bytes keeps the page alone"
+  );
   assert_eq!(
     answer.page.text,
     "## rust-analyzer (2 actions)\n\
@@ -202,6 +206,248 @@ async fn applying_a_code_action_edits_the_file_and_runs_its_command() {
   );
   assert!(applied.operations.is_empty());
   assert!(applied.error.is_none());
+  services.stop_workspace("proj");
+}
+
+#[tokio::test]
+async fn code_action_program_lists_choices_that_an_apply_can_select() {
+  let (root, services, registry, peer) = served("lsp-flat-actions-program");
+  let text = "fn main() {}\n";
+  let (canonical, _display) = document(&root, text);
+  let uri = file_uri(&canonical).expect("file uri");
+  let actions = json!([
+      {
+          "title": "Import `std::fmt`",
+          "kind": "quickfix",
+          "edit": edit(changes(&uri, json!([{
+              "range": {
+                  "start": { "line": 0, "character": 0 },
+                  "end": { "line": 0, "character": 0 },
+              },
+              "newText": "use std::fmt;\n",
+          }]))),
+          "command": {
+              "title": "Import `std::fmt`",
+              "command": "rust-analyzer.applySourceChange",
+          },
+      },
+      {
+          "title": "Inline variable",
+          "command": { "title": "Inline", "command": "inlineVariable" },
+          "disabled": { "reason": "only one use" },
+      },
+  ]);
+  let driven = std::thread::spawn(move || {
+    let mut peer = peer;
+    peer.expect_initialize();
+    peer.expect("initialized");
+    let version = expect_open(&mut peer, "fn main() {}\n");
+    let first = peer.answer_request("textDocument/codeAction", actions.clone());
+    let reopen = peer.expect("textDocument/didChange");
+    let reopen_version = reopen["params"]["textDocument"]["version"]
+      .as_u64()
+      .expect("a version");
+    peer.expect("textDocument/didSave");
+    let second = peer.answer_request("textDocument/codeAction", actions);
+    let sync = peer.expect("textDocument/didChange");
+    let changed = sync["params"]["contentChanges"][0]["text"]
+      .as_str()
+      .unwrap_or_default()
+      .to_string();
+    let changed_version = sync["params"]["textDocument"]["version"]
+      .as_u64()
+      .expect("a version");
+    peer.expect("textDocument/didSave");
+    let command = peer.answer_request("workspace/executeCommand", json!(null));
+    (
+      peer,
+      version,
+      first,
+      second,
+      reopen_version,
+      changed,
+      changed_version,
+      command,
+    )
+  });
+  // A clipped page still leaves the complete action list on the program channel,
+  // so a consumer chooses from the server's own list rather than the rendered page.
+  let first_task = navigation_task(
+    "a1",
+    CODE_ACTIONS,
+    json!({
+        "workspace": "proj",
+        "path": "src/main.rs",
+        "line": 1,
+        "symbol": "main",
+        "selector": ["1"],
+        "program_bytes": 4_096,
+    }),
+    5_000,
+  );
+  let first = answered(super::code_actions(
+    first_task,
+    Arc::clone(&registry),
+    Arc::clone(&services),
+  ))
+  .await;
+  let Terminal::Ok(value) = first else {
+    panic!("a listing is an answer");
+  };
+  let listing: LspCodeActionsResult = serde_json::from_value(value).expect("actions shape");
+  assert!(
+    listing.page.text.contains("## rust-analyzer (2 actions)"),
+    "{}",
+    listing.page.text
+  );
+  assert!(listing.page.truncated, "the first page is incomplete");
+  let program = listing.program.as_ref().expect("program requested");
+  assert_eq!(
+    program.status,
+    sigil_protocol::rpc::shared::ProgramStatus::Complete
+  );
+  let value = program.value.as_ref().expect("complete program value");
+  assert_eq!(value["workspace"], json!("proj"));
+  assert_eq!(value["path"], json!(path::model(&canonical, Some(&root))));
+  let choices = value["actions"].as_array().expect("action choices");
+  assert_eq!(choices.len(), 2, "the whole server list is present");
+  assert_eq!(choices[0]["title"], json!("Import `std::fmt`"));
+  assert_eq!(choices[0]["kind"], json!("quickfix"));
+  assert_eq!(choices[0]["has_edit"], json!(true));
+  assert_eq!(
+    choices[0]["command"],
+    json!("rust-analyzer.applySourceChange")
+  );
+  assert_eq!(choices[1]["title"], json!("Inline variable"));
+  assert_eq!(choices[1]["has_edit"], json!(false));
+  assert_eq!(choices[1]["disabled"], json!("only one use"));
+  let selected = choices[0]["title"].as_str().expect("choice title");
+
+  let apply_task = navigation_task(
+    "a2",
+    CODE_ACTIONS,
+    json!({
+        "workspace": "proj",
+        "path": "src/main.rs",
+        "line": 1,
+        "symbol": "main",
+        "query": selected,
+        "apply": true,
+        "program_bytes": 4_096,
+    }),
+    5_000,
+  );
+  let second = answered(super::code_actions(
+    apply_task,
+    Arc::clone(&registry),
+    Arc::clone(&services),
+  ))
+  .await;
+  let (
+    _peer,
+    version,
+    first_request,
+    second_request,
+    reopen_version,
+    changed,
+    changed_version,
+    command,
+  ) = driven.join().expect("peer");
+  assert_eq!(
+    first_request["params"]["range"]["start"]["character"],
+    json!(3)
+  );
+  assert_eq!(
+    second_request["params"]["range"]["start"]["character"],
+    json!(3),
+    "the selected action is asked at the same position"
+  );
+  assert_eq!(reopen_version, version + 1);
+  assert_eq!(changed, "use std::fmt;\nfn main() {}\n");
+  assert_eq!(changed_version, version + 2, "the edit is the next version");
+  assert_eq!(
+    command["params"],
+    json!({ "command": "rust-analyzer.applySourceChange" }),
+    "the action's command is carried through its own object"
+  );
+  assert_eq!(
+    std::fs::read_to_string(&canonical).expect("the file"),
+    "use std::fmt;\nfn main() {}\n"
+  );
+  let Terminal::Ok(value) = second else {
+    panic!("an applied action is an answer");
+  };
+  let applied: LspCodeActionsResult = serde_json::from_value(value).expect("actions shape");
+  let receipt = applied.applied.expect("an apply reports what it did");
+  assert!(receipt.applied);
+  assert_eq!(receipt.title, "Import `std::fmt`");
+  let program = applied.program.as_ref().expect("apply program data");
+  let value = program.value.as_ref().expect("complete program value");
+  assert_eq!(value["applied"]["title"], json!("Import `std::fmt`"));
+  assert_eq!(value["applied"]["applied"], json!(true));
+  assert_eq!(value["actions"].as_array().map(Vec::len), Some(2));
+  drop(_peer);
+  services.stop_workspace("proj");
+}
+
+#[tokio::test]
+async fn an_over_budget_code_action_program_is_limit_not_partial_choices() {
+  let (root, services, registry, peer) = served("lsp-flat-actions-program-limit");
+  let text = "fn main() {}\n";
+  let (canonical, _display) = document(&root, text);
+  let driven = std::thread::spawn(move || {
+    let mut peer = peer;
+    peer.expect_initialize();
+    peer.expect("initialized");
+    expect_open(&mut peer, "fn main() {}\n");
+    peer.answer_request(
+      "textDocument/codeAction",
+      json!([{ "title": "Import `std::fmt`" }, { "title": "Inline variable" }]),
+    );
+    peer
+  });
+  let task = navigation_task(
+    "a1",
+    CODE_ACTIONS,
+    json!({
+        "workspace": "proj",
+        "path": "src/main.rs",
+        "line": 1,
+        "column": 4,
+        "program_bytes": 8,
+    }),
+    5_000,
+  );
+  let terminal = answered(super::code_actions(
+    task,
+    Arc::clone(&registry),
+    Arc::clone(&services),
+  ))
+  .await;
+  let Terminal::Ok(value) = terminal else {
+    panic!("an over-budget program request keeps the page");
+  };
+  let listing: LspCodeActionsResult = serde_json::from_value(value).expect("actions shape");
+  assert!(
+    listing.page.text.contains("## rust-analyzer (2 actions)"),
+    "the rendered page still names both actions: {}",
+    listing.page.text
+  );
+  let program = listing.program.as_ref().expect("program requested");
+  assert_eq!(
+    program.status,
+    sigil_protocol::rpc::shared::ProgramStatus::Limit
+  );
+  assert!(
+    program.value.is_none(),
+    "incomplete choices are not returned as a partial action list"
+  );
+  assert_eq!(program.reason.as_deref(), Some("program_bytes"));
+  assert_eq!(
+    std::fs::read_to_string(&canonical).expect("the file"),
+    "fn main() {}\n"
+  );
+  drop(driven.join().expect("peer"));
   services.stop_workspace("proj");
 }
 

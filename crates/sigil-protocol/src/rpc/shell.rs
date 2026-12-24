@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use super::command::ShellCommands;
 use super::result::Facts;
 #[expect(unused_imports, reason = "named by the doc links below")]
 use super::shared::DEFAULT_RESULT_BYTES;
@@ -95,6 +96,10 @@ pub struct ShellRunParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub program_bytes: Option<u64>,
+  /// Optional command bridge, scoped to the lifetime of this shell.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub commands: Option<ShellCommands>,
 }
 
 /// `shell.run` result.
@@ -167,6 +172,10 @@ pub struct ShellStartParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub max_bytes: Option<u64>,
+  /// Optional command bridge, scoped to this job and its originating link.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub commands: Option<ShellCommands>,
 }
 
 /// `shell.start` result: the job that now owns the command, and where it runs.

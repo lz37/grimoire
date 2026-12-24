@@ -619,7 +619,7 @@ fn already_exists(display: &str) -> ProtocolError {
     .with_data(json!({ "reason": REASON_ALREADY_EXISTS, "path": display }))
 }
 
-fn stale_version(display: &str, wanted: &str, observed: Option<&str>) -> ProtocolError {
+pub(super) fn stale_version(display: &str, wanted: &str, observed: Option<&str>) -> ProtocolError {
   let message = match observed {
     Some(_) => format!("{display} is not at the version the precondition requires"),
     None => format!("{display} no longer exists"),

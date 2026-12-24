@@ -248,8 +248,12 @@ impl Backend for SlowReads {
       .execute(request, &crate::observe::Watch::default())
   }
 
-  fn stream(&self, task: StreamTask) -> Option<futures_util::future::BoxFuture<'static, Terminal>> {
-    self.inner.stream(task)
+  fn stream(
+    &self,
+    task: StreamTask,
+    command_channel: Option<magehand::Channel>,
+  ) -> Option<futures_util::future::BoxFuture<'static, Terminal>> {
+    self.inner.stream(task, command_channel)
   }
 
   fn surface(&self) -> crate::session::Surface {

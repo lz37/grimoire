@@ -1,7 +1,13 @@
 import { SigilError } from '#sigil/errors'
+import { METHOD_COMMAND_REPLY, METHOD_COMMAND_REVOKE } from '#sigil/protocol.gen'
 
 import type { ProtocolError } from '#sigil/protocol.gen'
 import type { RequestEvent } from '#sigil/sigil/frame'
+
+/** Command control traffic must still flow when shells are waiting for it. */
+export function isCommandControl(method: string): boolean {
+  return method === METHOD_COMMAND_REPLY || method === METHOD_COMMAND_REVOKE
+}
 
 /** Why a request stopped waiting locally, as the `cancel` reason. */
 export type CancelReason = 'timeout' | 'cancelled'
@@ -59,10 +65,18 @@ interface PendingEntry {
  */
 export class PendingRequests {
   readonly #entries = new Map<string, PendingEntry>()
+  #commandControl = 0
 
   /** Number of requests still awaiting a terminal event. */
   get size(): number {
     return this.#entries.size
+  }
+
+  /** Replies unblock running shells and must not compete with them for slots. */
+  countFor(method: string): number {
+    return isCommandControl(method)
+      ? this.#commandControl
+      : this.#entries.size - this.#commandControl
   }
 
   /**
@@ -76,6 +90,8 @@ export class PendingRequests {
     if (this.#entries.has(id)) {
       throw new Error(`request id ${id} is already pending`)
     }
+    const control = isCommandControl(method)
+    if (control) this.#commandControl += 1
     const { promise, resolve, reject } = Promise.withResolvers<unknown>()
     let timer: NodeJS.Timeout | undefined
     let onAbort: (() => void) | undefined
@@ -84,6 +100,7 @@ export class PendingRequests {
       if (finished) return
       finished = true
       this.#entries.delete(id)
+      if (control) this.#commandControl -= 1
       clearTimeout(timer)
       if (signal !== undefined && onAbort !== undefined) {
         signal.removeEventListener('abort', onAbort)

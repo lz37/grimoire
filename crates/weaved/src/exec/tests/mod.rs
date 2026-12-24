@@ -107,12 +107,15 @@ fn opened(backend: &NodeBackend, dir: &Path) -> WorkspaceInfo {
 async fn streamed(backend: &NodeBackend, request: Request) -> Terminal {
   let (out, _events) = mpsc::channel(8);
   backend
-    .stream(StreamTask {
-      request,
-      out,
-      stop: StopSignal::new(),
-      watch: crate::observe::Watch::new(),
-    })
+    .stream(
+      StreamTask {
+        request,
+        out,
+        stop: StopSignal::new(),
+        watch: crate::observe::Watch::new(),
+      },
+      None,
+    )
     .expect("a streaming method")
     .await
 }

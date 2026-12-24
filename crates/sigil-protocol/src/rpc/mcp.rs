@@ -289,15 +289,23 @@ pub struct McpResourceParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
+  /// Program-data budget in bytes. When requested, the answer's `program`
+  /// carries the upstream `ReadResourceResult` raw JSON, including every
+  /// content part's text or base64 blob, bounded by this budget before display
+  /// paging. Absent means no program data.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub program_bytes: Option<u64>,
 }
 
 /// One part of a resource's contents.
 ///
 /// This names the part, not its payload: every text part and every binary part
 /// keeps the `uri` and `mimeType` the server sent, in response order, so a
-/// caller can tell what the answer held. The payload itself lives in the page —
+/// caller can tell what the answer held. The display payload lives in the page —
 /// a text part's own bytes, or the placeholder line a binary part becomes —
-/// and `facts.parts` counts the bytes the server sent for each part.
+/// while the raw text or base64 blob is available through `McpResult.program`
+/// when the request opted in; `facts.parts` counts the bytes the server sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct McpResourceContents {
   pub uri: String,
@@ -315,7 +323,8 @@ pub struct McpResourceContents {
 /// in response order — text preserved byte for byte, a binary payload replaced
 /// by the placeholder line naming its media type and base64 length — read as one
 /// page of the shared line driver. A resource is never replaced by a stored
-/// result.
+/// result. When the request opted into program data, `McpResult.program` carries
+/// the raw upstream `ReadResourceResult` before this page projection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpResourceResult {
   pub server: String,
@@ -330,7 +339,9 @@ pub struct McpResourceResult {
 /// answer that crossed the caller's inline budget is stored on the node, `id`
 /// addresses it, `facts.parts` says which blocks it holds, and `value` becomes the
 /// [`McpSummary`] because the upstream object itself is no longer inline. A
-/// resource is static: its text is paged directly and `id` is never present.
+/// resource is static: its text is paged directly and `id` is never present;
+/// when requested, `program` carries its raw upstream `ReadResourceResult`
+/// including every text and binary content part, bounded or limited to fit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct McpResult {
   /// The upstream's own answer, or its [`McpSummary`] once a call was stored.

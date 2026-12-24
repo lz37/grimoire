@@ -25,12 +25,15 @@ async fn ping_succeeds_and_unknown_methods_are_upstream_errors() {
   // method registry: every `lsp.*` name the node does implement would decode its
   // parameters here instead of being refused.
   let streamed = backend
-    .stream(StreamTask {
-      request: request("3", "lsp.fold_range", serde_json::json!({}), 5_000),
-      out: mpsc::channel(4).0,
-      stop: StopSignal::new(),
-      watch: crate::observe::Watch::new(),
-    })
+    .stream(
+      StreamTask {
+        request: request("3", "lsp.fold_range", serde_json::json!({}), 5_000),
+        out: mpsc::channel(4).0,
+        stop: StopSignal::new(),
+        watch: crate::observe::Watch::new(),
+      },
+      None,
+    )
     .expect("an unknown method is answered, not owned by execute");
   let Terminal::Err(error) = streamed.await else {
     panic!("an unknown method must fail");
@@ -259,6 +262,20 @@ fn a_workspace_file_call_answers_the_spelling_it_accepts_back() {
     crate::fs::path::display(&std::path::Path::new("src").join("a.ts"))
   );
   assert_eq!(stat.workspace.as_deref(), Some(info.name.as_str()));
+
+  let no_guard = backend.execute(
+    &request(
+      "d0",
+      METHOD_FS_DELETE_GUARDED,
+      serde_json::json!({ "path": read.path, "workspace": info.name }),
+      5_000,
+    ),
+    &crate::observe::Watch::default(),
+  );
+  assert!(matches!(
+    no_guard,
+    Terminal::Err(error) if error.code.as_str() == "bad_frame"
+  ));
 
   let Terminal::Ok(value) = backend.execute(
     &request(

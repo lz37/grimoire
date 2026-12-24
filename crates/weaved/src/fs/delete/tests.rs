@@ -10,6 +10,7 @@ fn params(path: &Path, recursive: bool) -> FsDeleteParams {
     path: text(path),
     recursive: Some(recursive),
     workspace: None,
+    guard: None,
   }
 }
 
@@ -53,6 +54,111 @@ fn removes_one_file_and_reports_its_size() {
     }]
   );
   assert!(result.failed.is_empty());
+}
+
+#[test]
+fn a_guarded_removal_requires_a_current_file_observation() {
+  let dir = temp_dir("delete-guarded");
+  let file = dir.join("a.txt");
+  std::fs::write(&file, b"first").expect("seed");
+  let file = file.canonicalize().expect("canonical file");
+  let watch = Watch::new();
+  let ordered = super::super::mutate::exclusive();
+  let mut request = params(&file, false);
+  request.guard = Some(DeleteGuard {
+    version: None,
+    descendants: None,
+  });
+  let missing = failed_with(
+    delete_ordered(&request, None, &watch, &ordered),
+    "precondition_failed",
+  );
+  assert_eq!(data(&missing)["reason"], "not_observed");
+
+  let first = path::version(&file.metadata().expect("stat"));
+  request.guard = Some(DeleteGuard {
+    version: Some(first.clone()),
+    descendants: None,
+  });
+  let unproven = failed_with(
+    delete_ordered(&request, None, &watch, &ordered),
+    "precondition_failed",
+  );
+  assert_eq!(data(&unproven)["reason"], "not_observed");
+  watch.record_program(&file, &first);
+  std::fs::write(&file, b"different bytes").expect("external replacement");
+  let stale = failed_with(
+    delete_ordered(&request, None, &watch, &ordered),
+    "precondition_failed",
+  );
+  assert_eq!(data(&stale)["reason"], "stale_version");
+  assert_eq!(std::fs::read(&file).expect("preserved"), b"different bytes");
+
+  let second = path::version(&file.metadata().expect("stat"));
+  watch.record_program(&file, &second);
+  request.guard = Some(DeleteGuard {
+    version: Some(second),
+    descendants: None,
+  });
+  assert_eq!(
+    delete_ordered(&request, None, &watch, &ordered)
+      .expect("remove")
+      .count,
+    1
+  );
+  assert!(!exists(&file));
+}
+
+#[test]
+fn guarded_tree_checks_every_file_before_removing_any() {
+  let workspace = temp_dir("delete-guarded-tree")
+    .canonicalize()
+    .expect("workspace");
+  let tree = workspace.join("tree");
+  std::fs::create_dir(&tree).expect("tree");
+  let a = tree.join("a.txt");
+  let b = tree.join("b.txt");
+  std::fs::write(&a, b"a").expect("seed a");
+  std::fs::write(&b, b"b").expect("seed b");
+  let watch = Watch::new();
+  let ordered = super::super::mutate::exclusive();
+  let a_version = path::version(&a.metadata().expect("stat a"));
+  let b_version = path::version(&b.metadata().expect("stat b"));
+  let a_key = path::model(&a, Some(&workspace));
+  let b_key = path::model(&b, Some(&workspace));
+  watch.record_program(&a, &a_version);
+  watch.record_program(&b, &b_version);
+  let mut request = params(&tree, true);
+  request.guard = Some(DeleteGuard {
+    version: None,
+    descendants: Some([(a_key, a_version)].into()),
+  });
+  let remove =
+    |request: &FsDeleteParams| delete_ordered(request, Some(&workspace), &watch, &ordered);
+  let missing = failed_with(remove(&request), "precondition_failed");
+  assert_eq!(data(&missing)["reason"], "not_observed");
+  assert!(exists(&a) && exists(&b));
+
+  let guard = request.guard.as_mut().expect("guard");
+  let versions = guard.descendants.as_mut().expect("evidence");
+  versions.insert(b_key.clone(), b_version);
+  std::fs::write(&b, b"changed after the read").expect("external change");
+  let stale = failed_with(remove(&request), "precondition_failed");
+  assert_eq!(data(&stale)["reason"], "stale_version");
+  assert!(exists(&a) && exists(&b));
+
+  let current = path::version(&b.metadata().expect("stat b again"));
+  watch.record_program(&b, &current);
+  request
+    .guard
+    .as_mut()
+    .unwrap()
+    .descendants
+    .as_mut()
+    .unwrap()
+    .insert(b_key, current);
+  assert_eq!(remove(&request).expect("remove all").count, 3);
+  assert!(!exists(&tree));
 }
 
 #[test]
@@ -215,9 +321,9 @@ fn a_planned_directory_swapped_for_a_link_is_not_removed_through() {
   let mut failed = Vec::new();
   let mut changed = HashSet::new();
   for entry in entries {
-    record(entry, &mut deleted, &mut failed, &mut changed);
+    record(entry, None, &mut deleted, &mut failed, &mut changed).expect("record");
   }
-  record(root, &mut deleted, &mut failed, &mut changed);
+  record(root, None, &mut deleted, &mut failed, &mut changed).expect("record root");
 
   // Nothing outside the approved tree is touched, even though the planned
   // name now resolves there.
@@ -317,6 +423,7 @@ fn a_filesystem_root_cannot_be_deleted() {
     path: "/".to_string(),
     recursive: Some(true),
     workspace: None,
+    guard: None,
   };
   let error = failed_with(delete(&requested), "path_invalid");
   assert_eq!(data(&error)["reason"], path::REASON_ILLEGAL_ON_TARGET);

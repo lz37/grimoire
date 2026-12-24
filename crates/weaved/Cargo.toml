@@ -16,8 +16,9 @@ getrandom.workspace = true
 globset.workspace = true
 ignore.workspace = true
 image-core = { path = "../image-core" }
+magehand = { path = "../magehand" }
 notify.workspace = true
-process-wrap.workspace = true
+process-wrap = { workspace = true, features = ["process-session"] }
 regex.workspace = true
 reqwest.workspace = true
 result-core = { path = "../result-core" }

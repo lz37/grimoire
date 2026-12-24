@@ -8,6 +8,7 @@ fn method_names_are_the_frozen_rpc_surface() {
   assert_eq!(METHOD_FS_WRITE, "fs.write");
   assert_eq!(METHOD_FS_EDIT, "fs.edit");
   assert_eq!(METHOD_FS_DELETE, "fs.delete");
+  assert_eq!(METHOD_FS_DELETE_GUARDED, "fs.delete_guarded");
   assert_eq!(METHOD_SHELL_RUN, "shell.run");
   assert_eq!(METHOD_WORKSPACE_OPEN, "workspace.open");
   assert_eq!(METHOD_WORKSPACE_CLOSE, "workspace.close");

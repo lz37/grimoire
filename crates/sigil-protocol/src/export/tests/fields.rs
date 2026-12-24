@@ -237,7 +237,9 @@ fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
   for (object, field) in [
     ("ShellRunParams", "workdir"),
     ("ShellRunParams", "program_bytes"),
+    ("ShellRunParams", "commands"),
     ("ShellStartParams", "workdir"),
+    ("ShellStartParams", "commands"),
     ("ShellRunResult", "program"),
     ("SearchGlobParams", "path"),
     ("SearchGlobParams", "program_bytes"),
@@ -256,7 +258,10 @@ fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
     ("LspHoverResult", "program"),
     ("LspSymbolsParams", "program_bytes"),
     ("LspSymbolsResult", "program"),
+    ("LspCodeActionsParams", "program_bytes"),
+    ("LspCodeActionsResult", "program"),
     ("McpCallParams", "program_bytes"),
+    ("McpResourceParams", "program_bytes"),
     ("McpResult", "program"),
     ("WorkspaceInfo", "registration"),
     ("WorkspaceReleaseItem", "registration"),
@@ -318,9 +323,11 @@ fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
       workspace: None,
       max_bytes: None,
       program_bytes: None,
+      commands: None,
     },
     "workdir",
-    "program_bytes"
+    "program_bytes",
+    "commands"
   );
   assert_omitted!(
     ShellStartParams {
@@ -330,8 +337,10 @@ fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
       workspace: None,
       description: None,
       max_bytes: None,
+      commands: None,
     },
-    "workdir"
+    "workdir",
+    "commands"
   );
   assert_omitted!(
     ShellRunResult {
@@ -523,12 +532,46 @@ fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
     "program"
   );
   assert_omitted!(
+    LspCodeActionsParams {
+      workspace: "proj".to_string(),
+      path: "src/a.rs".to_string(),
+      line: 1,
+      column: Some(1),
+      symbol: None,
+      query: None,
+      apply: None,
+      selector: None,
+      program_bytes: None,
+    },
+    "program_bytes"
+  );
+  assert_omitted!(
+    LspCodeActionsResult {
+      workspace: "proj".to_string(),
+      path: "src/a.rs".to_string(),
+      page: page.clone(),
+      applied: None,
+      program: None,
+    },
+    "program"
+  );
+  assert_omitted!(
     McpCallParams {
       workspace: None,
       server: "git".to_string(),
       tool: "status".to_string(),
       arguments: serde_json::Map::new(),
       max_bytes: None,
+      program_bytes: None,
+    },
+    "program_bytes"
+  );
+  assert_omitted!(
+    McpResourceParams {
+      workspace: None,
+      server: "docs".to_string(),
+      uri: "file:///srv/a.md".to_string(),
+      selector: None,
       program_bytes: None,
     },
     "program_bytes"
@@ -585,7 +628,15 @@ fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
     workspace: None,
     max_bytes: None,
     program_bytes: Some(65_536),
+    commands: Some(ShellCommands {
+      channel: "channel-1".to_string(),
+      names: vec!["lookup".to_string()],
+    }),
   });
+  assert_eq!(
+    opted["commands"],
+    serde_json::json!({ "channel": "channel-1", "names": ["lookup"] })
+  );
   assert_eq!(opted["workdir"], "/work");
   assert_eq!(opted["program_bytes"], 65_536);
 }

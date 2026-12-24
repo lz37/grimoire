@@ -397,6 +397,7 @@ fn mcp_call_budget_defaults_to_absent_and_crosses_as_one_number() {
       server: "docs".to_string(),
       uri: "file:///srv/a.md".to_string(),
       selector: Some(vec!["2-3".to_string()]),
+      program_bytes: None,
     }),
     json!({
         "workspace": "proj",
@@ -404,6 +405,81 @@ fn mcp_call_budget_defaults_to_absent_and_crosses_as_one_number() {
         "uri": "file:///srv/a.md",
         "selector": ["2-3"],
     })
+  );
+}
+
+#[test]
+fn mcp_resource_program_data_is_opt_in_and_keeps_raw_contents() {
+  let omitted: McpResourceParams =
+    serde_json::from_str(r#"{"server":"docs","uri":"file:///srv/a.md"}"#)
+      .expect("program_bytes is optional");
+  assert_eq!(omitted.program_bytes, None);
+  assert!(
+    !serde_json::to_string(&omitted)
+      .expect("serialises")
+      .contains("program_bytes"),
+    "an ordinary resource read requests no program data"
+  );
+
+  let requested = McpResourceParams {
+    workspace: None,
+    server: "docs".to_string(),
+    uri: "file:///srv/a.md".to_string(),
+    selector: Some(vec!["2-3".to_string()]),
+    program_bytes: Some(4096),
+  };
+  assert_eq!(
+    to_json(requested.clone()),
+    json!({
+        "server": "docs",
+        "uri": "file:///srv/a.md",
+        "selector": ["2-3"],
+        "program_bytes": 4096,
+    })
+  );
+  let text = serde_json::to_string(&requested).expect("serialises");
+  assert_eq!(
+    serde_json::from_str::<McpResourceParams>(&text).expect("parses"),
+    requested
+  );
+
+  // The program value is the upstream ReadResourceResult, including both a
+  // text part's bytes and a binary part's base64 payload, never the display
+  // page's placeholder or a truncated page.
+  let answer = json!({
+      "contents": [
+          { "uri": "memo://text", "mimeType": "text/plain", "text": "line one\nline two" },
+          { "uri": "memo://blob", "mimeType": "image/png", "blob": "AAAABBBB" },
+      ],
+  });
+  let mut result = McpResult {
+    value: json!({
+        "server": "docs",
+        "contents": [
+            { "uri": "memo://text", "mimeType": "text/plain" },
+            { "uri": "memo://blob", "mimeType": "image/png" },
+        ],
+        "page": page("1:line one", 1, 2),
+    }),
+    id: None,
+    facts: Facts::default(),
+    program: None,
+  };
+  assert!(
+    to_json(result.clone()).get("program").is_none(),
+    "the ordinary resource answer carries no program field"
+  );
+  result.program = Some(ProgramData::complete(answer.clone()));
+  assert_eq!(
+    to_json(result.clone())["program"],
+    json!({ "status": "complete", "value": answer }),
+    "complete program data keeps the raw contents including blob and text"
+  );
+  result.program = Some(ProgramData::limit());
+  assert_eq!(
+    to_json(result)["program"],
+    json!({ "status": "limit", "reason": "program_bytes" }),
+    "an over-budget resource program is a limit, never a partial page"
   );
 }
 
@@ -464,6 +540,7 @@ fn an_omitted_workspace_selects_the_node_resident_scope() {
       server: "docs".to_string(),
       uri: "file:///srv/a.md".to_string(),
       selector: None,
+      program_bytes: None,
     }),
     to_json(McpReloadParams {
       workspace: None,

@@ -10,6 +10,7 @@ fn shell_start_has_no_command_budget_and_answers_with_the_job() {
       workspace: None,
       description: None,
       max_bytes: None,
+      commands: None,
     }),
     json!({
         "shell": "bash",
@@ -25,6 +26,7 @@ fn shell_start_has_no_command_budget_and_answers_with_the_job() {
       workspace: Some("proj".to_string()),
       description: Some("dev server".to_string()),
       max_bytes: None,
+      commands: None,
     }),
     json!({
         "shell": "pwsh",

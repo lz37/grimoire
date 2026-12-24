@@ -13,8 +13,12 @@ use crate::frame::{
 use crate::keys::ED25519_KEY_BYTES;
 use crate::node::{NodeMeta, NodeStatus};
 use crate::nonce::{AuthSignature, NONCE_BYTES, Nonce, SIGNATURE_BYTES};
+use crate::rpc::command::{
+  CommandCancelled, CommandChannelClosed, CommandReplyParams, CommandRequest, CommandRevokeParams,
+  ShellCommands,
+};
 use crate::rpc::fs::{
-  DeleteFailure, DeletedEntry, DeletedKind, EntryKind, FsDeleteParams, FsDeleteResult,
+  DeleteFailure, DeleteGuard, DeletedEntry, DeletedKind, EntryKind, FsDeleteParams, FsDeleteResult,
   FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsImageTransform, FsReadParams,
   FsReadResult, FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, ImageMediaType,
   Precondition, ReadResolution, WriteOperation,

@@ -41,6 +41,10 @@ use std::process::ExitCode;
 use crate::identity::{LoadedIdentity, Origin};
 
 fn main() -> ExitCode {
+  #[cfg(unix)]
+  if let Some(status) = magehand::maybe_run(env!("CARGO_PKG_NAME")) {
+    return status;
+  }
   match cli::parse(std::env::args_os().skip(1)) {
     Ok(cli::Command::Help) => {
       print!("{}", cli::USAGE);

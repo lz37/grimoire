@@ -1,3 +1,8 @@
+use magehand::{Channel, Link};
+use sigil_protocol::rpc::methods::{
+  METHOD_COMMAND_REPLY, METHOD_COMMAND_REVOKE, METHOD_SHELL_RUN, METHOD_SHELL_START,
+};
+
 use super::backend::*;
 use super::*;
 
@@ -30,6 +35,7 @@ pub struct Dispatcher {
   /// What this link has read. One dispatcher is one connection, so this is
   /// dropped when the link is, and a reconnect starts with nothing observed.
   watch: Arc<Watch>,
+  commands: Link,
 }
 
 impl Dispatcher {
@@ -39,6 +45,7 @@ impl Dispatcher {
     watch: Arc<Watch>,
   ) -> Self {
     Self {
+      commands: Link::new(out.clone()),
       out,
       backend,
       slots: Arc::new(Mutex::new(HashMap::new())),
@@ -49,15 +56,59 @@ impl Dispatcher {
 
   /// Run one request in the background.
   pub fn spawn(&mut self, request: Request) {
+    while self.tasks.try_join_next().is_some() {}
     let stop = StopSignal::new();
     lock(&self.slots).insert(request.id.clone(), stop.clone());
-    let backend = Arc::clone(&self.backend);
     let out = self.out.clone();
     let slots = Arc::clone(&self.slots);
+    if request.method == METHOD_COMMAND_REPLY {
+      let commands = self.commands.clone();
+      self.tasks.spawn(async move {
+        if !stop.is_stopped() {
+          let terminal = command_terminal(&request, |params| commands.reply(params));
+          respond(request.id, terminal, &slots, &out).await;
+        }
+      });
+      return;
+    }
+    if request.method == METHOD_COMMAND_REVOKE {
+      let terminal = command_terminal(&request, |params| self.commands.revoke(params));
+      self
+        .tasks
+        .spawn(async move { respond(request.id, terminal, &slots, &out).await });
+      return;
+    }
+    let commands = if matches!(
+      request.method.as_str(),
+      METHOD_SHELL_RUN | METHOD_SHELL_START
+    ) {
+      let reservation = request
+        .params
+        .get("commands")
+        .filter(|value| !value.is_null())
+        .map(|commands| {
+          self
+            .commands
+            .reserve_shell(commands.get("channel").and_then(Value::as_str))
+        })
+        .transpose();
+      match reservation {
+        Ok(commands) => commands,
+        Err(error) => {
+          self
+            .tasks
+            .spawn(async move { respond(request.id, Terminal::Err(error), &slots, &out).await });
+          return;
+        }
+      }
+    } else {
+      None
+    };
+    let backend = Arc::clone(&self.backend);
     let watch = Arc::clone(&self.watch);
-    self
-      .tasks
-      .spawn(async move { run(request, backend, out, slots, stop, watch).await });
+    self.tasks.spawn(async move {
+      run(request, backend, out, slots, stop, watch, commands).await;
+    });
   }
 
   /// Take a live request's slot. `Some` means this cancel is the one that
@@ -87,7 +138,26 @@ impl Dispatcher {
 
 impl Drop for Dispatcher {
   fn drop(&mut self) {
+    self.commands.close();
     self.abort_all();
+  }
+}
+
+fn command_terminal<P: DeserializeOwned>(
+  request: &Request,
+  apply: impl FnOnce(P) -> Result<(), ProtocolError>,
+) -> Terminal {
+  #[cfg(unix)]
+  let result = decode(request).and_then(apply);
+  #[cfg(not(unix))]
+  let result = {
+    // With no broker, refuse command RPCs before decoding their parameters.
+    let _ = (request, apply);
+    Err(magehand::unsupported_error())
+  };
+  match result {
+    Ok(()) => Terminal::Ok(serde_json::json!({})),
+    Err(error) => Terminal::Err(error),
   }
 }
 
@@ -98,6 +168,7 @@ async fn run(
   slots: Arc<Slots>,
   stop: StopSignal,
   watch: Arc<Watch>,
+  commands: Option<Channel>,
 ) {
   let id = request.id.clone();
   let deadline = Duration::from_millis(request.deadline_ms);
@@ -118,12 +189,15 @@ async fn run(
     }
   };
 
-  let streaming = backend.stream(StreamTask {
-    request: request.clone(),
-    out: out.clone(),
-    stop: stop.clone(),
-    watch: Arc::clone(&watch),
-  });
+  let streaming = backend.stream(
+    StreamTask {
+      request: request.clone(),
+      out: out.clone(),
+      stop: stop.clone(),
+      watch: Arc::clone(&watch),
+    },
+    commands,
+  );
   let terminal = match streaming {
     // A streaming backend owns its events, its deadline and its cleanup: the
     // dispatcher only asks whether this task still owns the slot.
@@ -162,8 +236,12 @@ async fn run(
     }
   };
 
+  respond(id, terminal, &slots, &out).await;
+}
+
+async fn respond(id: String, terminal: Terminal, slots: &Slots, out: &mpsc::Sender<WeavedToSigil>) {
   // Losing the race to a cancel means the loop already settled this id.
-  if lock(&slots).remove(&id).is_none() {
+  if lock(slots).remove(&id).is_none() {
     return;
   }
   let response = match terminal {

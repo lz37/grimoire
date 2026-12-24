@@ -47,20 +47,3 @@ fn tool_with_extras() -> Fixture {
     ..Fixture::default()
   }
 }
-
-/// Ask until the answer is the error a caller would get, so a test never
-/// depends on the exact moment a notification reaches the handler.
-async fn describe_error(
-  runtime: &McpRuntime,
-  workspace: &McpWorkspace,
-  server: &McpServer,
-  tool: &str,
-) -> ProtocolError {
-  for _ in 0..400 {
-    match runtime.describe(workspace, server, tool, None).await {
-      Err(error) => return error,
-      Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
-    }
-  }
-  panic!("describe kept answering after the catalog was invalidated");
-}

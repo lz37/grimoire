@@ -25,6 +25,7 @@ use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::frame::{
   NOTIFY_MCP_IDLE_STOPPED, Notify, Response, ResultRetention, WeavedToSigil,
 };
+use sigil_protocol::rpc::command::CAPABILITY_COMMAND_BRIDGE;
 use sigil_protocol::version::{CLOSE_BAD_FRAME, MAX_FRAME_BYTES, PROTOCOL_VERSION, close_reason};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -155,6 +156,12 @@ async fn attempt(
   };
 
   let limits = config.streams.limits();
+  let mut surface = backend.surface();
+  if magehand::supported() {
+    surface
+      .capabilities
+      .push(CAPABILITY_COMMAND_BRIDGE.to_string());
+  }
   let mut session = Session::new(
     node.identity().clone(),
     node.node_id().to_string(),
@@ -166,7 +173,7 @@ async fn attempt(
       idle_ttl_ms: limits.idle_ttl_ms,
       max_lifetime_ms: limits.max_lifetime_ms,
     },
-    backend.surface(),
+    surface,
   );
   let (out, mut outbound) = mpsc::channel(OUTBOUND_CAPACITY);
   // The outbound channel is the link's single write path, so the idle ticker

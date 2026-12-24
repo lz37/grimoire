@@ -143,8 +143,14 @@ impl Backend for NodeBackend {
         result.path = model_path(model_root.as_deref(), result.path);
         Ok(result)
       })),
-      InlineMethod::FsDelete => {
+      InlineMethod::FsDelete | InlineMethod::FsDeleteGuarded => {
         encode(decode::<FsDeleteParams>(request).and_then(|mut params| {
+          if (method == InlineMethod::FsDeleteGuarded) != params.guard.is_some() {
+            return Err(ProtocolError::new(
+              sigil_protocol::error::ErrorCode::BadFrame,
+              "fs.delete_guarded requires guard; fs.delete does not take it",
+            ));
+          }
           let explicit = params.workspace.clone();
           params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
           let model_root = model_root(&self.workspaces, explicit.as_deref())?;
@@ -152,7 +158,8 @@ impl Backend for NodeBackend {
           // slot a write holds: no mutation of this process can see it
           // half gone, and none can recreate an entry mid-walk.
           let ordered = fs::mutate::exclusive();
-          let mut result = fs::delete::delete_ordered(&params, &ordered)?;
+          let mut result =
+            fs::delete::delete_ordered(&params, model_root.as_deref(), watch, &ordered)?;
           result.workspace = associated(explicit, &self.workspaces, &result.path);
           result.path = model_path(model_root.as_deref(), result.path);
           for entry in &mut result.deleted {
@@ -221,7 +228,11 @@ impl Backend for NodeBackend {
     }
   }
 
-  fn stream(&self, task: StreamTask) -> Option<BoxFuture<'static, Terminal>> {
+  fn stream(
+    &self,
+    task: StreamTask,
+    command_channel: Option<magehand::Channel>,
+  ) -> Option<BoxFuture<'static, Terminal>> {
     let Some(method) = Method::parse(&task.request.method) else {
       let error = methods::unknown(&task.request.method);
       return Some(Box::pin(async move { Terminal::Err(error) }));
@@ -231,7 +242,10 @@ impl Backend for NodeBackend {
     };
     match method {
       StreamMethod::ShellRun => Some(shell::run(
-        task,
+        shell::Invocation {
+          task,
+          channel: command_channel,
+        },
         Arc::clone(&self.shells),
         Arc::clone(&self.workspaces),
         Arc::clone(&self.streams),
@@ -335,7 +349,10 @@ impl Backend for NodeBackend {
       // A background job is spawned and registered inside this short future;
       // its output is not part of this request, so no events are sent.
       StreamMethod::ShellStart => Some(shell::start_job(
-        task,
+        shell::Invocation {
+          task,
+          channel: command_channel,
+        },
         Arc::clone(&self.shells),
         Arc::clone(&self.workspaces),
         Arc::clone(&self.jobs),

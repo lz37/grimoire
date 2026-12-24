@@ -8,10 +8,9 @@
 //! [`McpRuntime::with_parts`] — so the production client stays the SDK client and
 //! the tests stay reproducible without launching anything on the host.
 //!
-//! Every fixture counts what the client said to it (`initialize`, `tools/call`,
-//! `notifications/cancelled`) and how many connections are open, which is how a
-//! test observes idempotence, restart, cancellation and cleanup instead of trusting
-//! this crate's own bookkeeping.
+//! Every fixture counts requests such as `initialize`, `tools/list` and
+//! `tools/call`, plus cancellations and open connections. Tests can observe
+//! the wire rather than trusting this crate's own bookkeeping.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -245,6 +244,7 @@ impl Fixture {
 #[derive(Clone, Default)]
 pub(crate) struct Handle {
   initializes: Arc<AtomicUsize>,
+  lists: Arc<AtomicUsize>,
   calls: Arc<AtomicUsize>,
   cancelled: Arc<AtomicUsize>,
   open: Arc<AtomicUsize>,
@@ -265,6 +265,11 @@ impl Handle {
 
   pub fn initializes(&self) -> usize {
     self.initializes.load(Ordering::SeqCst)
+  }
+
+  /// `tools/list` requests this fixture received, including each page.
+  pub fn lists(&self) -> usize {
+    self.lists.load(Ordering::SeqCst)
   }
 
   pub fn calls(&self) -> usize {
@@ -638,6 +643,7 @@ async fn answer(fixture: &Fixture, handle: &Handle, writer: &Writer, line: &str)
       .await;
     }
     "tools/list" => {
+      handle.lists.fetch_add(1, Ordering::SeqCst);
       let cursor = message["params"]["cursor"]
         .as_str()
         .and_then(|cursor| cursor.parse::<usize>().ok())

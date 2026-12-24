@@ -39,14 +39,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
+use magehand::{Channel as CommandChannel, MageHand};
 #[cfg(windows)]
 use process_wrap::tokio::JobObject;
-#[cfg(unix)]
-use process_wrap::tokio::ProcessGroup;
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
+#[cfg(unix)]
+use process_wrap::tokio::{ProcessGroup, ProcessSession};
 use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::frame::ShellInfo;
+use sigil_protocol::rpc::command::ShellCommands;
 use sigil_protocol::rpc::job::{JobKillParams, JobStatus};
 use sigil_protocol::rpc::result::Facts;
 use sigil_protocol::rpc::shared::{DEFAULT_RESULT_BYTES, REASON_INVALID_PARAMS};
@@ -236,19 +238,25 @@ pub const fn platform_default() -> ShellKind {
   }
 }
 
+/// A shell request owns its channel reservation from dispatch until launch or refusal.
+pub(crate) struct Invocation {
+  pub task: StreamTask,
+  pub channel: Option<CommandChannel>,
+}
+
 /// `shell.run` as the dispatcher's streaming half.
 ///
 /// Everything that can fail before the process starts is answered immediately;
 /// once it runs, the terminal frame is built from the exit status and the tail of
 /// each channel, after both pipes have been folded into the result.
-pub fn run(
-  task: StreamTask,
+pub(crate) fn run(
+  invocation: Invocation,
   shells: Arc<Shells>,
   workspaces: Arc<Registry>,
   streams: Arc<StreamStore>,
   global_shell: bool,
 ) -> BoxFuture<'static, Terminal> {
-  Box::pin(async move { start(task, &shells, &workspaces, &streams, global_shell).await })
+  Box::pin(async move { start(invocation, &shells, &workspaces, &streams, global_shell).await })
 }
 
 /// `shell.start` as the dispatcher's streaming half: spawn, register, answer.
@@ -258,7 +266,7 @@ pub fn run(
 /// knows it. Its cancellation and deadline therefore cover exactly that window;
 /// once the id is registered the job runs with no request behind it.
 pub(crate) fn start_job(
-  task: StreamTask,
+  invocation: Invocation,
   shells: Arc<Shells>,
   workspaces: Arc<Registry>,
   jobs: Arc<JobManager>,
@@ -268,7 +276,7 @@ pub(crate) fn start_job(
 ) -> BoxFuture<'static, Terminal> {
   Box::pin(async move {
     background(
-      task,
+      invocation,
       &shells,
       &workspaces,
       &jobs,
@@ -281,7 +289,7 @@ pub(crate) fn start_job(
 }
 
 async fn background(
-  task: StreamTask,
+  Invocation { task, channel }: Invocation,
   shells: &Shells,
   workspaces: &Registry,
   jobs: &JobManager,
@@ -301,6 +309,7 @@ async fn background(
     workspace: requested_workspace,
     description,
     max_bytes: requested_max_bytes,
+    commands,
   } = params;
   let deadline = Duration::from_millis(request.deadline_ms.max(1));
   let started = Instant::now();
@@ -328,7 +337,18 @@ async fn background(
     return Terminal::Err(cancelled("cancelled"));
   }
 
-  let mut command = command_for(&program, shell, &command_text, &workdir, &environment);
+  let (mut command, bridge) = match command_for(
+    &program,
+    shell,
+    &command_text,
+    &workdir,
+    &environment,
+    commands,
+    channel,
+  ) {
+    Ok(prepared) => prepared,
+    Err(error) => return Terminal::Err(error),
+  };
   // Capacity is decided before anything is started: a start this node is going
   // to refuse must be refused while it still has no side effect, so the answer
   // `overloaded` can never leave a process, a pump, an orphaned group or a
@@ -361,7 +381,7 @@ async fn background(
   // request between them, so an admitted job always has its process, and a kill
   // that lands before the attach is applied by it.
   let job = reservation.commit();
-  job.attach_tree(tree);
+  job.attach_tree(tree, || bridge.map(|bridge| bridge.activate(&*child)));
 
   let stdout = child.stdout().take().expect("stdout is piped");
   let stderr = child.stderr().take().expect("stderr is piped");
@@ -415,25 +435,43 @@ fn command_for(
   command: &str,
   workdir: &Path,
   environment: &std::collections::BTreeMap<String, String>,
-) -> CommandWrap {
-  let args = vec![shell_flag(shell).to_string(), command.to_string()];
+  commands: Option<ShellCommands>,
+  channel: Option<CommandChannel>,
+) -> Result<(CommandWrap, Option<MageHand>), ProtocolError> {
+  let base = base_env();
+  let bridge = if let Some(commands) = commands {
+    let path = environment
+      .get("PATH")
+      .or_else(|| {
+        base
+          .iter()
+          .find_map(|(name, value)| (name == "PATH").then_some(value))
+      })
+      .expect("base environment sets PATH");
+    MageHand::prepare(commands, channel, path, env!("CARGO_PKG_NAME"))?
+  } else {
+    None
+  };
   let mut wrapped = CommandWrap::with_new(program, |process| {
     process
-      .args(&args)
+      .args([shell_flag(shell), command])
       .current_dir(workdir)
       .stdin(Stdio::null())
       .stdout(Stdio::piped())
       .stderr(Stdio::piped());
     process.env_clear();
-    for (key, value) in base_env() {
+    for (key, value) in base {
       process.env(key, value);
     }
     for (key, value) in environment {
       process.env(key, value);
     }
+    if let Some(bridge) = &bridge {
+      bridge.configure(process);
+    }
   });
-  configure_tree(&mut wrapped);
-  wrapped
+  configure_tree(&mut wrapped, bridge.is_some());
+  Ok((wrapped, bridge))
 }
 
 /// Own a spawned tree until its leader's outcome is known.
@@ -607,7 +645,7 @@ where
 }
 
 async fn start(
-  task: StreamTask,
+  Invocation { task, channel }: Invocation,
   shells: &Shells,
   workspaces: &Registry,
   streams: &Arc<StreamStore>,
@@ -626,6 +664,7 @@ async fn start(
     workspace: requested_workspace,
     max_bytes: requested_max_bytes,
     program_bytes,
+    commands,
   } = params;
   let started = Instant::now();
   let launch = match plan::resolve(
@@ -646,21 +685,36 @@ async fn start(
   let shell = launch.shell;
   let program = launch.program;
 
-  let mut command = command_for(&program, shell, &command_text, &workdir, &environment);
-
+  // Refuse a broken result budget before the shell or bridge can do work.
+  let max_bytes = match result_budget(requested_max_bytes, streams) {
+    Ok(value) => value,
+    Err(error) => return Terminal::Err(error),
+  };
+  let (mut command, bridge) = match command_for(
+    &program,
+    shell,
+    &command_text,
+    &workdir,
+    &environment,
+    commands,
+    channel,
+  ) {
+    Ok(prepared) => prepared,
+    Err(error) => return Terminal::Err(error),
+  };
+  if stop.is_stopped() {
+    return Terminal::Err(cancelled("cancelled"));
+  }
   let child = match command.spawn() {
     Ok(child) => child,
     Err(error) => return Terminal::Err(spawn_error(&program, &error)),
   };
   let mut child = ChildGuard::new(child);
   let mut tree = Tree::new(&*child);
+  let channel = bridge.map(|bridge| bridge.activate(&*child));
 
   // A foreground result starts in memory: it only becomes a file if it crosses
   // its inline budget, and then it is the same file `result.read` pages.
-  let max_bytes = match result_budget(requested_max_bytes, streams) {
-    Ok(value) => value,
-    Err(error) => return Terminal::Err(error),
-  };
   let stream = Stream::foreground(Arc::clone(streams), Some(owner.key()), max_bytes);
   let capture = program_bytes.map(ProgramCapture::new);
   let stdout = child.stdout().take().expect("stdout is piped");
@@ -692,6 +746,7 @@ async fn start(
   let budget = Duration::from_millis(timeout_ms.max(1));
   let deadline = Duration::from_millis(request.deadline_ms);
   let end = wait_for(&mut *child, &stop, budget, deadline, &mut reached).await;
+  drop(channel);
 
   match &end {
     // The command exited on its own. A process it started may legitimately
@@ -1018,12 +1073,16 @@ impl Drop for Tree {
 /// Windows the job object owns every process the child starts, so ending the child
 /// ends the tree instead of only the leader.
 #[cfg(unix)]
-fn configure_tree(command: &mut CommandWrap) {
-  command.wrap(ProcessGroup::leader());
+fn configure_tree(command: &mut CommandWrap, has_bridge: bool) {
+  if has_bridge {
+    command.wrap(ProcessSession);
+  } else {
+    command.wrap(ProcessGroup::leader());
+  }
 }
 
 #[cfg(windows)]
-fn configure_tree(command: &mut CommandWrap) {
+fn configure_tree(command: &mut CommandWrap, _has_bridge: bool) {
   // The job object replaces the old `CREATE_NEW_PROCESS_GROUP` flag and gives
   // explicit stops one tree-wide `start_kill`. KillOnDrop is deliberately absent:
   // ChildGuard owns that decision, so closing a naturally finished leader does
@@ -1032,7 +1091,7 @@ fn configure_tree(command: &mut CommandWrap) {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn configure_tree(_command: &mut CommandWrap) {}
+fn configure_tree(_command: &mut CommandWrap, _has_bridge: bool) {}
 
 fn shell_flag(shell: ShellKind) -> &'static str {
   match shell {

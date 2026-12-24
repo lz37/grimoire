@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -408,6 +410,21 @@ impl DeletedKind {
   }
 }
 
+/// Version evidence for guarded removal. A regular file, including any member
+/// of a recursive removal, must have its own complete observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeleteGuard {
+  /// The version of the named entry when it is a regular file.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub version: Option<String>,
+  /// File versions for a tree, indexed by each file's node-native or
+  /// workspace-relative path.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub descendants: Option<BTreeMap<String, String>>,
+}
+
 /// `fs.delete` parameters. The path names one entry; `recursive` widens it to the
 /// whole tree below a directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -426,6 +443,9 @@ pub struct FsDeleteParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub workspace: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub guard: Option<DeleteGuard>,
 }
 
 /// One entry the node removed, as it saw it before removal.

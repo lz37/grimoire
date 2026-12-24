@@ -103,6 +103,7 @@
 //! through. A mutation carries no consent field: every write is an ordinary
 //! write, and the only guard is the caller's own precondition.
 
+pub mod command;
 pub mod fs;
 pub mod job;
 pub mod lsp;

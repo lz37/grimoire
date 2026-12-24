@@ -65,22 +65,25 @@ async fn opening_reading_and_running_commands_never_start_a_server() {
   }
   // A command that really runs does not start a language server either.
   let terminal = backend
-    .stream(StreamTask {
-      request: request(
-        "c1",
-        METHOD_SHELL_RUN,
-        serde_json::json!({
-            "shell": "bash",
-            "command": "true",
-            "workspace": info.name,
-            "timeout_ms": 5_000,
-        }),
-        10_000,
-      ),
-      watch: crate::observe::Watch::new(),
-      out: mpsc::channel(8).0,
-      stop: StopSignal::new(),
-    })
+    .stream(
+      StreamTask {
+        request: request(
+          "c1",
+          METHOD_SHELL_RUN,
+          serde_json::json!({
+              "shell": "bash",
+              "command": "true",
+              "workspace": info.name,
+              "timeout_ms": 5_000,
+          }),
+          10_000,
+        ),
+        watch: crate::observe::Watch::new(),
+        out: mpsc::channel(8).0,
+        stop: StopSignal::new(),
+      },
+      None,
+    )
     .expect("shell.run streams")
     .await;
   assert!(matches!(terminal, Terminal::Ok(_)), "{terminal:?}");

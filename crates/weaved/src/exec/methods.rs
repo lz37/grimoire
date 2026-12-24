@@ -1,4 +1,4 @@
-//! One class table: every method is inline or streamed, and nothing else.
+//! Classify node methods as link-owned, inline, or streamed.
 //!
 //! `execute` and `stream` match the generated enums, not string constants. A
 //! method missing from this table cannot be constructed, and a new protocol
@@ -28,6 +28,8 @@ macro_rules! classes {
         /// The dispatch class of one method.
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub enum Class {
+            CommandReply,
+            CommandRevoke,
             Inline(InlineMethod),
             Stream(StreamMethod),
         }
@@ -37,6 +39,8 @@ macro_rules! classes {
             #[must_use]
             pub fn of(method: Method) -> Self {
                 match method {
+                    Method::CommandReply => Class::CommandReply,
+                    Method::CommandRevoke => Class::CommandRevoke,
                     $(Method::$inline => Class::Inline(InlineMethod::$inline),)*
                     $(Method::$stream => Class::Stream(StreamMethod::$stream),)*
                 }
@@ -48,7 +52,7 @@ macro_rules! classes {
 classes! {
     inline {
         NodePing,
-        FsStat, FsList, FsRead, FsWrite, FsEdit, FsDelete,
+        FsStat, FsList, FsRead, FsWrite, FsEdit, FsDelete, FsDeleteGuarded,
         JobList, JobGet, JobKill,
         ResultRead, ResultList, ResultRelease,
         WorkspaceOpen, WorkspaceReload, WorkspaceStatus, WorkspaceList

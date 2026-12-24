@@ -28,7 +28,11 @@ pub trait Backend: Send + Sync {
 
   /// Long-running methods that stream `event` frames and control their own
   /// cleanup. `None` means [`Backend::execute`] owns the request.
-  fn stream(&self, task: StreamTask) -> Option<BoxFuture<'static, Terminal>> {
+  fn stream(
+    &self,
+    task: StreamTask,
+    _command_channel: Option<magehand::Channel>,
+  ) -> Option<BoxFuture<'static, Terminal>> {
     let _ = task;
     None
   }

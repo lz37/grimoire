@@ -1,7 +1,20 @@
 import { isNodeName } from '#sigil/names'
-import { MAX_DESCRIPTION_BYTES } from '#sigil/protocol.gen'
+import {
+  MAX_DESCRIPTION_BYTES,
+  NOTIFY_COMMAND_CANCELLED,
+  NOTIFY_COMMAND_CHANNEL_CLOSED,
+  NOTIFY_COMMAND_REQUEST,
+} from '#sigil/protocol.gen'
 
-import type { Frame, Hello, ProtocolError, ResultRetention } from '#sigil/protocol.gen'
+import type {
+  CommandCancelled,
+  CommandChannelClosed,
+  CommandRequest,
+  Frame,
+  Hello,
+  ProtocolError,
+  ResultRetention,
+} from '#sigil/protocol.gen'
 
 /** The subset of the protocol frame union a node may send. */
 export type NodeFrame = Extract<Frame, { type: 'hello' | 'auth' | 'response' | 'event' | 'notify' }>
@@ -11,6 +24,42 @@ export type RequestEvent = Extract<NodeFrame, { type: 'event' }>
 
 /** One unsolicited notice, as a node sends it. It answers no request. */
 export type NodeNotice = Extract<NodeFrame, { type: 'notify' }>
+
+/** Notices that dispatch, cancel, or revoke shell CLI calls. */
+export type CommandNotice =
+  | { readonly kind: typeof NOTIFY_COMMAND_REQUEST; readonly data: CommandRequest }
+  | { readonly kind: typeof NOTIFY_COMMAND_CHANNEL_CLOSED; readonly data: CommandChannelClosed }
+  | { readonly kind: typeof NOTIFY_COMMAND_CANCELLED; readonly data: CommandCancelled }
+
+/** Check an unsolicited command notice at the authenticated wire boundary. */
+export function decodeCommandNotice(notice: NodeNotice): CommandNotice | undefined {
+  const { kind, data } = notice
+  if (
+    kind !== NOTIFY_COMMAND_REQUEST &&
+    kind !== NOTIFY_COMMAND_CHANNEL_CLOSED &&
+    kind !== NOTIFY_COMMAND_CANCELLED
+  ) {
+    return undefined
+  }
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return undefined
+  const { channel, id, command, args, stdin } = data as Record<string, unknown>
+  if (!isIdentifier(channel)) return undefined
+  if (kind === NOTIFY_COMMAND_CHANNEL_CLOSED) return { kind, data: { channel } }
+  if (!isIdentifier(id)) return undefined
+  if (kind === NOTIFY_COMMAND_CANCELLED) return { kind, data: { channel, id } }
+  if (
+    !isIdentifier(command) ||
+    !Array.isArray(args) ||
+    !args.every((arg: unknown) => typeof arg === 'string') ||
+    (stdin !== undefined && typeof stdin !== 'string')
+  ) {
+    return undefined
+  }
+  return {
+    kind,
+    data: { channel, id, command, args, ...(stdin === undefined ? {} : { stdin }) },
+  }
+}
 
 /** Decoded frame, or the reason the bytes are not one. */
 export type FrameDecode =

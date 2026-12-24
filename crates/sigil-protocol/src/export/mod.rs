@@ -20,7 +20,8 @@ use crate::error::{
 use crate::frame::{
   Auth, Cancel, Challenge, Event, FRAME_TYPE_AUTH, FRAME_TYPE_CANCEL, FRAME_TYPE_CHALLENGE,
   FRAME_TYPE_EVENT, FRAME_TYPE_HELLO, FRAME_TYPE_NOTIFY, FRAME_TYPE_REQUEST, FRAME_TYPE_RESPONSE,
-  FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, NOTIFY_CONFIG_CHANGED,
+  FRAME_TYPE_WELCOME, Heartbeat, Hello, MAX_DESCRIPTION_BYTES, NOTIFY_COMMAND_CANCELLED,
+  NOTIFY_COMMAND_CHANNEL_CLOSED, NOTIFY_COMMAND_REQUEST, NOTIFY_CONFIG_CHANGED,
   NOTIFY_JOB_FINISHED, NOTIFY_LSP_EXITED, NOTIFY_MCP_CATALOG_CHANGED, NOTIFY_MCP_IDLE_STOPPED,
   Notify, REASON_METHOD_UNKNOWN, Request, Response, ResponseErrRef, ResponseOkRef, ResultRetention,
   ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
@@ -28,8 +29,12 @@ use crate::frame::{
 use crate::keys::{ED25519_PREFIX, PrivateKey, PublicKey};
 use crate::node::{MAX_DESCRIPTION_SUMMARY_BYTES, NODE_NAME_REGEX, NodeMeta, NodeStatus};
 use crate::nonce::{AuthSignature, Nonce};
+use crate::rpc::command::{
+  CAPABILITY_COMMAND_BRIDGE, CommandCancelled, CommandChannelClosed, CommandReplyParams,
+  CommandRequest, CommandRevokeParams, MAX_COMMAND_CLIENTS, ShellCommands,
+};
 use crate::rpc::fs::{
-  DeleteFailure, DeletedEntry, DeletedKind, EntryKind, FsDeleteParams, FsDeleteResult,
+  DeleteFailure, DeleteGuard, DeletedEntry, DeletedKind, EntryKind, FsDeleteParams, FsDeleteResult,
   FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsImageTransform, FsListEntry,
   FsListParams, FsListResult, FsReadParams, FsReadResult, FsStatParams, FsStatResult,
   FsWriteParams, FsWriteResult, ImageMediaType, ListEntryKind, Precondition, ReadResolution,
@@ -69,9 +74,10 @@ use crate::rpc::shared::{
   CONTINUATION_MARK, DEFAULT_RESULT_BYTES, DETAIL_EMPTY, DETAIL_IMAGE_DECODE_FAILED,
   DETAIL_IMAGE_TOO_LARGE, DETAIL_IMAGE_TRANSFORM_INVALID, DETAIL_IMAGE_TRANSFORM_UNSUPPORTED,
   DETAIL_IMAGE_TYPE_MISMATCH, DETAIL_NOT_A_REGULAR_FILE, DETAIL_NOT_ABSOLUTE, DETAIL_NOT_AN_IMAGE,
-  DETAIL_NUL, DETAIL_UNSUPPORTED_IMAGE_TYPE, IMAGE_CHUNK_BYTES, MAX_DELETE_ENTRIES,
-  MAX_IMAGE_BYTES, MAX_PROGRAM_BYTES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS, ProgramData,
-  ProgramStatus, REASON_FILE_CHANGED, REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN, ReadPage,
+  DETAIL_NUL, DETAIL_UNSUPPORTED_IMAGE_TYPE, FS_WATCH_TTL_MS, IMAGE_CHUNK_BYTES,
+  MAX_DELETE_ENTRIES, MAX_IMAGE_BYTES, MAX_PROGRAM_BYTES, MAX_RETAINED_JOBS, MAX_SEARCH_RESULTS,
+  ProgramData, ProgramStatus, REASON_FILE_CHANGED, REASON_JOB_CAPACITY, REASON_JOB_UNKNOWN,
+  ReadPage,
 };
 use crate::rpc::shell::{
   ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
@@ -185,6 +191,14 @@ const CONSTANTS_AFTER_METHODS: &[Constant] = &[
   text("NOTIFY_MCP_CATALOG_CHANGED", NOTIFY_MCP_CATALOG_CHANGED),
   text("NOTIFY_CONFIG_CHANGED", NOTIFY_CONFIG_CHANGED),
   text("NOTIFY_JOB_FINISHED", NOTIFY_JOB_FINISHED),
+  text("NOTIFY_COMMAND_REQUEST", NOTIFY_COMMAND_REQUEST),
+  text(
+    "NOTIFY_COMMAND_CHANNEL_CLOSED",
+    NOTIFY_COMMAND_CHANNEL_CLOSED,
+  ),
+  text("NOTIFY_COMMAND_CANCELLED", NOTIFY_COMMAND_CANCELLED),
+  text("CAPABILITY_COMMAND_BRIDGE", CAPABILITY_COMMAND_BRIDGE),
+  number("MAX_COMMAND_CLIENTS", MAX_COMMAND_CLIENTS as u64),
   number("MAX_PROGRAM_BYTES", MAX_PROGRAM_BYTES),
   documented(
     number("MAX_SEARCH_RESULTS", MAX_SEARCH_RESULTS),
@@ -219,6 +233,10 @@ const CONSTANTS_AFTER_METHODS: &[Constant] = &[
   text("REASON_STALE_VERSION", REASON_STALE_VERSION),
   text("REASON_NOT_OBSERVED", REASON_NOT_OBSERVED),
   text("REASON_WATCH_EXPIRED", REASON_WATCH_EXPIRED),
+  documented(
+    number("FS_WATCH_TTL_MS", FS_WATCH_TTL_MS),
+    "Lifetime of a complete file observation before a guarded mutation requires another read.",
+  ),
   text("DETAIL_NOT_A_REGULAR_FILE", DETAIL_NOT_A_REGULAR_FILE),
   text("DETAIL_NOT_ABSOLUTE", DETAIL_NOT_ABSOLUTE),
   text("DETAIL_NUL", DETAIL_NUL),
@@ -587,6 +605,7 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<FsWriteResult>(out, cfg);
   push_type::<FsEditParams>(out, cfg);
   push_type::<FsEditResult>(out, cfg);
+  push_type::<DeleteGuard>(out, cfg);
   push_type::<FsDeleteParams>(out, cfg);
   push_type::<DeletedEntry>(out, cfg);
   push_type::<DeleteFailure>(out, cfg);
@@ -594,6 +613,12 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<Facts>(out, cfg);
   push_type::<FactPart>(out, cfg);
   push_type::<ShellTail>(out, cfg);
+  push_type::<ShellCommands>(out, cfg);
+  push_type::<CommandRequest>(out, cfg);
+  push_type::<CommandChannelClosed>(out, cfg);
+  push_type::<CommandCancelled>(out, cfg);
+  push_type::<CommandRevokeParams>(out, cfg);
+  push_type::<CommandReplyParams>(out, cfg);
   push_type::<ShellRunParams>(out, cfg);
   push_type::<ShellRunResult>(out, cfg);
   push_type::<ShellStartParams>(out, cfg);

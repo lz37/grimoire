@@ -26,12 +26,13 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 use sigil_protocol::error::ProtocolError;
 use sigil_protocol::rpc::fs::{
-  DeleteFailure, DeletedEntry, DeletedKind, FsDeleteParams, FsDeleteResult,
+  DeleteFailure, DeleteGuard, DeletedEntry, DeletedKind, FsDeleteParams, FsDeleteResult,
 };
 use sigil_protocol::rpc::shared::MAX_DELETE_ENTRIES;
 
-use super::mutate::Exclusive;
+use super::mutate::{Exclusive, stale_version};
 use super::path;
+use crate::observe::{Watch, not_observed};
 
 /// `data.reason` for a directory that still holds entries and was not asked for
 /// recursively.
@@ -49,17 +50,31 @@ pub const DETAIL_NOT_A_FILE_NAME: &str = "not_a_file_name";
 #[cfg(test)]
 pub fn delete(params: &FsDeleteParams) -> Result<FsDeleteResult, ProtocolError> {
   let ordered = super::mutate::exclusive();
-  delete_ordered(params, &ordered)
+  delete_ordered(params, None, &Watch::new(), &ordered)
 }
 
 /// `fs.delete` for a caller that already holds the mutation slot.
 pub(crate) fn delete_ordered(
   params: &FsDeleteParams,
+  model_root: Option<&Path>,
+  watch: &Watch,
   _ordered: &Exclusive,
 ) -> Result<FsDeleteResult, ProtocolError> {
   let requested = path::validate(&params.path)?;
   let target = resolve(&requested)?;
   let display = path::display(&target.path);
+  let expected = params
+    .guard
+    .as_ref()
+    .and_then(|guard| guard.version.as_deref());
+  if params.guard.is_some() && expected.is_none() && target.kind == DeletedKind::File {
+    return Err(not_observed(&target.path));
+  }
+  if let Some(version) = expected
+    && target.kind != DeletedKind::File
+  {
+    return Err(stale_version(&display, version, None));
+  }
   let recursive = params.recursive.unwrap_or(false);
   let mut deleted = Vec::new();
   let mut failed = Vec::new();
@@ -69,13 +84,34 @@ pub(crate) fn delete_ordered(
     // Everything the call would remove, in post-order. The requested
     // directory itself is removed last, once everything inside it is gone.
     let members = plan(&target.path)?;
+    let versions = params
+      .guard
+      .as_ref()
+      .map(|guard| preflight(&target, &members, model_root, guard, watch))
+      .transpose()?;
+    let mut versions = versions.into_iter().flatten();
     for entry in members {
-      record(entry, &mut deleted, &mut failed, &mut changed);
+      let guard = versions.next().flatten().map(|version| RemovalProof {
+        version,
+        watch,
+        preflighted: true,
+      });
+      record(entry, guard, &mut deleted, &mut failed, &mut changed)?;
     }
   } else if target.kind == DeletedKind::Dir {
     ensure_empty(&target.path, &display)?;
   }
-  record(target, &mut deleted, &mut failed, &mut changed);
+  record(
+    target,
+    expected.map(|version| RemovalProof {
+      version,
+      watch,
+      preflighted: false,
+    }),
+    &mut deleted,
+    &mut failed,
+    &mut changed,
+  )?;
 
   Ok(FsDeleteResult {
     path: display,
@@ -247,6 +283,69 @@ fn ensure_empty(dir: &Path, display: &str) -> Result<(), ProtocolError> {
   }
 }
 
+/// Check the complete guarded plan before any entry is removed. Keep the proof
+/// associated with its entry for a last check immediately before unlinking.
+fn preflight<'a>(
+  root: &Planned,
+  members: &[Planned],
+  model_root: Option<&Path>,
+  guard: &'a DeleteGuard,
+  watch: &Watch,
+) -> Result<Vec<Option<&'a str>>, ProtocolError> {
+  if still_planned(root).is_none() {
+    return Err(plan_changed(&root.path));
+  }
+  members
+    .iter()
+    .map(|entry| {
+      let current = still_planned(entry);
+      if entry.kind == DeletedKind::File {
+        let model = path::model(&entry.path, model_root);
+        let version = guard
+          .descendants
+          .as_ref()
+          .and_then(|versions| versions.get(&model))
+          .ok_or_else(|| not_observed(&entry.path))?;
+        confirm_version(entry, current.as_ref(), version, watch)?;
+        Ok(Some(version.as_str()))
+      } else if current.is_none() {
+        Err(plan_changed(&entry.path))
+      } else {
+        Ok(None)
+      }
+    })
+    .collect()
+}
+
+fn plan_changed(path: &Path) -> ProtocolError {
+  let display = path::display(path);
+  ProtocolError::precondition(REASON_CHANGED, format!("{display} changed before removal"))
+    .with_data(json!({ "reason": REASON_CHANGED, "path": display }))
+}
+
+fn confirm_version(
+  entry: &Planned,
+  current: Option<&std::fs::Metadata>,
+  version: &str,
+  watch: &Watch,
+) -> Result<(), ProtocolError> {
+  let observed = current.filter(|meta| meta.is_file()).map(path::version);
+  if observed.as_deref() != Some(version) {
+    return Err(stale_version(
+      &path::display(&entry.path),
+      version,
+      observed.as_deref(),
+    ));
+  }
+  watch.confirm(&entry.path, version)
+}
+
+struct RemovalProof<'a> {
+  version: &'a str,
+  watch: &'a Watch,
+  preflighted: bool,
+}
+
 /// Remove one planned entry, reporting the removal or the reason it stayed.
 ///
 /// The plan was built before the first unlink, so the entry has to still be the
@@ -257,22 +356,35 @@ fn ensure_empty(dir: &Path, display: &str) -> Result<(), ProtocolError> {
 /// plan no longer describes.
 fn record(
   entry: Planned,
+  guard: Option<RemovalProof<'_>>,
   deleted: &mut Vec<DeletedEntry>,
   failed: &mut Vec<DeleteFailure>,
   changed: &mut HashSet<PathBuf>,
-) {
+) -> Result<(), ProtocolError> {
   let display = path::display(&entry.path);
   let changed_below = entry.kind == DeletedKind::Dir
     && changed
       .iter()
       .any(|path| path != &entry.path && path.starts_with(&entry.path));
-  if changed_below || !still_planned(&entry) {
+  let current = (!changed_below).then(|| still_planned(&entry)).flatten();
+  let changed_reason = if let Some(guard) = guard {
+    match confirm_version(&entry, current.as_ref(), guard.version, guard.watch) {
+      Ok(()) => None,
+      // A tree can still change after preflight. Keep any prior removal
+      // receipts and do not unlink this entry or its ancestors.
+      Err(error) if guard.preflighted => Some(error.message),
+      Err(error) => return Err(error),
+    }
+  } else {
+    current.is_none().then(|| REASON_CHANGED.to_string())
+  };
+  if let Some(reason) = changed_reason {
     changed.insert(entry.path);
     failed.push(DeleteFailure {
       path: display,
-      reason: REASON_CHANGED.to_string(),
+      reason,
     });
-    return;
+    return Ok(());
   }
   match unlink(&entry.path, entry.kind) {
     Ok(()) => deleted.push(DeletedEntry {
@@ -285,9 +397,10 @@ fn record(
       reason: error.to_string(),
     }),
   }
+  Ok(())
 }
 
-/// Whether the entry is still the entry the plan approved: the same kind, below
+/// Metadata for a path still matching the plan: the same kind, below
 /// the same directory.
 ///
 /// The parent check keeps the plan inside the approved tree. Planned paths are
@@ -296,18 +409,15 @@ fn record(
 /// somewhere else means an ancestor was swapped for a link after the walk, and
 /// the name below it now names an entry outside the plan. A missing entry is the
 /// same answer: what the plan approved is no longer there.
-fn still_planned(entry: &Planned) -> bool {
-  let Some(parent) = entry.path.parent() else {
-    return false;
-  };
+fn still_planned(entry: &Planned) -> Option<std::fs::Metadata> {
+  let parent = entry.path.parent()?;
   match std::fs::canonicalize(parent) {
     Ok(canonical) if canonical == parent => {}
-    _ => return false,
+    _ => return None,
   }
-  match std::fs::symlink_metadata(&entry.path) {
-    Ok(metadata) => kind_of(&metadata) == entry.kind,
-    Err(_) => false,
-  }
+  std::fs::symlink_metadata(&entry.path)
+    .ok()
+    .filter(|metadata| kind_of(metadata) == entry.kind)
 }
 
 /// Remove the entry itself: `remove_dir` for a directory, `remove_file` for

@@ -73,6 +73,15 @@ pub const NOTIFY_CONFIG_CHANGED: &str = "config_changed";
 /// coalescing window are two events, and one must not hide the other.
 pub const NOTIFY_JOB_FINISHED: &str = "job_finished";
 
+/// A shell CLI invocation awaiting `command.reply` on this link.
+pub const NOTIFY_COMMAND_REQUEST: &str = "command_request";
+
+/// A shell's command channel is closed and no longer accepts invocations.
+pub const NOTIFY_COMMAND_CHANNEL_CLOSED: &str = "command_channel_closed";
+
+/// A local CLI disconnected while its invocation was still outstanding.
+pub const NOTIFY_COMMAND_CANCELLED: &str = "command_cancelled";
+
 /// `error.data.reason` returned for an unsupported method.
 pub const REASON_METHOD_UNKNOWN: &str = "method_unknown";
 
