@@ -1,7 +1,9 @@
 import type { RequestBinding } from 'sigil'
 
 import type { AgentAccessStore } from '#arcanist/domain/access'
+import type { Scope } from '#arcanist/domain/scope'
 import type { WorkspaceLocation } from '#arcanist/domain/target'
+import type { CodeModeInput } from '#arcanist/operations/code-mode'
 import type { ObservationStore } from '#arcanist/ports/types'
 import type {
   Clock,
@@ -15,9 +17,11 @@ import type {
 } from '#arcanist/ports/types'
 import type { AdviceProvider } from '#arcanist/runtime/advice'
 import type { FanoutOptions } from '#arcanist/runtime/fanout'
-import type { ResultIndexStore } from '#arcanist/runtime/result-index'
+import type { ResultFacts, ResultIndexStore } from '#arcanist/runtime/result-index'
+import type { ShellChannel } from '#arcanist/sources/shell'
 import type { WaitSource } from '#arcanist/sources/types'
 import type { ContractStages } from '#arcanist/tools/pipeline'
+import type { Produced } from '#arcanist/tools/produced'
 import type { CallContext, ToolContext, ToolSpec } from '#arcanist/tools/spec'
 
 /** Optional context push applied to one successful workspace open. */
@@ -34,6 +38,8 @@ export interface PushPort {
 
 /** Everything the core runtime is built from. */
 export interface RuntimePorts {
+  readonly codeMode?: (call: CallContext, input: CodeModeInput) => Promise<Produced>
+  readonly shellCommands?: (call: CallContext, scope: Scope) => Promise<ShellChannel | undefined>
   /** Agent target policies and durable defaults. */
   readonly access: AgentAccessStore
   /** The transport; routing and link policy stay outside the core. */
@@ -94,6 +100,8 @@ export interface Arcanist {
   /** Arcanist-owned contract tools; the host adds the subagent wrapper. */
   readonly toolSpecs: readonly ToolSpec[]
   readonly contextFor: ContextFor
+  /** Register only bodies produced by the trusted host for this Agent. */
+  registerProgramResult(agent: string, id: string, facts: ResultFacts): string | undefined
   /** A completion updates a previously admitted job; it cannot mint a new address. */
   finishJob(
     agent: string,

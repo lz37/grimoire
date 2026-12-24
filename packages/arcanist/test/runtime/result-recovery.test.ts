@@ -150,6 +150,31 @@ describe('runtime result recovery and lifetime', () => {
     },
   )
 
+  it('retries a delayed reply rejected by a transient node replacement', async () => {
+    const h = makeHarness()
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const inspect = () => h.call('node_info', { target: 'node:alpha' })
+    h.routes['result.list'] = async () => {
+      started.resolve()
+      await release.promise
+      const at = h.clock.now() / 1000 - 1
+      return {
+        results: [
+          { id: 'stale', bytes: 3, lines: 1, closed: true, created_s: at, last_read_s: at },
+        ],
+      }
+    }
+    const previous = inspect()
+    await started.promise
+    h.nodes.set('alpha', { nodeId: 'alpha-id', online: false })
+    release.resolve()
+    await previous
+    h.nodes.set('alpha', { nodeId: 'alpha-id', online: true })
+    await inspect()
+    expect(h.rpcCalls.filter((call) => call.method === 'result.list')).toHaveLength(2)
+  })
+
   it('anchors lifetime at foreground spill, not at the much later shell reply', async () => {
     const harness = makeHarness()
     const created = harness.clock.now() / 1000
@@ -345,7 +370,7 @@ describe('runtime result recovery and lifetime', () => {
     expect(workspaceRead.text).toContain('1:after-restart')
   })
 
-  it('recovers pre-start metadata once on the first node inspection and keeps addresses stable across restart', async () => {
+  it('does not claim pre-start provider metadata and never overwrites a sibling owner snapshot', async () => {
     const access = makeAccess()
     await access.registerManaged('child', {
       permissions: { allow: [{ kind: 'node', node: 'alpha' }] },
@@ -367,6 +392,10 @@ describe('runtime result recovery and lifetime', () => {
       page: { text: '', first_line: 1, last_line: 1, total_lines: 1, truncated: false },
     }
     const harness = makeHarness({ access, store, clock })
+    const parent = await storedShell(harness, 'node:alpha', 'parent-owned', 'parent')
+    const parentRows = store.entries.get('parent')?.slice()
+    expect(parentRows).toHaveLength(1)
+    harness.rpcCalls.length = 0
     harness.routes['result.list'] = () => listedPage
 
     const inspected = await harness.call('node_info', { target: 'node:alpha' }, 'child')
@@ -386,64 +415,30 @@ describe('runtime result recovery and lifetime', () => {
     expect(harness.rpcCalls.some((call) => call.method === 'result.read')).toBe(false)
 
     const listed = await harness.call('read', { target: 'result', path: '.' }, 'child')
-    const listValue = listed.value as unknown as ResultListResult
-    expect(listValue.total).toBe(62)
-    expect(listValue.results).toHaveLength(62)
+    expect(listed.value).toMatchObject({ total: 0, results: [] })
     const parentList = await harness.call('read', { target: 'result', path: '.' }, 'parent')
-    expect(parentList.value).toMatchObject({ total: 0, results: [] })
+    expect(parentList.value).toMatchObject({ total: 1 })
+    expect(parentList.text).toContain(parent.path)
+    expect(store.entries.get('parent')).toEqual(parentRows)
+    expect(store.entries.get('child')).toBeUndefined()
 
     harness.rpcCalls.length = 0
     const repeatedInspect = await harness.call('node_info', { target: 'node:alpha' }, 'child')
     expect(repeatedInspect.isError).toBeUndefined()
     const repeatedList = await harness.call('read', { target: 'result', path: '.' }, 'child')
-    expect(repeatedList.value).toMatchObject({ total: 62 })
+    expect(repeatedList.value).toMatchObject({ total: 0, results: [] })
     expect(harness.rpcCalls).toEqual([])
-
-    const row = listValue.results[0]
-    if (row === undefined) throw new Error('no imported result was listed')
-    harness.routes['result.read'] = () => readPage('1:imported')
-    const read = await harness.call('read', { target: 'result', path: row.id }, 'child')
-    expect(read.text).toContain('1:imported')
-    const readCall = harness.rpcCalls.at(-1)
-    expect(readCall).toMatchObject({
-      node: 'alpha',
-      method: 'result.read',
-      params: { id: expect.stringMatching(/^import-\d+$/u) },
-    })
-    const localId = String(readCall?.params['id'])
-    const index = Number(localId.slice('import-'.length))
-    expect(index).toBeGreaterThanOrEqual(4)
-    expect(row).toMatchObject({
-      bytes: 10 + index,
-      lines: 2,
-      closed: true,
-      created_s: started - 3_600,
-      last_read_s: started - 60,
-    })
 
     const restarted = makeHarness({ access, store, clock })
     restarted.routes['result.list'] = () => listedPage
-    restarted.routes['result.read'] = () => readPage('1:restarted-imported')
     const restartedInspect = await restarted.call('node_info', { target: 'node:alpha' }, 'child')
     expect(restartedInspect.isError).toBeUndefined()
     expect(restarted.rpcCalls.filter((call) => call.method === 'result.list')).toHaveLength(1)
-    const restartedList = await restarted.call('read', { target: 'result', path: '.' }, 'child')
-    const restartedValue = restartedList.value as unknown as ResultListResult
-    expect(restartedValue.total).toBe(62)
-    expect(restartedValue.results.map((entry) => entry.id)).toContain(row.id)
-    restarted.rpcCalls.length = 0
-    const reread = await restarted.call('read', { target: 'result', path: row.id }, 'child')
-    expect(reread.text).toContain('1:restarted-imported')
-    expect(restarted.rpcCalls).toEqual([
-      expect.objectContaining({
-        node: 'alpha',
-        method: 'result.read',
-        params: { id: localId },
-      }),
-    ])
+    expect(store.entries.get('parent')).toEqual(parentRows)
+    expect(store.entries.get('child')).toBeUndefined()
   })
 
-  it('recovers host metadata through the host provider only on the first global inspection', async () => {
+  it('does not claim pre-start host metadata and inspects global only on the first host session', async () => {
     const clock = testClock()
     const started = Math.floor(clock.now() / 1000)
     const hostList = vi.fn<HostResultPort['list']>(async () => ({
@@ -477,31 +472,58 @@ describe('runtime result recovery and lifetime', () => {
     expect(hostList.mock.calls).toEqual([['parent', ['-64']]])
     expect(hostRead).not.toHaveBeenCalled()
     const listed = await harness.call('read', { target: 'result', path: '.' })
-    const listValue = listed.value as unknown as ResultListResult
-    expect(listValue.total).toBe(1)
-    expect(listValue.results).toHaveLength(1)
-    const imported = listValue.results[0]
-    if (imported === undefined) throw new Error('no host result was imported')
-    expect(imported).toMatchObject({
-      bytes: 33,
-      lines: 4,
-      closed: true,
-      created_s: started - 3_600,
-    })
+    expect(listed.value).toMatchObject({ total: 0, results: [] })
+    expect(store.entries.size).toBe(0)
 
     const repeated = await harness.call('node_info', { target: 'global' })
     expect(repeated.isError).toBeUndefined()
     const repeatedList = await harness.call('read', { target: 'result', path: '.' })
-    expect(repeatedList.value).toMatchObject({ total: 1 })
+    expect(repeatedList.value).toMatchObject({ total: 0, results: [] })
     expect(hostList).toHaveBeenCalledTimes(1)
+    expect(hostRead).not.toHaveBeenCalled()
+  })
 
-    const read = await harness.call('read', { target: 'result', path: imported.id })
-    expect(read.text).toContain('1:recovered-host')
-    const firstRead = hostRead.mock.calls[0]
-    if (firstRead === undefined) throw new Error('the host provider was not read')
-    expect(firstRead[0]).toBe('parent')
-    expect(firstRead[1]).toBe('host-import')
-    expect(hostList).toHaveBeenCalledTimes(1)
+  it('reconciles an issued open result even when the source grant is withdrawn during inspection', async () => {
+    const harness = makeHarness()
+    harness.routes['shell.start'] = () => shellStarted('revoked-recovery')
+    const started = await harness.call('shell', {
+      target: 'node:alpha',
+      command: 'sleep 10',
+      run_in_background: true,
+      timeout: 20_000,
+    })
+    const path = storedPath(started)
+    const created = Math.floor(harness.clock.now() / 1000)
+    harness.rpcCalls.length = 0
+    harness.routes['result.list'] = async () => {
+      await harness.access.registerManaged('parent', {
+        permissions: { deny: [{ kind: 'node', node: 'alpha' }] },
+      })
+      return {
+        results: [
+          {
+            id: 'revoked-recovery',
+            bytes: 24,
+            lines: 3,
+            closed: true,
+            created_s: created,
+            last_read_s: created,
+          },
+        ],
+        total: 1,
+        page: { text: '', first_line: 1, last_line: 1, total_lines: 1, truncated: false },
+      }
+    }
+
+    const inspected = await harness.call('node_info', { target: 'node:alpha' })
+    expect(inspected.isError).toBeUndefined()
+    expect((await harness.call('read', { target: 'result', path: '.' })).value).toMatchObject({
+      total: 1,
+      results: [{ id: path, closed: true, bytes: 24, lines: 3 }],
+    })
+    harness.routes['result.read'] = () => readPage('1:after-revocation')
+    const read = await harness.call('read', { target: 'result', path })
+    expect(read.text).toContain('1:after-revocation')
   })
 
   it('maps a transient stale registration to public gone without retiring the result', async () => {

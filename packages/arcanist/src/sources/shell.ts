@@ -146,23 +146,42 @@ function failedRun(
   }
 }
 
+export interface ShellChannel {
+  readonly commands: { readonly channel: string; readonly names: readonly string[] }
+  close(): void
+}
+
 /** Remote shell over `shell.run` / `shell.start`. */
-export function shellSource(rpc: RpcPort, register?: RegisterResult): ShellSource {
+export function shellSource(
+  rpc: RpcPort,
+  register?: RegisterResult,
+  open?: (scope: Scope) => Promise<ShellChannel | undefined>,
+): ShellSource {
   return {
     async run(scope, input: ShellInput): Promise<Produced> {
-      const maxBytes = input.maxBytes ?? DEFAULT_RESULT_BYTES
+      if (input.command.trim().length === 0) throw new CoreError('path_invalid', 'command is empty')
       const target = placeTarget(scope)
+      const channel = open && (await open(scope))
+      const common = {
+        command: input.command,
+        ...(input.workdir === undefined ? {} : { workdir: input.workdir }),
+        max_bytes: input.maxBytes ?? DEFAULT_RESULT_BYTES,
+        ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }),
+        ...(input.shell === undefined ? {} : { shell: input.shell }),
+        ...(channel === undefined ? {} : { commands: channel.commands }),
+      }
       if (input.runInBackground === true) {
-        const started = await rpc.request<ShellStartResult>(scope.node, METHOD_SHELL_START, {
-          command: input.command,
-          ...(input.workdir === undefined ? {} : { workdir: input.workdir }),
-          max_bytes: maxBytes,
-          ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }),
-          ...(input.shell === undefined ? {} : { shell: input.shell }),
-          // A description is job metadata; only the start form has a job to
-          // attach it to, so a foreground run never sends it.
-          ...(input.description === undefined ? {} : { description: input.description }),
-        })
+        let started: ShellStartResult
+        try {
+          started = await rpc.request<ShellStartResult>(scope.node, METHOD_SHELL_START, {
+            ...common,
+            ...(input.description === undefined ? {} : { description: input.description }),
+          })
+        } catch (error) {
+          channel?.close()
+          throw error
+        }
+        // After registration, the job (not this start request) owns the channel.
         const receipt = storedReceipt(
           register,
           scope,
@@ -177,19 +196,11 @@ export function shellSource(rpc: RpcPort, register?: RegisterResult): ShellSourc
         }
       }
 
-      if (input.command.trim().length === 0) {
-        throw new CoreError('path_invalid', 'command is empty')
-      }
-
       let result: ShellRunResult
       try {
         result = await rpc.request<ShellRunResult>(scope.node, METHOD_SHELL_RUN, {
-          command: input.command,
-          ...(input.workdir === undefined ? {} : { workdir: input.workdir }),
+          ...common,
           timeout_ms: input.timeoutMs,
-          max_bytes: maxBytes,
-          ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }),
-          ...(input.shell === undefined ? {} : { shell: input.shell }),
         })
       } catch (error) {
         if (isSigilError(error) && error.delivery === 'answered') {
@@ -197,6 +208,8 @@ export function shellSource(rpc: RpcPort, register?: RegisterResult): ShellSourc
           if (output !== undefined) return failedRun(error, output, target, scope, register)
         }
         throw error
+      } finally {
+        channel?.close()
       }
       return withProgram(result, (display) => {
         const { id, ...value } = display

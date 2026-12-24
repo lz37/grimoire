@@ -26,6 +26,7 @@ export class Dispatch {
   readonly #catalog: WorkspaceCatalog
   readonly #call: CallContext
   #target?: ResolvedTarget
+  #readingResult = false
   #fence?: WorkspaceFence
   #staged?: Array<() => void>
   #lease?: BudgetLease
@@ -78,13 +79,17 @@ export class Dispatch {
     const { signal } = this.#call
     const access = this.access()
     if (signal.aborted) throw beforeSendCancelled()
+    this.#call.program?.checkOrigin?.()
     const target = this.#target
     if (target === undefined) return
-    assertTargetAllowed(
-      access.permissions,
-      target,
-      target.kind === 'workspace' ? target.node : undefined,
-    )
+    // An owned result pins the physical route, not a new execution grant.
+    if (!this.#readingResult) {
+      assertTargetAllowed(
+        access.permissions,
+        target,
+        target.kind === 'workspace' ? target.node : undefined,
+      )
+    }
     if (target.kind === 'global') return
     const nodeId = this.#ports.registry.nodeId(target.node)
     if (nodeId !== this.origin?.nodeId) throw staleBinding()
@@ -197,7 +202,8 @@ export class Dispatch {
     }
     // The operation still receives the logical resource, not an execution
     // target. Resolve again inside the slot to recheck ownership after queuing.
-    if (adapter === 'fs.read' && args.target === 'result' && program?.budget && this.#results) {
+    this.#readingResult = adapter === 'fs.read' && args.target === 'result'
+    if (this.#readingResult && program?.budget && this.#results) {
       const path = resultPath(args)
       if (path !== '.') {
         const { place } = this.#results.resolve(agentId, path)
@@ -210,6 +216,7 @@ export class Dispatch {
       }
     }
     this.pin(target)
+    if (this.origin && !this.#readingResult) program?.pin?.(this.origin)
     const admitted =
       adapter === 'shell.run' && args.run_in_background === true && this.origin
         ? this.#results?.admitting(this.#call.agentId, this.origin)

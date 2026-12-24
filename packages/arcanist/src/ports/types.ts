@@ -124,6 +124,12 @@ export interface HostMcpCallOptions {
   readonly signal?: AbortSignal
 }
 
+/** How one host MCP resource read is bounded. */
+export interface HostMcpResourceOptions {
+  /** Program-data budget in bytes; absent requests no raw upstream result. */
+  readonly programBytes?: number
+}
+
 /** One host tool description rendered by the shared schema-ts core. */
 export interface HostMcpToolDescription {
   readonly tool: Json
@@ -151,7 +157,12 @@ export interface HostMcpReloadOutcome {
 export interface HostMcpPort {
   list(server?: string, selector?: readonly string[]): Promise<McpListResult>
   resources(server: string, selector?: readonly string[]): Promise<McpResourcesResult>
-  resource(server: string, uri: string, selector?: readonly string[]): Promise<McpResult>
+  resource(
+    server: string,
+    uri: string,
+    selector?: readonly string[],
+    options?: HostMcpResourceOptions,
+  ): Promise<McpResult>
   describe(
     server: string,
     tool: string,
@@ -288,7 +299,8 @@ export interface GlobalStorePort {
     body: string,
     expected?: string | null,
   ): Promise<{ readonly updatedAt: number }>
-  delete(file: string): Promise<void>
+  /** A guarded removal asks for a version of the storage key it would remove. */
+  delete(file: string, proofFor?: (key: string) => string): Promise<void>
 }
 
 /** Time, injected so tests do not sleep. */

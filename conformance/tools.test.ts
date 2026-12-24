@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { readdirSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -92,6 +92,7 @@ const GLOBAL_NODE_TARGETS = ['global', 'node'] as const
 const NODE_TARGET = ['node'] as const
 
 const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
+  code_mode: ['code_mode.run', null, null, false, true],
   delete: ['fs.delete', ALL_TARGETS, null, false, false],
   edit: ['fs.edit', ALL_TARGETS, null, false, false],
   get_default_target: ['default_target.get', null, null, false, false],
@@ -150,6 +151,7 @@ for (const [name, expected] of Object.entries(EXPECTED_TOOLS)) {
 }
 
 const EXPECTED_REQUIRED_FIELDS: Record<string, readonly string[]> = {
+  code_mode: ['code'],
   delete: ['path'],
   edit: ['new_string', 'old_string', 'path'],
   get_default_target: [],
@@ -293,11 +295,11 @@ function validateParameter(parameter: Parameter, path: string) {
   }
 }
 
-void test('the Pkl catalog is a unique 40-tool contract with valid nested schemas', () => {
-  assert.equal(contracts.length, 40)
+void test('the Pkl catalog is a unique 41-tool contract with valid nested schemas', () => {
+  assert.equal(contracts.length, 41)
   assert.deepEqual([...byName.keys()].toSorted(), Object.keys(EXPECTED_TOOLS).toSorted())
-  assert.equal(new Set(contracts.map(({ name }) => name)).size, 40)
-  assert.equal(new Set(contracts.map(({ adapter }) => adapter)).size, 40)
+  assert.equal(new Set(contracts.map(({ name }) => name)).size, 41)
+  assert.equal(new Set(contracts.map(({ adapter }) => adapter)).size, 41)
   assert.equal(byName.has('result_ls'), false)
   assert.equal(byName.has('result_read'), false)
   assert.equal(byName.has('ws_reload'), false)
@@ -373,7 +375,7 @@ void test('execution, result, next, and interruption sets match the frozen contr
   )
   assert.deepEqual(
     contracts.filter(({ resultable }) => resultable).map(({ name }) => name),
-    ['lsp_request', 'mcp_tool_call', 'shell'],
+    ['code_mode', 'lsp_request', 'mcp_tool_call', 'shell'],
   )
   assert.deepEqual(
     contracts.filter(({ interruptible }) => interruptible).map(({ name }) => name),
@@ -470,131 +472,31 @@ void test('advisory producers, kinds, payloads, delivery, and wake policy are ex
   assert.deepEqual(getContract('wait').advisories, [])
 })
 
-const codeModeDraft = join(toolsDirectory, 'drafts', 'code_mode.pkl')
-
-function draftValue(expression: string): unknown {
-  const rendered = execFileSync(
-    getExePath(),
-    ['eval', '-f', 'json', '-x', `output.renderer.renderValue(${expression})`, codeModeDraft],
-    { encoding: 'utf8' },
-  )
-  return JSON.parse(rendered)
-}
-
-function assertMap(value: unknown): asserts value is Record<string, unknown> {
-  assert.ok(value && typeof value === 'object' && !Array.isArray(value))
-}
-
-void test('Code Mode declares stored output, not a selector that would rerun the script', () => {
-  const outer = draftValue('output.value')
-  assert.ok(isContract(outer))
-  assert.equal(outer.name, 'code_mode')
-  assert.equal(outer.resultable, true)
-  assert.equal(outer.next_selectable, false)
-  assert.deepEqual(Object.keys(outer.parameters).toSorted(), ['code', 'timeout'])
-  assert.equal(byName.has(outer.name), false)
-})
-
-void test('target("result").read alone keeps the selector; execution methods keep business arguments', () => {
-  const signatures = draftValue('methods')
-  assertMap(signatures)
-  assert.deepEqual(Object.keys(signatures).toSorted(), [...ALL_TARGETS, 'result'].toSorted())
-  const excluded: Record<string, true> = {
-    read: true,
-    write: true,
-    edit: true,
-    delete: true,
-    get_default_target: true,
-    glob: true,
-    grep: true,
-    set_default_target: true,
+void test('code_mode declares only its active schema and no stale draft remains', () => {
+  assert.equal(existsSync(join(toolsDirectory, 'drafts', 'code_mode.pkl')), false)
+  const item = getContract('code_mode')
+  assert.equal(item.adapter, 'code_mode.run')
+  assert.equal(item.execution, 'sync')
+  assert.equal(item.resultable, true)
+  assert.equal(item.next_selectable, false)
+  assert.deepEqual(item.required, ['code'])
+  assert.deepEqual(Object.keys(item.parameters).toSorted(), ['code', 'reset', 'timeout'])
+  const code = item.parameters.code
+  assert.ok(code)
+  assert.equal(code.type, 'string')
+  const timeout = item.parameters.timeout
+  assert.ok(timeout)
+  assert.equal(timeout.type, 'integer')
+  assert.equal(timeout.minimum, 1)
+  assert.equal(timeout.maximum, 2147478647)
+  assert.equal(Object.hasOwn(timeout, 'default'), false)
+  const reset = item.parameters.reset
+  assert.ok(reset)
+  assert.equal(reset.type, 'boolean')
+  for (const field of ['target', 'selector']) {
+    assert.equal(Object.hasOwn(item.parameters, field), false, field)
   }
-  for (const kind of ALL_TARGETS) {
-    const methods: unknown = signatures[kind]
-    assertMap(methods)
-    assert.equal(Object.hasOwn(methods, 'get_default_target'), false, kind)
-    const expected = contracts.filter(
-      ({ name, parameters }) => !excluded[name] && parameters.target?.kinds?.includes(kind),
-    )
-    assert.deepEqual(
-      Object.keys(methods).toSorted(),
-      expected.map(({ name }) => name),
-      kind,
-    )
-    for (const direct of expected) {
-      const method: unknown = methods[direct.name]
-      assertMap(method)
-      const properties = Object.fromEntries(
-        Object.entries(direct.parameters).filter(([key]) => key !== 'target' && key !== 'selector'),
-      )
-      assert.equal(method.additionalProperties, false)
-      assert.deepEqual(method.properties, properties, `${kind}.${direct.name}`)
-      assert.deepEqual(
-        method.required,
-        direct.required.filter((key) => key !== 'target'),
-        `${kind}.${direct.name}`,
-      )
-      assertMap(method.properties)
-      assert.equal(Object.hasOwn(method.properties, 'selector'), false, `${kind}.${direct.name}`)
-    }
-  }
-
-  const resultMethods: unknown = signatures.result
-  assertMap(resultMethods)
-  assert.deepEqual(Object.keys(resultMethods), ['read'])
-  assert.equal(Object.hasOwn(resultMethods, 'fs'), false)
-  const resultRead: unknown = resultMethods.read
-  assertMap(resultRead)
-  assertMap(resultRead.properties)
-  assert.equal(resultRead.additionalProperties, false)
-  assert.deepEqual(Object.keys(resultRead.properties).toSorted(), ['path', 'selector'])
-  assert.deepEqual(resultRead.required, ['path'])
-  const selector: unknown = resultRead.properties.selector
-  assertMap(selector)
-  assert.equal(selector.type, 'array')
-  assert.equal(selector.profile, 'logical')
-  const path: unknown = resultRead.properties.path
-  assertMap(path)
-  assert.equal(path.type, 'string')
-})
-
-void test('target.fs exposes file data without display selectors, results, or global tree operations', () => {
-  const signatures = draftValue('fs')
-  assertMap(signatures)
-  assert.equal(Object.hasOwn(signatures, 'result'), false)
-  assert.deepEqual(Object.keys(signatures).toSorted(), [...ALL_TARGETS].toSorted())
-  for (const kind of ALL_TARGETS) {
-    const fsMethods: unknown = signatures[kind]
-    assertMap(fsMethods)
-    const inputs: Record<string, { required: readonly string[]; fields: readonly string[] }> = {
-      readFile: { required: ['path'], fields: ['path'] },
-      readdir: { required: ['path'], fields: ['path'] },
-      writeFile: { required: ['path', 'content'], fields: ['path', 'content'] },
-      rm: {
-        required: ['path'],
-        fields: kind === 'global' ? ['path'] : ['path', 'recursive'],
-      },
-    }
-    if (kind !== 'global') {
-      inputs.glob = { required: ['pattern'], fields: ['path', 'pattern'] }
-      inputs.grep = { required: ['pattern'], fields: ['path', 'pattern', 'mode'] }
-    }
-    assert.deepEqual(Object.keys(fsMethods).toSorted(), Object.keys(inputs).toSorted())
-    for (const [name, input] of Object.entries(inputs)) {
-      const method: unknown = fsMethods[name]
-      assertMap(method)
-      assertMap(method.properties)
-      assert.equal(method.additionalProperties, false)
-      assert.deepEqual(
-        Object.keys(method.properties).toSorted(),
-        [...input.fields].toSorted(),
-        `${kind}.fs.${name}`,
-      )
-      assert.deepEqual(method.required, input.required, `${kind}.fs.${name}`)
-      assert.equal(Object.hasOwn(method.properties, 'selector'), false, `${kind}.fs.${name}`)
-      assert.equal(Object.hasOwn(method.properties, 'target'), false, `${kind}.fs.${name}`)
-    }
-  }
+  assert.deepEqual(item.advisories, [])
 })
 
 void test('all LSP tools are workspace-only with bounded optional timeout defaults', () => {
@@ -618,6 +520,7 @@ void test('optional timeouts keep their declared defaults and units', () => {
     string,
     { minimum: number; maximum: number | null; default: number | null }
   > = {
+    code_mode: { minimum: 1, maximum: 2147478647, default: null },
     mcp_reload: { minimum: 1, maximum: 2147478647, default: 60000 },
     mcp_tool_call: { minimum: 1, maximum: 2147478647, default: 120000 },
     shell: { minimum: 1, maximum: 2147478647, default: 120000 },

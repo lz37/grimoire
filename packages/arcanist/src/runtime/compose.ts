@@ -6,6 +6,7 @@ import { isAbsolutePath } from '#arcanist/domain/path'
 import { evaluateTarget } from '#arcanist/domain/permissions'
 import { OPERATIONS } from '#arcanist/operations/index'
 import { MemoryObservationStore } from '#arcanist/ports/types'
+import { programFs } from '#arcanist/program/context'
 import { Bindings, NodeChains, WorkspaceCatalog } from '#arcanist/runtime/bindings'
 import { Dispatch } from '#arcanist/runtime/dispatch'
 import { DEFAULT_FANOUT, lspPort, mcpPort } from '#arcanist/runtime/fanout'
@@ -272,7 +273,9 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
     const call =
       overall === undefined ? input : { ...input, signal: AbortSignal.any([input.signal, overall]) }
     const dispatch = new Dispatch(ports, catalog, call, results)
-    const versions = call.program === undefined ? observations : dispatch.observations(observations)
+    const versions =
+      programFs(call)?.observations ??
+      (call.program === undefined ? observations : dispatch.observations(observations))
     const register: RegisterResult = (place, id, facts) => {
       const origin = dispatch.origin
       if (origin === undefined || origin.target !== placeTarget(place)) return undefined
@@ -313,7 +316,8 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
       lsp: lspPort(rpc, bindings, fanout, register),
       global: globalSource(ports.global, call, versions),
       results: resultSource(rpc, call.agentId, results, ports.hostResults, call.program?.maxBytes),
-      shell: shellSource(rpc, register),
+      shell: shellSource(rpc, register, ports.shellCommands?.bind(undefined, call)),
+      codeMode: ports.codeMode?.bind(undefined, call),
       job: jobSource(rpc),
       wait: ports.wait,
       metrics: ports.metrics,
@@ -334,6 +338,8 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
     observations,
     toolSpecs,
     contextFor,
+    registerProgramResult: (agent, id, facts) =>
+      results.register(agent, { target: 'global' }, id, facts),
     finishJob: (agent, node, nodeId, job, workspace) =>
       results.finishJob(agent, node, nodeId, job, workspace),
     forgetNodeId: (nodeId) => catalog.clearNodeId(nodeId),

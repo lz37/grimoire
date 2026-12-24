@@ -1,5 +1,6 @@
 import {
   METHOD_FS_DELETE,
+  METHOD_FS_DELETE_GUARDED,
   METHOD_FS_EDIT,
   METHOD_FS_LIST,
   METHOD_FS_READ,
@@ -59,6 +60,7 @@ export const DEADLINE_BY_METHOD: Readonly<Record<string, number>> = {
   [METHOD_FS_WRITE]: 30_000,
   [METHOD_FS_EDIT]: 30_000,
   [METHOD_FS_DELETE]: 30_000,
+  [METHOD_FS_DELETE_GUARDED]: 30_000,
   [METHOD_SEARCH_GLOB]: 30_000,
   [METHOD_SEARCH_GREP]: 30_000,
   // A node kills the command at its own budget and answers with what it

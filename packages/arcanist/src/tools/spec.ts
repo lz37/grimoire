@@ -1,10 +1,12 @@
 import type { ToolContract } from '#arcanist/contracts/types'
 import type { AgentAccess } from '#arcanist/domain/access'
 import type { Target } from '#arcanist/domain/target'
+import type { CodeModeInput } from '#arcanist/operations/code-mode'
 import type { BindingPort, Metrics } from '#arcanist/ports/types'
 import type { AdviceSeam } from '#arcanist/runtime/advice'
 import type { ProgramBudget } from '#arcanist/runtime/budget'
 import type { Dispatch } from '#arcanist/runtime/dispatch'
+import type { Origin } from '#arcanist/runtime/result-index'
 import type {
   FsSource,
   GlobalSource,
@@ -44,6 +46,10 @@ export interface CallContext {
     readonly maxBytes: number
     readonly version?: string | null
     readonly budget?: ProgramBudget
+    /** A reused receiver must still address its original resource. */
+    readonly pin?: (origin: Origin) => void
+    /** Check the originating shell as well as the called resource after waiting. */
+    readonly checkOrigin?: () => void
   }
   readonly agentId: string
   readonly signal: AbortSignal
@@ -53,6 +59,7 @@ export interface CallContext {
 
 /** The port set the adapter builds once per plugin. */
 export interface Runtime {
+  readonly codeMode?: (input: CodeModeInput) => Promise<Produced>
   /** Authenticated identity behind an alias, including while offline. */
   readonly nodeId: (alias: string) => string | undefined
   readonly bindings: BindingPort

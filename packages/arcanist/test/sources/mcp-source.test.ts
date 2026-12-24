@@ -405,7 +405,7 @@ describe('mcp source', () => {
 
   it('gives the node-resident reload timeout a complete flat node target', async () => {
     const message =
-      'dev: the MCP reload of the node-resident MCP servers is still running after 25 ms; it continues, so observe it with mcp.list'
+      'dev: the MCP reload of the node-resident MCP servers is still running after 25 ms; it continues, so observe it with mcp_ls'
     const wire = {
       reason: 'mcp_reload_in_progress',
       target: 'node',
@@ -732,6 +732,52 @@ describe('mcp source', () => {
     expect(read.text).toBe(
       `${page.text}\nnext: mcp_res { target: "ws:proj", server: "files", uri: "memo://requested", selector: ["folded:2-301"] }`,
     )
+  })
+
+  it('separates raw resource program data from the paged display envelope', async () => {
+    const page = {
+      text: '1:partial',
+      first_line: 1,
+      last_line: 1,
+      total_lines: 2101,
+      truncated: true,
+      next_selector: ['folded:2-2101'],
+    }
+    const raw = {
+      contents: [
+        { uri: 'memo://text', mimeType: 'text/plain', text: 'all\nlines' },
+        { uri: 'memo://blob', mimeType: 'image/png', blob: 'AAAABBBB' },
+      ],
+    }
+    const result = {
+      value: {
+        server: 'files',
+        contents: [
+          { uri: 'memo://text', mimeType: 'text/plain' },
+          { uri: 'memo://blob', mimeType: 'image/png' },
+        ],
+        page,
+      },
+      facts: mcpFacts,
+      program: { status: 'complete', value: raw },
+    }
+    const { port } = makeRpc(() => result)
+    const source = mcpSource(port)
+
+    const read = await source.resource(scope, 'files', 'memo://text')
+
+    expect(read.program).toEqual({ status: 'complete', value: raw })
+    expect(read.value).not.toHaveProperty('program')
+    expect(read.value).toMatchObject({
+      value: {
+        server: 'files',
+        contents: [
+          { uri: 'memo://text', mimeType: 'text/plain' },
+          { uri: 'memo://blob', mimeType: 'image/png' },
+        ],
+        page,
+      },
+    })
   })
 
   it('forwards an empty resource page verbatim', async () => {

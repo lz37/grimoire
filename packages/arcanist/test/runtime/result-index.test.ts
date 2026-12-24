@@ -1,6 +1,8 @@
 import { SigilError } from 'sigil'
 import { describe, expect, it, vi } from 'vitest'
 
+import { ProgramBudget } from '#arcanist/runtime/budget'
+
 import {
   failureOf,
   hostMcpOf,
@@ -138,7 +140,7 @@ describe('the runtime result index', () => {
     expect(harness.rpcCalls).toEqual([])
   })
 
-  it('checks current permissions, alias binding, node identity, and keeps offline failures distinguishable', async () => {
+  it('keeps results visible to their owner after source grants fade, while fencing workspace and node identity', async () => {
     const harness = makeHarness()
     await harness.listWorkspaces()
     const result = await storedShell(harness, 'ws:repo-a', 'bound-workspace')
@@ -159,13 +161,14 @@ describe('the runtime result index', () => {
     await harness.access.registerManaged('parent', {
       permissions: { deny: [{ kind: 'workspace', workspace: 'repo-a' }] },
     })
+    await harness.call('set_default_target', { target: 'node:beta' })
     harness.rpcCalls.length = 0
     const revoked = await harness.call('read', { target: 'result', path: result.path })
-    expect(failureOf(revoked)).toMatchObject({
-      code: 'gone',
-      data: { reason: 'result_unavailable' },
-    })
-    expect(harness.rpcCalls).toEqual([])
+    expect(revoked.text).toContain('1:bound-page')
+    expect(harness.rpcCalls).toHaveLength(1)
+    const listedAfterRevocation = await harness.call('read', { target: 'result', path: '.' })
+    expect(listedAfterRevocation.value).toMatchObject({ total: 1 })
+    expect(listedAfterRevocation.text).toContain(result.path)
     await harness.access.registerManaged('parent', { permissions: { deny: [] } })
 
     harness.workspaces.set('alpha', [
@@ -216,7 +219,63 @@ describe('the runtime result index', () => {
     expect(restored.text).toContain('1:restored')
   })
 
-  it('requires the global grant for host results and leaves unauthorized callers unable to distinguish them', async () => {
+  it('persists only ResultFacts fields when trusted registration carries extra facts', () => {
+    const harness = makeHarness()
+    const now = harness.clock.now()
+    const facts = {
+      bytes: 12,
+      lines: 3,
+      closed: true,
+      createdMs: now,
+      source_complete: false,
+      head_dropped: true,
+      incomplete_reason: 'ceiling',
+    }
+    const path = harness.arcanist.registerProgramResult('parent', 'program-local', facts)
+    expect(path).toMatch(/^[0-9a-f]{32}$/u)
+    const [entry] = harness.index.load('parent')
+    expect(entry).toMatchObject({
+      target: 'global',
+      path,
+      localId: 'program-local',
+      createdMs: now,
+      touchedMs: now,
+      bytes: 12,
+      lines: 3,
+      closed: true,
+    })
+    expect(entry).not.toHaveProperty('source_complete')
+    expect(entry).not.toHaveProperty('head_dropped')
+    expect(entry).not.toHaveProperty('incomplete_reason')
+  })
+
+  it('reads one program result on its original route after the source grant is withdrawn', async () => {
+    const harness = makeHarness()
+    const result = await storedShell(harness, 'node:alpha', 'program-owned')
+    harness.routes['result.read'] = () => readPage('1:program-page')
+    await harness.access.registerManaged('parent', {
+      permissions: { deny: [{ kind: 'node', node: 'alpha' }] },
+    })
+    const budget = new ProgramBudget({
+      maxCalls: 8,
+      maxBytes: 4096,
+      perAgent: 4,
+      perNode: 1,
+      perService: 4,
+    })
+    try {
+      const read = await harness.call('read', { target: 'result', path: result.path }, 'parent', {
+        maxBytes: 4096,
+        budget,
+      })
+      expect(read.isError).toBeUndefined()
+      expect(read.text).toContain('1:program-page')
+    } finally {
+      budget.close()
+    }
+  })
+
+  it('keeps host results with their producing Agent without requiring the global grant', async () => {
     const hostRead = vi.fn<HostResultPort['read']>(async () => readPage('1:host-secret'))
     const access = makeAccess()
     const harness = makeHarness({
@@ -236,27 +295,26 @@ describe('the runtime result index', () => {
     await access.registerManaged('parent', {
       permissions: { allow: [{ kind: 'workspace', workspace: 'repo-a' }] },
     })
-    await access.registerManaged('child', { permissions: { deny: [] } })
+    await access.registerManaged('child', {
+      permissions: { allow: [{ kind: 'global' }] },
+    })
     hostRead.mockClear()
     const listed = await harness.call('read', { target: 'result', path: '.' })
-    expect(listed.value).toMatchObject({ total: 0, results: [] })
-    const denied = await harness.call('read', { target: 'result', path })
-    expect(failureOf(denied)).toMatchObject({
-      code: 'gone',
-      data: { reason: 'result_unavailable' },
-    })
+    expect(listed.value).toMatchObject({ total: 1 })
+    expect(listed.text).toContain(path)
+    const read = await harness.call('read', { target: 'result', path })
+    expect(read.text).toContain('1:host-secret')
+    expect(hostRead).toHaveBeenCalledTimes(1)
+    expect(hostRead.mock.calls[0]?.[0]).toBe('parent')
+
+    const childList = await harness.call('read', { target: 'result', path: '.' }, 'child')
+    expect(childList.value).toMatchObject({ total: 0, results: [] })
     const child = await harness.call('read', { target: 'result', path }, 'child')
     expect(failureOf(child)).toMatchObject({
       code: 'gone',
       data: { reason: 'result_unavailable' },
     })
-    expect(hostRead).not.toHaveBeenCalled()
-
-    await access.registerManaged('parent', { permissions: { deny: [] } })
-    const visible = await harness.call('read', { target: 'result', path: '.' })
-    expect(visible.text).toContain(path)
-    const read = await harness.call('read', { target: 'result', path })
-    expect(read.text).toContain('1:host-secret')
+    expect(hostRead).toHaveBeenCalledTimes(1)
   })
 
   it('serves only the selected page from the original provider with its local id', async () => {

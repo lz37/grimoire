@@ -58,7 +58,7 @@ describe('finishing a background job', () => {
     ).toBeUndefined()
   })
 
-  it('re-checks Agent ownership, current permission, and the authenticated node identity', async () => {
+  it('checks original Agent ownership and authenticated node identity without current permission', async () => {
     const access = new MemoryAgentAccessStore()
     await access.registerManaged('child', {
       permissions: {
@@ -82,10 +82,11 @@ describe('finishing a background job', () => {
     await access.registerManaged('child', {
       permissions: { allow: [{ kind: 'node', node: 'beta' }] },
     })
-    expect(await runtime.arcanist.finishJob('child', 'alpha', 'alpha-id', JOB)).toBeUndefined()
+    expect(await runtime.arcanist.finishJob('child', 'alpha', 'alpha-id', JOB)).toBe(path)
 
     await access.remove('child')
-    expect(await runtime.arcanist.finishJob('child', 'alpha', 'alpha-id', JOB)).toBeUndefined()
+    expect(await runtime.arcanist.finishJob('child', 'alpha', 'alpha-id', JOB)).toBe(path)
+    expect(await runtime.arcanist.finishJob('other', 'alpha', 'alpha-id', JOB)).toBeUndefined()
   })
 
   it('keeps a workspace result bound to its original node, root, and registration', async () => {
@@ -112,19 +113,20 @@ describe('finishing a background job', () => {
       path,
     )
 
-    // A denied workspace never falls back to the node target.
+    // A denied workspace still settles its owner's result, but a node-only
+    // completion never resolves a workspace-scoped address.
     await access.registerManaged('child', {
       permissions: {
         allow: [{ kind: 'node', node: 'alpha' }],
         deny: [{ kind: 'workspace', workspace: 'repo' }],
       },
     })
-    expect(
-      await runtime.arcanist.finishJob('child', 'alpha', 'alpha-id', JOB, workspace),
-    ).toBeUndefined()
+    expect(await runtime.arcanist.finishJob('child', 'alpha', 'alpha-id', JOB, workspace)).toBe(
+      path,
+    )
     expect(await runtime.arcanist.finishJob('child', 'alpha', 'alpha-id', JOB)).toBeUndefined()
 
-    // The workspace rule alone is enough; it does not require a node rule.
+    // The workspace grant is not required either; ownership and binding are enough.
     await access.registerManaged('child', {
       permissions: { allow: [{ kind: 'workspace', workspace: 'repo' }] },
     })

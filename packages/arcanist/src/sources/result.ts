@@ -71,17 +71,18 @@ export function storedPreview(
   text: string,
   receipt: Pick<Execution, 'stored' | 'storageError'>,
   kind: 'tail' | 'json-tail' | 'first-page' = 'tail',
+  maxBytes = PREVIEW_BYTES,
 ): string {
   if (receipt.stored === undefined && receipt.storageError === undefined) return text
   const quoted = kind === 'json-tail'
   // Even JSON control escapes cost at most six bytes per UTF-16 unit.
-  if (text.length * (quoted ? 6 : 3) <= PREVIEW_BYTES) return text
-  if (!quoted && Buffer.byteLength(text) <= PREVIEW_BYTES) return text
+  if (text.length * (quoted ? 6 : 3) <= maxBytes) return text
+  if (!quoted && Buffer.byteLength(text) <= maxBytes) return text
 
   // Select on the unescaped body so the caller can still produce valid JSON.
   const first = kind === 'first-page'
   let start = first ? 0 : text.length
-  let remaining = PREVIEW_BYTES
+  let remaining = maxBytes
   while (remaining > 0 && (first ? start < text.length : start > 0)) {
     let index = first ? start : start - 1
     if (!first && index > 0 && text.codePointAt(index - 1)! >= 65536) index--
@@ -114,7 +115,11 @@ function renderPage(page: ResultReadResult, path: string): string {
   return notes.length === 0 ? page.text : `${page.text}\n${notes.join('\n')}`
 }
 
-/** Listings are index-only. A read goes to exactly one owner with the caller's selector. */
+/**
+ * Listings are index-only and scoped to the Agent that owns the index. A read
+ * addresses the stored physical place for that same owner and carries the
+ * caller's selector; no current source-target permission is consulted.
+ */
 export function resultSource(
   rpc: RpcPort,
   agent: string,

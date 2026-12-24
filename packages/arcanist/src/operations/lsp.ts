@@ -237,6 +237,7 @@ export const lspCodeActions: Operation = async (args, ctx) => {
     ...(query === undefined ? {} : { query }),
     ...(apply === undefined ? {} : { apply }),
     ...(selector === undefined ? {} : { selector }),
+    ...(ctx.program === undefined ? {} : { programBytes: ctx.program.maxBytes }),
     deadlineMs: deadlineMsOf(args),
   }
   return ctx.lsp.query(lspScope(ctx), 'code_actions', input)

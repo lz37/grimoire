@@ -504,7 +504,9 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterR
         server,
         uri,
       })
-      return textProduced(result as unknown as Json, pageText(page, next))
+      return withProgram(result, (display) =>
+        textProduced(display as unknown as Json, pageText(page, next)),
+      )
     },
 
     async control(scope, op, server) {
@@ -571,8 +573,8 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterR
       return textProduced(result as unknown as Json, pageText(result.page, next))
     },
 
-    async hostResource(server, uri, selector) {
-      const result = await hostOf(host).resource(server, uri, selector)
+    async hostResource(server, uri, selector, options) {
+      const result = await hostOf(host).resource(server, uri, selector, options)
       assertStatic(result)
       const page = resourcePage(result.value)
       const next = continuation(page, 'mcp_res', {
@@ -580,7 +582,9 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterR
         server,
         uri,
       })
-      return textProduced(result as unknown as Json, pageText(page, next))
+      return withProgram(result, (display) =>
+        textProduced(display as unknown as Json, pageText(page, next)),
+      )
     },
 
     async hostDescribe(server, tool, selector) {

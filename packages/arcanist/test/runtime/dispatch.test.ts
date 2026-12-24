@@ -1,23 +1,34 @@
 import {
+  FS_WATCH_TTL_MS,
+  MAX_PROGRAM_BYTES,
+  METHOD_FS_LIST,
   METHOD_FS_READ,
   METHOD_FS_STAT,
   METHOD_FS_WRITE,
+  METHOD_MCP_CALL,
+  METHOD_MCP_DESCRIBE,
+  METHOD_MCP_LIST,
+  METHOD_MCP_RESOURCE,
   METHOD_MCP_START,
+  METHOD_SHELL_RUN,
   METHOD_WORKSPACE_LIST,
   METHOD_WORKSPACE_OPEN,
   METHOD_WORKSPACE_STATUS,
+  SigilError,
 } from 'sigil'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { MemoryAgentAccessStore } from '#arcanist/domain/access'
+import { CoreError } from '#arcanist/domain/errors'
+import { ProgramSession, programValue } from '#arcanist/program/session'
 import { ProgramBudget } from '#arcanist/runtime/budget'
 import { createArcanist } from '#arcanist/runtime/compose'
 
 import type { RequestBinding } from 'sigil'
 
-import type { NodeRegistryPort, RpcPort } from '#arcanist/ports/types'
+import type { GlobalStorePort, NodeRegistryPort, RpcPort } from '#arcanist/ports/types'
 import type { ProgramBudgetOptions } from '#arcanist/runtime/budget'
-import type { RuntimePorts } from '#arcanist/runtime/types'
+import type { Arcanist, RuntimePorts } from '#arcanist/runtime/types'
 import type { ProgramData } from '#arcanist/tools/produced'
 import type { CallContext } from '#arcanist/tools/spec'
 
@@ -76,7 +87,7 @@ function programFor(
   }
 }
 
-function createHarness() {
+function createHarness(global?: GlobalStorePort) {
   const access = new MemoryAgentAccessStore()
   access.registerRoot('parent')
   access.registerRoot('child')
@@ -149,6 +160,20 @@ function createHarness() {
       })
       const input = recordOf(params)
       if (method === METHOD_FS_STAT) return { kind: 'file' } as T
+      if (method === METHOD_FS_LIST) {
+        const listing = { path: '.', entries: [{ name: 'a.txt', kind: 'file', size: 4 }], total: 1 }
+        return {
+          ...listing,
+          page: {
+            text: 'directory display',
+            first_line: 1,
+            last_line: 1,
+            total_lines: 1,
+            truncated: false,
+          },
+          program: { status: 'complete', value: listing },
+        } as T
+      }
       if (method === METHOD_FS_READ) {
         const path = typeof input?.path === 'string' ? input.path : ''
         if (held !== undefined && held.path === path) {
@@ -200,6 +225,109 @@ function createHarness() {
         } as T
       }
       if (method === METHOD_MCP_START) return { servers: [] } as T
+      if (method === METHOD_MCP_LIST) {
+        const last = input?.selector !== undefined
+        return {
+          servers: [
+            { server: 'demo-svc', total: 2, tools: [{ name: last ? 'code_mode' : 'first' }] },
+          ],
+          page: last
+            ? { text: '', first_line: 2, last_line: 2, total_lines: 2, truncated: false }
+            : {
+                text: '',
+                first_line: 1,
+                last_line: 1,
+                total_lines: 2,
+                truncated: true,
+                next_selector: ['2-2'],
+              },
+        } as T
+      }
+      if (method === METHOD_MCP_DESCRIBE) {
+        return {
+          tool: {
+            name: 'code_mode',
+            inputSchema: { type: 'object', properties: { target: { type: 'string' } } },
+          },
+          page: { text: '', first_line: 1, last_line: 1, total_lines: 100, truncated: true },
+        } as T
+      }
+      if (method === METHOD_MCP_CALL) {
+        if (input?.tool === 'missing') {
+          throw new SigilError('mcp_unavailable', 'the MCP tool is unavailable')
+        }
+        const value = {
+          isError: true,
+          content: [{ type: 'text', text: 'business rejection' }],
+          structuredContent: input?.arguments,
+        }
+        return {
+          value,
+          facts: {
+            bytes_seen: 18,
+            bytes_kept: 18,
+            total_lines: 1,
+            head_dropped: false,
+            partial_first_line: false,
+            source_complete: true,
+          },
+          program: { status: 'complete', value },
+        } as T
+      }
+      if (method === METHOD_MCP_RESOURCE) {
+        const raw = {
+          contents: [
+            { uri: 'memo://text', mimeType: 'text/plain', text: 'all lines' },
+            { uri: 'memo://blob', mimeType: 'image/png', blob: 'AAAABBBB' },
+          ],
+        }
+        const value = {
+          server: 'demo-svc',
+          contents: [
+            { uri: 'memo://text', mimeType: 'text/plain' },
+            { uri: 'memo://blob', mimeType: 'image/png' },
+          ],
+          page: {
+            text: '1:partial',
+            first_line: 1,
+            last_line: 1,
+            total_lines: 2101,
+            truncated: true,
+            next_selector: ['folded:2-2101'],
+          },
+        }
+        const size = Buffer.byteLength(JSON.stringify(raw))
+        const programBytes =
+          typeof input?.program_bytes === 'number' ? input?.program_bytes : undefined
+        return {
+          value,
+          facts: {
+            bytes_seen: 9,
+            bytes_kept: 9,
+            total_lines: 2101,
+            head_dropped: false,
+            partial_first_line: false,
+            source_complete: false,
+          },
+          ...(programBytes === undefined
+            ? {}
+            : {
+                program:
+                  programBytes >= size
+                    ? { status: 'complete', value: raw }
+                    : { status: 'limit', reason: 'program_bytes' },
+              }),
+        } as T
+      }
+      if (method === METHOD_SHELL_RUN) {
+        const value = { stdout: 'before exit\r\n', stderr: '', exit_code: 7, signal: null }
+        return {
+          resolved_as: 'bash',
+          tail: { stdout: value.stdout, stderr: '' },
+          facts: { exit_code: 7, source_complete: true },
+          program: { status: 'complete', value },
+        } as T
+      }
       throw new Error(`unexpected rpc ${node} ${method}`)
     },
   }
@@ -219,7 +347,7 @@ function createHarness() {
     access,
     rpc,
     registry,
-    global: {
+    global: global ?? {
       async list() {
         return []
       },
@@ -300,6 +428,292 @@ function createHarness() {
   }
 }
 
+function programRunner(arcanist: Arcanist, budget: ProgramBudget, agentId = 'parent') {
+  const session = new ProgramSession(arcanist)
+  const call = { agentId, signal: new AbortController().signal, log: () => {} }
+  return (
+    method: string,
+    args: Record<string, unknown> = {},
+    options: { target?: string; handle?: number; maxBytes?: number } = {},
+  ) =>
+    session
+      .invoke(
+        { ...call, program: programFor(budget, { maxBytes: options.maxBytes ?? 32_768 }) },
+        { target: options.target ?? 'ws:repo', handle: options.handle ?? 1, method, args },
+      )
+      .then(programValue)
+}
+
+describe('target program SDK', () => {
+  it('returns raw file, directory, and nonzero shell results', async () => {
+    const h = createHarness()
+    const budget = makeBudget()
+    try {
+      await h.seed()
+      h.setReadProgram({ status: 'complete', value: '  original\r\n' })
+      const run = programRunner(h.arcanist, budget)
+      await expect(run('fs.readFile', { path: 'a.txt' })).resolves.toBe('  original\r\n')
+      await expect(run('fs.readdir', { path: '.' })).resolves.toEqual({
+        path: '.',
+        entries: [{ name: 'a.txt', kind: 'file', size: 4 }],
+        total: 1,
+      })
+      await expect(run('shell', { command: 'exit 7' })).resolves.toEqual({
+        stdout: 'before exit\r\n',
+        stderr: '',
+        exit_code: 7,
+        signal: null,
+      })
+      h.setReadProgram({ status: 'partial', value: 'tail', reason: 'incomplete' })
+      await expect(run('fs.readFile', { path: 'partial.txt' })).rejects.toMatchObject({
+        code: 'upstream_error',
+        data: { reason: 'incomplete', partial: 'tail' },
+      })
+    } finally {
+      budget.close()
+    }
+  })
+
+  it('discovers the complete same-target catalog and keeps independent MCP business errors', async () => {
+    const h = createHarness()
+    const budget = makeBudget()
+    try {
+      await h.seed()
+      const run = programRunner(h.arcanist, budget)
+      await expect(run('tools')).resolves.toMatchObject({
+        builtin: expect.arrayContaining([{ name: 'fs.readFile', description: expect.any(String) }]),
+        mcp: [{ server: 'demo-svc', total: 2, tools: [{ name: 'first' }, { name: 'code_mode' }] }],
+      })
+      await expect(run('mcp_ls', {}, { maxBytes: 16 })).rejects.toMatchObject({
+        code: 'result_too_large',
+        data: { reason: 'program_bytes' },
+      })
+      await expect(run('describe', { name: 'demo-svc/code_mode' })).resolves.toEqual({
+        tool: {
+          name: 'code_mode',
+          inputSchema: { type: 'object', properties: { target: { type: 'string' } } },
+        },
+      })
+      const args = {
+        server: 'demo-svc',
+        tool: 'code_mode',
+        arguments: { target: 'business', selector: ['x'] },
+      }
+      await expect(run('mcp_tool_call', args)).resolves.toEqual({
+        isError: true,
+        content: [{ type: 'text', text: 'business rejection' }],
+        structuredContent: { target: 'business', selector: ['x'] },
+      })
+      await expect(run('mcp_tool_call', { ...args, tool: 'missing' })).rejects.toMatchObject({
+        code: 'mcp_unavailable',
+      })
+      const before = h.requests.length
+      await expect(run('mcp_tool_call', { ...args, target: 'ws:other' })).rejects.toMatchObject({
+        code: 'bad_frame',
+        data: { field: 'target' },
+      })
+      await expect(run('fs.readFile', { path: 'a.txt', selector: ['raw'] })).rejects.toMatchObject({
+        code: 'bad_frame',
+        data: { field: 'selector' },
+      })
+      await expect(run('code_mode', { code: 'throw 1' })).rejects.toMatchObject({
+        code: 'bad_frame',
+        data: { field: 'method' },
+      })
+      expect(h.requests).toHaveLength(before)
+    } finally {
+      budget.close()
+    }
+  })
+
+  it('returns raw MCP resource contents through the program channel without display paging', async () => {
+    const h = createHarness()
+    const budget = makeBudget()
+    try {
+      await h.seed()
+      const run = programRunner(h.arcanist, budget)
+      await expect(run('mcp_res', { server: 'demo-svc', uri: 'memo://pair' })).resolves.toEqual({
+        contents: [
+          { uri: 'memo://text', mimeType: 'text/plain', text: 'all lines' },
+          { uri: 'memo://blob', mimeType: 'image/png', blob: 'AAAABBBB' },
+        ],
+      })
+      const requested = h.requests.filter((entry) => entry.method === METHOD_MCP_RESOURCE)
+      expect(requested).toHaveLength(1)
+      expect(requested[0]?.params).toMatchObject({
+        server: 'demo-svc',
+        uri: 'memo://pair',
+        program_bytes: 32_768,
+      })
+      await expect(
+        run('mcp_res', { server: 'demo-svc', uri: 'memo://pair' }, { maxBytes: 8 }),
+      ).rejects.toMatchObject({
+        code: 'result_too_large',
+        data: { reason: 'program_bytes' },
+      })
+    } finally {
+      budget.close()
+    }
+  })
+
+  it('rechecks a queued receiver after revocation and refuses a rebound handle', async () => {
+    const h = createHarness()
+    const budget = makeBudget({ perAgent: 1 })
+    try {
+      await h.seed()
+      const run = programRunner(h.arcanist, budget)
+      const gate = h.holdRead('hold.txt')
+      const holding = run('fs.readFile', { path: 'hold.txt' })
+      await gate.entered
+      const queued = expect(run('fs.readFile', { path: 'queued.txt' })).rejects.toMatchObject({
+        code: 'target_denied',
+      })
+      expect(budget.snapshot().queued).toBe(1)
+      await h.access.registerManaged('parent', { permissions: { allow: [] } })
+      const sent = h.requests.length
+      gate.open()
+      await expect(holding).resolves.toBe('hello')
+      await queued
+      await expect(run('fs.readFile', { path: 'a.txt' })).rejects.toMatchObject({
+        code: 'target_denied',
+      })
+      expect(h.requests).toHaveLength(sent)
+
+      h.access.registerRoot('parent')
+      h.workspaces.set('alpha', [
+        { name: 'repo', path: '/roots/alpha/repo', registration: 'reg-alpha-2' },
+      ])
+      await expect(
+        h.call('ws_open', { target: 'node:alpha', path: '/roots/alpha/repo', name: 'repo' }),
+      ).resolves.not.toHaveProperty('isError')
+      const rebound = h.requests.length
+      await expect(run('fs.readFile', { path: 'a.txt' })).rejects.toMatchObject({
+        code: 'precondition_failed',
+        data: { reason: 'stale_registration' },
+      })
+      expect(h.requests).toHaveLength(rebound)
+      await expect(run('fs.readFile', { path: 'a.txt' }, { handle: 2 })).resolves.toBe('hello')
+    } finally {
+      budget.close()
+    }
+  })
+
+  it('refuses expired file evidence even after another Agent observes the unchanged file', async () => {
+    const h = createHarness()
+    const budget = makeBudget()
+    await h.seed()
+    vi.useFakeTimers()
+    try {
+      const first = programRunner(h.arcanist, budget)
+      const second = programRunner(h.arcanist, budget, 'child')
+      const path = { path: 'a.txt' }
+      const write = { ...path, content: 'replacement' }
+      await expect(first('fs.readFile', path)).resolves.toBe('hello')
+      vi.advanceTimersByTime(FS_WATCH_TTL_MS + 1)
+      await expect(second('fs.readFile', path)).resolves.toBe('hello')
+      const dispatched = h.requests.length
+      await expect(first('fs.writeFile', write)).rejects.toMatchObject({
+        code: 'precondition_failed',
+        data: { reason: 'watch_expired' },
+      })
+      expect(h.requests).toHaveLength(dispatched)
+      await expect(first('fs.readFile', path)).resolves.toBe('hello')
+      await expect(first('fs.writeFile', write)).resolves.toMatchObject({ version: 'v-written' })
+    } finally {
+      budget.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it('uses only complete observations from the current session to replace or remove a file', async () => {
+    let file: { body: string; updatedAt: number } | undefined = {
+      body: 'original\r\n',
+      updatedAt: 1,
+    }
+    const store: GlobalStorePort = {
+      async list() {
+        return []
+      },
+      async read(path) {
+        if (path !== 'AGENTS.md') return { body: 'other file', updatedAt: 1 }
+        if (file === undefined) throw new CoreError('path_invalid', 'not found')
+        return file
+      },
+      async write(_path, body, expected) {
+        if (expected === null && file !== undefined) {
+          throw new CoreError('precondition_failed', 'file already exists', {
+            reason: 'already_exists',
+          })
+        }
+        if (typeof expected === 'string' && expected !== String(file?.updatedAt)) {
+          throw new CoreError('precondition_failed', 'file changed', { reason: 'stale_version' })
+        }
+        return (file = { body, updatedAt: (file?.updatedAt ?? 0) + 1 })
+      },
+      async delete(path, proofFor) {
+        const expected = proofFor?.(path)
+        if (expected !== undefined && expected !== String(file?.updatedAt)) {
+          throw new CoreError('precondition_failed', 'file changed', { reason: 'stale_version' })
+        }
+        file = undefined
+      },
+    }
+    const h = createHarness(store)
+    const budget = makeBudget({ maxCalls: Number.POSITIVE_INFINITY })
+    try {
+      const run = programRunner(h.arcanist, budget)
+      const target = { target: 'global' }
+      const path = { path: 'AGENTS.md' }
+      await expect(run('fs.readFile', path, { ...target, maxBytes: 3 })).rejects.toMatchObject({
+        code: 'result_too_large',
+      })
+      await expect(run('fs.rm', path, target)).rejects.toMatchObject({
+        data: { reason: 'not_observed' },
+      })
+      await expect(
+        run('fs.writeFile', { ...path, content: 'unsafe' }, target),
+      ).rejects.toMatchObject({
+        data: { reason: 'already_exists' },
+      })
+      await expect(run('fs.readFile', path, target)).resolves.toBe('original\r\n')
+      const otherSession = programRunner(h.arcanist, budget)
+      await expect(otherSession('fs.rm', path, target)).rejects.toMatchObject({
+        data: { reason: 'not_observed' },
+      })
+      await store.write(path.path, 'external change')
+      await expect(run('fs.rm', path, target)).rejects.toMatchObject({
+        data: { reason: 'stale_version' },
+      })
+      await expect(
+        run('fs.writeFile', { ...path, content: 'stale' }, target),
+      ).rejects.toMatchObject({
+        data: { reason: 'stale_version' },
+      })
+      await expect(run('fs.readFile', path, target)).resolves.toBe('external change')
+      await expect(
+        run('fs.writeFile', { ...path, content: 'updated' }, target),
+      ).resolves.toMatchObject({ file: path.path })
+      await expect(run('fs.rm', path, target)).resolves.toEqual({ file: path.path, deleted: true })
+      expect(file).toBeUndefined()
+
+      await store.write(path.path, 'fresh incarnation')
+      await expect(run('fs.readFile', path, target)).resolves.toBe('fresh incarnation')
+      const directory = `skills/evidence/${'segment/'.repeat(500)}`
+      const distinct = Math.ceil(MAX_PROGRAM_BYTES / (2 * directory.length))
+      await Promise.all(
+        Array.from({ length: distinct }, (_, i) =>
+          run('fs.readFile', { path: `${directory}${i}.md` }, target),
+        ),
+      )
+      await expect(run('fs.rm', path, target)).rejects.toMatchObject({
+        data: { reason: 'not_observed' },
+      })
+      expect(file).toMatchObject({ body: 'fresh incarnation' })
+    } finally {
+      budget.close()
+    }
+  })
+})
 describe('dispatch B4 authority around the budget queue', () => {
   it('keeps a queued write on its pinned default while a new write uses the changed default', async () => {
     const h = createHarness()

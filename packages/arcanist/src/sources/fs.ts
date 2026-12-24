@@ -1,5 +1,6 @@
 import {
   METHOD_FS_DELETE,
+  METHOD_FS_DELETE_GUARDED,
   METHOD_FS_EDIT,
   METHOD_FS_LIST,
   METHOD_FS_READ,
@@ -11,15 +12,16 @@ import {
 
 import { CoreError } from '#arcanist/domain/errors'
 import { MemoryObservationStore } from '#arcanist/ports/types'
+import { programFs } from '#arcanist/program/context'
 import { imageProduced } from '#arcanist/render/image'
 import { continuation, pageText, textProduced } from '#arcanist/render/text'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { imageTransform } from '#arcanist/selection/core'
 import { assertSelector } from '#arcanist/selection/schema'
 import { programVersion } from '#arcanist/sources/program-version'
-import { withProgram } from '#arcanist/tools/produced'
+import { programOf, withProgram } from '#arcanist/tools/produced'
 
-import type { FsDeleteResult } from 'sigil'
+import type { FsDeleteResult, FsWriteResult } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
@@ -232,6 +234,7 @@ export function fsSource(
   observations: ObservationStore = new MemoryObservationStore(),
   call?: CallContext,
 ): FsSource {
+  const sdk = programFs(call)
   return {
     async read(scope, path, window: Window): Promise<Produced> {
       if (window.mode === 'img') {
@@ -262,12 +265,10 @@ export function fsSource(
         return imageProduced(stored)
       }
 
-      const stat = await rpc.request<StatResult>(
-        scope.node,
-        METHOD_FS_STAT,
-        scopeParams(scope, path),
-      )
-      if (stat.kind === 'directory') {
+      const kind =
+        sdk?.read ??
+        (await rpc.request<StatResult>(scope.node, METHOD_FS_STAT, scopeParams(scope, path))).kind
+      if (kind === 'directory') {
         assertSelector(READ_CAPABILITIES['read.directory'], window.selector)
         const list = await rpc.request<ListResult>(scope.node, METHOD_FS_LIST, {
           ...scopeParams(scope, path),
@@ -303,7 +304,7 @@ export function fsSource(
     },
 
     async write(scope, path, content) {
-      const result = await rpc.request<WriteResult>(scope.node, METHOD_FS_WRITE, {
+      const result = await rpc.request<FsWriteResult>(scope.node, METHOD_FS_WRITE, {
         ...scopeParams(scope, path),
         content,
         precondition: mutationPrecondition(observations, scope, path, call),
@@ -311,7 +312,13 @@ export function fsSource(
       // The answer's version is what the next mutation must name, so the map
       // follows every successful write without a second read.
       recordVersion(observations, scope, path, result.path, result.version)
-      return textProduced(result as unknown as Json, `wrote ${result.path}`)
+      const produced = textProduced(result as unknown as Json, `wrote ${result.path}`)
+      if (sdk === undefined) return produced
+      const { before: _before, after: _after, ...receipt } = result
+      return {
+        ...produced,
+        program: programOf(receipt as unknown as Json, call?.program?.maxBytes),
+      }
     },
 
     async edit(scope, path, op: EditOp) {
@@ -334,12 +341,35 @@ export function fsSource(
     },
 
     async delete(scope, path, recursive) {
-      const result = await rpc.request<FsDeleteResult>(scope.node, METHOD_FS_DELETE, {
-        ...scopeParams(scope, path),
-        recursive,
-      })
+      const removal = sdk?.removal
+      const expected =
+        removal === undefined ? undefined : programVersion(observations, scope, path, call)
+      const descendants = recursive ? removal?.descendants() : undefined
+      const result = await rpc.request<FsDeleteResult>(
+        scope.node,
+        removal === undefined ? METHOD_FS_DELETE : METHOD_FS_DELETE_GUARDED,
+        {
+          ...scopeParams(scope, path),
+          recursive,
+          ...(removal === undefined
+            ? {}
+            : {
+                guard: {
+                  ...(typeof expected === 'string' ? { version: expected } : {}),
+                  ...(descendants === undefined ? {} : { descendants }),
+                },
+              }),
+        },
+      )
       recordDeleted(observations, scope, path, result)
-      return textProduced(result, `deleted ${result.count} entries under ${result.path}`)
+      const produced = textProduced(result, `deleted ${result.count} entries under ${result.path}`)
+      if (sdk === undefined) return produced
+      const data = programOf(result, call?.program?.maxBytes)
+      const program =
+        data?.status === 'complete' && result.failed.length > 0
+          ? { ...data, status: 'partial' as const, reason: 'partial_delete' }
+          : data
+      return { ...produced, program }
     },
 
     async glob(scope, path, pattern, selector) {

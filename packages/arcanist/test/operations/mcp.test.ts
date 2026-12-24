@@ -214,6 +214,22 @@ describe('mcpResource', () => {
     expect(hostResource).toHaveBeenCalledWith('files', 'memo://a', ['2-2'])
     expect(resource).not.toHaveBeenCalled()
   })
+
+  it('passes programBytes to the host resource read only with a program budget', async () => {
+    const resource = vi.fn(ok)
+    const hostResource = vi.fn(ok)
+    const ctx = context(host, {
+      mcp: mcpWith({ resource, hostResource }),
+      program: { maxBytes: 4096 },
+    })
+
+    await mcpResource({ server: 'files', uri: 'memo://blob' }, ctx)
+
+    expect(hostResource).toHaveBeenCalledWith('files', 'memo://blob', undefined, {
+      programBytes: 4096,
+    })
+    expect(resource).not.toHaveBeenCalled()
+  })
 })
 
 describe('mcpToolDescribe', () => {

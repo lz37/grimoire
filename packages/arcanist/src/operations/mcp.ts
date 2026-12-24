@@ -53,7 +53,9 @@ export async function mcpResource(args: ValidatedArgs, ctx: OperationContext): P
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES['mcp.resource.text'], selector)
   if (ctx.target?.kind === 'global') {
-    return ctx.mcp.hostResource(server, uri, selector)
+    return ctx.program === undefined
+      ? ctx.mcp.hostResource(server, uri, selector)
+      : ctx.mcp.hostResource(server, uri, selector, { programBytes: ctx.program.maxBytes })
   }
   return ctx.mcp.resource(operationScope(ctx), server, uri, selector)
 }

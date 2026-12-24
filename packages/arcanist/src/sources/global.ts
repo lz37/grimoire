@@ -1,5 +1,6 @@
 import { CoreError } from '#arcanist/domain/errors'
 import { MemoryObservationStore } from '#arcanist/ports/types'
+import { programFs } from '#arcanist/program/context'
 import { continuation, pageFields, pageText, textProduced } from '#arcanist/render/text'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { readGlobalEntries } from '#arcanist/selection/core'
@@ -40,12 +41,28 @@ export function globalSource(
   call?: CallContext,
   observations: ObservationStore = new MemoryObservationStore(),
 ): GlobalSource {
+  const sdk = programFs(call)
   return {
     async list(prefix, selector) {
       const all = await store.list()
-      const root = prefix === undefined || prefix === '' || prefix === '.'
+      const root =
+        prefix === undefined ||
+        prefix === '' ||
+        prefix === '.' ||
+        (sdk?.read === 'directory' && prefix === './')
       const wanted = root ? '' : prefix.endsWith('/') ? prefix : `${prefix}/`
       const entries = root ? all : all.filter((row) => row.file.startsWith(wanted))
+      const path = root ? '.' : prefix
+      if (sdk?.read === 'directory') {
+        const file = path.endsWith('/') ? path.slice(0, -1) : path
+        if (all.some((row) => row.file === file)) {
+          throw new CoreError('path_invalid', `${path} is not a directory`, {
+            reason: 'not_a_directory',
+          })
+        }
+        const value = { path, files: entries, total: entries.length } as unknown as Json
+        return { value, program: programOf(value, call?.program?.maxBytes) }
+      }
       const { page, indices } = readGlobalEntries(
         entries.map((row): FsListEntry => ({ name: row.file, kind: 'file', size: row.bytes })),
         selector,
@@ -53,7 +70,6 @@ export function globalSource(
       // The document's own row is the virtual path the caller copies, even when
       // the listing was narrowed to a subdirectory; only `path` stays the
       // directory the caller asked for, so the continuation replays it verbatim.
-      const path = root ? '.' : prefix
       const files = indices.map((index) => {
         const row = entries[index]
         return { file: row.file, bytes: row.bytes, updatedAt: row.updatedAt }
@@ -78,6 +94,13 @@ export function globalSource(
     },
     async read(file, selector) {
       const row = await store.read(file)
+      const program = programOf(row.body, call?.program?.maxBytes)
+      if (sdk?.read === 'file') {
+        if (program?.status === 'complete') {
+          observations.record(GLOBAL_SCOPE, file, globalVersion(row.updatedAt))
+        }
+        return { value: { file, updatedAt: row.updatedAt }, program }
+      }
       const page = readLines(row.body, selector, READ_CAPABILITIES['global.read'])
       const notes =
         page.nextSelector === undefined
@@ -92,8 +115,6 @@ export function globalSource(
         truncated: page.truncated,
         ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
       }
-      const program =
-        call?.program === undefined ? undefined : programOf(row.body, call.program.maxBytes)
       const result = program === undefined ? display : { ...display, program }
       return withProgram(result, (shown, attached) => {
         // Only a successful, complete program read establishes the observation.
@@ -146,6 +167,23 @@ export function globalSource(
       )
     },
     async delete(file) {
+      const removal = sdk?.removal
+      if (removal !== undefined) {
+        let removed: string | undefined
+        await store.delete(file, (key) => {
+          const expected = removal.versionFor(key)
+          if (expected === undefined) {
+            throw new CoreError('precondition_failed', `read ${key} before removing it`, {
+              reason: 'not_observed',
+              path: key,
+            })
+          }
+          removed = key
+          return expected
+        })
+        if (removed !== undefined) observations.record(GLOBAL_SCOPE, removed, null)
+        return textProduced({ file, deleted: true }, `deleted ${file}`)
+      }
       // A delete may remove a unit (one file, or a skill directory's real
       // SKILL.md key). Remember every stored key that disappears before the
       // port drops it, so a later same-Agent guarded create sees absence for

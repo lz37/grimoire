@@ -1,0 +1,22 @@
+import type { ObservationStore } from '#arcanist/ports/types'
+import type { CallContext } from '#arcanist/tools/spec'
+
+/** Only the host dispatcher can select an SDK file operation or attach its observations. */
+export const PROGRAM_FS = Symbol('program.fs')
+
+interface ProgramFs {
+  readonly read?: 'file' | 'directory'
+  readonly observations: ObservationStore
+  readonly removal?: {
+    versionFor(path: string): string | undefined
+    descendants(): Readonly<Record<string, string>> | undefined
+  }
+}
+
+export type ProgramOptions = NonNullable<CallContext['program']> & {
+  readonly [PROGRAM_FS]?: ProgramFs
+}
+
+export function programFs(call: CallContext | undefined): ProgramFs | undefined {
+  return (call?.program)?.[PROGRAM_FS]
+}

@@ -337,6 +337,24 @@ describe('lsp operations', () => {
     })
   })
 
+  it('carries the program byte budget when a program lists code actions', async () => {
+    const query = vi.fn(async () => produced)
+    const ctx = context({
+      lsp: { list: vi.fn(), query },
+      program: { maxBytes: 4_096 },
+    })
+
+    await lspCodeActions({ path: 'src/a.ts', line: 3, symbol: 'import', timeout: 30 }, ctx)
+
+    expect(query).toHaveBeenCalledWith(scope, 'code_actions', {
+      path: 'src/a.ts',
+      line: 3,
+      symbol: 'import',
+      programBytes: 4_096,
+      deadlineMs: 30_000,
+    })
+  })
+
   it('renames by symbol and keeps an omitted apply for the node default', async () => {
     const { ctx, query } = recording()
 

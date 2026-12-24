@@ -1,3 +1,4 @@
+import { codeMode } from '#arcanist/operations/code-mode'
 import { fsOperations } from '#arcanist/operations/fs'
 import { jobOperations } from '#arcanist/operations/job'
 import { lspOperations } from '#arcanist/operations/lsp'
@@ -9,8 +10,8 @@ import { waitOperations } from '#arcanist/operations/wait'
 import { workspaceOperations } from '#arcanist/operations/workspace'
 import { defineOperations } from '#arcanist/tools/registry'
 
-/** The implemented P3 operations; P4–P9 add their own real implementations. */
 export const OPERATIONS = defineOperations([
+  ['code_mode.run', codeMode],
   ...Object.entries(fsOperations),
   ...Object.entries(jobOperations),
   ...Object.entries(lspOperations),

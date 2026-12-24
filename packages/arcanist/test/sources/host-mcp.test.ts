@@ -191,6 +191,51 @@ describe('host MCP plane', () => {
     })
   })
 
+  it('forwards the host resource program budget and keeps raw data separate', async () => {
+    const page = {
+      text: '1:partial',
+      first_line: 1,
+      last_line: 1,
+      total_lines: 2101,
+      truncated: true,
+      next_selector: ['folded:2-2101'],
+    }
+    const raw = {
+      contents: [
+        { uri: 'memo://text', mimeType: 'text/plain', text: 'all\nlines' },
+        { uri: 'memo://blob', mimeType: 'image/png', blob: 'AAAABBBB' },
+      ],
+    }
+    const resource = vi.fn(async () => ({
+      value: {
+        server: 'files',
+        contents: [
+          { uri: 'memo://text', mimeType: 'text/plain' },
+          { uri: 'memo://blob', mimeType: 'image/png' },
+        ],
+        page,
+      },
+      facts: mcpFacts,
+      program: { status: 'complete' as const, value: raw },
+    }))
+    const source = mcpSource(unusedRpc(), {
+      ...hostPort(vi.fn(), vi.fn()),
+      resource,
+    })
+
+    const outcome = await source.hostResource('files', 'memo://text', ['1-1'], {
+      programBytes: 4096,
+    })
+
+    expect(resource).toHaveBeenCalledWith('files', 'memo://text', ['1-1'], { programBytes: 4096 })
+    expect(outcome.program).toEqual({ status: 'complete', value: raw })
+    expect(outcome.value).not.toHaveProperty('program')
+    expect(outcome.value).toMatchObject({
+      value: { server: 'files', page },
+    })
+    expect(outcome.text).toContain('next: mcp_res')
+  })
+
   it('forwards global static resource pages with global continuations and no result id', async () => {
     const hostListingPage = {
       text: '1:| Server | Kind | Address | Name | Media type | Description |\n2:| --- | --- | --- | --- | --- | --- |\n3:| files | resource | memo://a |  |  |  |',

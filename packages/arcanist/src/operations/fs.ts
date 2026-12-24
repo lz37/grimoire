@@ -8,6 +8,7 @@ import {
 } from '#arcanist/operations/args'
 import { readStored } from '#arcanist/operations/result'
 import { operationScope } from '#arcanist/operations/scope'
+import { programFs } from '#arcanist/program/context'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { parseImageSelector } from '#arcanist/selection/core'
 import { assertSelector } from '#arcanist/selection/schema'
@@ -38,7 +39,8 @@ export const fsRead: Operation = async (args, ctx) => {
   const selector = optionalStrings(args, 'selector')
   if (ctx.target?.kind === 'global') {
     const path = globalPath(args)
-    if (isGlobalDirectory(path)) {
+    const kind = programFs(ctx)?.read
+    if (kind === 'directory' || (kind === undefined && isGlobalDirectory(path))) {
       assertSelector(READ_CAPABILITIES['global.list'], selector)
       return ctx.global.list(path, selector)
     }

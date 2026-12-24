@@ -219,6 +219,48 @@ describe('lsp source', () => {
     })
   })
 
+  it('forwards the program budget and keeps structured code-action choices beside the page', async () => {
+    const program = {
+      status: 'complete' as const,
+      value: {
+        workspace: 'proj',
+        path: 'src/a.ts',
+        actions: [{ title: 'Organize imports', kind: 'source', has_edit: true }],
+      },
+    }
+    const result = {
+      workspace: 'proj',
+      path: 'src/a.ts',
+      page: page('## ra (1 action)\n\n| # | Title |\n| --- | --- |\n| 1 | Organize imports |'),
+      program,
+    }
+    const { port, calls } = makeRpc(() => result)
+    const source = lspSource(port)
+
+    const outcome = await source.query(scope, 'code_actions', {
+      path: 'src/a.ts',
+      line: 1,
+      column: 1,
+      programBytes: 4_096,
+      deadlineMs: 30_000,
+    })
+
+    expect(outcome.program).toEqual(program)
+    expect(outcome.value).toEqual({
+      workspace: 'proj',
+      path: 'src/a.ts',
+      page: result.page,
+    })
+    expect(outcome.text).toContain('| 1 | Organize imports |')
+    expect(calls[0]?.params).toEqual({
+      workspace: 'proj',
+      path: 'src/a.ts',
+      line: 1,
+      column: 1,
+      program_bytes: 4_096,
+    })
+  })
+
   it('continues the native status and capability pages without changing their scope', async () => {
     const status = {
       workspace: 'proj',

@@ -244,6 +244,7 @@ export class ProgramBudget {
   private turn = 0
   private seq = 0
   private endCode: EndCode | undefined
+  private draining = false
   private timedOut = false
 
   constructor(options: ProgramBudgetOptions) {
@@ -314,7 +315,7 @@ export class ProgramBudget {
       signal: input.signal,
       bytes: input.bytes ?? 0,
     }
-    if (this.endCode !== undefined) {
+    if (this.endCode !== undefined || this.draining) {
       // A new request after shutdown was never queued or admitted.
       this.rejected += 1
       throw this.endError()
@@ -360,6 +361,14 @@ export class ProgramBudget {
       nodes: keySnapshots(this.nodes),
       services: keySnapshots(this.services),
     }
+  }
+
+  /** Seal admission without cancelling operations already holding slots. */
+  sealAdmission(): number {
+    this.draining = true
+    const pending = this.queue.length
+    this.cancelWaiting(this.endError())
+    return pending
   }
 
   /** End the program early: refuse new calls and cancel queued and active ones. */
@@ -627,23 +636,27 @@ export class ProgramBudget {
     this.removeOverallListener = undefined
     const error = this.endError()
     this.controller.abort(error)
-    const queued = this.queue.splice(0, this.queue.length)
-    for (const waiter of queued) {
-      waiter.cleanup()
-      this.noteQueuedCancellation(waiter.request)
-      waiter.reject(error)
-    }
+    this.cancelWaiting(error)
     for (const state of this.active) {
       this.markCancelled(state)
       state.controller.abort(error)
     }
   }
 
+  private cancelWaiting(error: BudgetError): void {
+    for (const waiter of this.queue) {
+      waiter.cleanup()
+      this.noteQueuedCancellation(waiter.request)
+      waiter.reject(error)
+    }
+    this.queue.length = 0
+  }
+
   private endError(): BudgetError {
     if (this.endCode === 'timeout') {
       return new BudgetError('timeout', 'program budget deadline exceeded')
     }
-    if (this.endCode === 'closed') {
+    if (this.endCode === 'closed' || (this.draining && !this.endCode)) {
       return new BudgetError('closed', 'program budget is closed')
     }
     return new BudgetError('aborted', 'program budget was aborted')

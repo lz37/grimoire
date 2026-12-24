@@ -257,9 +257,10 @@ function projectOutcome(contract: ToolContract, produced: Produced): Produced {
   if (produced.execution?.stored !== undefined && !contract.resultable) {
     throw new Error(`contract ${contract.name}: stored a result but is not resultable`)
   }
-  // Only Grimoire's own envelopes reserve result_id / next_selector. MCP
-  // applications can legitimately return both, without creating a handle.
-  if (contract.adapter !== 'mcp.tool_call') assertSelection(contract, produced.value)
+  // Application data from MCP and user programs cannot create continuations.
+  if (contract.adapter !== 'mcp.tool_call' && contract.adapter !== 'code_mode.run') {
+    assertSelection(contract, produced.value)
+  }
   const declared = syncKinds(contract)
   const given = produced.advisories ?? []
   const advisories: readonly Advisory[] =

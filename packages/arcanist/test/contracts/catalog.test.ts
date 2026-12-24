@@ -175,11 +175,12 @@ describe('tool contract catalog', () => {
   })
 
   it('pins the frozen tool sets', () => {
-    expect(CONTRACTS).toHaveLength(40)
-    expect(new Set(CONTRACTS.map((entry) => entry.name)).size).toBe(40)
-    expect(new Set(CONTRACTS.map((entry) => entry.adapter)).size).toBe(40)
+    expect(CONTRACTS).toHaveLength(41)
+    expect(new Set(CONTRACTS.map((entry) => entry.name)).size).toBe(41)
+    expect(new Set(CONTRACTS.map((entry) => entry.adapter)).size).toBe(41)
     expect(CONTRACTS.filter((entry) => entry.nextSelectable)).toHaveLength(23)
     expect(CONTRACTS.filter((entry) => entry.resultable).map((entry) => entry.name)).toEqual([
+      'code_mode',
       'lsp_request',
       'mcp_tool_call',
       'shell',
@@ -196,7 +197,7 @@ describe('tool contract catalog', () => {
         entry.executionParameter,
       ]),
     ).toEqual([['shell', 'run_in_background']])
-    expect(CONTRACTS.filter((entry) => entry.execution === 'sync')).toHaveLength(38)
+    expect(CONTRACTS.filter((entry) => entry.execution === 'sync')).toHaveLength(39)
     for (const entry of CONTRACTS) {
       if (entry.execution === 'by_parameter') continue
       expect(entry.executionParameter).toBeNull()
@@ -371,6 +372,12 @@ describe('tool contract catalog', () => {
       maximum: 600_000,
     })
     expect(contract('wait').parameters.properties.timeout).not.toHaveProperty('default')
+    expect(contract('code_mode').parameters.properties.timeout).toMatchObject({
+      type: 'integer',
+      minimum: 1,
+      maximum: 2_147_478_647,
+    })
+    expect(contract('code_mode').parameters.properties.timeout).not.toHaveProperty('default')
   })
 
   it('extracts target kinds and selector profiles without schema leakage', () => {

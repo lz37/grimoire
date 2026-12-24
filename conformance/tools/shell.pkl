@@ -3,7 +3,10 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "shell"
   description =
-    "Run one command in a fresh shell; workdir is relative for a ws target, absolute otherwise, and may be omitted for the target's default. run_in_background=true returns a job id and pushes a completion notice when done. To read output, use `read` with {target: \"result\", path: \"<opaque-id>\", selector?}. Keep the original target and id for job control. Use `wait` to block for jobs and subagents."
+    """
+    Run a command or script in a fresh shell. Scripts can use injected MCP and workspace LSP commands by name: `toolcall ls` lists them, `--help` shows arguments, `--json` returns data for pipelines.
+    workdir is relative for a ws target, absolute otherwise, and may be omitted for the target's default. run_in_background=true returns a job id and pushes a completion notice when done. To read output, use `read` with {target: "result", path: "<opaque-id>", selector?}. Keep the original target and id for job control. Use `wait` to block for jobs and subagents.
+    """
   adapter = "shell.run"
   execution = "by_parameter"
   execution_parameter = "run_in_background"

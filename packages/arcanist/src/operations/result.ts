@@ -37,7 +37,8 @@ export function resultPath(args: ValidatedArgs): string {
  * capability; an issued opaque path reads one page through the content
  * capability. Neither path resolves an execution target, reads or changes a
  * default, touches a file, or records a file observation. The source owns
- * ownership, current permission, and page selection.
+ * Agent ownership, stored identity, and page selection; a historical result
+ * read is not a current write-version proof.
  */
 export const readStored: Operation = async (args, ctx) => {
   const path = resultPath(args)

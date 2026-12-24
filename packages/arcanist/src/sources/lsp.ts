@@ -268,6 +268,7 @@ function paramsOf(op: LspOp, workspace: string, input: LspInput): Record<string,
         ...(input.query === undefined ? {} : { query: input.query }),
         ...(input.apply === undefined ? {} : { apply: input.apply }),
         ...(input.selector === undefined ? {} : { selector: input.selector }),
+        ...(input.programBytes === undefined ? {} : { program_bytes: input.programBytes }),
       }
     case 'diagnostics':
       return {

@@ -1,7 +1,6 @@
 import { isSigilError, METHOD_RESULT_LIST } from 'sigil'
 
 import { CoreError } from '#arcanist/domain/errors'
-import { evaluateTarget } from '#arcanist/domain/permissions'
 import { parseTarget } from '#arcanist/domain/target'
 
 import type { ResultInfo, ResultListResult } from 'sigil'
@@ -91,13 +90,11 @@ export class ResultIndex {
   readonly #ports: RuntimePorts
   readonly #catalog: WorkspaceLocator
   readonly #store: ResultIndexStore | null
-  readonly #started: number
   readonly #recovered = new Map<string, number>()
   readonly #admissions = new Map<string, Set<Promise<void>>>()
 
   constructor(ports: RuntimePorts, catalog: WorkspaceLocator) {
     this.#ports = ports
-    this.#started = Math.floor(ports.clock.now() / 1000)
     this.#catalog = catalog
     this.#store = ports.resultIndex === undefined ? volatileIndex() : ports.resultIndex
   }
@@ -123,13 +120,15 @@ export class ResultIndex {
     }
   }
 
-  #place(agent: string, entry: ResultEntry): ResultPlace | undefined {
-    const access = this.#ports.access.get(agent)
-    if (access === undefined || !live(entry, this.#ports.clock.now())) return undefined
+  /**
+   * The one owner already owns the entry; visibility is not a second grant.
+   * Only the stored physical identity and lifetime decide whether it can still
+   * be addressed, never the source target's current permissions.
+   */
+  #place(entry: ResultEntry): ResultPlace | undefined {
+    if (!live(entry, this.#ports.clock.now())) return undefined
     const target = parseTarget(entry.target)
-    if (target.kind === 'global') {
-      return evaluateTarget(access.permissions, target) === 'allow' ? target : undefined
-    }
+    if (target.kind === 'global') return target
     const registry = this.#ports.registry
     if (!entry.nodeId || !entry.storeId) return undefined
     // Only a confirmed offline node may lack proof: keep its listing and let
@@ -139,10 +138,7 @@ export class ResultIndex {
     if (!offline && registry.resultRetention?.(entry.nodeId)?.store_id !== entry.storeId)
       return undefined
     if (target.kind === 'node') {
-      return registry.nodeId(target.node) === entry.nodeId &&
-        evaluateTarget(access.permissions, target) === 'allow'
-        ? { node: target.node }
-        : undefined
+      return registry.nodeId(target.node) === entry.nodeId ? { node: target.node } : undefined
     }
     // Persistent ResultOwner uses canonical root + alias, not the lifetime of
     // the running workspace. The read itself pins the current registration.
@@ -151,8 +147,7 @@ export class ResultIndex {
       location.kind !== 'unique' ||
       location.path !== entry.root ||
       (location.nodeId !== undefined && location.nodeId !== entry.nodeId) ||
-      registry.nodeId(location.node) !== entry.nodeId ||
-      evaluateTarget(access.permissions, target, location.node) !== 'allow'
+      registry.nodeId(location.node) !== entry.nodeId
     )
       return undefined
     return { node: location.node, workspace: target.workspace, root: location.path }
@@ -172,6 +167,33 @@ export class ResultIndex {
     if (origin.target === 'global') return 0
     if (!origin.nodeId || !origin.storeId) return undefined
     return this.#ports.registry.onlineGeneration?.(origin.nodeId)
+  }
+
+  #storeMatches(origin: Origin): boolean {
+    if (origin.target === 'global') return true
+    if (!origin.nodeId || !origin.storeId) return false
+    if (this.#ports.registry.resultRetention?.(origin.nodeId)?.store_id !== origin.storeId)
+      return false
+    return true
+  }
+
+  /** The captured physical identity still names the same resource after an await. */
+  #identityValid(origin: Origin, target: ResolvedTarget, generation: number): boolean {
+    if (this.#generation(origin) !== generation || !this.#storeMatches(origin)) return false
+    if (origin.target === 'global') return true
+    if (target.kind === 'global' || !origin.nodeId) return false
+    if (this.#ports.registry.nodeId(target.node) !== origin.nodeId) return false
+    if (target.kind === 'workspace') {
+      const location = this.#catalog.locate(target.workspace)
+      if (
+        location.kind !== 'unique' ||
+        location.node !== target.node ||
+        location.path !== origin.root ||
+        (location.nodeId !== undefined && location.nodeId !== origin.nodeId)
+      )
+        return false
+    }
+    return true
   }
 
   /** One owner-scoped metadata page per admission, only on explicit inspection. */
@@ -195,7 +217,7 @@ export class ResultIndex {
         // A ping-only node never produced results; an offline inspection must not consume recovery.
         if (
           !info?.online ||
-          this.#generation(origin) !== generation ||
+          !this.#identityValid(origin, target, generation) ||
           (info.capabilities &&
             !info.capabilities.some(
               (capability) =>
@@ -206,14 +228,21 @@ export class ResultIndex {
           return
         }
       }
-      dispatch.check()
       const selector = ['-64']
       let page: ResultListResult | undefined
       if (target.kind === 'global') {
         page = await this.#ports.hostResults?.list(agent, selector)
       } else {
-        const binding = dispatch.binding(target.node)
-        if (!binding || (target.kind === 'workspace' && !binding.registration)) return forget()
+        if (!origin.nodeId || !this.#identityValid(origin, target, generation)) return forget()
+        const binding = {
+          node_id: origin.nodeId,
+          ...(target.kind === 'workspace'
+            ? {
+                workspace: target.workspace,
+                ...(origin.registration === undefined ? {} : { registration: origin.registration }),
+              }
+            : {}),
+        }
         page = await this.#ports.rpc.request<ResultListResult>(
           target.node,
           METHOD_RESULT_LIST,
@@ -221,17 +250,23 @@ export class ResultIndex {
           { agent, binding, deadlineMs: 2000, signal: call.signal },
         )
       }
-      if (!page?.results.length || this.#generation(origin) !== generation) return
-      dispatch.check()
+      if (!this.#identityValid(origin, target, generation)) return forget()
+      if (!page?.results.length) return
       const now = this.#ports.clock.now()
       const rows = this.#load(agent)
       const known = new Map(rows.map((row, index) => [row.source, index]))
-      const retention = this.#retention(origin)
       let changed: ResultEntry[] | undefined
       for (const item of page.results.slice(-64)) {
         if (!item.id || item.created_s <= 0) continue
         const source = sourceOf(origin, item.id)
         const index = known.get(source)
+        // Only an address this owner registered is reconcilable. Provider files
+        // without trusted ownership are never claimed or given a path here.
+        if (index === undefined) continue
+        const prior = (changed ?? rows)[index]
+        // A restart can seal a job without sending its terminal notice. Do
+        // not renew the lease on inspection or revive a retired address.
+        if (prior.closed || !item.closed || !live(prior, now)) continue
         const facts = {
           createdMs: Math.min(now, item.created_s * 1000),
           touchedMs: Math.min(now, item.last_read_s * 1000),
@@ -239,33 +274,12 @@ export class ResultIndex {
           bytes: item.bytes,
           lines: item.lines,
         }
-        if (index !== undefined) {
-          const prior = (changed ?? rows)[index]
-          // A restart can seal a job without sending its terminal notice. Do
-          // not renew the lease on inspection or revive a retired address.
-          if (prior.closed || !item.closed || !live(prior, now)) continue
-          changed ??= rows.slice()
-          changed[index] = {
-            ...prior,
-            ...facts,
-            createdMs: Math.min(prior.createdMs, facts.createdMs),
-          }
-          continue
-        }
-        // Only pre-deployment files. New failed registrations and notices cannot mint a second path.
-        if (item.created_s >= this.#started || (changed ?? rows).length >= MAX_ENTRIES) continue
-        const entry = {
-          ...origin,
-          ...retention,
-          ...facts,
-          source,
-          path: crypto.randomUUID().replaceAll('-', ''),
-          localId: item.id,
-        }
-        if (!live(entry, now)) continue
         changed ??= rows.slice()
-        known.set(source, changed.length)
-        changed.push(entry)
+        changed[index] = {
+          ...prior,
+          ...facts,
+          createdMs: Math.min(prior.createdMs, facts.createdMs),
+        }
       }
       if (changed && !this.#save(agent, changed)) throw resultUnavailable()
     } catch (error) {
@@ -294,12 +308,14 @@ export class ResultIndex {
     const entry = {
       ...origin,
       ...this.#retention(origin),
-      ...facts,
       path,
       localId,
       source,
       createdMs: Math.min(now, facts.createdMs ?? now),
       touchedMs: now,
+      bytes: facts.bytes,
+      lines: facts.lines,
+      closed: facts.closed,
     }
     if (!live(entry, now)) return undefined
     entries.push(entry)
@@ -309,7 +325,7 @@ export class ResultIndex {
   list(agent: string): ResultInfo[] {
     const visible: ResultInfo[] = []
     for (const entry of this.#load(agent)) {
-      if (this.#place(agent, entry) === undefined) continue
+      if (this.#place(entry) === undefined) continue
       visible.push({
         id: entry.path,
         bytes: entry.bytes,
@@ -325,7 +341,7 @@ export class ResultIndex {
   resolve(agent: string, path: string): { entry: ResultEntry; place: ResultPlace } {
     const entry = this.#load(agent).find((row) => row.path === path)
     if (entry === undefined) throw resultUnavailable()
-    const place = this.#place(agent, entry)
+    const place = this.#place(entry)
     if (place === undefined) throw resultUnavailable()
     return { entry, place }
   }
@@ -414,7 +430,7 @@ export class ResultIndex {
             touchedMs: Math.min(now, job.completed_ms ?? now),
           }
       if (!entry.closed && !this.#save(agent, rows.with(index, update))) return undefined
-      const place = this.#place(agent, update)
+      const place = this.#place(update)
       return place !== undefined && !('kind' in place) && place.node === node
         ? entry.path
         : undefined

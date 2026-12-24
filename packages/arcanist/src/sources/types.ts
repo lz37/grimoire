@@ -4,6 +4,7 @@ import type { Scope } from '#arcanist/domain/scope'
 import type { Window } from '#arcanist/domain/window'
 import type {
   HostMcpCallOptions,
+  HostMcpResourceOptions,
   ResultReadInput,
   WorkspaceCloseOptions,
   WorkspaceOpenOptions,
@@ -65,6 +66,8 @@ export interface LspInput {
   readonly payload?: unknown
   readonly selector?: readonly string[]
   readonly deadlineMs?: number
+  /** Structured program byte budget for LSP answers that support one. */
+  readonly programBytes?: number
 }
 
 /**
@@ -216,7 +219,12 @@ export interface McpSource {
    */
   hostList(server?: string, selector?: readonly string[]): Promise<Produced>
   hostResources(server: string, selector?: readonly string[]): Promise<Produced>
-  hostResource(server: string, uri: string, selector?: readonly string[]): Promise<Produced>
+  hostResource(
+    server: string,
+    uri: string,
+    selector?: readonly string[],
+    options?: HostMcpResourceOptions,
+  ): Promise<Produced>
   hostDescribe(server: string, tool: string, selector?: readonly string[]): Promise<Produced>
   hostReload(server: string | undefined, timeout: number): Promise<Produced>
   /**
