@@ -181,9 +181,10 @@ export interface GlobalStore {
   /**
    * Remove one stored key.
    * @param path - path inside the global layer; must pass the whitelist.
+   * @param expected - if supplied, the stored version must still match.
    * @returns whether the key existed.
    */
-  remove(path: string): Promise<boolean>
+  remove(path: string, expected?: string): Promise<boolean>
 }
 
 /** The record shape the domain stores: the body and its write stamp. */
@@ -630,6 +631,16 @@ function serializeOnTable<Outcome>(
   return next
 }
 
+function assertRemovalVersion(
+  path: string,
+  record: GlobalRecord | undefined,
+  expected: string | undefined,
+): void {
+  if (expected !== undefined && (record === undefined || String(record.updatedAt) !== expected)) {
+    refuseWrite({ kind: 'stale_version', path, expected })
+  }
+}
+
 /** Remember one published stamp so a later incarnation of the key cannot reuse it. */
 function rememberFloor(table: GlobalTableLike, key: string, updatedAt: number): void {
   let floors = TABLE_FLOORS.get(table)
@@ -689,13 +700,14 @@ export class DomainGlobalStore implements GlobalStore {
     })
   }
 
-  async remove(path: string): Promise<boolean> {
+  async remove(path: string, expected?: string): Promise<boolean> {
     const plan = planRemove(path)
     if (!plan.ok) refuseWrite(plan.error)
     const key = plan.value
     return serializeOnTable(this.#table, async () => {
       const raw = this.#table.get(key)
       const record = raw === undefined ? undefined : globalRecord(raw)
+      assertRemovalVersion(path, record, expected)
       const removed = await this.#table.delete(key)
       if (removed && record !== undefined) rememberFloor(this.#table, key, record.updatedAt)
       return removed
@@ -783,12 +795,13 @@ export class MemoryGlobalStore implements GlobalStore {
     return toGlobalFile(plan.value.record)
   }
 
-  async remove(path: string): Promise<boolean> {
+  async remove(path: string, expected?: string): Promise<boolean> {
     const plan = planRemove(path)
     if (!plan.ok) refuseWrite(plan.error)
     const key = plan.value
     const raw = this.#files.get(key)
     const record = raw === undefined ? undefined : globalRecord(raw)
+    assertRemovalVersion(path, record, expected)
     const removed = this.#files.delete(key)
     if (removed && record !== undefined) this.#remember(key, record.updatedAt)
     return removed

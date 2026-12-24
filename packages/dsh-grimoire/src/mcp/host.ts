@@ -1,6 +1,3 @@
-import { readFile } from 'node:fs/promises'
-import { fileURLToPath } from 'node:url'
-
 import {
   CoreError,
   READ_CAPABILITIES,
@@ -10,13 +7,18 @@ import {
   readMcpResource,
   readMcpResources,
 } from 'arcanist'
-import { loadSchemaTs, SchemaTsError } from 'schema-ts'
 import { DEFAULT_RESULT_BYTES } from 'sigil'
 
 import { REASON_MCP_RELOAD_IN_PROGRESS } from '#dsh-grimoire/mcp/runtime'
+import { renderSchema } from '#dsh-grimoire/mcp/schema'
 
-import type { HostMcpCallOptions, Json, McpAddressFact, McpResourcePartFact } from 'arcanist'
-import type { SchemaTs } from 'schema-ts'
+import type {
+  HostMcpCallOptions,
+  HostMcpResourceOptions,
+  Json,
+  McpAddressFact,
+  McpResourcePartFact,
+} from 'arcanist'
 import type {
   FactPart,
   FactPartKind,
@@ -122,9 +124,16 @@ export interface HostMcpAdapter {
    *
    * Static: the answer is `McpResult` with no `id`, and its text is paged by the
    * shared line driver with a real continuation. Nothing here ever produces a
-   * stored result a caller could only open with `result`.
+   * stored result a caller could only open with `result`. When `options`
+   * requests program data, `program` carries the raw upstream resource result,
+   * including every text and base64 blob part, bounded or explicitly limited.
    */
-  resource(server: string, uri: string, selector?: readonly string[]): Promise<McpResult>
+  resource(
+    server: string,
+    uri: string,
+    selector?: readonly string[],
+    options?: HostMcpResourceOptions,
+  ): Promise<McpResult>
   /**
    * One tool's exact catalog entry, plus its model-facing page.
    *
@@ -155,20 +164,6 @@ export interface HostMcpAdapter {
     server: string | undefined,
     options: HostMcpReloadOptions,
   ): Promise<readonly McpReloadOutcome[]>
-}
-
-/** The schema-shaped half of one tool description. */
-export interface HostMcpToolSchema {
-  /** Configured server name, which qualifies the rendered type. */
-  readonly server: string
-  /** Tool name as the catalog spells it. */
-  readonly name: string
-  /** The server's own description, when it wrote one. */
-  readonly description?: string
-  /** The tool's `inputSchema`; `{}` when the server omitted it. */
-  readonly input_schema: Json
-  /** The tool's `outputSchema`, when present. */
-  readonly output_schema?: Json
 }
 
 /** One tool as `mcp_tool_describe` needs it on the `global` target. */
@@ -493,34 +488,6 @@ function pagedResource(
 }
 
 /**
- * One tool's schema-shaped half, without rendering anything.
- *
- * The fields are the shared renderer's input: the server that qualifies the
- * type, the tool's own name and description, and its raw schemas. A missing
- * `inputSchema` becomes `{}` exactly as the node's renderer reads it.
- *
- * @param server - configured server name.
- * @param tool - the exact catalog entry.
- * @returns the renderer's input shape.
- */
-function toolSchemaOf(server: string, tool: McpTool): HostMcpToolSchema {
-  const row = recordOf(tool) ?? {}
-  const name = row['name']
-  const description = row['description']
-  // The runtime already normalized this catalog entry to lossless JSON, so the
-  // schemas are safe to hand to the shared renderer without re-parsing them.
-  const inputSchema = (row['inputSchema'] ?? {}) as Json
-  const outputSchema = row['outputSchema'] === undefined ? undefined : (row['outputSchema'] as Json)
-  return {
-    server,
-    name: typeof name === 'string' ? name : '',
-    ...(typeof description === 'string' ? { description } : {}),
-    input_schema: inputSchema,
-    ...(outputSchema === undefined ? {} : { output_schema: outputSchema }),
-  }
-}
-
-/**
  * The host plane is the `global` target, so its reload timeout says so.
  *
  * The runtime names the reason and the budget; the target is this adapter's own
@@ -545,55 +512,6 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
   const started = Promise.resolve(options.runtime)
   const inlineBytes = options.inlineBytes ?? DEFAULT_RESULT_BYTES
   const results = options.results
-  let sharedRenderer: Promise<SchemaTs> | undefined
-  function schemaRenderer(): Promise<SchemaTs> {
-    sharedRenderer ??= (async () => {
-      const wasm = await readFile(fileURLToPath(import.meta.resolve('schema-ts/wasm')))
-      return loadSchemaTs({ wasm })
-    })()
-    return sharedRenderer
-  }
-
-  /**
-   * Render one tool's document with the shared schema-ts core.
-   *
-   * A renderer failure is this plane's `schema_render_failed`, never a bare
-   * string: the caller asked for a document this deployment could not produce.
-   *
-   * @param server - configured server name.
-   * @param tool - tool name as the catalog spells it.
-   * @param schema - the renderer's input shape.
-   * @returns the rendered document, still unpaged.
-   */
-  async function renderedSchema(
-    server: string,
-    tool: string,
-    schema: HostMcpToolSchema,
-  ): Promise<string> {
-    try {
-      const renderer = await schemaRenderer()
-      return renderer.renderMcpDescribe({
-        server: schema.server,
-        name: schema.name,
-        ...(schema.description === undefined ? {} : { description: schema.description }),
-        inputSchema: schema.input_schema,
-        ...(schema.output_schema === undefined ? {} : { outputSchema: schema.output_schema }),
-      })
-    } catch (thrown) {
-      const detail = thrown instanceof Error ? thrown.message : String(thrown)
-      const schemaError = thrown instanceof SchemaTsError ? thrown.code : 'wasm_unavailable'
-      throw new CoreError(
-        'upstream_error',
-        `schema-ts could not describe ${server}/${tool}: ${detail}`,
-        {
-          reason: 'schema_render_failed',
-          server,
-          tool,
-          schema_error: schemaError,
-        },
-      )
-    }
-  }
 
   /**
    * File one answer under the caller's own result store, or hand it back whole.
@@ -757,12 +675,19 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
       return { servers, page: page.page }
     },
 
-    async resource(server: string, uri: string, selector?: readonly string[]): Promise<McpResult> {
+    async resource(
+      server: string,
+      uri: string,
+      selector?: readonly string[],
+      options?: HostMcpResourceOptions,
+    ): Promise<McpResult> {
       const runtime = await started
       const answer = await runtime.readResource(server, uri)
       // Static: the runtime hands back the server's own answer and this page is
       // the shared layout's decision, so the result carries no `id` at all.
-      return pagedResource(answer, server, selector)
+      const result = pagedResource(answer, server, selector)
+      const program = programOf(answer, options?.programBytes)
+      return program === undefined ? result : { ...result, program }
     },
 
     async describe(
@@ -772,7 +697,7 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
     ): Promise<HostMcpToolDescription> {
       const runtime = await started
       const entry = await runtime.describeTool(server, tool)
-      const sdk = await renderedSchema(server, tool, toolSchemaOf(server, entry))
+      const sdk = await renderSchema(server, entry, 'direct')
       // The document is schema-ts's own text; this only reads one page of it,
       // so the node and the host page the same bytes with the same driver.
       const page = readLinePage(sdk, selector, READ_CAPABILITIES['mcp.tool_describe'])

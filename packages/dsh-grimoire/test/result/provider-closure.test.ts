@@ -12,7 +12,11 @@ import { join } from 'node:path'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { createHostResultProvider } from '#dsh-grimoire/result/provider'
+import {
+  PROGRAM_INLINE_BYTES,
+  createHostResultProvider,
+  storeProgramOutput,
+} from '#dsh-grimoire/result/provider'
 
 import type * as NodeFs from 'node:fs'
 
@@ -88,6 +92,29 @@ describe('foreground stream closure', () => {
       const listed = await provider.list('agent-a')
       expect(listed.results).toHaveLength(1)
       expect(listed.results[0]?.closed).toBe(false)
+    } finally {
+      provider.close()
+    }
+  })
+
+  it('throws from storeProgramOutput when the spill cannot be created', async () => {
+    const warnings: string[] = []
+    const provider = createHostResultProvider({
+      path: freshRoot(),
+      log: { warn: (message) => warnings.push(message) },
+    })
+    try {
+      fsControl.failOpens = true
+      let failure: unknown
+      try {
+        storeProgramOutput(provider, 'agent-a', 'y'.repeat(PROGRAM_INLINE_BYTES + 1))
+      } catch (thrown) {
+        failure = thrown
+      }
+      fsControl.failOpens = false
+      expect(failure).toMatchObject({ code: 'gone', data: { reason: 'result_unavailable' } })
+      expect(warnings.some((warning) => warning.includes('stream write failed'))).toBe(true)
+      expect((await provider.list('agent-a')).results).toEqual([])
     } finally {
       provider.close()
     }

@@ -775,6 +775,68 @@ describe('createHostMcpPort resources', () => {
     expect(answer.facts.total_lines).toBe(3)
   })
 
+  it('returns raw resource contents as bounded program data for binary and multi-page text', async () => {
+    const document = Array.from({ length: 2100 }, (_value, index) => `line ${index + 1}`).join('\n')
+    const blob = Buffer.from('abcd').toString('base64')
+    const rawContents = [
+      { uri: 'doc:///long', mimeType: 'text/plain', text: document },
+      { uri: 'bin:///blob', mimeType: 'image/png', blob },
+    ]
+    const alpha = await linkServer('alpha', (server) => {
+      server.registerResource('long', 'doc:///long', { mimeType: 'text/plain' }, () => ({
+        contents: [
+          { uri: 'doc:///long', mimeType: 'text/plain', text: document },
+          { uri: 'bin:///blob', mimeType: 'image/png', blob },
+        ],
+      }))
+    })
+    const { port } = await host([alpha])
+
+    const plain = await port.resource('alpha', 'doc:///long')
+    expect(plain.program).toBeUndefined()
+
+    const complete = await port.resource('alpha', 'doc:///long', undefined, {
+      programBytes: 128_000,
+    })
+    expect(complete.id).toBeUndefined()
+    const page = recordOf(recordOf(complete.value)['page'])
+    expect(page).toMatchObject({
+      first_line: 1,
+      last_line: 2000,
+      total_lines: 2101,
+      truncated: true,
+    })
+    expect(page['next_selector']).toEqual(['folded:2001-2101'])
+    const program = recordOf(complete.program)
+    expect(program['status']).toBe('complete')
+    expect(program).not.toHaveProperty('reason')
+    const raw = recordOf(program['value'])
+    expect(raw['contents']).toEqual(rawContents)
+
+    // The display page may substitute a placeholder for the blob, but the raw
+    // program value still carries the actual base64 payload.
+    const binaryView = await port.resource('alpha', 'doc:///long', ['2101-2101'], {
+      programBytes: 128_000,
+    })
+    expect(recordOf(recordOf(binaryView.value)['page'])['text']).toBe(
+      '2101:[Binary content: image/png, 8 base64 chars]',
+    )
+    expect(recordOf(recordOf(binaryView.program)['value'])['contents']).toEqual(rawContents)
+
+    const size = Buffer.byteLength(JSON.stringify(raw))
+    const exact = await port.resource('alpha', 'doc:///long', undefined, { programBytes: size })
+    expect(exact.program).toEqual({ status: 'complete', value: raw })
+    const over = await port.resource('alpha', 'doc:///long', undefined, {
+      programBytes: size - 1,
+    })
+    expect(over.program).toEqual({ status: 'limit', reason: 'program_bytes' })
+    expect(over.program).not.toHaveProperty('value')
+    expect(over.value).toEqual(complete.value)
+    expect(over.facts).toEqual(complete.facts)
+    const zero = await port.resource('alpha', 'doc:///long', undefined, { programBytes: 0 })
+    expect(zero.program).toEqual({ status: 'limit', reason: 'program_bytes' })
+  })
+
   it('pages a binary-only resource as its one placeholder line', async () => {
     const alpha = await linkServer('alpha', (server) => {
       server.registerResource('binary', 'bin:///one', { mimeType: 'image/png' }, () => ({

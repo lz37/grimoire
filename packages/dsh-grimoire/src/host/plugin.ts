@@ -27,11 +27,13 @@ import {
 
 import { GRIMOIRE_HOST, setGrimoireHost } from '#dsh-grimoire/contract'
 import { ActivationLedger, ActivationTable } from '#dsh-grimoire/host/activation'
+import { ShellCommands } from '#dsh-grimoire/host/commands'
 import { buildPorts } from '#dsh-grimoire/host/ports'
 import { DEFAULT_PRESET_CONFIG, grimoirePreset } from '#dsh-grimoire/host/preset'
 import { createAgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
 import { createSubagentTool } from '#dsh-grimoire/host/subagent'
 import { createWaitPort, HostBroker } from '#dsh-grimoire/host/wait'
+import { DEFAULT_KERNEL_LIMITS, KernelPool } from '#dsh-grimoire/kernel/pool'
 import { createLspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
 import {
   createHostMcpPort,
@@ -61,6 +63,7 @@ import type { SigilLink, HeartbeatBudget, NodeNotice } from 'sigil'
 import type { GrimoireHost } from '#dsh-grimoire/contract'
 import type { PresetConfig } from '#dsh-grimoire/host/preset'
 import type { AgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
+import type { KernelLimits } from '#dsh-grimoire/kernel/pool'
 import type { LspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
 import type { McpServerConfig } from '#dsh-grimoire/mcp/config'
 import type { HostMcpRuntime } from '#dsh-grimoire/mcp/runtime'
@@ -158,6 +161,8 @@ export interface Config {
   readonly mcp: McpServerConfig
   /** Host-plane execution results. */
   readonly results: ResultsConfig
+  /** Limits on resident kernels and a single script, never on cumulative calls. */
+  readonly codeMode: KernelLimits
 }
 
 /** Runtime configuration schema for the sigil plugin. */
@@ -204,6 +209,14 @@ export const Config: z<any, Config> = z.object({
   // Keep unknown fields for the same network-only validator at startup and
   // on updates. Stripping a mixed entry's command would silently accept it.
   mcp: z.dict(z.any()).default({}),
+  codeMode: z
+    .object({
+      memoryMiB: z.natural().min(1).default(DEFAULT_KERNEL_LIMITS.memoryMiB),
+      totalMiB: z.natural().min(1).default(DEFAULT_KERNEL_LIMITS.totalMiB),
+      timeoutMs: z.natural().min(1).max(2_147_483_647).default(DEFAULT_KERNEL_LIMITS.timeoutMs),
+      concurrency: z.natural().min(1).default(DEFAULT_KERNEL_LIMITS.concurrency),
+    })
+    .default({}),
   // One directory, not a storage row: host results are this deployment's own
   // execution state, never a global file a model can write.
   results: z
@@ -335,7 +348,10 @@ export function apply(ctx: Context, config?: Config): void {
 
   openStorageDomains(host)
   installHostPlane(host)
-  const { arcanist, lspAdvice, contextPush } = installArcanist(host)
+  const { arcanist, lspAdvice, contextPush } = installArcanist(
+    host,
+    config?.codeMode ?? DEFAULT_KERNEL_LIMITS,
+  )
   const deliverNotice = createNotices(host, arcanist, config)
   locateWorkspace = (name) => arcanist.locateWorkspace(name)
   installHostSurface(host, arcanist)
@@ -846,7 +862,7 @@ interface ArcanistParts {
  * @param host - the plugin's shared state.
  * @returns the runtime and the two objects whose lifetimes its listeners own.
  */
-function installArcanist(host: Host): ArcanistParts {
+function installArcanist(host: Host, limits: KernelLimits): ArcanistParts {
   const { ctx, hub, log, access, releases, disposeHooks, compactHooks } = host
   const { formatOnWrite, configHints } = host
 
@@ -920,8 +936,8 @@ function installArcanist(host: Host): ArcanistParts {
     },
   }
 
-  const arcanist = createArcanist(
-    buildPorts(ctx, hub, {
+  const arcanist: Arcanist = createArcanist({
+    ...buildPorts(ctx, hub, {
       // The one index the core consults: roots answer from this process, managed
       // Sessions answer from the durable medium, and an absent row stays absent.
       access,
@@ -941,7 +957,30 @@ function installArcanist(host: Host): ArcanistParts {
         broker: host.broker,
       }),
     }),
-  )
+    codeMode: (call, input) => kernels.run(call, input),
+    shellCommands: (call, scope) => commands.open(call, scope),
+  })
+  const kernels = new KernelPool(arcanist, limits, host.results)
+  const commands = new ShellCommands(arcanist, hub, limits.concurrency)
+  disposeHooks.add((owner) => {
+    kernels.remove(owner)
+    commands.remove(owner)
+  })
+  ctx.effect(() => () => {
+    commands.dispose()
+    kernels.dispose()
+  })
+  ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+    const decision = await next()
+    if (decision.kind !== 'enter' || signal.aborted) return decision
+    const notice = kernels.takeNotice(String(agent.id))
+    if (!notice) return decision
+    const message = createUserMessage({
+      content: [{ type: 'text', text: notice }],
+      source: { kind: 'user' },
+    })
+    return { ...decision, messages: [...decision.messages, message] }
+  })
   const releaseMirror = (nodeId: string, name: string, registration: string): void => {
     arcanist.forgetWorkspace(nodeId, name, registration)
   }

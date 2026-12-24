@@ -5,6 +5,7 @@ import { describeError } from 'sigil'
 import { asHarnessError } from '#dsh-grimoire/adapter/failure'
 import { renderOutcome, toCanonical } from '#dsh-grimoire/adapter/result'
 import { toDshParameters } from '#dsh-grimoire/adapter/schema'
+import { dispatchEvent } from '#dsh-grimoire/host/dispatch-events'
 
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
@@ -107,7 +108,7 @@ async function collectAdvice(
   const seam = ctx.advice
   if (seam === undefined || seam.provider === undefined || seam.offers.length === 0) return []
   const declared = declaredAdvice(spec)
-  const eligible = declared === undefined ? ADVISED_TOOLS[spec.name] === true : declared.size > 0
+  const eligible = declared === undefined ?  ADVISED_TOOLS[spec.name] : declared.size > 0
   if (!eligible) return []
   const provider = seam.provider
   const deadlineMs = call.deadlineMs ?? ADVICE_DEADLINE_MS
@@ -149,6 +150,13 @@ export function toDshTool(
       const ctx = contextFor(call)
       try {
         const produced = await spec.execute(args as object, ctx)
+        dispatchEvent(
+          'direct',
+          spec.name,
+          (args as { target?: unknown }).target,
+          args as object,
+          produced,
+        )
         const outcome = project(produced)
         const advisories = await collectAdvice(ctx, spec, call, log)
         // `toCanonical` orders the advisories, so appending is the whole join:

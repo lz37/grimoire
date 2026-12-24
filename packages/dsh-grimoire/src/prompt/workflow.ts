@@ -1,4 +1,5 @@
 import { CONTRACTS } from 'arcanist'
+import { TOOLCALL } from 'magehand'
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolContract } from 'arcanist'
@@ -21,6 +22,7 @@ export const WORKFLOW_SECTION_ORDER = 100
 
 /** The adapter names whose public tool names the workflow text must use. */
 const ADAPTERS = {
+  codeMode: 'code_mode.run',
   open: 'workspace.open',
   close: 'workspace.close',
   wsList: 'workspace.list',
@@ -57,6 +59,7 @@ type AdapterKey = keyof typeof ADAPTERS
  * teaches an argument the tool no longer accepts.
  */
 const REQUIRED_ARGUMENTS: Partial<Record<AdapterKey, readonly string[]>> = {
+  codeMode: ['code', 'timeout', 'reset'],
   open: ['target', 'path'],
   subagent: ['permissions', 'default_target'],
   close: ['target', 'timeout'],
@@ -140,6 +143,19 @@ function toolNames(contracts: readonly ToolContract[]): Readonly<Record<AdapterK
       throw new Error(`the workflow requires ${contract.adapter} to default timeout when omitted`)
     }
   }
+  const codeMode = byAdapter.get(ADAPTERS.codeMode)?.parameters
+  if (
+    codeMode === undefined ||
+    !codeMode.required.includes('code') ||
+    codeMode.required.includes('timeout') ||
+    codeMode.required.includes('reset') ||
+    !Object.hasOwn(codeMode.properties, 'timeout') ||
+    !Object.hasOwn(codeMode.properties, 'reset')
+  ) {
+    throw new Error(
+      'the workflow requires code_mode to require code with optional timeout and reset',
+    )
+  }
   const child = byAdapter.get(ADAPTERS.subagent)?.parameters
   const policy = child?.properties['permissions']
   if (
@@ -172,19 +188,30 @@ export function buildWorkflowSection(
   if (missing.size !== 0) throw new Error(`missing Grimoire tools: ${[...missing].join(', ')}`)
   const name = toolNames(contracts)
   const code = (value: string): string => `\`${value}\``
-  return `Grimoire tools address one execution target: ${code('global')}, ${code('node:<node>')}, or ${code('ws:<workspace>')}. For a tool that needs a target, supply one or set a default. ${code('result')} is a read-only resource target for ${code(name.read)}, never an execution target or a default.
+  const mcpCommand = code(`${TOOLCALL} mcp <layer> <server> <tool>`)
+  return `Tools address one execution target: ${code('global')}, ${code('node:<node>')}, or ${code('ws:<workspace>')}. For a tool that needs a target, supply one or set a default. ${code('result')} is a read-only resource target for ${code(name.read)}, never an execution target or a default.
 
+## Tool selection
+Every model round trip costs time. Batch steps that need no further reasoning.
+- Call tools directly for small results or when you need to inspect a result to decide what to do next.
+- Prefer ${code(name.codeMode)} for repeated or chained calls, cross-target comparisons and large inputs. Read, filter, combine and verify inside the Kernel instead of first loading full inputs into the conversation. Return only what you need.
+- Prefer ${code(name.shell)} for pipelines and reusable scripts on one node or workspace. Combine local commands with MCP and workspace LSP through ${code(TOOLCALL)} or its aliases.
+Reuse known signatures and persistent Kernel state. Do not repeat successful steps.
+
+## Target and tool usage
 1. ${code(name.open)} ${code('{target: "node:<node>", path}')} opens an absolute directory on that node. Copy the returned ${code('ws:<name>')} target for work inside it. ${code(name.close)} needs the same workspace target; its millisecond ${code('timeout')} is optional and defaults to 10000.
 2. ${code(name.defaultTargetRead)} ${code('{}')} reads this agent's default target: ${code('{target: ...}')} or ${code('{target: null}')} when unset. ${code(name.defaultTarget)} ${code('{target?}')} replaces this agent's default target; omitting ${code('target')} clears it. An explicit target overrides the whole default. ${code(name.subagent)} inherits neither defaults nor permissions. Pass ${code('default_target')} for a child default and specify ${code('permissions')} within your own. Omitting ${code('allow')} leaves it unrestricted before denies, not inherited; ${code('allow: []')} allows nothing.
 3. With ${code('target: "ws:<workspace>"')} or ${code('target: "global"')}, ${code('path')} and ${code('workdir')} are relative; with ${code('target: "node:<node>"')}, they are absolute. ${code(name.shell)} requires only ${code('command')}: omitted ${code('workdir')} means ${code('.')} on a workspace and the node's configured or default directory on a node, while omitted ${code('timeout')} defaults to 120000 ms. ${code(name.glob)} and ${code(name.grep)} may omit ${code('path')} for the workspace root or the node's safe default directory; write, edit, delete, open, read, and specific-file LSP calls do not invent a path. Omitted ${code(name.mcpCall)} ${code('timeout')} defaults to 120000 ms, ${code(name.mcpReload)} to 60000 ms, and LSP timeouts to 30 seconds (60 for diagnostics and reload). Omitted ${code(name.wait)} ${code('timeout')} defaults to 30000 ms. Explicit null, zero, negative, fractional, or out-of-range timeout values are rejected.
-4. Discover before calling. ${code(name.mcpList)} lists MCP servers and tools; ${code(name.mcpDescribe)} returns one tool's schema and call shape; ${code(name.mcpCall)} runs it. ${code(name.lspList)} lists language servers; use the ${code('lsp_*')} tools for diagnostics, navigation, rename, and reload. ${code(name.jobList)} lists background jobs. Stored output uses ${code(name.read)}:
+4. Discover before calling. Look up unfamiliar tools through your chosen route. For direct calls, ${code(name.mcpList)} lists MCP servers and tools; ${code(name.mcpDescribe)} returns one tool's schema and call shape; ${code(name.mcpCall)} runs it. ${code(name.lspList)} lists language servers; use the ${code('lsp_*')} tools for diagnostics, navigation, rename, and reload. ${code(name.jobList)} lists background jobs. Stored output uses ${code(name.read)}:
    - ${code(name.read)} ${code('{target: "result", path: "."}')} lists this Agent's visible stored results; ${code(name.read)} ${code('{target: "result", path: "<opaque-id>", selector?}')} pages one, omitting ${code('selector')} for the first page. ${code('path')} must be exactly ${code('.')} or a system-issued opaque 32-character lowercase hex logical ID, never a normalized path, provider-local id, job id, file path, or URI.
    - A trusted receipt's ${code('result')} reference (${code('{target: "result", path, selector}')}) can be passed to ${code(name.read)} unchanged. To continue a page, keep ${code('target')} and ${code('path')} and replace only ${code('selector')}. List and content pages use their logical-line, folded-line, ${code('raw')}, and ${code('next_selector')} rules; ${code('img')} is not accepted on ${code('result')}. Result list rows put the logical ${code('path')} in the ID column.
-   - ${code('result')} is read-only and needs neither a default target nor global permission. Every result list or read re-checks the calling Agent, current tool permission, and original execution ownership at the source; an ID alone grants nothing, job ids do not substitute for result paths, denied, unknown, or expired entries are indistinguishable, and only an authorized owner can learn the result's provider is offline. Without ${code('target: "result"')}, ${code(name.read)} keeps ordinary file, directory, and ${code('img')} behavior under the normal target rules.
+   - ${code('result')} is read-only and needs neither a default target nor global permission. Visibility belongs to the stable Agent that created the result: changing model or default target, or losing permission on the source target, does not change existing results, and other Agents (including parents, children, and job controllers) cannot read them. An ID alone grants nothing, job ids do not substitute for result paths, unknown, unauthorized, and expired entries are indistinguishable as ${code('gone')}, and only the owner can learn the result's provider is offline. Reading a result never proves a file version or grants work on its source target. Without ${code('target: "result"')}, ${code(name.read)} keeps ordinary file, directory, and ${code('img')} behavior under the normal target rules.
 5. Results carry fields. Copy a returned ${code('target')}, ${code('path')}, ${code('server')}, ${code('tool')}, or ${code('selector')} into the next call unchanged; never rebuild one by cutting or joining strings.
 6. On ${code('target_invalid')}, check the reason: ${code('target_missing')} needs an explicit target or a default; ${code('kind_not_allowed')} needs a target of a supported kind. For ${code('workspace_unknown')} or ${code('workspace_ambiguous')}, use ${code(name.wsList)} to find a unique workspace, never combine a node and a workspace target. On ${code('target_denied')}, stay within the allowed targets.
+7. ${code(name.codeMode)} ${code('{code, timeout?, reset?}')} runs one async TypeScript body in this Agent's persistent sandbox Kernel with top-level ${code('await')} and ${code('return')}. Bind each execution target before use with ${code('target("global")')}, ${code('target("node:<node>")')}, or ${code('target("ws:<workspace>")')}; file data uses ${code('receiver.fs.readFile/readdir/writeFile/rm')} (${code('glob')}/${code('grep')} on node and workspace), and other receiver methods use the tool name with one business-argument object without ${code('target')} or ${code('selector')}. Discover members on demand with ${code('receiver.tools()')} and one signature with ${code('receiver.describe({name})')}; MCP methods group per server as ${code('receiver.mcp[server][tool](args)')}, with ${code('receiver.mcp_tool_call')} still available. Session operations without one execution target stay direct; ${code('global')} has no ${code('shell')}, LSP methods require a workspace, and recursion into ${code(name.codeMode)} is refused. Types are erased, not checked; ${code('timeout')} is an optional total budget in milliseconds whose omitted default and cap are chosen by the deployment; ${code('reset: true')} starts a fresh Kernel without affecting registered jobs or stored results. Ordinary errors preserve Kernel state and syntax errors execute nothing. Read stored results only with ${code('target("result").read({path, selector?})')}, a read-only receiver with no ${code('fs')}. Only ${code(name.shell)} with ${code('run_in_background: true')} registers a job; there is no host filesystem, environment, process, or network access. Oversized script output becomes a stored result; follow its read instructions instead of rerunning.
+8. A node or workspace ${code(name.shell)} and its children can use ${code(TOOLCALL)} and its aliases for the life of the shell or background job. Existing PATH commands take precedence; in a name conflict, use ${code('"$TOOLCALL_BIN"')} with the same arguments. Run ${code(`${TOOLCALL} ls`)} to list available commands. Call MCP tools with ${mcpCommand} or ${code('mcp__<server>_<tool>')} / ${code('mcp__<layer>__<server>_<tool>')} (layers ${code('ws')}, ${code('node')}, ${code('global')}), and workspace LSP tools with ${code(`${TOOLCALL} lsp <method>`)} or ${code('lsp_<method>')}. Commands support ${code('--help')}, named ${code('--flag')} options, ${code('-j')} with a JSON object, ${code('@file')}/${code('-')} input markers (including ${code('-j @file')}/${code('-j -')}), and ${code('--json')} for the raw business value with no envelope. Errors never enter stdout JSON: usage, validation, and ambiguity failures write stderr and exit 2; tool failures write stderr and exit 1. Short MCP aliases resolve the nearest visible layer ${code('ws → node → global')}; ambiguity requires the qualified alias or ${mcpCommand}. The bridge has no ${code('--target')}, never switches to another target, and never retries another route.
 
-The global layer uses ${code(name.read)}/${code(name.write)}/${code(name.edit)}/${code(name.delete)} with ${code('target: "global"')}; it is text-only dsh-side state, never executables, and ${code('shell')}/${code('job')}/${code('LSP')}/${code(name.glob)}/${code(name.grep)} are not global. ${code(name.read)} is the only model-facing result entry; there are no separate result tools. ${code(name.shell)} starts foreground or background work; ${code(name.wait)} waits for jobs and subagents; ${code(name.subagent)} starts a managed child whose completion arrives as a message.`
+The global layer uses ${code(name.read)}/${code(name.write)}/${code(name.edit)}/${code(name.delete)} with ${code('target: "global"')}; it is text-only host state, never executables, and ${code(name.shell)}/${code('job')}/${code('LSP')}/${code(name.glob)}/${code(name.grep)} are not global. ${code(name.wait)} waits for jobs and subagents; ${code(name.subagent)} starts a managed child whose completion arrives as a message.`
 }
 
 /** The slice of the prompt service this plugin uses. */

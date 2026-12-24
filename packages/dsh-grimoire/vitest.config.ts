@@ -3,8 +3,7 @@ import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitest/config'
 
 /**
- * Tests resolve `#dsh-grimoire/*` and every `sigil` entry to TypeScript sources, not to
- * either package's `lib/`.
+ * Resolve the plugin, Sigil and MageHand to TypeScript sources, not `lib/`.
  *
  * `dsh-grimoire`'s `imports` map (`types` → `src`, `default` → `lib`) exists so
  * the published plugin, which ships only `lib/`, can resolve its own `#dsh-grimoire/*`
@@ -23,11 +22,14 @@ import { defineConfig } from 'vitest/config'
  */
 const sourceRoot = fileURLToPath(new URL('./src/', import.meta.url))
 const sdkRoot = fileURLToPath(new URL('../sigil/src/', import.meta.url))
+const magehandRoot = fileURLToPath(new URL('../magehand/src/', import.meta.url))
 
 export default defineConfig({
   resolve: {
     alias: [
       { find: /^#dsh-grimoire\/(.*)$/, replacement: `${sourceRoot}$1` },
+      { find: /^magehand$/, replacement: `${magehandRoot}index.ts` },
+      { find: /^#magehand\/(.*)$/, replacement: `${magehandRoot}$1` },
       { find: /^sigil$/, replacement: `${sdkRoot}index.ts` },
       { find: /^sigil\/testing$/, replacement: `${sdkRoot}testing.ts` },
       { find: /^#sigil\/(.*)$/, replacement: `${sdkRoot}$1` },

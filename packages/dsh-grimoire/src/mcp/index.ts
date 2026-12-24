@@ -49,7 +49,6 @@ export type {
   HostMcpAdapterOptions,
   HostMcpReloadOptions,
   HostMcpToolDescription,
-  HostMcpToolSchema,
 } from '#dsh-grimoire/mcp/host'
 
 export type { McpServerConfig, McpServerConfigEntry } from '#dsh-grimoire/mcp/config'

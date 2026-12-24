@@ -136,7 +136,7 @@ export function jobFinishedText(path: string | undefined, job: JobFinished): str
   const settled = job.exitCode === undefined ? job.status : `${job.status}, exit ${job.exitCode}`
   const summary = `${JOB_FINISHED_LABEL} job ${job.id} finished (${settled}, ${job.lines} lines)`
   return path === undefined
-    ? `${summary}; no confirmed read target. List visible stored results with read { target: "result", path: "." } when allowed.`
+    ? `${summary}; no confirmed read target. List this Agent's stored results with read { target: "result", path: "." }.`
     : `${summary}; read: ${resultReadContinuation(path, JOB_FINISHED_SELECTOR)}`
 }
 

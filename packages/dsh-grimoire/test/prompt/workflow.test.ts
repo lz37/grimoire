@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest'
 import { buildWorkflowSection } from '#dsh-grimoire/prompt/workflow'
 
 describe('workflow prompt', () => {
-  it('advertises the forty-tool Grimoire surface and teaches result reads through read', () => {
-    expect(CONTRACTS).toHaveLength(40)
+  it('advertises the forty-one-tool Grimoire surface and teaches result reads through read', () => {
+    expect(CONTRACTS).toHaveLength(41)
     const names = CONTRACTS.map(({ name }) => name)
     expect(names).not.toContain('result_ls')
     expect(names).not.toContain('result_read')
@@ -30,8 +30,10 @@ describe('workflow prompt', () => {
     expect(text).toContain('`read` `{target: "result", path: "<opaque-id>", selector?}`')
     expect(text).toContain('opaque 32-character lowercase hex logical ID')
     expect(text).toContain('replace only `selector`')
-    expect(text).toContain('current tool permission, and original execution ownership')
-    expect(text).toContain('an ID alone grants nothing')
+    expect(text).toContain('Visibility belongs to the stable Agent that created the result')
+    expect(text).toContain('losing permission on the source target')
+    expect(text).not.toContain('current tool permission, and original execution ownership')
+    expect(text).toMatch(/an ID alone grants nothing/iu)
     expect(text).toContain('Result list rows put the logical `path` in the ID column.')
     expect(text).toContain('`glob` and `grep` may omit `path`')
     expect(text).toContain('do not invent a path')
@@ -42,18 +44,39 @@ describe('workflow prompt', () => {
     expect(text).toContain('defaults to 30000 ms')
     expect(text).not.toContain('result_read')
     expect(text).not.toContain('result_ls')
-    expect(text).not.toMatch(/sandbox|code_mode|code mode/iu)
+    expect(text).toContain('`code_mode` `{code, timeout?, reset?}`')
+    expect(text).toContain('receiver.fs.readFile/readdir/writeFile/rm')
+    expect(text).toContain('receiver.mcp[server][tool](args)')
+    expect(text).toContain('receiver.mcp_tool_call')
+    expect(text).toContain('`target("result").read({path, selector?})`')
+    expect(text).toContain('reset: true')
+    expect(text).toContain('syntax errors execute nothing')
+    expect(text).toContain('`toolcall ls`')
+    expect(text).toContain('"$TOOLCALL_BIN"')
+    expect(text).toContain('toolcall mcp <layer> <server> <tool>')
+    expect(text).toContain('mcp__<server>_<tool>')
+    expect(text).toContain('mcp__<layer>__<server>_<tool>')
+    expect(text).toContain('toolcall lsp <method>')
+    expect(text).toContain('lsp_<method>')
+    expect(text).toContain('@file')
+    expect(text).toContain('-j @file')
+    expect(text).toContain('exit 2')
+    expect(text).toContain('exit 1')
+    expect(text).toContain('ws → node → global')
+    expect(text).toContain('`--target`')
   })
 
   it('uses the public name for the adapter and rejects duplicate registrations', () => {
-    const renamed = CONTRACTS.map((contract) =>
-      contract.adapter === 'workspace.open'
-        ? { ...contract, name: 'open_named_workspace' }
-        : contract,
-    )
+    const renamed = CONTRACTS.map((contract) => {
+      if (contract.adapter === 'workspace.open')
+        return { ...contract, name: 'open_named_workspace' }
+      if (contract.adapter === 'code_mode.run') return { ...contract, name: 'js_run' }
+      return contract
+    })
     expect(buildWorkflowSection(renamed, renamed)).toContain(
       '`open_named_workspace` `{target: "node:<node>", path}`',
     )
+    expect(buildWorkflowSection(renamed, renamed)).toContain('`js_run` `{code, timeout?, reset?}`')
     expect(() => buildWorkflowSection([...CONTRACTS, { name: 'read' }])).toThrow(
       'duplicate Grimoire tool: read',
     )
@@ -135,6 +158,20 @@ describe('workflow prompt', () => {
     expect(() =>
       buildWorkflowSection([...CONTRACTS, { name: 'result_ls' }], [...CONTRACTS, retired]),
     ).toThrow('retired result tool result.list')
+    const requiredReset = CONTRACTS.map((contract) =>
+      contract.adapter === 'code_mode.run'
+        ? {
+            ...contract,
+            parameters: {
+              ...contract.parameters,
+              required: [...contract.parameters.required, 'reset'],
+            },
+          }
+        : contract,
+    )
+    expect(() => buildWorkflowSection(requiredReset, requiredReset)).toThrow(
+      'code_mode to require code with optional timeout and reset',
+    )
     const requiredTarget = CONTRACTS.map((contract) =>
       contract.adapter === 'fs.read'
         ? {

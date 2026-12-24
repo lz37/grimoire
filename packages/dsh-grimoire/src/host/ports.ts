@@ -4,6 +4,7 @@ import { METHOD_FS_EDIT, METHOD_FS_WRITE, METHOD_WORKSPACE_OPEN, SigilError } fr
 import { dshImageStore } from '#dsh-grimoire/host/attachments'
 import {
   GLOBAL_REMOVE_MAX_KEYS,
+  GLOBAL_SKILL_FILE,
   globalRemovalTarget,
   globalStorageUnavailable,
   storageGlobalStore,
@@ -149,13 +150,19 @@ function globalPort(ctx: Context): GlobalStorePort {
       const written = await store().write(file, body, expected)
       return { updatedAt: Number(written.version) }
     },
-    async delete(file) {
+    async delete(file, proofFor) {
       const global = store()
       const target = globalRemovalTarget(file)
       if (target === undefined) {
         throw new SigilError('path_invalid', `global file ${file} is not a removable path`, {
           data: { reason: 'not_found' },
         })
+      }
+      if (proofFor !== undefined) {
+        // The manifest is the only file key the global skill namespace supports.
+        const key = target.kind === 'file' ? target.key : `${target.prefix}${GLOBAL_SKILL_FILE}`
+        await global.remove(key, proofFor(key))
+        return
       }
       if (target.kind === 'file') {
         await global.remove(target.key)

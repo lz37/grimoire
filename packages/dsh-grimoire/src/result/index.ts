@@ -4,11 +4,16 @@
  *
  * Everything below the factory is internal: the core, the filesystem adapter and the
  * shared reading core are one implementation of the port, and a consumer that
- * imported them directly could page a result by hand. The one exception is the
- * bridge, whose handle and close behaviour is worth its own tests.
+ * imported them directly could page a result by hand. The exceptions are the
+ * bridge, whose handle and close behaviour is worth its own tests, and the
+ * trusted program-output helper the host uses to publish a produced body.
  */
 export { createResultFileBridge } from '#dsh-grimoire/result/bridge'
-export { createHostResultProvider } from '#dsh-grimoire/result/provider'
+export {
+  PROGRAM_INLINE_BYTES,
+  createHostResultProvider,
+  storeProgramOutput,
+} from '#dsh-grimoire/result/provider'
 
 export type { ResultBridgeOptions, ResultFileBridge } from '#dsh-grimoire/result/bridge'
 export type {
@@ -16,4 +21,5 @@ export type {
   ForegroundResultStream,
   HostResultProvider,
   HostResultProviderOptions,
+  StoredProgramOutput,
 } from '#dsh-grimoire/result/provider'

@@ -51,7 +51,7 @@ import type {
   ResultTail,
   SweepReport,
 } from 'result-core-wasm'
-import type { Facts, ResultInfo, ResultListResult, ResultReadResult } from 'sigil'
+import type { Facts, IncompleteReason, ResultInfo, ResultListResult, ResultReadResult } from 'sigil'
 
 import type { ResultFileBridge } from '#dsh-grimoire/result/bridge'
 import type { ResultIndexCatalog } from '#dsh-grimoire/result/catalog'
@@ -66,6 +66,28 @@ import type { ResultIndexCatalog } from '#dsh-grimoire/result/catalog'
  * cancel.
  */
 const GROUP_BYTES = 8192
+
+/**
+ * Inline budget for program output stored by the host.
+ *
+ * It matches the 46 kB preview ceiling the model-facing result renderers keep
+ * under DeepSeek Harness's 50 kB spill threshold: a program body past it is
+ * stored instead of returning as one large inline tool result.
+ */
+export const PROGRAM_INLINE_BYTES = 46_000
+
+/** What one stored program body reports back to the trusted caller. */
+export interface StoredProgramOutput {
+  readonly id: string
+  readonly bytes: number
+  readonly lines: number
+  readonly closed: true
+  readonly createdMs?: number
+  readonly source_complete: boolean
+  readonly head_dropped: boolean
+  readonly partial_first_line: boolean
+  readonly incomplete_reason?: IncompleteReason
+}
 
 /** What one finished body-only stream reports. */
 export interface ForegroundResult {
@@ -88,7 +110,7 @@ export interface ForegroundResultStream {
   /** Append one chunk of body bytes; ignored once the stop threshold was crossed. */
   write(bytes: Uint8Array): void
   /** Close the result and report what the core decided; idempotent. */
-  finish(): ForegroundResult
+  finish(reason?: 'source-end' | 'decode'): ForegroundResult
   /** Drop the stream handle; safe after `finish`, and never throws. */
   release(): void
 }
@@ -366,14 +388,14 @@ class ForegroundBody implements ForegroundResultStream {
     }
   }
 
-  finish(): ForegroundResult {
+  finish(reason: 'source-end' | 'decode' = 'source-end'): ForegroundResult {
     if (this.#finished !== undefined) return this.#finished
     this.#assertLive()
     const handle = this.#handle
     // The reason is decided by whether the producer crossed its stop threshold,
     // not by the caller: a producer that ran into the ceiling produced a result the
     // node cancelled, and the file has to say so.
-    const facts = core(() => streamFinish(handle, this.#ceiling ? 'ceiling' : 'source-end'))
+    const facts = core(() => streamFinish(handle, this.#ceiling ? 'ceiling' : reason))
     // A failed append or seal reports facts (with `disconnect`) and may leave a
     // result id behind without ever writing the `end` record. The stream's own
     // state is the authority; never publish a stream that is still open, and
@@ -428,6 +450,66 @@ class ForegroundBody implements ForegroundResultStream {
       streamRelease(this.#handle)
     } catch (thrown) {
       this.#results.warn(`result stream: release failed: ${asCoreError(thrown).message}`)
+    }
+  }
+}
+
+/**
+ * Store one program body under the calling Agent, or leave it inline.
+ *
+ * Small bodies never touch storage and answer `undefined`. A body past the
+ * inline budget becomes one closed host result owned by `agentId`; a storage
+ * failure throws instead of returning an address whose body is not readable.
+ * Nothing here checks or asks for `global` permission: ownership is the trusted
+ * `agentId` the caller supplies.
+ *
+ * @param provider - the host result plane.
+ * @param agentId - the trusted owner of the produced body.
+ * @param source - a UTF-8 body or the guest's streamed output.
+ * @param complete - false when the output was interrupted.
+ * @returns the stored result's facts, or `undefined` when the body fit inline.
+ */
+export function storeProgramOutput(
+  provider: HostResultProvider,
+  agentId: string,
+  source: string | ForegroundResultStream,
+  complete = true,
+): StoredProgramOutput | undefined {
+  const stream =
+    typeof source === 'string' ? provider.foreground(agentId, PROGRAM_INLINE_BYTES) : source
+  try {
+    if (typeof source === 'string') stream.write(Buffer.from(source, 'utf8'))
+    const finished = stream.finish(complete ? 'source-end' : 'decode')
+    // A poisoned stream reports `disconnect` instead of throwing. It has no
+    // readable body and must never publish an id as if storage had succeeded.
+    if (finished.facts.incomplete_reason === 'disconnect') {
+      throw new CoreError('gone', 'the result stream did not close; its answer is unavailable', {
+        reason: 'result_unavailable',
+        execution_completed: true,
+      })
+    }
+    const id = finished.id
+    if (id === undefined) return undefined
+    return {
+      id,
+      bytes: finished.facts.bytes_kept,
+      lines: finished.facts.total_lines,
+      closed: true,
+      ...(finished.facts.created_s === undefined
+        ? {}
+        : { createdMs: finished.facts.created_s * 1000 }),
+      source_complete: finished.facts.source_complete,
+      head_dropped: finished.facts.head_dropped,
+      partial_first_line: finished.facts.partial_first_line,
+      ...(finished.facts.incomplete_reason === undefined
+        ? {}
+        : { incomplete_reason: finished.facts.incomplete_reason }),
+    }
+  } finally {
+    try {
+      stream.release()
+    } catch {
+      // `release` is documented never to throw; cleanup must not mask the answer.
     }
   }
 }

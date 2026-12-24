@@ -293,6 +293,9 @@ importers:
       diff:
         specifier: ^9.0.0
         version: 9.0.0
+      magehand:
+        specifier: workspace:*
+        version: link:../magehand
       result-core-wasm:
         specifier: workspace:*
         version: link:../result-core-wasm

@@ -206,6 +206,7 @@ export interface PluginHostOptions {
   readonly tools?: readonly ToolDefinition[]
   /** Optional language-server overrides, e.g. `{ formatOnWrite: true }`. */
   readonly lsp?: Partial<Config['lsp']>
+  readonly codeMode?: Partial<Config['codeMode']>
   /** Optional liveness budget; omitted keeps the protocol defaults. */
   readonly heartbeat?: Config['heartbeat']
   /** Which session preset the mode row installs for; defaults to `*`. */
@@ -378,6 +379,7 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
         trusted: options.trusted,
         heartbeat: options.heartbeat,
         lsp: { configHints: false, ...options.lsp },
+        ...(options.codeMode === undefined ? {} : { codeMode: options.codeMode }),
         ...(options.preset === undefined ? {} : { preset: options.preset }),
         ...(options.mcp === undefined ? {} : { mcp: options.mcp }),
         ...(options.results ? { results: options.results } : {}),

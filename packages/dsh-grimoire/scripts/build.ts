@@ -1,8 +1,11 @@
-import { readdir } from 'node:fs/promises'
+import { spawnSync } from 'node:child_process'
+import { chmod, copyFile, mkdir, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { build } from 'esbuild'
+
+import { inspectLibraries } from '../src/kernel/platform.ts'
 
 import type { Dirent } from 'node:fs'
 
@@ -67,3 +70,29 @@ await build({
   outbase: undefined,
   bundle: true,
 })
+
+/**
+ * On Linux the package ships the trusted executor built from the workspace.
+ * The binary is copied beside the compiled worker so a deployed package finds
+ * it without an environment override; a source checkout still uses the cargo
+ * debug path directly.
+ */
+if (process.platform === 'linux') {
+  const repository = path.resolve(PACKAGE_ROOT, '..', '..')
+  const built = spawnSync('cargo', ['build', '--locked', '-p', 'familiar-kernel'], {
+    cwd: repository,
+    env: process.env,
+    stdio: 'inherit',
+  })
+  if (built.error) throw built.error
+  if (built.status !== 0)
+    throw new Error(`cargo build --locked -p familiar-kernel failed with status ${built.status}`)
+  const source = path.join(repository, 'target', 'debug', 'familiar-kernel')
+  const destination = path.join(PACKAGE_ROOT, 'lib', 'kernel', 'familiar-kernel')
+  const libraries = inspectLibraries(source, process.env.PATH ?? '')
+  if (!libraries.ok) throw new Error(libraries.reason)
+  await mkdir(path.dirname(destination), { recursive: true })
+  await copyFile(source, destination)
+  await chmod(destination, 0o755)
+  await writeFile(`${destination}.libs`, `${JSON.stringify(libraries.libraries)}\n`)
+}

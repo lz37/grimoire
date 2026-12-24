@@ -1,3 +1,4 @@
+import { MemoryAgentAccessStore, ProgramSession, createArcanist, programValue } from 'arcanist'
 import { describe, expect, it } from 'vitest'
 
 import { buildPorts } from '#dsh-grimoire/host/ports'
@@ -86,6 +87,48 @@ function contextWithGlobal(records: Map<string, unknown>): Context {
 }
 
 describe('global deletion', () => {
+  it('refuses an unobserved or changed skill manifest through the SDK', async () => {
+    const manifest = 'skills/report/SKILL.md'
+    const records = new Map<string, unknown>([
+      [manifest, { body: 'original', updatedAt: 5 }],
+      ['skills/other/SKILL.md', { body: 'other', updatedAt: 7 }],
+    ])
+    const { hub } = hubOf(async () => ({ agent: 'agent-1', workspaces: [] }))
+    const releases = createAgentWorkspaceReleaser({ hub, log: () => {} })
+    const ports = portsOf(hub, releases, contextWithGlobal(records))
+    const access = new MemoryAgentAccessStore()
+    access.registerRoot('agent-1')
+    const session = new ProgramSession(createArcanist({ ...ports, access }))
+    const call = {
+      agentId: 'agent-1',
+      signal: new AbortController().signal,
+      log: () => {},
+      program: { maxBytes: 4_096 },
+    }
+    const run = (method: string, path: string) =>
+      session
+        .invoke(call, { handle: 1, target: 'global', method, args: { path } })
+        .then(programValue)
+
+    await expect(run('fs.rm', 'skills/report')).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'not_observed', path: manifest },
+    })
+    await expect(run('fs.readFile', manifest)).resolves.toBe('original')
+    await ports.global.write(manifest, 'replacement', '5')
+    await expect(run('fs.rm', 'skills/report')).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version' },
+    })
+    await expect(run('fs.readFile', manifest)).resolves.toBe('replacement')
+    await expect(run('fs.rm', 'skills/report')).resolves.toEqual({
+      file: 'skills/report',
+      deleted: true,
+    })
+    expect(records.has(manifest)).toBe(false)
+    expect(records.get('skills/other/SKILL.md')).toEqual({ body: 'other', updatedAt: 7 })
+  })
+
   it('removes a skill directory’s real key so a guarded create can follow', async () => {
     const records = new Map<string, unknown>([
       ['skills/report/SKILL.md', { body: 'old report', updatedAt: 5 }],

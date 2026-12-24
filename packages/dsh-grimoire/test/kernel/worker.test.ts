@@ -1,0 +1,480 @@
+import { readdirSync, readFileSync } from 'node:fs'
+
+import { CoreError } from 'arcanist'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { parseFrame } from '#dsh-grimoire/kernel/frames'
+import { MAX_MESSAGE_BYTES } from '#dsh-grimoire/kernel/platform'
+import { KernelWorker } from '#dsh-grimoire/kernel/worker'
+
+import type { Json, ProgramRequest } from 'arcanist'
+
+const workers: KernelWorker[] = []
+
+function makeWorker(memoryBytes = 64 * 1024 * 1024, concurrency = 4, onExit = vi.fn()) {
+  const worker = new KernelWorker(memoryBytes, concurrency, onExit)
+  workers.push(worker)
+  return { worker, onExit }
+}
+
+afterEach(() => {
+  for (const worker of workers.splice(0)) worker.close()
+})
+
+function signal(): AbortSignal {
+  return new AbortController().signal
+}
+
+/** Integration tests need real IPC/process time; fake clocks cannot drive bwrap or QuickJS. */
+async function delay(ms: number): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>()
+  setTimeout(resolve, ms)
+  await promise
+}
+
+function childrenOf(ppid: number): { pid: number; cmdline: string }[] {
+  const rows: { pid: number; cmdline: string }[] = []
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/u.test(entry)) continue
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, 'utf8')
+      const close = stat.lastIndexOf(')')
+      const fields = stat.slice(close + 2).split(' ')
+      if (Number(fields[1]) !== ppid) continue
+      const cmdline = readFileSync(`/proc/${entry}/cmdline`, 'utf8')
+      rows.push({ pid: Number(entry), cmdline })
+    } catch {
+      // A process may disappear while /proc is being read.
+    }
+  }
+  return rows
+}
+
+async function waitFor<T>(probe: () => T | undefined, timeout = 3000): Promise<T> {
+  const deadline = Date.now() + timeout
+  for (;;) {
+    const value = probe()
+    if (value !== undefined) return value
+    if (Date.now() >= deadline) throw new Error('timed out waiting for worker condition')
+    await delay(20)
+  }
+}
+
+describe('KernelWorker', () => {
+  it('runs code in the isolated process, forwards calls, and persists state across runs', async () => {
+    const { worker } = makeWorker()
+    const calls: ProgramRequest[] = []
+    const reply = await worker.run(
+      `const demo = target("ws:demo")
+const text = await demo.fs.readFile({ path: "README.md" })
+return { text, ok: true }`,
+      5000,
+      signal(),
+      async (request) => {
+        calls.push(request)
+        return 'hello'
+      },
+    )
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({
+      target: 'ws:demo',
+      method: 'fs.readFile',
+      args: { path: 'README.md' },
+    })
+    const handle = calls[0]?.handle
+    expect(typeof handle).toBe('number')
+    expect(Number.isSafeInteger(handle)).toBe(true)
+    expect(handle).toBeGreaterThan(0)
+    expect(reply).toEqual({ value: { text: 'hello', ok: true }, pending: 0, failed: 0 })
+
+    const second = await worker.run('return { text }', 5000, signal(), async () => null)
+    expect(second).toEqual({ value: { text: 'hello' }, pending: 0, failed: 0 })
+    expect(calls).toHaveLength(1)
+  })
+
+  it('translates CoreError and unexpected invoke failures into typed reply errors', async () => {
+    const { worker } = makeWorker()
+    const denied = await worker.run(
+      `try {
+  await target("ws:demo").fs.readFile({ path: "secret" })
+  return { caught: false }
+} catch (error) {
+  return { caught: true, code: error.code, message: error.message, data: error.data }
+}`,
+      5000,
+      signal(),
+      async () => {
+        throw new CoreError('target_denied', 'denied by policy', { reason: 'no_policy' })
+      },
+    )
+    expect(denied.value).toEqual({
+      caught: true,
+      code: 'target_denied',
+      message: 'denied by policy',
+      data: { reason: 'no_policy' },
+    })
+    expect(denied.error).toBeUndefined()
+    expect(denied.pending).toBe(0)
+
+    const generic = await worker.run(
+      `try {
+  await target("ws:demo").fs.readFile({ path: "secret" })
+  return { caught: false }
+} catch (error) {
+  return { caught: true, code: error.code, message: error.message }
+}`,
+      5000,
+      signal(),
+      async () => {
+        throw new Error('invoke exploded')
+      },
+    )
+    expect(generic.value).toEqual({
+      caught: true,
+      code: 'upstream_error',
+      message: 'invoke exploded',
+    })
+  })
+
+  it('reports an uncaught guest exception without marking the worker fatal', async () => {
+    const { worker } = makeWorker()
+    const reply = await worker.run(
+      'throw new Error("guest boom")',
+      5000,
+      signal(),
+      async () => null,
+    )
+    expect(reply.error?.code).toBe('code_mode_exception')
+    expect(reply.error?.message).toBe('guest boom')
+    expect(reply.fatal).toBeUndefined()
+    expect(reply.pending).toBe(0)
+    expect(reply.failed).toBe(0)
+
+    const next = await worker.run('return 1', 5000, signal(), async () => null)
+    expect(next).toEqual({ value: 1, pending: 0, failed: 0 })
+  })
+
+  it('drains issued callbacks after outer settlement and reports pending and failed counts', async () => {
+    const { worker } = makeWorker()
+    const started = Promise.withResolvers<void>()
+    const deferred = Promise.withResolvers<Json>()
+    const running = worker.run(
+      `const pending = target("ws:demo").fs.readFile({ path: "slow" })
+throw new Error("outer failed")`,
+      5000,
+      signal(),
+      () => {
+        started.resolve()
+        return deferred.promise
+      },
+    )
+    await started.promise
+    await delay(25)
+    deferred.reject(new CoreError('timeout', 'slow call failed'))
+    const failed = await running
+    expect(failed.error?.code).toBe('code_mode_exception')
+    expect(failed.error?.message).toBe('outer failed')
+    expect(failed.pending).toBe(1)
+    expect(failed.failed).toBe(1)
+    expect(failed.fatal).toBeUndefined()
+
+    const startedOk = Promise.withResolvers<void>()
+    const deferredOk = Promise.withResolvers<Json>()
+    const second = worker.run(
+      `const pending = target("ws:demo").fs.readFile({ path: "slow" })
+return 7`,
+      5000,
+      signal(),
+      () => {
+        startedOk.resolve()
+        return deferredOk.promise
+      },
+    )
+    await startedOk.promise
+    await delay(25)
+    deferredOk.resolve('late')
+    const returned = await second
+    expect(returned).toEqual({ value: 7, pending: 1, failed: 0 })
+  })
+
+  it('reports fast unawaited failures from guest settlement even after the callback settled', async () => {
+    const { worker } = makeWorker()
+    const reply = await worker.run(
+      `const pending = target("ws:demo").fs.readFile({ path: "fast" })
+throw new Error("outer failed")`,
+      5000,
+      signal(),
+      async () => {
+        throw new CoreError('target_denied', 'fast failure')
+      },
+    )
+    expect(reply.error?.code).toBe('code_mode_exception')
+    expect(reply.error?.message).toBe('outer failed')
+    expect(reply.pending).toBe(1)
+    expect(reply.failed).toBe(1)
+    expect(reply.fatal).toBeUndefined()
+  })
+
+  it('reports queued unissued calls withdrawn from a settled round', async () => {
+    const { worker } = makeWorker(64 * 1024 * 1024, 1)
+    const started = Promise.withResolvers<void>()
+    const deferred = Promise.withResolvers<Json>()
+    let calls = 0
+    const running = worker.run(
+      `const first = target("ws:demo").fs.readFile({ path: "one" })
+const second = target("ws:demo").fs.readFile({ path: "two" })
+return 3`,
+      5000,
+      signal(),
+      () => {
+        calls++
+        started.resolve()
+        return deferred.promise
+      },
+    )
+    await started.promise
+    await delay(25)
+    deferred.resolve('first result')
+    const reply = await running
+    expect(calls).toBe(1)
+    expect(reply).toEqual({ value: 3, pending: 1, failed: 0, withdrawn: 1 })
+
+    const next = await worker.run('return 4', 5000, signal(), async () => null)
+    expect(next).toEqual({ value: 4, pending: 0, failed: 0 })
+  })
+
+  it('aborts a hung callback promptly and force-kills the worker', async () => {
+    const { worker, onExit } = makeWorker()
+    const controller = new AbortController()
+    const started = Promise.withResolvers<void>()
+    const running = worker.run(
+      'return await target("ws:demo").fs.readFile({ path: "hang" })',
+      10_000,
+      controller.signal,
+      () => {
+        started.resolve()
+        return new Promise<Json>(() => {})
+      },
+    )
+    await started.promise
+    const before = performance.now()
+    controller.abort()
+    const reply = await running
+    expect(performance.now() - before).toBeLessThan(2000)
+    expect(reply.fatal).toBe(true)
+    expect(reply.error?.code).toBe('cancelled')
+    expect(reply.pending).toBe(1)
+    await delay(50)
+    expect(onExit).not.toHaveBeenCalled()
+
+    const dead = await worker.run('return 1', 1000, signal(), async () => null)
+    expect(dead.fatal).toBe(true)
+  })
+
+  it('times out a hung callback without waiting for it to resolve', async () => {
+    const { worker } = makeWorker()
+    const started = Promise.withResolvers<void>()
+    const before = performance.now()
+    const reply = await worker.run(
+      'return await target("ws:demo").fs.readFile({ path: "hang" })',
+      250,
+      signal(),
+      () => {
+        started.resolve()
+        return new Promise<Json>(() => {})
+      },
+    )
+    await started.promise
+    expect(performance.now() - before).toBeLessThan(3000)
+    expect(reply.fatal).toBe(true)
+    expect(reply.error?.code).toBe('code_mode_timeout')
+    expect(reply.pending).toBe(1)
+  })
+
+  it('force-kills a busy loop and restarts with a fresh kernel', async () => {
+    const { worker } = makeWorker()
+    const first = await worker.run(
+      'const kept = 41; return kept + 1',
+      2000,
+      signal(),
+      async () => null,
+    )
+    expect(first.value).toBe(42)
+
+    const controller = new AbortController()
+    const loop = worker.run('while (true) {}', 10_000, controller.signal, async () => null)
+    await delay(100)
+    const before = performance.now()
+    controller.abort()
+    const killed = await loop
+    expect(performance.now() - before).toBeLessThan(2000)
+    expect(killed.fatal).toBe(true)
+    expect(killed.error?.code).toBe('cancelled')
+
+    const dead = await worker.run('return kept', 1000, signal(), async () => null)
+    expect(dead.fatal).toBe(true)
+
+    const { worker: fresh } = makeWorker()
+    const restarted = await fresh.run('return typeof kept', 2000, signal(), async () => null)
+    expect(restarted.value).toBe('undefined')
+  })
+
+  it('runs with no Node host globals or module loaders', async () => {
+    const { worker } = makeWorker()
+    const reply = await worker.run(
+      `return {
+  process: typeof process,
+  require: typeof require,
+  module: typeof module,
+  exports: typeof exports,
+  fetch: typeof fetch,
+  Deno: typeof Deno,
+  Bun: typeof Bun,
+  Buffer: typeof Buffer,
+  std: typeof globalThis.std,
+  os: typeof globalThis.os
+}`,
+      5000,
+      signal(),
+      async () => null,
+    )
+    expect(reply.value).toEqual({
+      process: 'undefined',
+      require: 'undefined',
+      module: 'undefined',
+      exports: 'undefined',
+      fetch: 'undefined',
+      Deno: 'undefined',
+      Bun: 'undefined',
+      Buffer: 'undefined',
+      std: 'undefined',
+      os: 'undefined',
+    })
+  }, 15_000)
+
+  it('notifies onExit for an unexpected idle exit but never for explicit close', async () => {
+    const memory = 67_108_864 + 4321
+    const onExit = vi.fn()
+    const { worker } = makeWorker(memory, 4, onExit)
+    const marker = String(memory)
+    const pid = await waitFor(
+      () =>
+        childrenOf(process.pid).find(
+          (row) => row.cmdline.includes('bwrap') && row.cmdline.includes(marker),
+        )?.pid,
+    )
+    process.kill(pid, 'SIGKILL')
+    await waitFor(() => (onExit.mock.calls.length > 0 ? true : undefined))
+    expect(onExit).toHaveBeenCalledTimes(1)
+    expect(String(onExit.mock.calls[0]?.[0])).toMatch(/exited unexpectedly/u)
+
+    worker.close()
+    await delay(50)
+    expect(onExit).toHaveBeenCalledTimes(1)
+  })
+
+  it('fails closed when bubblewrap is unavailable', async () => {
+    const previous = process.env.PATH
+    process.env.PATH = ''
+    try {
+      const { worker, onExit } = makeWorker()
+      const reply = await worker.run('return 1', 1000, signal(), async () => null)
+      expect(reply).toMatchObject({
+        fatal: true,
+        error: { code: 'code_mode_unavailable' },
+        pending: 0,
+        failed: 0,
+      })
+      expect(onExit).not.toHaveBeenCalled()
+    } finally {
+      process.env.PATH = previous
+    }
+  })
+
+  it('accepts a large reply below 16 MiB and rejects one above the limit', async () => {
+    const { worker } = makeWorker(256 * 1024 * 1024)
+    const payload = 'x'.repeat(MAX_MESSAGE_BYTES - 1024)
+    const accepted = await worker.run(
+      `const text = await target("ws:demo").fs.readFile({ path: "large" })
+return text.length`,
+      10_000,
+      signal(),
+      async () => payload,
+    )
+    expect(accepted.value).toBe(payload.length)
+    expect(accepted.error).toBeUndefined()
+
+    const { worker: second } = makeWorker(64 * 1024 * 1024)
+    const rejected = await second.run(
+      'return await target("ws:demo").fs.readFile({ path: "huge" })',
+      5000,
+      signal(),
+      async () => 'x'.repeat(MAX_MESSAGE_BYTES),
+    )
+    expect(rejected.fatal).toBe(true)
+    expect(rejected.error?.code).toBe('code_mode_crash')
+    expect(rejected.error?.message).toMatch(/16 MiB/u)
+  }, 20_000)
+
+  it('streams an oversized guest result through bounded chunks and stays usable', async () => {
+    const { worker } = makeWorker(256 * 1024 * 1024)
+    const chunks: string[] = []
+    const payload = 'x'.repeat(MAX_MESSAGE_BYTES + 1024)
+    let admitted = true
+    const reply = await worker.run(
+      `target('ws:demo').shell({ command: 'pending' }); return "x".repeat(${MAX_MESSAGE_BYTES + 1024})`,
+      10_000,
+      signal(),
+      async () => null,
+      () => {
+        admitted = false
+        return 0
+      },
+      (text) => {
+        expect(admitted).toBe(false)
+        chunks.push(text)
+      },
+    )
+    expect(reply).toMatchObject({ streamed: true, pending: 1, failed: 0 })
+    expect(reply.value).toBeUndefined()
+    expect(reply.error).toBeUndefined()
+    expect(reply.fatal).toBeUndefined()
+    expect(chunks.length).toBeGreaterThan(1)
+    for (const chunk of chunks) expect(Buffer.byteLength(chunk, 'utf8')).toBeLessThanOrEqual(65536)
+    expect(chunks.join('')).toBe(payload)
+    const next = await worker.run('return 1', 2000, signal(), async () => null)
+    expect(next.value).toBe(1)
+  }, 20_000)
+
+  it('fails fatally when streamed output arrives without an onChunk callback', async () => {
+    const { worker } = makeWorker(256 * 1024 * 1024)
+    const reply = await worker.run(
+      `return "x".repeat(${MAX_MESSAGE_BYTES + 1024})`,
+      10_000,
+      signal(),
+      async () => null,
+    )
+    expect(reply.fatal).toBe(true)
+    expect(reply.error?.message).toMatch(/onChunk/u)
+    const dead = await worker.run('return 1', 1000, signal(), async () => null)
+    expect(dead.fatal).toBe(true)
+  }, 20_000)
+
+  it('bounds chunk frames and guest pending lists in the frame parser', () => {
+    expect(
+      parseFrame(JSON.stringify({ kind: 'chunk', run: 1, text: 'é'.repeat(32768) }), 4),
+    ).toMatchObject({ ok: true })
+    expect(
+      parseFrame(JSON.stringify({ kind: 'chunk', run: 1, text: `${'é'.repeat(32768)}x` }), 4),
+    ).toMatchObject({ ok: false })
+    expect(
+      parseFrame(JSON.stringify({ kind: 'done', run: 1, pending: [1, 2, 3] }), 2),
+    ).toMatchObject({ ok: false })
+    expect(parseFrame(JSON.stringify({ kind: 'done', run: 1, pending: [1, 1] }), 4)).toMatchObject({
+      ok: false,
+    })
+    expect(
+      parseFrame(JSON.stringify({ kind: 'done', run: 1, pending: [2, 1], streamed: true }), 4),
+    ).toEqual({ ok: true, message: { kind: 'done', run: 1, pending: [2, 1], streamed: true } })
+  })
+})

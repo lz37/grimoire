@@ -25,6 +25,7 @@ afterEach(async () => {
 
 /** Every name the installed surface declares, in registration order. */
 const SURFACE = [
+  'code_mode',
   'delete',
   'edit',
   'get_default_target',
@@ -156,6 +157,11 @@ function serveNode(
   const node = connectFakeNode({
     url: host.url,
     keys,
+    resultRetention: {
+      idle_ttl_ms: 60_000,
+      max_lifetime_ms: 120_000,
+      store_id: '0123456789abcdef'.repeat(2),
+    },
     answer: (request) => {
       const frame = reply(request)
       if (frame !== undefined) holder.node?.send(frame)
@@ -224,9 +230,9 @@ describe('parameter conversion', () => {
 describe('surface registration', () => {
   it('registers exactly the flat contract tools, per Agent and never globally', async () => {
     const { host, agent } = await serve()
-    // The catalog and the installed literal surface are the same 40 names.
-    expect(CONTRACTS).toHaveLength(40)
-    expect(SURFACE).toHaveLength(40)
+    // The catalog and the installed literal surface are the same 41 names.
+    expect(CONTRACTS).toHaveLength(41)
+    expect(SURFACE).toHaveLength(41)
     expect(SPECS.map((spec) => spec.name)).toEqual(SURFACE.filter((name) => name !== 'subagent'))
     expect([...host.registry.global.keys()]).toEqual([])
     expect(host.registry.own(agent.id)).toEqual([...SURFACE].sort())

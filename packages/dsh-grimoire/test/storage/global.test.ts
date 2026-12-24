@@ -334,6 +334,22 @@ describe('global version guards', () => {
     })
   }
 
+  it('checks a queued removal against an earlier write on the same table', async () => {
+    const table = tableOf(new Map([[GLOBAL_AGENTS_PATH, { body: 'seed', updatedAt: 5 }]]))
+    const writer = new DomainGlobalStore(table)
+    const remover = new DomainGlobalStore(table)
+    const written = writer.write(GLOBAL_AGENTS_PATH, 'replacement', '5')
+    const stale = failureOf(remover.remove(GLOBAL_AGENTS_PATH, '5'))
+    const replacement = await written
+    expect(await stale).toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version' },
+    })
+    expect(await remover.read(GLOBAL_AGENTS_PATH)).toEqual(replacement)
+    expect(await remover.remove(GLOBAL_AGENTS_PATH, replacement.version)).toBe(true)
+    expect(await remover.read(GLOBAL_AGENTS_PATH)).toBeUndefined()
+  })
+
   it('lets only one concurrent guarded writer win on the memory store', async () => {
     const store = new MemoryGlobalStore([
       { path: GLOBAL_AGENTS_PATH, body: 'seed\n', updatedAt: 5 },
