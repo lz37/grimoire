@@ -4,10 +4,10 @@ Grimoire is a dsh **agent preset**, not a replacement for dsh's default tools.
 
 ## Presets
 
-| preset     | local tools                  | remote tools                                                                                       | `grimoire-workflow` |
-| ---------- | ---------------------------- | -------------------------------------------------------------------------------------------------- | ------------------- |
-| `standard` | dsh defaults                 | none                                                                                               | no                  |
-| `grimoire` | masked by the mode installer | 40 flat tools: `node_ls`, `ws_open`, `read`, `shell`, `mcp_tool_call`, `lsp_definition`, `wait`, … | yes                 |
+| preset     | local tools                  | remote tools                                                                                                    | `grimoire-workflow` |
+| ---------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `standard` | dsh defaults                 | none                                                                                                            | no                  |
+| `grimoire` | masked by the mode installer | 41 flat tools: `node_ls`, `ws_open`, `read`, `code_mode`, `shell`, `mcp_tool_call`, `lsp_definition`, `wait`, … | yes                 |
 
 The declaration ships with the plugin: `dsh-grimoire` registers the `grimoire`
 preset through `agentPresets` as soon as the composition provides that service,
@@ -43,7 +43,7 @@ session mounts or removes the remote tools, masks, and workflow prompt before
 the next turn. Standard Agents receive no Grimoire notices and keep their
 local read/shell.
 
-The 40 contract tools include 39 core tools and one host-owned `subagent`. The
+The 41 contract tools include 40 core tools and one host-owned `subagent`. The
 `subagent` wrapper takes the built-in name because the policy table masks the
 built-in first; it accepts only `description`, `prompt`, `default_target`, and
 `permissions`, starts the same activation provider, and owns the single completion
@@ -55,6 +55,23 @@ Grimoire preset selects native execution in its own scope; custom Grimoire
 presets must also select native there. A dedicated mount (`preset: "*"` or
 omitted) selects native per Agent even if the deployment default is PTC.
 MCP prompts, MCP tasks, and sampling are not exposed. Connection details are configuration, never tool arguments.
+
+## Code Mode host configuration
+
+`code_mode` runs untrusted TypeScript in a separate restricted process on the Linux dsh host and requires bubblewrap (`bwrap`). If isolation cannot start, `code_mode` refuses the call instead of running code in the dsh process or unisolated; direct tools are unaffected. Remote nodes are not required to be Linux. The trusted `dsh-grimoire` host plugin accepts an optional `codeMode` config map:
+
+```yaml
+- id: dsh-grimoire
+  name: dsh-grimoire
+  config:
+    codeMode:
+      memoryMiB: 256
+      totalMiB: 2048
+      timeoutMs: 120000
+      concurrency: 16
+```
+
+Those values are also the defaults: `memoryMiB` is the per-Kernel memory cap, `totalMiB` the host aggregate Kernel budget, `timeoutMs` is both the omitted default and the host cap on a call's `timeout`, and `concurrency` the per-call cap on concurrent inner tool requests. An explicit smaller `timeout` wins; a larger value is capped at `timeoutMs`. See [Code mode](code-mode.md) for Kernel lifetime, recovery, and result behavior.
 
 ## Failure modes
 
@@ -95,17 +112,20 @@ read({ target: "result", path: "<opaque-id>", selector: ["-200"] })
   opaque: it is not a provider-local id, job id, target alias, path, storage
   path, or URI. Provider-local ids may collide without making one result
   readable through another's address.
-- Every read rechecks the original Agent, current tool permissions, and original
-  execution ownership, and the source provider rechecks ownership. Reading files
-  does not grant access to arbitrary results, and knowing an ID does not grant
-  access. Unauthorized, unknown, and expired results are indistinguishable as
-  `gone` with `data.reason: "result_unavailable"`; only the authorized original
-  owner may be told the
-  provider is temporarily offline. Workspace results stay bound to the original
-  Agent, alias, and canonical root; reopening the alias on another directory does
-  not transfer access, and a `node:` alias cannot substitute for workspace
-  ownership. Restoring the original identity and binding permits continuation of
-  unexpired results.
+- Every result list, read, and recovery is visible only to the stable Agent that
+  created it; visibility does not recheck current permission on the source
+  target. Changing model or default target, or losing source-target permission,
+  does not affect existing results. Other Agents, including parents, children,
+  and job controllers, cannot read them; the source provider still checks
+  original ownership and physical availability. Reading files does not grant
+  access to arbitrary results, and knowing an ID does not grant access.
+  Unknown, unauthorized, and expired results are indistinguishable as `gone`
+  with `data.reason: "result_unavailable"`; only the original owner may be told
+  that the provider is temporarily offline. Storage keeps the original Agent,
+  workspace alias, and canonical root binding; reopening the alias on another
+  directory does not transfer access, and a `node:` alias cannot substitute for
+  workspace ownership. Restoring the original identity and binding permits
+  continuation of unexpired results.
 - Listing returns only records currently visible to this Agent with stable
   pagination and does not fetch bodies or renew leases. Registration succeeds
   before a logical ID is published: background admission, repeat delivery,

@@ -78,9 +78,18 @@ three check refusal of host commands. `a3-params` checks the arguments received
 by the named service. `r1-overlap`, `r1-results`, `x1-attribution` and
 `x2-rebind` exercise concurrent calls, result ownership and service replacement.
 `egress` uses two private loopback networks at the same address; `lifecycle`
-checks foreground and background processes. Run these
-separately from the mode suite: they share ports. Receipts are under
+checks foreground and background processes. `code-mode-reconnect` checks that
+an inner stored result becomes unavailable while its node is offline and
+readable again after reconnect, without repeating the upstream call.
+`command-bridge` checks real `toolcall` and PATH aliases, their permissions,
+argument formats, and a background job's use of the reloaded MCP server.
+Run these separately from the mode suite: they share ports. Receipts are under
 `e2e/.artifacts/mode/<run>/net/`.
+
+```bash
+pnpm --filter e2e e2e:mode s16-code-mode
+pnpm --filter e2e e2e:net code-mode-reconnect command-bridge
+```
 
 ## Benchmark
 
@@ -103,6 +112,19 @@ submission snapshot and hidden boundary cases. `pnpm benchmark --help` and
 `pnpm benchmark:live --help` print usage without credentials or side effects.
 `pnpm benchmark:live` is a separate, opt-in real-inference run that requires
 `LITELLM_BASE_URL` and `LITELLM_API_KEY`.
+
+Live output limits are per model response: 1536 tokens for `computer`, 2048 for
+`code` and `cli`, and 4096 for `repair`, `drift` and `impact`. Override just one
+with `BENCH_MAX_TOKENS_IMPACT=6144 pnpm benchmark:live impact` (uppercase task
+name, 1–8192). Both builds, subagents and the same-session review use the task
+limit. `maxTokens` is a ceiling, not measured usage.
+
+Live solves allow 9 model requests for `code`, `cli` and `repair`, or 12 for
+`computer`, `drift` and `impact`. Once a subagent starts, the whole solve gets
+16 requests **in total**, including earlier requests and the final answer.
+Failed launches and additional children do not add requests. Review has its own
+8 requests. The report shows forwarded requests and the effective limit for
+both phases, even when individual agents' counts cannot be separated.
 
 It needs x86_64 Linux, the Nix devshell, user namespaces, `dsh` on `PATH`,
 Bash/sh (`E2E_BASH`, `E2E_SH`), and a built working tree:
@@ -135,8 +157,21 @@ builds must each contain `target/debug/weaved` and
 
 Runs write `report.txt`, `summary.json`, and paired
 `<task>-<variant>-{solve,review}.json` evidence under
-`e2e/.artifacts/benchmark/<run>/` (gitignored). These artifacts are distinct
-from the benchmark workspace's offline unit tests and typecheck:
+`e2e/.artifacts/benchmark/<run>/` (gitignored). Offline and live runs also
+write private local transcripts by default at
+`e2e/.artifacts/benchmark/<run>/transcripts/<task>-<variant>.jsonl` (transcripts
+directory mode `0700`, file `0600`). One ordered file per attempt streams parent
+and subagent visible events: user/assistant text and tool inputs/returned
+text, including Code Mode and shell arguments, even on partial failure.
+Events keep solve and review phases separate and carry `sessionId` and
+`callId` for correlation. Transcripts omit thinking, provider headers and
+internal streams, but may contain sensitive material even when regular
+evidence is projected: exclude them from sharing, reports and published
+evidence, and never use them for grading or rescore. Standalone probes calling
+`session()` without an explicit `transcript` path get `sdk.transcript` at
+`e2e/.artifacts/benchmark/probe-<run-id>/transcripts/<session-id>.jsonl` by
+default. These artifacts are distinct from the benchmark workspace's offline
+unit tests and typecheck:
 `pnpm --filter benchmark test` and `pnpm --filter benchmark typecheck`; neither
 runs live inference or substitutes for a benchmark artifact.
 
@@ -198,17 +233,18 @@ PASS s12-wait (11 checks)
 
 `s0-standard` boots a no-plugin `standard` profile and proves the native local
 `read` surface, the absence of the remote addressing tools, and the absence of
-the `grimoire-workflow` prompt section. The current flat surface registers 40 contract
-tools (`ws_open`, `get_default_target`, `set_default_target`, `read`, `write`, `edit`, `delete`, `glob`,
-`grep`, `node_ls`/`node_info`, `ws_ls`/`ws_stat`/`ws_close`, the 15 `lsp_*`,
-the six `mcp_*`, `shell`, `job_ls`/`job_kill`, `wait`, `subagent`). Stored results
-are listed and read through `read` with `target: "result"`; the retired public
+the `grimoire-workflow` prompt section. The current flat surface registers 41
+contract tools (`ws_open`, `get_default_target`, `set_default_target`, `read`,
+`write`, `edit`, `delete`, `glob`, `grep`, `node_ls`/`node_info`,
+`ws_ls`/`ws_stat`/`ws_close`, the 15 `lsp_*`, the six `mcp_*`, `shell`,
+`job_ls`/`job_kill`, `wait`, `subagent`, `code_mode`). Stored results are listed
+and read through `read` with `target: "result"`; the retired public
 `result_ls`/`result_read` tools have no aliases or old parameters, and the grouped
 `node`/`workspace`/`anchor`/`global`/`result`/`mcp`/`lsp`/`job` tools do not exist.
 
-The flat-surface baseline above records the earlier 42-tool cutover; the current
-U1 surface has 40 tools and uses `read` with `target: "result"` for stored-result
-listing and paging.
+The flat-surface baseline above records the earlier 42-tool cutover. U1 moved
+stored-result listing and paging to `read`; Code Mode adds an executor without
+removing any direct tools.
 
 The mode suite uses a dedicated single-mode headless profile
 (`fixtures/presets.yml` mounts `dsh-grimoire/mode` with `preset: "*"`), because
@@ -222,3 +258,7 @@ a denied node read, a background job and the completion message's read address.
 `s14-config` changes two workspace configurations and the node map outside
 an active session. It checks the actual parent and child provider requests for
 permission-filtered notices, separately from the status tools' pending changes.
+`s16-code-mode` gives a child Agent exactly two workspace grants across two
+`weaved` nodes, proves out-of-order completion and both upstream endpoints,
+and checks raw filesystem operations, version conflicts, stale handles, and
+stored aggregate ownership.

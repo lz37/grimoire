@@ -8,11 +8,11 @@ Every call that runs work addresses its target with one `target` string; `job_ls
 
 ## Targets
 
-| `target`         | Meaning                                                                                   |
-| ---------------- | ----------------------------------------------------------------------------------------- |
-| `global`         | The host virtual layer: global files, host MCP servers, and the host execution provider.  |
-| `node:<node>`    | One node's node-global layer, addressed by registry alias.                                |
-| `ws:<workspace>` | One opened workspace. The alias alone decides the node; the host catalog keeps it unique. |
+| `target`         | Meaning                                                                                                                       |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `global`         | The host virtual layer: global files, host MCP servers, and the host execution provider.                                      |
+| `node:<node>`    | One node's node-global layer, addressed by registry alias.                                                                    |
+| `ws:<workspace>` | One opened workspace. The alias alone decides the node; the host catalog keeps it unique.                                     |
 | `result`         | Read-only resource target for `read` only: this Agent's visible stored results. Never an execution target or a saved default. |
 
 - `global` is a reserved name. A real node can never claim that alias; neither can a real node use `.` or `..`. The trusted list and registry reject those node aliases.
@@ -62,34 +62,35 @@ Run `pnpm --filter arcanist inspect:tools` to inspect compiled routing, executio
 timeout units and pagination by operation. These are contract properties, not a
 list of tools, targets or live services available to a particular Agent.
 
-| Tool                     | Parameters                                                                                           | Does                                                                |
-| ------------------------ | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| `node_ls`                | `selector?`                                                                                          | List nodes.                                                         |
-| `node_info`              | `target?`, `selector?`                                                                               | Describe `global` or one node; page the description text.           |
-| `ws_open`                | `target?` (`node:` only), `path`, `name?`                                                            | Bind an absolute path to a workspace alias; acquire a lease.        |
-| `ws_close`               | `target?` (`ws:`), `timeout?`                                                                        | Close the workspace after other leases release it.                  |
-| `ws_ls`                  | `target?` (`node:` filter), `selector?`                                                              | List permitted workspace aliases.                                   |
-| `ws_stat`                | `target?` (`ws:`), `selector?`                                                                       | Report live status; page the merged LSP/MCP services.               |
-| `get_default_target`     | none                                                                                                 | Read this Agent's saved default target.                             |
-| `set_default_target`     | `target?`                                                                                            | Set or clear this Agent's default target.                           |
-| `read`                   | `target?` (`global`/node/ws/`result`), `path`, `selector?`                                           | File page, directory entries, image, or stored result list/page.    |
-| `write`                  | `target?`, `path`, `content`                                                                         | Create or replace one file.                                         |
-| `edit`                   | `target?`, `path`, `old_string`, `new_string`, `replace_all?`                                        | Literal replacement in one file.                                    |
-| `delete`                 | `target?`, `path`, `recursive?`                                                                      | Remove one entry or a tree.                                         |
-| `glob`                   | `target?` (node/ws), `path?`, `pattern`, `selector?`                                                 | List matching paths under one directory.                            |
-| `grep`                   | `target?` (node/ws), `path?`, `pattern`, `mode?`, `selector?`                                        | Search file contents under one directory.                           |
+| Tool                     | Parameters                                                                                             | Does                                                                |
+| ------------------------ | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
+| `node_ls`                | `selector?`                                                                                            | List nodes.                                                         |
+| `node_info`              | `target?`, `selector?`                                                                                 | Describe `global` or one node; page the description text.           |
+| `ws_open`                | `target?` (`node:` only), `path`, `name?`                                                              | Bind an absolute path to a workspace alias; acquire a lease.        |
+| `ws_close`               | `target?` (`ws:`), `timeout?`                                                                          | Close the workspace after other leases release it.                  |
+| `ws_ls`                  | `target?` (`node:` filter), `selector?`                                                                | List permitted workspace aliases.                                   |
+| `ws_stat`                | `target?` (`ws:`), `selector?`                                                                         | Report live status; page the merged LSP/MCP services.               |
+| `get_default_target`     | none                                                                                                   | Read this Agent's saved default target.                             |
+| `set_default_target`     | `target?`                                                                                              | Set or clear this Agent's default target.                           |
+| `read`                   | `target?` (`global`/node/ws/`result`), `path`, `selector?`                                             | File page, directory entries, image, or stored result list/page.    |
+| `write`                  | `target?`, `path`, `content`                                                                           | Create or replace one file.                                         |
+| `edit`                   | `target?`, `path`, `old_string`, `new_string`, `replace_all?`                                          | Literal replacement in one file.                                    |
+| `delete`                 | `target?`, `path`, `recursive?`                                                                        | Remove one entry or a tree.                                         |
+| `glob`                   | `target?` (node/ws), `path?`, `pattern`, `selector?`                                                   | List matching paths under one directory.                            |
+| `grep`                   | `target?` (node/ws), `path?`, `pattern`, `mode?`, `selector?`                                          | Search file contents under one directory.                           |
 | `shell`                  | `target?` (node/ws), `workdir?`, `command`, `description?`, `shell?`, `run_in_background?`, `timeout?` | Run one command in a fresh shell.                                   |
-| `job_ls`                 | `targets?`, `selector?`                                                                              | List jobs across targets, or filter named ones.                     |
-| `job_kill`               | `target?` (node/ws), `id`                                                                            | Stop one background job.                                            |
-| `mcp_ls`                 | `target?`, `server?`, `selector?`                                                                    | List MCP tool summaries.                                            |
-| `mcp_tool_describe`      | `target?`, `server`, `tool`, `selector?`                                                             | Describe one MCP tool, including its input schema.                  |
-| `mcp_tool_call`          | `target?`, `server`, `tool`, `arguments?`, `timeout?`                                                | Call one MCP tool.                                                  |
-| `mcp_res_ls`             | `target?`, `server`, `selector?`                                                                     | List one server's MCP resources.                                    |
-| `mcp_res`                | `target?`, `server`, `uri`, `selector?`                                                              | Read one MCP resource by URI.                                       |
-| `mcp_reload`             | `target?`, `server?`, `timeout?`                                                                     | Reconcile MCP configuration and restart servers.                    |
-| `lsp_ls` … `lsp_request` | `target?` (`ws:`), operation arguments, `timeout?`                                                   | Fifteen workspace-only language-server tools; see `docs/lsp.md`.    |
-| `subagent`               | `description`, `prompt`, `default_target?`, `permissions`                                            | Start a managed child with fixed target permissions.                |
-| `wait`                   | `jobs?`, `subagents?`, `mode?`, `timeout?`                                                           | Wait for jobs and subagents until one settles or a message arrives. |
+| `code_mode`              | `code`, `timeout?`, `reset?`                                                                           | Run one async TypeScript body in an isolated Agent Kernel.          |
+| `job_ls`                 | `targets?`, `selector?`                                                                                | List jobs across targets, or filter named ones.                     |
+| `job_kill`               | `target?` (node/ws), `id`                                                                              | Stop one background job.                                            |
+| `mcp_ls`                 | `target?`, `server?`, `selector?`                                                                      | List MCP tool summaries.                                            |
+| `mcp_tool_describe`      | `target?`, `server`, `tool`, `selector?`                                                               | Describe one MCP tool, including its input schema.                  |
+| `mcp_tool_call`          | `target?`, `server`, `tool`, `arguments?`, `timeout?`                                                  | Call one MCP tool.                                                  |
+| `mcp_res_ls`             | `target?`, `server`, `selector?`                                                                       | List one server's MCP resources.                                    |
+| `mcp_res`                | `target?`, `server`, `uri`, `selector?`                                                                | Read one MCP resource by URI.                                       |
+| `mcp_reload`             | `target?`, `server?`, `timeout?`                                                                       | Reconcile MCP configuration and restart servers.                    |
+| `lsp_ls` … `lsp_request` | `target?` (`ws:`), operation arguments, `timeout?`                                                     | Fifteen workspace-only language-server tools; see `docs/lsp.md`.    |
+| `subagent`               | `description`, `prompt`, `default_target?`, `permissions`                                              | Start a managed child with fixed target permissions.                |
+| `wait`                   | `jobs?`, `subagents?`, `mode?`, `timeout?`                                                             | Wait for jobs and subagents until one settles or a message arrives. |
 
 The fifteen LSP tools are `lsp_ls`, `lsp_stat`, `lsp_capabilities`,
 `lsp_diagnostics`, `lsp_definition`, `lsp_implementation`,
@@ -100,7 +101,7 @@ seconds, between 5 and 300 when supplied; `docs/lsp.md` has the argument table a
 
 The surface does not grow with the number of nodes, workspaces, servers, or jobs: those are values inside results, and the listing tools report them. A row returns the alias or name the next target is built from, and a job row returns its own `target` spelling.
 
-The surface is 40 flat tools. Static views and catalogs page their own documents and never create a stored result; three operations can hand back a stored result (`shell`, `mcp_tool_call`, `lsp_request`), and `wait` is the one interruptible call. `read` lists or pages stored results only when its target is `result`.
+The surface is 41 flat tools. Static views and catalogs page their own documents and never create a stored result; four operations can hand back a stored result (`code_mode`, `shell`, `mcp_tool_call`, `lsp_request`), and `wait` is the one interruptible call. `read` lists or pages stored results only when its target is `result`.
 
 Every reading tool shares one `selector` grammar and one line profile. Directory, search, status, and catalog selectors count lines of the rendered document, including headings and table headers.
 
@@ -119,28 +120,33 @@ A page that stops early carries `next_selector`; pass it back unchanged. An expl
 
 Defaults fill only an omitted field. Explicit `null`, zero, negative, fractional, or overflowing timeout values are rejected rather than replaced, guessed, or converted to another unit; the error names the field and the smallest legal example. Public units stay per tool: LSP fields are in **seconds**, and every other timeout field is in **milliseconds**.
 
-| Operation | Field and unit | Default when omitted | Expiry and waiting |
-| --------- | -------------- | -------------------- | ------------------ |
-| Foreground `shell` | `timeout` (ms) | `120000` | Stops the command process group and answers `timeout` with `data.reason: "command_timeout"` and output produced so far. |
-| Background `shell` | `timeout` (ms) | none | A background start has no command budget whether `timeout` is omitted or supplied; the job runs until it ends or is killed. |
-| `mcp_tool_call` | `timeout` (ms) | `120000` | The node cancels the MCP call at the budget. |
-| Ordinary `lsp_*` calls | `timeout` (s) | `30` | Bounds the query; supplied values must be 5–300 seconds. |
-| `lsp_diagnostics` | `timeout` (s) | `60` | Bounds the diagnostics query; supplied values must be 5–300 seconds. |
-| `lsp_reload` | `timeout` (s) | `60` | Bounds only the caller's wait. An accepted reload continues; expiry answers `timeout` with `data.reason: "lsp_reload_in_progress"`. |
-| `mcp_reload` | `timeout` (ms) | `60000` | Bounds only the caller's wait. An accepted reload continues; expiry answers `timeout` with `data.reason: "mcp_reload_in_progress"`. |
-| `ws_close` | `timeout` (ms) | `10000` | Graceful-close wait budget. Expiry answers timeout with `ws_close_in_progress` while accepted cleanup continues. |
-| `wait` | `timeout` (ms) | `30000`, capped at `600000` | Waiting ends; it does not cancel jobs or subagents. Existing semantics are unchanged. |
+| Operation              | Field and unit | Default when omitted                                               | Expiry and waiting                                                                                                                                                                                           |
+| ---------------------- | -------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Foreground `shell`     | `timeout` (ms) | `120000`                                                           | Stops the command process group and answers `timeout` with `data.reason: "command_timeout"` and output produced so far.                                                                                      |
+| Background `shell`     | `timeout` (ms) | none                                                               | A background start has no command budget whether `timeout` is omitted or supplied; the job runs until it ends or is killed.                                                                                  |
+| `code_mode`            | `timeout` (ms) | deployment `codeMode.timeoutMs` (`120000` by default) and host cap | Total call budget including queued and in-flight work; a smaller explicit value wins and a larger one is capped. Expiry cancels outstanding requests without rollback. The schema declares no fixed default. |
+| `mcp_tool_call`        | `timeout` (ms) | `120000`                                                           | The node cancels the MCP call at the budget.                                                                                                                                                                 |
+| Ordinary `lsp_*` calls | `timeout` (s)  | `30`                                                               | Bounds the query; supplied values must be 5–300 seconds.                                                                                                                                                     |
+| `lsp_diagnostics`      | `timeout` (s)  | `60`                                                               | Bounds the diagnostics query; supplied values must be 5–300 seconds.                                                                                                                                         |
+| `lsp_reload`           | `timeout` (s)  | `60`                                                               | Bounds only the caller's wait. An accepted reload continues; expiry answers `timeout` with `data.reason: "lsp_reload_in_progress"`.                                                                          |
+| `mcp_reload`           | `timeout` (ms) | `60000`                                                            | Bounds only the caller's wait. An accepted reload continues; expiry answers `timeout` with `data.reason: "mcp_reload_in_progress"`.                                                                          |
+| `ws_close`             | `timeout` (ms) | `10000`                                                            | Graceful-close wait budget. Expiry answers timeout with `ws_close_in_progress` while accepted cleanup continues.                                                                                             |
+| `wait`                 | `timeout` (ms) | `30000`, capped at `600000`                                        | Waiting ends; it does not cancel jobs or subagents. Existing semantics are unchanged.                                                                                                                        |
 
 Command execution deadlines, caller wait budgets, RPC transport deadlines, and cancellation are separate. A foreground shell or MCP call timeout terminates or cancels the upstream work; stopping a reload or workspace close wait, or letting a `wait` expire, does not cancel work already accepted. File and search calls have internal request budgets but no public timeout field.
 
 ## How calls flow
 
+Use a direct tool for a small result or when the next step needs judgment. For repeated lookups, cross-target comparisons or large inputs, read and filter inside `code_mode` before returning a summary. For pipelines or scripts that another Agent can run on the same workspace, use `shell` with `toolcall` or its aliases. Each invocation uses the caller's permissions.
+
 1. `node_ls` shows each node's `Target` (`node:dev`); `ws_ls` lists open workspaces as `ws:<name>`; `ws_open { target: "node:dev", path }` binds one and returns `target=ws:<name>`, the actual bound alias, its path, and the observed state.
 2. `get_default_target {}` reads this Agent's saved default (`{ "target": null }` when unset); `set_default_target { target: "ws:proj" }` replaces it, and an explicit `target` on any later call still wins.
 3. With a `ws:` target, `path`/`workdir` are relative; with a `node:` target they are absolute. Omitting `shell.workdir` defaults to the target's safe root (`docs/shell.md`), and omitting `glob.path`/`grep.path` reuses that root. A `global` path names a file in the virtual layer; a `result` path is not a filesystem path.
-4. List before calling: `mcp_ls` returns tool summaries, `mcp_tool_describe` returns the TypeScript type, call fragment, and raw `inputSchema`, then `mcp_tool_call` runs the tool. `lsp_ls` shows servers before a semantic `lsp_*` call.
+4. `mcp_ls` discovers MCP server and tool names as summaries; `mcp_tool_describe` returns the TypeScript type, call fragment, and raw `inputSchema`, then `mcp_tool_call` runs the tool. A known server and tool can go straight to `mcp_tool_describe` without a prior `mcp_ls`. `lsp_ls` shows servers before a semantic `lsp_*` call.
 5. Results are fields. Copy target spellings, `path`, `server`, `tool`, `selector`, trusted read-receipt arguments, and job ids (for job control only) from results into the next call instead of guessing them.
 6. Errors name the fix: `target_invalid` (reason `target_missing`) means pass `target` or call `set_default_target`; reason `workspace_unknown` means `ws_ls` or `ws_open`; `target_denied` means the target is outside this Agent's permissions.
+7. `code_mode { code, timeout?, reset? }` runs one async TypeScript body in this Agent's persistent sandbox Kernel. Bind targets with `target("global"|"node:<node>"|"ws:<workspace>")`, read files with `receiver.fs`, call other tools by name with one business-argument object, and inspect members with `receiver.tools()` and `receiver.describe({name})`. `target("result").read({path, selector?})` reads stored results; see [Code mode](code-mode.md).
+8. Inside a node or workspace `shell`, the node injects `toolcall` and multi-call aliases into that shell and its children for its lifetime. Run `toolcall ls` for the visible commands, `toolcall mcp <layer> <server> <tool>` or aliases `mcp__<server>_<tool>` / `mcp__<layer>__<server>_<tool>` for MCP, and `toolcall lsp <method>` or `lsp_<method>` for workspace LSP. Commands accept `--help`, named flags, `-j`, `@file`/`-` input markers, and `--json` (raw business value, no envelope); existing PATH commands are never replaced, so when `toolcall` is shadowed invoke `"$TOOLCALL_BIN"` with the same args. A mixed LSP reply keeps the answers and warns on stderr (exit 0). Failures write stderr with empty stdout (exit 2 usage/validation, exit 1 tool failure). Short MCP aliases resolve `ws → node → global`, ambiguity needs the qualified name or original form, and there is no `--target` or route fallback. See [Shell](shell.md#command-bridge).
 
 ## The global layer
 
@@ -153,7 +159,7 @@ Command execution deadlines, caller wait budgets, RPC transport deadlines, and c
 
 - `read`, `write`, `edit`, and `delete` with `target: "global"` operate on that virtual filesystem. `read { "target": "global", "path": "." }` lists the root, and a directory prefix lists a virtual directory.
 - The layer is text. It holds rules and guidance; it does not hold executables. A skill that needs a script keeps it where the script can run: on a node, under `.agents/skills`, the agents root, or the workspace, maintained with `read`/`write`/`edit` and run with `shell`.
-- `shell`, `glob`, `grep`, the `lsp_*` tools, and jobs do not accept the global target. Stored results are not global files: read them through `target: "result"`; that read does not require `global` permission, but ownership and current tool permissions are still checked. Image reads are not served there either.
+- `shell`, `glob`, `grep`, the `lsp_*` tools, and jobs do not accept the global target. Stored results are not global files: read them through `target: "result"`; that read does not require `global` permission, and it checks original ownership rather than current source-target permission. Image reads are not served there either.
 - A body over 64 KiB is refused with `path_invalid` and `data.reason: "body_too_large"`. A stored body above that cap stays readable.
 - Skill names use lowercase letters, digits, `.`, `_`, and `-`, excluding `.` and `..`.
 - When the deployment has no open `grimoire_files` domain, every global file call answers `storage_unavailable` and writes fail closed. There is no in-memory or local fallback.
@@ -162,7 +168,7 @@ Command execution deadlines, caller wait budgets, RPC transport deadlines, and c
 
 ## Results
 
-A foreground `shell` past its inline budget, a background job, an oversized `mcp_tool_call` answer, or an oversized `lsp_request` reply is a **stored result**. Small outputs stay inline; they are not stored merely to manufacture a result reference. The captured body belongs to the original execution provider, and `read` serves it as a read-only resource through `target: "result"`:
+A foreground `shell` past its inline budget, a background job, an oversized `code_mode` output, an oversized `mcp_tool_call` answer, or an oversized `lsp_request` reply is a **stored result**. Small outputs stay inline; they are not stored merely to manufacture a result reference. The captured body belongs to the original execution provider, and `read` serves it as a read-only resource through `target: "result"`:
 
 ```text
 read({ target: "result", path: "." }) // list this Agent's visible stored results
@@ -173,8 +179,8 @@ read({ target: "result", path: "8c3f2a91b4d74e6f9a0c1d2e3f4a5b6c", selector: ["-
 - `path` is required. Only exact `.` lists results. Any other legal `path` is a system-issued opaque 32-character lowercase hexadecimal logical result ID, not a provider-local id. Missing, `null`, empty or whitespace paths, `./`, multi-segment paths, traversal forms, and URIs are rejected without path normalization. A normal file target with a same-named file still reads that file; no read call guesses `result` from the path.
 - Listing and content use their normal logical-line, folded-line, `raw`, and `next_selector` rules, but never accept `img`. Continuation keeps `target` and `path` and changes only `selector`. Open streams, missing heads, truncation, and incomplete facts stay visible; reading a continuation never reruns the producer.
 - A trusted receipt supplies arguments that can be passed straight to `read`: `{ "target": "result", "path": "...", "selector": [...] }`. For programmatic callers this is `execution.stored` with no `.id`. Model hints use the same logical address: `read with read { target: "result", path: "...", selector: ["-200"] }` for shell and MCP, `stored: read ...` or `next: read ...` for LSP, `; read: read ...` on a job notice, and `next: read ...` on a page. A business payload field with a similar name does not constitute a trusted reference.
-- Every result read checks the original Agent, current tool permissions, and original execution ownership; the source provider rechecks ownership. Permission to read a file does not grant access to an arbitrary result, and possessing an ID does not grant access. Unauthorized, unknown, and expired results are indistinguishable as `gone` with `data.reason: "result_unavailable"`; only the authorized original owner may be told that the provider is temporarily offline.
-- Workspace results belong to the original Agent, workspace alias, and canonical project root binding. Reopening the same alias on another directory does not transfer access, and neither a sibling workspace nor an enclosing `node:` target can read them. Restoring the original identity and binding permits continuation of unexpired results. Normal expiry still applies; old results without verifiable historical ownership are not reassigned.
+- Every result list, read, and recovery is visible only to the stable Agent that created it; visibility does not recheck current permission on the source target. Changing model or default target, or losing source-target permission, does not affect existing results. Other Agents, including parents, children, and job controllers, cannot read them; the source provider still checks original ownership and physical availability. Permission to read a file does not grant access to an arbitrary result, and possessing an ID does not grant access. Unknown, unauthorized, and expired results are indistinguishable as `gone` with `data.reason: "result_unavailable"`; only the original owner may be told that the provider is temporarily offline. Reading a result never proves a file version or grants work on its source target.
+- Storage keeps the original Agent, workspace alias, and canonical project root binding. Reopening the same alias on another directory does not transfer access, and neither a sibling workspace nor an enclosing `node:` target can read them. Restoring the original identity and binding permits continuation of unexpired results. Normal expiry still applies; old results without verifiable historical ownership are not reassigned.
 - Listing returns only records currently visible to this Agent with stable pagination, using the logical `path` in the ID column. It neither broadcasts to other Agents, fetches bodies, nor renews a result's lease. A read fetches only the requested page from the original provider, not the whole body.
 - A logical ID is published only after persistent registration and is unique and non-reusable within the deployment. Background admission, repeat delivery, restart recovery, and the completion notice use the same logical reference. If registration fails, the execution fact remains without a dead link and the work is not replayed. A late notification after reclamation cannot revive an expired result.
 - A result address is not a physical locator: it is not a provider-local id, job id, node or workspace alias, filesystem path, storage path, or URI, and it does not reveal where a provider keeps the bytes. A job ID and a result path are not interchangeable.
@@ -191,8 +197,8 @@ separately from the service's own value. When output is stored,
 `execution.stored` is `{ "target": "result", "path": "...", "selector": [...] }`
 with no `.id`. Only that trusted, deployment-issued reference authorizes a
 continuation attempt; a field named `result_id`, `result`, `path`, or `selector`
-in a tool's business data does not. Reading still checks the original Agent,
-current permissions, and original ownership.
+in a tool's business data does not. Reading still checks original ownership by
+stable Agent identity, without rechecking current permissions on the source target.
 
 The host and node providers share one result contract, so logical references, ownership, pages, retention, and continuation behave the same:
 
@@ -204,19 +210,19 @@ The host and node providers share one result contract, so logical references, ow
 
 `error.code` is a stable identifier and is never reused. `error.message` may change and is not meant to be parsed; structured detail lives in `error.data`.
 
-| Code                    | Meaning                                                                                                                                   |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `target_invalid`        | Malformed target, wrong target kind, no target and no default, or an unknown/ambiguous workspace alias. `data.reason` distinguishes them. |
-| `target_denied`         | The target is outside this Agent's permissions. Decided before existence.                                                                 |
-| `target_required`       | An operation that needs a workspace (LSP, workspace services) resolved none.                                                              |
+| Code                    | Meaning                                                                                                                                                                                               |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `target_invalid`        | Malformed target, wrong target kind, no target and no default, or an unknown/ambiguous workspace alias. `data.reason` distinguishes them.                                                             |
+| `target_denied`         | The target is outside this Agent's permissions. Decided before existence.                                                                                                                             |
+| `target_required`       | An operation that needs a workspace (LSP, workspace services) resolved none.                                                                                                                          |
 | `gone`                  | Stored result unavailable: unknown, unauthorized, expired, or its provider is unreachable (`data.reason: "result_unavailable"`). What the caller is allowed to distinguish is limited by that reason. |
-| `path_invalid`          | Path shape, traversal, a missing target, a non-empty directory, or too many entries.                                                      |
-| `bad_frame`             | A malformed result path, a bad selector profile, an empty `targets` list, or an uncompilable pattern.                                      |
-| `timeout` / `cancelled` | The deadline elapsed, a cancellation was observed, or an accepted reload still continues.                                                 |
-| `precondition_failed`   | A lease or staleness precondition refused the change (`ws_in_use`, `stale_version`, `already_exists`).                                    |
-| `version_mismatch`      | The node speaks an incompatible protocol version.                                                                                         |
-| `overloaded`            | Too many requests in flight, or too many retained jobs.                                                                                   |
-| `upstream_error`        | The node refused or failed; `data.reason` carries the structured detail.                                                                  |
+| `path_invalid`          | Path shape, traversal, a missing target, a non-empty directory, or too many entries.                                                                                                                  |
+| `bad_frame`             | A malformed result path, a bad selector profile, an empty `targets` list, or an uncompilable pattern.                                                                                                 |
+| `timeout` / `cancelled` | The deadline elapsed, a cancellation was observed, or an accepted reload still continues.                                                                                                             |
+| `precondition_failed`   | A lease or staleness precondition refused the change (`ws_in_use`, `stale_version`, `already_exists`).                                                                                                |
+| `version_mismatch`      | The node speaks an incompatible protocol version.                                                                                                                                                     |
+| `overloaded`            | Too many requests in flight, or too many retained jobs.                                                                                                                                               |
+| `upstream_error`        | The node refused or failed; `data.reason` carries the structured detail.                                                                                                                              |
 
 Field-validation failures are schema errors raised before the call, not `path_invalid`. Target and permission codes are decided before any request leaves; path and capability codes are decided by the node.
 
@@ -225,11 +231,12 @@ Field-validation failures are schema errors raised before the call, not `path_in
 - `docs/nodes.md` — `node_ls`, `node_info`, node metadata and descriptions, configuration, identity, deployment.
 - `docs/workspaces.md` — `ws_open`/`ws_close`/`ws_ls`/`ws_stat`, leases, services, the `open` context push, MCP.
 - `docs/files.md` — `read` (files and stored results), `write`, `edit`, `delete`, images, path shapes.
-- `docs/shell.md` — the `shell` tool, families, workdirs, environment, results.
+- `docs/code-mode.md` — `code_mode`, receivers, Kernel lifetime, budgets, host configuration, results.
+- `docs/shell.md` — the `shell` tool, families, workdirs, environment, results, command bridge.
 - `docs/jobs.md` — `job_ls`, `job_kill`, `wait`, stored output, statuses, lifetime and limits.
 - `docs/search.md` — `glob` and `grep`.
 - `docs/lsp.md` — the fifteen `lsp_*` tools, `.lsp.json`, diagnostics, navigation, format-on-write.
 
 These pages document the tool contract for humans. Grimoire registers no documentation tool: the model discovers capabilities by listing them (`node_ls`, `ws_ls`, `mcp_ls`, `lsp_ls`), and errors name the next step.
 
-Stored results are addressed only through `read` with `target: "result"`; `result_read` and `result_ls` are retired with no aliases, old parameters, or URI entry points.
+Stored results are addressed only through `read` with `target: "result"` (or `code_mode`'s `target("result").read`); `result_read` and `result_ls` are retired with no aliases, old parameters, or URI entry points.

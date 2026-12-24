@@ -6,11 +6,11 @@ Four tools: `read`, `write`, `edit`, and `delete`. Every filesystem call runs on
 
 ## Targets and paths
 
-| Target           | `path` must be                                                                                           |
-| ---------------- | -------------------------------------------------------------------------------------------------------- |
-| `ws:<workspace>` | Relative to that workspace root.                                                                         |
-| `node:<node>`    | Absolute.                                                                                                |
-| `global`         | A path in the global virtual layer: `.` is the root, `AGENTS.md` and `skills/<name>/SKILL.md` are files. |
+| Target           | `path` must be                                                                                                                                                                  |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ws:<workspace>` | Relative to that workspace root.                                                                                                                                                |
+| `node:<node>`    | Absolute.                                                                                                                                                                       |
+| `global`         | A path in the global virtual layer: `.` is the root, `AGENTS.md` and `skills/<name>/SKILL.md` are files.                                                                        |
 | `result`         | `read` only: exact `.` lists this Agent's visible stored results; otherwise a system-issued opaque 32-character lowercase hexadecimal logical result ID. Not a filesystem path. |
 
 ```json
@@ -19,12 +19,12 @@ Four tools: `read`, `write`, `edit`, and `delete`. Every filesystem call runs on
 { "target": "global", "path": "AGENTS.md" }
 ```
 
-| `target` | Refused before the call                                        |
-| -------- | -------------------------------------------------------------- |
-| `ws:`    | absolute path → `path_invalid` (`absolute_in_workspace`)       |
-| `ws:`    | `..` segment → `path_invalid` (`traversal`)                    |
-| `node:`  | relative path → `path_invalid` (`not_absolute`)                |
-| any      | empty → `path_invalid` (`empty`), NUL → `path_invalid` (`nul`) |
+| `target` | Refused before the call                                                                                                                                                                                                                                                                              |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ws:`    | absolute path → `path_invalid` (`absolute_in_workspace`)                                                                                                                                                                                                                                             |
+| `ws:`    | `..` segment → `path_invalid` (`traversal`)                                                                                                                                                                                                                                                          |
+| `node:`  | relative path → `path_invalid` (`not_absolute`)                                                                                                                                                                                                                                                      |
+| any      | empty → `path_invalid` (`empty`), NUL → `path_invalid` (`nul`)                                                                                                                                                                                                                                       |
 | `result` | accepted only by `read`; exact `.` lists, and any other path must be a system-issued opaque logical result ID. Missing, `null`, empty/whitespace, `./`, multi-segment, traversal, and URI forms are rejected with `bad_frame` (`data.reason: "invalid_params"`, field `path`) without normalization. |
 
 `result` is a read-only resource target, not an execution location. It cannot be set as a default, and `shell`, MCP, LSP, `glob`, `grep`, writes, edits, deletes, workspace tools, and job control refuse it before dispatch. Explicit `target: "result"` neither reads nor changes this Agent's default and does not require `global` permission. A same-named file under a normal file target reads normally; the target, not the path spelling, decides whether this is a file read or a result read.
@@ -37,10 +37,10 @@ The core checks the shape only. The node canonicalizes the path and decides the 
 { "target": "ws:proj", "path": "src/a.ts", "selector": ["1-200"] }
 ```
 
-| Field      | Notes                                                                                                                                                     |
-| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `target`   | `global`, `node:<node>`, or `ws:<workspace>`; omit to use this Agent's default target. `result` is accepted only here and is a read-only resource target, never a default. |
-| `path`     | Required. For filesystem and global targets follows the table above; for `result` it is exact `.` or an opaque logical result ID. |
+| Field      | Notes                                                                                                                                                                                                                                           |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `target`   | `global`, `node:<node>`, or `ws:<workspace>`; omit to use this Agent's default target. `result` is accepted only here and is a read-only resource target, never a default.                                                                      |
+| `path`     | Required. For filesystem and global targets follows the table above; for `result` it is exact `.` or an opaque logical result ID.                                                                                                               |
 | `selector` | Logical ranges (`"100-200"`, `"-100"`, `"100+20"`), folded ranges (`"folded:1-2000"`), `"raw"`, or one image token for file targets. Omitting it asks for `folded:1-2000`. The `result` target accepts text selectors only, never image tokens. |
 
 The text selector is a list of tokens; `raw` is accepted only for text:
@@ -117,7 +117,7 @@ With `target: "result"`, `read` lists this Agent's visible stored results when `
 - To recover earlier output, inspect the original target with `node_info` (global or node) or `ws_stat` (workspace). The host checks up to 64 metadata entries for this Agent per target and store, once per node connection or global host session. After a node reconnects, inspect it again to pick up streams closed while disconnected. Inspection neither copies the output nor extends its lifetime. Node results without a verifiable producing identity, including untagged pre-v4 files, are not imported. An online node must identify the original store before its receipts become visible or readable again.
 - A trusted receipt supplies directly reusable arguments of the form `{ "target": "result", "path": "...", "selector": [...] }`; these exact arguments can be passed to `read`. Programmatic callers see the same reference at `execution.stored` with no `.id`; model-facing hints print it as `read with read { ... }`, `stored: read { ... }`, `next: read { ... }`, or `; read: read { ... }`. A business payload field with a similar name is not a trusted reference.
 - The logical ID is not a physical locator: it is not a provider-local id, job id, node/workspace alias, filesystem path, storage path, or URI, and it does not reveal where the provider stores the result.
-- Every read rechecks the original Agent, current tool permissions, and original execution ownership; the source provider rechecks ownership. File-read permission does not grant access to arbitrary results, and knowing an ID does not grant access. Unauthorized, unknown, and expired results are indistinguishable as `gone` with `data.reason: "result_unavailable"`; only the authorized original owner may learn that the provider is temporarily offline.
+- Every result list, read, and recovery is visible only to the stable Agent that created it; visibility does not recheck current permission on the source target. Changing model or default target, or losing source-target permission, does not affect existing results. Other Agents, including parents, children, and job controllers, cannot read them; the source provider still checks original ownership and physical availability. File-read permission does not grant access to arbitrary results, and knowing an ID does not grant access. Unknown, unauthorized, and expired results are indistinguishable as `gone` with `data.reason: "result_unavailable"`; only the original owner may learn that the provider is temporarily offline. Reading a result never proves a file version or grants work on its source target.
 - The body stays with the original provider. Logical addressing is registered before an ID is published and is stable for the result's lifetime; a provider-local id collision never makes one result readable through another's address. Workspace results remain bound to the original Agent, alias, and canonical root: reopening the same alias on another directory does not transfer access, and a sibling workspace or enclosing `node:` target cannot read them. Restoring the original identity and binding permits reading unexpired results. Registration failure leaves the execution fact without a dead link and never replays the producer. A late notice cannot revive an expired result.
 - Reading a result never observes a file. It does not establish an observation for a same-named file and cannot authorize a later `write` or `edit` of that file.
 - A program reading a result receives one structured page, including its continuation when present. The page counts toward its byte budget, and a remote read uses the original provider's node concurrency limit, regardless of the current default target.
@@ -235,17 +235,17 @@ When the deployment enables format-on-write, a `write` or `edit` inside a worksp
 
 ## Common errors
 
-| Code                               | Meaning                                                                                     |
-| ---------------------------------- | ------------------------------------------------------------------------------------------- |
-| `target_invalid`                   | Malformed target, wrong kind, or no target and no default.                                  |
-| `target_denied`                    | The target is outside this Agent's permissions.                                             |
-| `path_invalid`                     | Shape, traversal, `not_found`, `not_empty`, `too_many_entries`, `illegal_on_target`.        |
-| `precondition_failed`              | `not_observed`, `watch_expired`, `stale_version`, or `already_exists`; nothing was written. |
-| `edit_no_match` / `edit_ambiguous` | Literal replacement found nothing, or several matches without `replace_all`.                |
-| `bad_frame`                        | A result path is malformed, or a selector mixes coordinate systems or combines image and text tokens. |
-| `upstream_error`                   | The node or global provider failed, including `data.reason: "file_changed"` during a read.  |
+| Code                               | Meaning                                                                                                      |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `target_invalid`                   | Malformed target, wrong kind, or no target and no default.                                                   |
+| `target_denied`                    | The target is outside this Agent's permissions.                                                              |
+| `path_invalid`                     | Shape, traversal, `not_found`, `not_empty`, `too_many_entries`, `illegal_on_target`.                         |
+| `precondition_failed`              | `not_observed`, `watch_expired`, `stale_version`, or `already_exists`; nothing was written.                  |
+| `edit_no_match` / `edit_ambiguous` | Literal replacement found nothing, or several matches without `replace_all`.                                 |
+| `bad_frame`                        | A result path is malformed, or a selector mixes coordinate systems or combines image and text tokens.        |
+| `upstream_error`                   | The node or global provider failed, including `data.reason: "file_changed"` during a read.                   |
 | `gone`                             | Unknown, unauthorized, or expired stored result on `target: "result"` (`data.reason: "result_unavailable"`). |
-| `timeout` / `cancelled`            | The call's deadline elapsed, or it was cancelled.                                           |
+| `timeout` / `cancelled`            | The call's deadline elapsed, or it was cancelled.                                                            |
 
 ## Limits
 

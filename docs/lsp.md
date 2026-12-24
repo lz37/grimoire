@@ -6,23 +6,23 @@ Fifteen flat tools talk to language servers running on the selected node, inside
 
 Every `lsp_*` tool accepts only a workspace target, `ws:<workspace>`; omitting `target` is allowed only when this Agent's default target is a workspace. A `global` or `node:` target is refused as `target_invalid` (`kind_not_allowed`) before any request is sent. Every call accepts an optional `timeout` in **seconds**, between 5 and 300 when supplied. The default is 30 seconds for ordinary calls and 60 seconds for `lsp_diagnostics` and `lsp_reload`. An explicit `null`, zero, negative, fractional, out-of-range, or overflowing value is rejected, not converted or replaced.
 
-| Tool                  | Arguments                                                                                      | Does                                                                    |
-| --------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `lsp_ls`              | `target?`, `selector?`, `timeout?`                                                             | List the workspace's servers and their lifecycle status.                |
-| `lsp_stat`            | `target?`, `selector?`, `timeout?`                                                             | Report lifecycle and indexing status for every server.                  |
-| `lsp_capabilities`    | `target?`, `path?`, `selector?`, `timeout?`                                                    | Describe the capabilities of matching servers, or all servers.          |
-| `lsp_diagnostics`     | `target?`, `path`, `selector?`, `timeout?`                                                     | Return each matching server's diagnostics for that document.            |
-| `lsp_definition`      | `target?`, `path`, `line`, `column?` or `symbol?`, `selector?`, `timeout?`                     | Return where the symbol is defined, per server.                         |
-| `lsp_implementation`  | `target?`, `path`, `line`, `column?` or `symbol?`, `selector?`, `timeout?`                     | Return implementations, per server.                                     |
-| `lsp_type_definition` | `target?`, `server?`, `path`, `line`, `column?` or `symbol?`, `selector?`, `timeout?`          | Return type definitions, per server.                                    |
+| Tool                  | Arguments                                                                                       | Does                                                                    |
+| --------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `lsp_ls`              | `target?`, `selector?`, `timeout?`                                                              | List the workspace's servers and their lifecycle status.                |
+| `lsp_stat`            | `target?`, `selector?`, `timeout?`                                                              | Report lifecycle and indexing status for every server.                  |
+| `lsp_capabilities`    | `target?`, `path?`, `selector?`, `timeout?`                                                     | Describe the capabilities of matching servers, or all servers.          |
+| `lsp_diagnostics`     | `target?`, `path`, `selector?`, `timeout?`                                                      | Return each matching server's diagnostics for that document.            |
+| `lsp_definition`      | `target?`, `path`, `line`, `column?` or `symbol?`, `selector?`, `timeout?`                      | Return where the symbol is defined, per server.                         |
+| `lsp_implementation`  | `target?`, `path`, `line`, `column?` or `symbol?`, `selector?`, `timeout?`                      | Return implementations, per server.                                     |
+| `lsp_type_definition` | `target?`, `server?`, `path`, `line`, `column?` or `symbol?`, `selector?`, `timeout?`           | Return type definitions, per server.                                    |
 | `lsp_references`      | `target?`, `server?`, `path`, `line`, `column`, `include_declaration?`, `selector?`, `timeout?` | Return references, per server. `include_declaration` defaults true.     |
-| `lsp_hover`           | `target?`, `path`, `line`, `column`, `selector?`, `timeout?`                                   | Return hover text, per server.                                          |
-| `lsp_symbols`         | `target?`, `server?`, `path`, `query?`, `selector?`, `timeout?`                                | List symbols in one file, or search workspace symbols with `path: "*"`. |
-| `lsp_code_actions`    | `target?`, `path`, `line`, `column?` or `symbol?`, `query?`, `apply?`, `selector?`, `timeout?` | List code actions, or apply one with `apply: true`.                     |
-| `lsp_rename`          | `target?`, `path`, `line`, `column?` or `symbol?`, `new_name`, `apply?`, `timeout?`            | Rename a symbol and its references; `apply: false` previews.            |
-| `lsp_rename_file`     | `target?`, `path`, `new_name`, `apply?`, `timeout?`                                            | Move a file and rewrite imports; `apply: false` previews.               |
-| `lsp_request`         | `target?`, `query`, `payload?`, `path?`, `line?`, `column?`, `symbol?`, `timeout?`             | Send one raw LSP method with a JSON payload.                            |
-| `lsp_reload`          | `target?`, `server?`, `timeout?`                                                               | Re-read LSP configuration and restart one server, or every server.      |
+| `lsp_hover`           | `target?`, `path`, `line`, `column`, `selector?`, `timeout?`                                    | Return hover text, per server.                                          |
+| `lsp_symbols`         | `target?`, `server?`, `path`, `query?`, `selector?`, `timeout?`                                 | List symbols in one file, or search workspace symbols with `path: "*"`. |
+| `lsp_code_actions`    | `target?`, `path`, `line`, `column?` or `symbol?`, `query?`, `apply?`, `selector?`, `timeout?`  | List code actions, or apply one with `apply: true`.                     |
+| `lsp_rename`          | `target?`, `path`, `line`, `column?` or `symbol?`, `new_name`, `apply?`, `timeout?`             | Rename a symbol and its references; `apply: false` previews.            |
+| `lsp_rename_file`     | `target?`, `path`, `new_name`, `apply?`, `timeout?`                                             | Move a file and rewrite imports; `apply: false` previews.               |
+| `lsp_request`         | `target?`, `query`, `payload?`, `path?`, `line?`, `column?`, `symbol?`, `timeout?`              | Send one raw LSP method with a JSON payload.                            |
+| `lsp_reload`          | `target?`, `server?`, `timeout?`                                                                | Re-read LSP configuration and restart one server, or every server.      |
 
 `path` follows the file rules: relative for a `ws:` target (the only target these tools accept). `server` is optional where it appears and narrows the call to one configured server; omitting it lets the node choose among the servers that match the path, or act on all servers for `lsp_reload`.
 
@@ -406,7 +406,7 @@ The call runs the method exactly once and answers `{ workspace, server, method, 
 - `result` is the server's answer unchanged.
 - A string answer is supplied line for line, exactly as the server wrote it; every other JSON value, `null` included, becomes one deterministic fenced JSON block with two-space layout and sorted object keys, so a real `null` answer stays distinguishable from a failed call.
 - When the document fits the fixed 50 KiB inline budget, `page` holds it whole and there is no stored-result receipt. A larger reply is sealed in the caller's result store and the trusted receipt gives the `read` arguments (`target: "result"`, `path`, `selector`); the answer then carries a `stored: read ...` or `next: read ...` hint for the rest of that same document.
-- Later pages call `read` with `target: "result"` using the receipt; the method is never replayed for a page, so a call count does not increase and a stateful method does not run twice. Calls continue to recheck the original Agent, current permissions, and ownership.
+- Later pages call `read` with `target: "result"` using the receipt; the method is never replayed for a page, so a call count does not increase and a stateful method does not run twice. Pages remain visible only to the stable Agent that created the result, regardless of current source-target permission, model, or default target; the source provider still checks original ownership.
 - A reply that cannot be stored whole — past the result store's retention — is `overloaded` with `data.reason: "result_too_large"`; it is never saved truncated. A protocol error stays an error rather than becoming a successful page.
 
 ### reload

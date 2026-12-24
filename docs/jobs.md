@@ -58,7 +58,7 @@ When the command ends, the node writes the result's `end` record and sends a `jo
 ```
 
 - The notification is one event per job, never coalesced with another job's. Its read hint uses the same logical result reference as admission and is independent of the job id.
-- Every read rechecks the original Agent, current permissions, and original ownership, so a stale or no-longer-permitted reference cannot bypass permissions. Changing the default target or using a different job listing alias does not change the result address. If result registration failed or no confirmed read target is available, the notice still reports the outcome and job id, suggests `read({ target: "result", path: "." })` when allowed, and issues no dead link.
+- Every read is visible only to the stable Agent that created the result; losing source-target permission or changing the default target does not hide it from that Agent, while other Agents, including parents, children, and job controllers, cannot read it merely by knowing the job or its result address. Using a different job listing alias does not change the result address. If result registration failed or no confirmed read target is available, the notice still reports the outcome and job id, suggests `read({ target: "result", path: "." })` when allowed, and issues no dead link.
 - Delivery follows the Agent's state: a busy Agent receives it as a next-step injection without a second turn, and an idle Agent is woken with a follow-up turn. Advisories belong to the job or the subagent that settled, never to `wait`; any message or advisory interrupts an active `wait`, which then reports the references that were still pending.
 - If the notice is lost, `job_ls` still reports the job and its id for control.
 
