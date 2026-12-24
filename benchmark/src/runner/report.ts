@@ -1,3 +1,4 @@
+import type { BenchmarkEntry } from '../runtime/config.ts'
 import type { SolveTotals } from '../trace/inference.ts'
 
 import type { AttemptSample, TurnDiagnosis } from './attempt.ts'
@@ -43,16 +44,18 @@ export function reportText(input: {
   readonly live: boolean
   readonly model: string
   readonly provenance: Provenance
+  readonly entry?: BenchmarkEntry
 }): string {
   const { rows, seed, totals, incomplete, live, model, provenance } = input
+  const entry = input.entry ?? 'baseline'
   const header = [
-    `${live ? 'live-model' : 'scripted-calibration'} | ${model} | ${provenance.baseline.revision ?? 'unknown baseline'} vs working build (${provenance.candidate.revision ?? 'unknown revision'}) | ${rows.length} samples`,
+    `${entry} | ${live ? 'live-model' : 'scripted-calibration'} | ${model} | ${provenance.baseline.revision ?? 'unknown baseline'} vs working build (${provenance.candidate.revision ?? 'unknown revision'}) | ${rows.length} samples`,
     ...Object.entries(totals).map(
       ([variant, total]) =>
         `Raw solve ${variant}: ${total.passed}/${total.attempted} (including ${total.incomplete} incomplete); failures by observed boundary: ${JSON.stringify(total.failedBy)}`,
     ),
-    `Build hashes identical: ${provenance.identicalBuild}; baseline=${JSON.stringify(provenance.baseline)}; candidate=${JSON.stringify(provenance.candidate)}`,
-    `Seed: ${seed ?? 'n/a'}. Solve elapsed includes dsh startup. Review is separate. Tokens include cache reads; - means unmeasured.`,
+    `Build hashes identical: ${provenance.identicalBuild}; ${entry === 'paired' ? 'same-build paired entry (direct vs code-mode / command bridge); ' : ''}baseline=${JSON.stringify(provenance.baseline)}; candidate=${JSON.stringify(provenance.candidate)}`,
+    `Seed: ${seed ?? 'n/a'}. Solve elapsed includes dsh startup. Review is separate. Tokens include cache reads; - means unmeasured. maxTokens is the configured output cap per response, not usage.`,
   ]
   const lines = [
     ...header,
@@ -91,13 +94,14 @@ export function reportText(input: {
       : `unknown (${definitions.reason ?? 'not captured'})`
     lines.push(
       [
-        `\n${r.task} / ${r.variant}   ${r.pass ? 'PASS' : 'FAIL'} (independent: ${r.independentPass})   ${r.calls} calls, ${r.errors} failed, ${r.ms} ms, ${r.tokens ?? '-'} tokens (${r.cached ?? '-'} cached)   callMode=${r.callMode ?? 'n/a'} seed=${r.seed ?? 'n/a'}`,
+        `\n${r.task} / ${r.variant}   ${r.pass ? 'PASS' : 'FAIL'} (independent: ${r.independentPass})   ${r.calls} calls, ${r.errors} failed, ${r.ms} ms, maxTokens=${r.maxTokens}/response, ${r.tokens ?? '-'} tokens (${r.cached ?? '-'} cached)   entry=${r.entry} path=${r.path ?? 'n/a'} callMode=${r.callMode ?? 'n/a'} seed=${r.seed ?? 'n/a'}`,
         `  ${r.trace.join(' -> ')}`,
         `  Solve diagnostics: ${turnDetails(r.diagnosis.solve)}`,
         `  Review diagnostics: ${turnDetails(r.diagnosis.review)}`,
         `  Targets: ${targets || 'none'}   Nodes: ${r.nodes.map((node) => `${node.alias}:${node.pid ?? 'none'}`).join(', ') || 'none'}`,
         `  Verdict: pass=${verdict.pass} criterion=${verdict.criterion ?? 'unknown'} detail=${verdict.detail ?? '-'} resultBytes=${verdict.resultBytes ?? 'unknown (not exposed)'}`,
         `  Round trips: solve=${solve.roundTrips ?? 'unknown'} [main=${solve.roundTripDetail.main ?? 'unknown'} subagent=${solve.roundTripDetail.subagent ?? 'unknown'} title=${solve.roundTripDetail.title ?? 'unknown'} feedback=${solve.roundTripDetail.feedback ?? 'unknown'} review=${solve.roundTripDetail.review ?? 'unknown'}] responsesWithMultipleCalls=${solve.responsesWithMultipleCalls ?? 'unknown'} maxCallsPerResponse=${solve.maxCallsPerResponse ?? 'unknown'} callModeSatisfied=${solve.callModeSatisfied ?? 'n/a'}; review=${review.roundTrips ?? 'unknown'}`,
+        `  Provider requests used/limit: solve=${solve.provider.wire.requests ?? 'unknown'}/${solve.provider.wire.requestLimit ?? 'unknown'} review=${review.provider.wire.requests ?? 'unknown'}/${review.provider.wire.requestLimit ?? 'unknown'}`,
         `  Execution: planned=${solve.calls.planned ?? 'unknown'} subagentPlanned=${solve.calls.subagentPlanned ?? 'unknown'} feedbackPlanned=${solve.calls.feedbackPlanned ?? 'unknown'} dshObserved=${solve.calls.dshObserved ?? 'unknown'} (${solve.calls.dshObservedScope}; carrier arrival unknown: ${solve.calls.carrierArrivedReason}) ok=${solve.calls.succeeded} errors=${solve.calls.errors} refused=${solve.calls.refused} cancelled=${solve.calls.cancelled} pending=${solve.calls.pending} unknown=${solve.calls.unknown} firstAttempts=${solve.calls.firstAttempts} retries=${solve.calls.retries} continuations=${solve.calls.continuations} repeated=${solve.calls.repeated} missing=${solve.calls.missing ?? 'unknown'} unmatched=${solve.calls.unmatchedRows ?? 'unknown'} duplicateProviderIds=${solve.calls.duplicateProviderIds ?? 'unknown'} duplicateRowIds=${solve.calls.duplicateRowIds}`,
         `  Arrival: known=${arrival.known} observed=${arrival.observed ?? 'unknown'} unknown=${arrival.unknown ?? 'unknown'} complete=${arrival.complete ?? 'unknown'} scope=${arrival.scope}${arrival.reason ? `; ${arrival.reason}` : ''}`,
         `  Reads: file=${reads.file} resultList=${reads.resultList} resultFirst=${reads.resultFirst} resultContinuation=${reads.resultContinuation} resultRepeat=${reads.resultRepeat} resultInvalid=${reads.resultInvalid} legacyList=${reads.legacyResultList} legacyFirst=${reads.legacyResultFirst} legacyContinuation=${reads.legacyResultContinuation} legacyRepeat=${reads.legacyResultRepeat}`,
@@ -109,6 +113,11 @@ export function reportText(input: {
         `  Bytes: ${bytesLine}`,
         `  Solve first failure: ${r.firstFailure ? `${r.firstFailure.tool}: ${r.firstFailure.result}; successful retry: ${r.recovered}` : 'none'}`,
         `  MCP: ${r.reload.path} on ${r.reload.target ?? '-'}; continuous: ${r.continuous}; pending hint: ${r.reload.pendingHint}; visible before reload: ${r.reload.visibleBefore ?? 'unknown'}; reload running: ${r.reload.reloaded}; listed: ${r.reload.listed}; desktop PID retained: ${r.reload.desktopRetained ?? '-'}; list_apps: ${r.reload.desktop ?? 'not run'}`,
+        ...(r.entry === 'paired'
+          ? [
+              `  Traced dispatches (solve): inner=${r.effects?.innerCalls ?? 'unknown'} owner=${r.effects?.ownerCalls ?? 'unknown'} references=${r.effects?.referenceCalls ?? 'unknown'} partial=${r.effects?.partialCalls ?? 'unknown'} successfulWrites=${r.effects?.successfulWrites ?? 'unknown'} duplicateWrites=${r.effects?.duplicateWrites ?? 'unknown'}`,
+            ]
+          : []),
         `  Review: ${r.reviewCalls} calls, ${r.reviewTokens ?? '-'} tokens (${r.reviewCached ?? '-'} cached), ${r.reviewMs} ms; end: ${r.reviewReason}`,
         `  Review first failure: ${r.reviewFailure ? `${r.reviewFailure.tool}: ${r.reviewFailure.result}` : 'none'}; first blame success: ${r.reload.firstCall ?? 'not attempted'}; retries: ${r.reload.retries}; recovered: ${r.reload.recovered}; receipt: ${r.reload.received}`,
         ...(r.blame
@@ -124,11 +133,27 @@ export function reportText(input: {
             ]),
         `  Unknowns: ${r.unknowns.join('; ') || 'none'}`,
         `  Failure reasons: ${r.failureReasons.join('; ') || 'none'}`,
-        `  Evidence: ${r.evidenceIndex.solve}, ${r.evidenceIndex.review}`,
+        `  Evidence: ${r.evidenceIndex.solve}, ${r.evidenceIndex.review}, ${r.evidenceIndex.transcript}`,
       ].join('\n'),
     )
   }
   for (const right of rows) {
+    if (right.entry === 'paired' && right.variant !== 'direct') {
+      const left = rows.find(
+        (row) =>
+          row.entry === 'paired' &&
+          row.task === right.task &&
+          row.seed === right.seed &&
+          row.variant === 'direct',
+      )
+      if (left === undefined) continue
+      const l = left.metrics.solve
+      const r = right.metrics.solve
+      lines.push(
+        `Paired delta ${right.task} ${right.variant} vs direct: pass=${left.pass}->${right.pass} calls=${delta(left.calls, right.calls)} solveTrips=${delta(l.roundTrips, r.roundTrips)} dshObserved=${delta(l.calls.dshObserved, r.calls.dshObserved)} fullRequest=${delta(l.bytes.fullRequest, r.bytes.fullRequest)} toolDefinitions=${delta(l.bytes.toolDefinitions, r.bytes.toolDefinitions)} appendedResults=${delta(l.bytes.appendedResults, r.bytes.appendedResults)} retransmittedHistory=${delta(l.bytes.retransmittedHistory, r.bytes.retransmittedHistory)} resultBytes=${delta(left.resultBytes, right.resultBytes)} elapsedMs=${delta(left.ms, right.ms)} toolCount=${delta(l.provider.definitions.count, r.provider.definitions.count)} repeated=${delta(l.calls.repeated, r.calls.repeated)} retries=${delta(l.calls.retries, r.calls.retries)} errors=${delta(left.errors, right.errors)}`,
+      )
+      continue
+    }
     if (!right.callMode) continue
     for (const left of rows) {
       if (left.task !== right.task || left.seed !== right.seed) continue

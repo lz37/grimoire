@@ -43,6 +43,21 @@ export function sdkFailure(value: unknown) {
   }
 }
 
+export function turnReason(kind: unknown) {
+  switch (kind) {
+    case 'completed':
+    case 'aborted':
+    case 'blocked':
+    case 'error':
+    case 'max-tokens':
+    case 'interrupted':
+    case 'forked':
+      return kind
+    default:
+      return 'unknown'
+  }
+}
+
 export interface SdkEvidence {
   failure?: ReturnType<typeof sdkFailure>
   attempts: { step?: number; finish: string; failure?: ReturnType<typeof sdkFailure> }[]

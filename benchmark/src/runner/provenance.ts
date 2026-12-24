@@ -9,12 +9,21 @@ export interface BuildFacts {
   readonly weavedSha256: string
   readonly pluginMainSha256: string
   readonly runtimeSha256: string
+  readonly kernelPath: string | null
+  readonly kernelSha256: string | null
+  readonly kernelLibsSha256: string | null
+}
+
+export interface ArmSnapshot {
+  readonly start: BuildFacts
+  readonly end: BuildFacts
 }
 
 export interface Provenance {
   readonly baseline: BuildFacts & { readonly revision: string | null }
   readonly candidate: BuildFacts & { readonly revision: string | null; readonly dirty: string[] }
   readonly identicalBuild: boolean
+  readonly arms?: Readonly<Record<string, ArmSnapshot>>
 }
 
 function sha256(file: string) {
@@ -35,6 +44,10 @@ export function buildFacts(base: string): BuildFacts {
   for (const name of [
     'dsh-grimoire',
     'arcanist',
+    // Older builds shipped neither the standalone catalog nor its WASM binding.
+    ...['magehand', 'magehand-core-wasm'].filter((packageName) =>
+      fs.existsSync(path.join(base, 'packages', packageName, 'package.json')),
+    ),
     'sigil',
     'vfs-core-wasm',
     'result-core-wasm',
@@ -49,10 +62,31 @@ export function buildFacts(base: string): BuildFacts {
       }
     }
   }
+  const kernelPath =
+    ['packages/dsh-grimoire/lib/kernel/familiar-kernel', 'target/debug/familiar-kernel'].find(
+      (relative) => {
+        const file = path.join(base, relative)
+        return fs.existsSync(file) && fs.statSync(file).isFile()
+      },
+    ) ?? null
+  let kernelSha256: string | null = null
+  let kernelLibsSha256: string | null = null
+  if (kernelPath !== null) {
+    kernelSha256 = sha256(path.join(base, kernelPath))
+    runtimeHash.update('kernel\0').update(kernelSha256)
+    const sidecar = path.join(base, `${kernelPath}.libs`)
+    if (fs.existsSync(sidecar) && fs.statSync(sidecar).isFile()) {
+      kernelLibsSha256 = sha256(sidecar)
+      runtimeHash.update('kernel-libs\0').update(kernelLibsSha256)
+    }
+  }
   return {
     weavedSha256: sha256(weaved),
     pluginMainSha256: sha256(plugin),
     runtimeSha256: runtimeHash.digest('hex'),
+    kernelPath,
+    kernelSha256,
+    kernelLibsSha256,
   }
 }
 
@@ -88,6 +122,41 @@ export function baselineRevision(base: string) {
   return null
 }
 
+function sameBuildFacts(left: BuildFacts, right: BuildFacts): boolean {
+  return (
+    left.weavedSha256 === right.weavedSha256 &&
+    left.pluginMainSha256 === right.pluginMainSha256 &&
+    left.runtimeSha256 === right.runtimeSha256 &&
+    left.kernelPath === right.kernelPath &&
+    left.kernelSha256 === right.kernelSha256 &&
+    left.kernelLibsSha256 === right.kernelLibsSha256
+  )
+}
+
+export function sameBuildProvenance(
+  base: string = REPO_ROOT,
+  arms: Readonly<Record<string, ArmSnapshot>> = {},
+): Provenance {
+  const facts = buildFacts(base)
+  const git = gitFacts(base)
+  const snapshots = Object.values(arms).flatMap((arm) => [arm.start, arm.end])
+  const identicalBuild =
+    facts.kernelSha256 !== null && snapshots.every((snapshot) => sameBuildFacts(facts, snapshot))
+  return {
+    baseline: {
+      revision: git.revision ?? null,
+      ...facts,
+    },
+    candidate: {
+      revision: git.revision ?? null,
+      dirty: git.dirty,
+      ...facts,
+    },
+    identicalBuild,
+    ...(Object.keys(arms).length === 0 ? {} : { arms }),
+  }
+}
+
 export function buildProvenance(before: string): Provenance {
   const beforeFacts = buildFacts(before)
   const afterFacts = buildFacts(REPO_ROOT)
@@ -102,8 +171,6 @@ export function buildProvenance(before: string): Provenance {
       dirty: candidateGit.dirty,
       ...afterFacts,
     },
-    identicalBuild:
-      beforeFacts.weavedSha256 === afterFacts.weavedSha256 &&
-      beforeFacts.runtimeSha256 === afterFacts.runtimeSha256,
+    identicalBuild: sameBuildFacts(beforeFacts, afterFacts),
   }
 }

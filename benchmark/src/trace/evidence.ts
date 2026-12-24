@@ -164,7 +164,12 @@ function pick(record: Record<string, unknown>, keys: readonly string[]) {
 
 /** Freeze just the identities, scalar observations and independent verdict before review. */
 export function phaseEvidence(value: unknown, workspace = workspaceProjection()): unknown {
-  if (!object(value) || (value.task !== 'drift' && value.task !== 'impact')) return value
+  if (!object(value)) return value
+  const protectedTask =
+    value.task === 'drift' ||
+    value.task === 'impact' ||
+    (value.task === 'cli' && value.entry === 'paired')
+  if (!protectedTask) return value
   if (!Array.isArray(value.rows)) throw new Error('A benchmark phase requires call observations')
   const project = shapeProjection()
   const hops = (items: unknown[]) =>
@@ -183,6 +188,8 @@ export function phaseEvidence(value: unknown, workspace = workspaceProjection())
     'model',
     'task',
     'variant',
+    'entry',
+    'path',
     'callMode',
     'seed',
     'workerPid',
@@ -199,6 +206,7 @@ export function phaseEvidence(value: unknown, workspace = workspaceProjection())
     'reason',
     'elapsedMs',
     'calls',
+    'maxTokens',
     'tokens',
     'cache',
     'output',
@@ -233,6 +241,7 @@ export function phaseEvidence(value: unknown, workspace = workspaceProjection())
   if (object(value.wire)) {
     const wire = pick(value.wire, [
       'requests',
+      'requestLimit',
       'titles',
       'auxiliaryRejected',
       'initialMessages',
@@ -278,6 +287,7 @@ export function phaseEvidence(value: unknown, workspace = workspaceProjection())
           'delegated',
           'messageCount',
           'toolCalls',
+          'maxTokens',
           'totalBytes',
           'toolBytes',
           'messageBytes',

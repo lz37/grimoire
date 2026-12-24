@@ -5,10 +5,11 @@ import { createInterface } from 'node:readline'
 import { toolOutcomes } from 'e2e/harness/events'
 import { start } from 'e2e/harness/process'
 
-import { sdkFailure } from '../trace/inference.ts'
+import { sdkFailure, turnReason } from '../trace/inference.ts'
 import { toolLabel } from '../trace/rows.ts'
 
 import { stop } from './lab.ts'
+import { createTranscript } from './transcript.ts'
 
 import type { DshEvent } from 'e2e/harness/events'
 
@@ -182,17 +183,7 @@ export function capture() {
       turn,
       endSeq,
       ok,
-      reason: [
-        'completed',
-        'aborted',
-        'blocked',
-        'error',
-        'max-tokens',
-        'interrupted',
-        'forked',
-      ].includes(reason.kind)
-        ? reason.kind
-        : 'unknown',
+      reason: turnReason(reason.kind),
       sdk,
       tokens: samples ? tokens : null,
       cache: samples ? cache : null,
@@ -207,11 +198,21 @@ export function capture() {
 
 export function session(
   dir: string,
-  token: string,
-  options: { readonly live: boolean; readonly model: string },
+  provider: {
+    readonly token: string
+    readonly maxTokens: number
+    readonly onSubagentStarted?: () => void
+  },
+  options: {
+    readonly live: boolean
+    readonly model: string
+    readonly paired?: boolean
+    readonly transcript?: string
+  },
 ) {
   const cwd = `${dir}/home`
   const sessionId = `session-${randomUUID()}`
+  const transcript = createTranscript(sessionId, options.transcript)
   const child = start(
     process.env.DSH_BIN ?? 'dsh',
     ['--profile', 'benchmark', '--patch', `${dir}/patch.yml`],
@@ -225,7 +226,10 @@ export function session(
         PATH: process.env.PATH,
         LANG: 'C.UTF-8',
         DSH_TELEMETRY_DISABLED: '1',
-        BENCH_LOCAL_KEY: token,
+        ...(options.paired
+          ? { NODE_OPTIONS: `--import=${new URL('./observe-dispatch.mjs', import.meta.url).href}` }
+          : {}),
+        BENCH_LOCAL_KEY: provider.token,
       },
     },
   )
@@ -234,16 +238,33 @@ export function session(
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
   // Drain stderr but never put raw SDK/provider messages in a benchmark error.
   child.stderr?.resume()
-  const closed = once(child, 'close')
+  let transportError: Error | undefined
+  function disconnect(error: Error) {
+    transportError ??= error
+    lines.close()
+  }
+  input.on('error', disconnect)
+  lines.on('error', disconnect)
+  const closed = once(child, 'close').catch(disconnect)
   let sequence = 0
-  let initialized = false
+  let readyForShutdown = false
   let previousEnd = -1
+  let phase: 'solve' | 'review' = 'solve'
   // One outstanding RPC. Notifications can precede even the prompt ack.
   let current = capture()
   async function* responses() {
     for await (const line of lines) {
       const frame: unknown = JSON.parse(line)
       if (!record(frame)) throw new Error('Invalid SDK frame')
+      // Archive the whole delegation tree; only root events count toward the score.
+      transcript.append(phase, frame)
+      if (
+        frame.method === 'subagent.started' &&
+        record(frame.params) &&
+        frame.params.parentSessionId === sessionId
+      ) {
+        provider.onSubagentStarted?.()
+      }
       if (
         frame.method === 'session.event' &&
         record(frame.params) &&
@@ -257,31 +278,37 @@ export function session(
   }
   const replies = responses()
   async function request(method: string, params?: object) {
+    if (transportError) throw transportError
+    // EOF can precede the exit event. Never send shutdown over a broken or busy RPC.
+    readyForShutdown = false
     const id = ++sequence
     input.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
     const { done, value: frame } = await replies.next()
-    if (done) throw new Error(`SDK ended during ${method}`)
+    if (done) throw transportError ?? new Error(`SDK ended during ${method}`)
     if (frame.id !== id) throw new Error(`Unexpected SDK response during ${method}`)
     if (record(frame.error)) {
       const code = Number.isSafeInteger(frame.error.code) ? frame.error.code : 'unknown'
       throw new Error(`SDK ${method}: RPC error ${String(code)}`)
     }
     if (!record(frame.result)) throw new Error(`SDK ${method}: missing acknowledgement`)
+    readyForShutdown = true
     return frame.result
   }
   async function prompt(content: string) {
     const timer = setTimeout(() => child.kill('SIGKILL'), options.live ? 150_000 : 45_000)
     try {
-      if (!initialized) {
+      if (sequence === 0) {
         await request('initialize', {
           cwd,
           provider: 'bench',
           model: options.model,
-          maxTokens: 1536,
+          maxTokens: provider.maxTokens,
         })
-        initialized = true
       }
-      if (previousEnd !== -1) current = capture()
+      if (previousEnd !== -1) {
+        phase = 'review'
+        current = capture()
+      }
       const ack = await request('session/prompt', {
         sessionId,
         contentBlocks: [{ type: 'text', text: content }],
@@ -296,6 +323,7 @@ export function session(
       return {
         session: sessionId,
         dshPid: child.pid,
+        maxTokens: provider.maxTokens,
         ...result,
         ...(!options.live && { tokens: null, cache: null, output: null }),
       }
@@ -304,16 +332,18 @@ export function session(
     }
   }
   async function close() {
-    if (!initialized || child.exitCode !== null || child.signalCode !== null) return stop(child)
+    if (!readyForShutdown || transportError || child.exitCode !== null || child.signalCode !== null)
+      return stop(child)
     const timer = setTimeout(() => child.kill('SIGKILL'), 5000)
     try {
       await request('shutdown')
       await closed
+      if (transportError) throw transportError
       if (child.exitCode !== 0) throw new Error('SDK shutdown failed')
     } finally {
       clearTimeout(timer)
       await stop(child)
     }
   }
-  return { prompt, close }
+  return { prompt, close, transcript: transcript.file }
 }

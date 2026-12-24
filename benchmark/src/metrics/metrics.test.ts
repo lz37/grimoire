@@ -215,6 +215,8 @@ await test('subtask and feedback receipts stay separate from the main solve roun
 
 await test('review metrics exclude delegated traffic and keep refusals distinct from transport failures', () => {
   const wire = {
+    requests: 3,
+    requestLimit: 8,
     entries: [
       { ...entries(1)[0], phase: 'review' },
       { ...entries(1)[0], index: 1, delegated: true },
@@ -224,6 +226,8 @@ await test('review metrics exclude delegated traffic and keep refusals distinct 
   const rows = [row('a', 'read', {}, 'target_denied: hidden', { isError: true })]
   const review = measureTurn({ rows, wire, phase: 'review' })
   assert.equal(review.roundTrips, 1)
+  assert.equal(review.provider.wire.requests, 3)
+  assert.equal(review.provider.wire.requestLimit, 8)
   assert.equal(review.calls.planned, 1)
   assert.equal(review.calls.refused, 1)
   assert.equal(review.bytes.fullRequest, 100)
@@ -343,15 +347,23 @@ await test('call mode cannot be proven by a contradictory or incomplete request 
       false,
     )
   }
-  const mixed = measureTurn({
+  const delegatedLimit = measureTurn({
     rows,
-    wire: { calls, requests: 2, entries: [first, last], attributionUnknown: true },
+    wire: {
+      calls,
+      requests: 10,
+      requestLimit: 16,
+      entries: [first, last],
+      attributionUnknown: true,
+    },
     callMode: 'multi',
   })
-  assert.equal(mixed.roundTrips, null)
-  assert.equal(mixed.calls.planned, null)
-  assert.equal(mixed.bytes.known, false)
-  assert.equal(mixed.callModeSatisfied, null)
+  assert.equal(delegatedLimit.roundTrips, null)
+  assert.equal(delegatedLimit.provider.wire.requests, 10)
+  assert.equal(delegatedLimit.provider.wire.requestLimit, 16)
+  assert.equal(delegatedLimit.calls.planned, null)
+  assert.equal(delegatedLimit.bytes.known, false)
+  assert.equal(delegatedLimit.callModeSatisfied, null)
 })
 
 await test('only a confirmed failure observed by a later response can be retried', () => {
@@ -552,9 +564,11 @@ await test('provider definitions and wire stay separate from byte receipts and u
   assert.deepEqual(legacy.provider.definitions.names, ['read', 'result_ls', 'result_read'])
   assert.equal(legacy.provider.wire.surface, true)
   assert.equal(legacy.provider.wire.calls, false)
+  assert.equal(legacy.provider.wire.requestLimit, null)
   const missing = measureTurn({ rows: [] })
   assert.equal(missing.provider.definitions.known, false)
   assert.equal(missing.provider.definitions.count, null)
+  assert.equal(missing.provider.wire.requestLimit, null)
   assert.match(missing.provider.definitions.reason ?? '', /not captured/u)
 })
 

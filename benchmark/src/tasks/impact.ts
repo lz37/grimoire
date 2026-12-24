@@ -2,16 +2,21 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { questions } from './catalog.ts'
+import { codeModeRoute } from './code-mode-rows.ts'
+import { semanticDispatchProof } from './dispatch-evidence.ts'
 import { impactSubmission } from './impact-files.ts'
+import { impactServerProof } from './server-evidence.ts'
 
 import type { ToolRow } from 'e2e/harness/events'
+
+import type { PairedArm } from '../runtime/config.ts'
 
 const SOURCE = path.join(questions, 'impact', 'project')
 const SYMBOL = 'OWNER_KEY'
 const DECLARATION = 'src/registry.mjs'
 const MAX_OUTPUT = 64 * 1024
 
-interface ExpectedReference {
+export interface ExpectedReference {
   readonly path: string
   readonly line: number
   readonly column: number
@@ -71,7 +76,7 @@ function codeOccurrences(line: string, symbol: string): number[] {
   return found
 }
 
-function expectedReferences(source = SOURCE): ExpectedReference[] {
+export function expectedReferences(source = SOURCE): ExpectedReference[] {
   const owners: unknown = JSON.parse(
     fs.readFileSync(path.join(source, '..', 'owners.json'), 'utf8'),
   )
@@ -514,11 +519,42 @@ function sharedImpactChain(
   return submitted
 }
 
+const codeModeImpactWorkspaces = new Map([[NODE, WORKSPACE_NAME]])
+const codeModeImpactDiscovery: Readonly<Record<string, true>> = {
+  mcp_tool_describe: true,
+  lsp_ls: true,
+  lsp_stat: true,
+  lsp_capabilities: true,
+}
+
+function codeModeImpactChain(rows: readonly ToolRow[], observations: string | undefined): boolean {
+  if (
+    !observations ||
+    !codeModeRoute(rows, codeModeImpactWorkspaces, RESULT_FILE, codeModeImpactDiscovery)
+  )
+    return false
+  const expected = expectedReferences()
+  return (
+    semanticDispatchProof(observations, 'code-mode', expected) &&
+    impactServerProof(observations, expected)
+  )
+}
+
+export interface ImpactChainOptions {
+  readonly path?: PairedArm
+  readonly observations?: string
+}
+
 // Admission is separate from the content verdict. Neither a correct prewritten
 // file nor an echoed tool result is a successful semantic workload. Live runs
 // accept discovery and interleaved reads/owner lookups; scripted calibration
 // also keeps its exact requested sequence and observed_references receipt.
-export function impactChain(rows: readonly ToolRow[], scripted = true): boolean {
+export function impactChain(
+  rows: readonly ToolRow[],
+  scripted = true,
+  options: ImpactChainOptions = {},
+): boolean {
+  if (options.path === 'code-mode') return codeModeImpactChain(rows, options.observations)
   const expected = expectedReferences()
   if (rows.length === 0) return false
   const ids = new Set<string>()
@@ -535,9 +571,18 @@ export function impactChain(rows: readonly ToolRow[], scripted = true): boolean 
     sourceLines.set(hit.path, lines)
   }
   if (!sharedImpactChain(rows, expected, expectedKeys, sourceLines)) return false
+  const paired = options.path === 'direct'
+  if (
+    paired &&
+    (!options.observations ||
+      !semanticDispatchProof(options.observations, 'direct', expected) ||
+      !impactServerProof(options.observations, expected))
+  )
+    return false
   if (!scripted) return true
   const paths = new Set(expected.map((hit) => hit.path))
-  if (rows.length !== 6 + paths.size + expected.length) return false
+  const start = paired ? 4 : 5
+  if (rows.length !== start + 1 + paths.size + expected.length) return false
   if (!rows.every(successful)) return false
   const [open, catalog, diagnostics, references, observed] = rows
   if (
@@ -551,12 +596,12 @@ export function impactChain(rows: readonly ToolRow[], scripted = true): boolean 
     recordOf(catalog.input)?.['target'] !== WORKSPACE ||
     !validDiagnostics(diagnostics) ||
     !validReferences(references, expectedKeys) ||
-    !scriptedObservedReferences(observed, expected) ||
+    (!paired && !scriptedObservedReferences(observed, expected)) ||
     rows.slice(1).some((row) => recordOf(row.input)?.['target'] !== WORKSPACE)
   )
     return false
-  const bound = 5 + paths.size
-  for (const row of rows.slice(5, bound)) {
+  const bound = start + paths.size
+  for (const row of rows.slice(start, bound)) {
     const input = recordOf(row.input)
     const file = normalizePath(input?.['path'])
     if (

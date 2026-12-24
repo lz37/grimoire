@@ -510,6 +510,135 @@ await test('live admission accepts discovery and interleaved ranged numbered rea
   assert.equal(impactChain(rows), false)
 })
 
+await test('code-mode impact allows verification and opaque returns but requires dispatch and server proof', (t) => {
+  const { dir, work } = fixture(t)
+  const answer = correctAnswer()
+  writeAnswer(work, answer)
+  const [open, catalog, diagnostics] = scriptedRows()
+  const setup = [open, catalog]
+  const code: ToolRow = {
+    callId: 'code',
+    tool: 'code_mode',
+    input: { code: 'return await publishImpact()', timeout: 60000 },
+    status: 'completed',
+    result: 'Impact report written.',
+  }
+  const verify: ToolRow = {
+    callId: 'verify',
+    tool: 'read',
+    input: { target: 'ws:lab', path: 'impact.json' },
+    status: 'completed',
+    result: numberedText(JSON.stringify(answer, null, 2).split('\n')),
+  }
+  const rows = [...setup, code, verify]
+  const echo: ToolRow = {
+    ...code,
+    result: JSON.stringify({
+      ...answer,
+      diagnostics: {
+        servers: [
+          { server: 'semantic', diagnostics: [{}] },
+          { server: 'broken', diagnostics: [{}] },
+        ],
+      },
+    }),
+  }
+  assert.equal(gradeImpact(work, rows).pass, true)
+  assert.equal(impactChain([...setup, echo], true, { path: 'code-mode' }), false)
+
+  const observations = path.join(dir, 'observations')
+  fs.mkdirSync(observations)
+  const writeTrace = (file: string, entries: readonly object[]) =>
+    fs.writeFileSync(
+      path.join(observations, file),
+      entries.map((entry) => JSON.stringify(entry)).join('\n'),
+    )
+  const passes = (history: readonly ToolRow[] = rows) =>
+    impactChain(history, false, { path: 'code-mode', observations })
+  assert.equal(passes([...setup, echo]), false, 'an empty observations directory supplies no proof')
+
+  const reads = [...new Set(answer.references.map((hit) => hit.path))].map((file) => ({
+    method: 'fs.readFile',
+    path: file,
+  }))
+  const lspCalls = [
+    { method: 'lsp_diagnostics', path: 'src/registry.mjs' },
+    { method: 'lsp_references', path: 'src/registry.mjs' },
+  ]
+  const mcpCalls = answer.references.map(() => ({
+    method: 'mcp_tool_call',
+    server: 'owner',
+    tool: 'owner',
+  }))
+  const write = { method: 'fs.writeFile', path: 'impact.json' }
+  const dispatch = (calls: readonly object[]) =>
+    writeTrace(
+      'dispatch.jsonl',
+      calls.map((call) => ({ entry: 'code-mode', target: 'ws:lab', ok: true, ...call })),
+    )
+  const complete = [...lspCalls, ...reads, ...mcpCalls, write]
+  dispatch(complete)
+  assert.equal(passes(), false, 'dispatch receipts alone cannot substitute for server evidence')
+
+  const document = { uri: 'file:///work/src/registry.mjs' }
+  const didOpen = { method: 'textDocument/didOpen', params: { textDocument: document } }
+  const references = {
+    method: 'textDocument/references',
+    params: {
+      textDocument: document,
+      position: { line: 0, character: 13 },
+      context: { includeDeclaration: true },
+    },
+  }
+  for (const server of ['semantic', 'broken']) {
+    writeTrace(`lsp-${server}.jsonl`, [didOpen, references])
+  }
+  const owners = answer.references.map((hit) => ({
+    method: 'tools/call',
+    tool: 'owner',
+    arguments: { text: hit.content },
+  }))
+  writeTrace('mcp-owner.jsonl', owners)
+  assert.equal(passes(), true)
+  assert.equal(passes([...setup, code]), true, 'verification is optional')
+  assert.equal(
+    passes([
+      ...setup,
+      { ...code, callId: 'prepare', input: { code: 'const lab = target("ws:lab")' }, result: '' },
+      { ...code, result: '{"isError":true}' },
+      verify,
+    ]),
+    true,
+  )
+
+  for (const history of [
+    [...setup, { ...code, input: { code: '  ' } }, verify],
+    [...setup, { ...code, status: 'pending' }, verify],
+    [...setup, code, { ...verify, input: { target: 'ws:other', path: 'impact.json' } }],
+    [...setup, code, { ...verify, input: { target: 'ws:lab', path: 'src/registry.mjs' } }],
+    [...rows, diagnostics],
+  ]) {
+    assert.equal(passes(history), false)
+  }
+  for (const calls of [
+    [...lspCalls, reads[0], ...mcpCalls, write],
+    [...lspCalls, reads[0], { ...reads[1], target: 'ws:other' }, ...mcpCalls, write],
+    [...lspCalls, ...reads, write, ...mcpCalls],
+    [...complete, { method: 'fs.rm', path: 'src/registry.mjs' }],
+    [...complete, { method: 'shell' }],
+    [...complete, write],
+  ]) {
+    dispatch(calls)
+    assert.equal(passes(), false)
+  }
+  dispatch(complete)
+  writeTrace('mcp-owner.jsonl', [
+    ...owners.slice(1),
+    { ...owners[0], arguments: { text: 'decoy' } },
+  ])
+  assert.equal(passes(), false, 'owner arguments must match protected lines')
+})
+
 await test('live admission rejects false language, binding, scope, read/owner and write evidence', () => {
   const rows = liveRows()
   const refs = expectedRows()

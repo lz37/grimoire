@@ -653,6 +653,114 @@ const multiEntries = [
   { index: 4, toolCalls: 1 },
 ]
 
+await test('code-mode drift uses real reads and disk output, even with opaque returns and verification', (t) => {
+  const data = fixture(t, 4)
+  data.writeOutput(data.expected)
+  const code: ToolRow = {
+    callId: 'code',
+    tool: 'code_mode',
+    input: { code: 'return await compareInventories()', timeout: 30000 },
+    status: 'completed',
+    result: 'Published the A->B diff.',
+  }
+  const verify: ToolRow = {
+    callId: 'verify',
+    tool: 'read',
+    input: { target: 'ws:lab', path: 'drift.json' },
+    status: 'completed',
+    result: numbered(JSON.stringify(data.expected)),
+  }
+  const setup = [openBench, openPeer]
+  const rows = [...setup, code, verify]
+  const passes = (history: readonly ToolRow[] = rows) =>
+    gradeDrift(data.dir, data.work, data.workB, history, { path: 'code-mode' }).pass
+  const echo: ToolRow = {
+    ...code,
+    result: JSON.stringify({
+      answer: data.expected,
+      reads: { a: data.a.length, b: data.b.length },
+    }),
+  }
+  assert.equal(passes([...setup, echo]), false, 'a scripted-looking return cannot supply receipts')
+
+  const observed = path.join(data.dir, 'observations')
+  fs.mkdirSync(observed, { recursive: true })
+  const write = { method: 'fs.writeFile', target: 'ws:lab', path: 'drift.json' }
+  const inventory = { method: 'fs.readFile', path: 'inventory.jsonl' }
+  const left = { ...inventory, target: 'ws:lab', bytes: Buffer.byteLength(data.a) }
+  const right = { ...inventory, target: 'ws:mirror', bytes: Buffer.byteLength(data.b) }
+  const receipts = (events: readonly object[]) =>
+    fs.writeFileSync(
+      path.join(observed, 'dispatch.jsonl'),
+      events.map((row) => JSON.stringify({ entry: 'code-mode', ok: true, ...row })).join('\n'),
+    )
+  for (const events of [
+    [left, write],
+    [left, { ...right, bytes: right.bytes - 1 }, write],
+    [left, { ...right, target: 'ws:other' }, write],
+    [left, write, right],
+    [left, right, write, write],
+    [left, right, { method: 'shell', target: 'ws:lab' }, write],
+  ]) {
+    receipts(events)
+    assert.equal(passes(), false)
+  }
+  receipts([left, right, write])
+  assert.equal(passes(), true)
+  assert.equal(passes([...setup, code]), true, 'verification is optional')
+  assert.equal(
+    passes([
+      ...setup,
+      { ...code, callId: 'prepare', input: { code: 'const lab = target("ws:lab")' }, result: '' },
+      code,
+      verify,
+    ]),
+    true,
+  )
+
+  const invalidRows: Record<string, ToolRow[]> = {
+    'unbound code cell': [openBench, code, openPeer, verify],
+    'mismatched workspace receipt': [
+      { ...openBench, result: openBench.result.replace('target=ws:lab', 'target=ws:other') },
+      openPeer,
+      code,
+      verify,
+    ],
+    'verification before code mode': [...setup, verify, code],
+    'verification before final code cell': [...setup, { ...code, callId: 'first' }, verify, code],
+    'verification with no code mode': [...setup, verify],
+    'verification on peer': [
+      ...setup,
+      code,
+      { ...verify, input: { target: 'ws:mirror', path: 'drift.json' } },
+    ],
+    'arbitrary read': [...rows, data.rows[2]],
+    'failed verification': [...setup, code, { ...verify, status: 'error' }],
+    'duplicate receipt': [...rows, verify],
+    'direct write': [...rows, multiRows[2]],
+    'shell route': [
+      ...rows,
+      {
+        callId: 'shell',
+        tool: 'shell',
+        input: { target: 'ws:lab', command: 'true' },
+        status: 'completed',
+        result: '[exit 0]',
+      },
+    ],
+  }
+  for (const [reason, history] of Object.entries(invalidRows)) {
+    assert.equal(passes(history), false, reason)
+  }
+
+  data.writeOutput({ ...data.expected, direction: 'B->A' })
+  assert.equal(
+    passes([...setup, echo, verify]),
+    false,
+    'echoed answer cannot replace the disk file',
+  )
+})
+
 await test('multi-call check rejects wrong tools, duplicates, missing results and mixed agents', () => {
   assert.equal(driftMultiCallSatisfied(multiCalls, multiRows, multiEntries), true)
   assert.equal(

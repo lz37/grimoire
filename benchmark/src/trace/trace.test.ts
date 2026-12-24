@@ -481,14 +481,27 @@ await test('private routing strings and arbitrary dictionary keys never reach re
     phaseEvidence({
       task: 'impact',
       rows: [{ ...delivered, input }],
-      wire: { calls: [{ callId: 'f', input: shape, arguments: shape }] },
+      wire: {
+        requests: 10,
+        requestLimit: 16,
+        privateNote: 'private-value',
+        calls: [{ callId: 'f', input: shape, arguments: shape }],
+      },
       receiver: [{ arguments: shape }],
     }),
   )
   assert.doesNotMatch(text, /private-/u)
   const safe = JSON.parse(text)
+  assert.equal(safe.wire.requests, 10)
+  assert.equal(safe.wire.requestLimit, 16)
+  assert.equal('privateNote' in safe.wire, false)
   assert.deepEqual(safe.rows[0].observation.shapes.arguments, safe.wire.calls[0].arguments)
   assert.deepEqual(safe.rows[0].observation.shapes.arguments, safe.receiver[0].arguments)
+})
+
+await test('redacted wire preserves legacy omission of request limits', () => {
+  const legacy = phaseEvidence({ task: 'impact', rows: [], wire: { requests: 10 } })
+  assert.deepEqual(JSON.parse(JSON.stringify(legacy)).wire, { requests: 10 })
 })
 
 await test('replaying a different workspace path does not misclassify it as reopening the project', () => {
@@ -511,7 +524,13 @@ await test('redacted evidence replays only matching control receipts, never prom
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-projection-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const receipt = '00000000-0000-4000-9000-000000000000'
-  const common = { task: 'drift', mode: 'smoke', prompt: 'private prompt', final: 'private reply' }
+  const common = {
+    task: 'drift',
+    mode: 'smoke',
+    prompt: 'private prompt',
+    final: 'private reply',
+    maxTokens: 2048,
+  }
   const phases = {
     solve: {
       ...solve,
@@ -538,7 +557,10 @@ await test('redacted evidence replays only matching control receipts, never prom
         rejected,
         { ...delivered, result: `BLAME_OK receipt=${receipt}` },
       ],
-      wire: { priorAssistant: true, entries: [{ totalBytes: 27, step: 'private command' }] },
+      wire: {
+        priorAssistant: true,
+        entries: [{ totalBytes: 27, step: 'private command', maxTokens: 3072 }],
+      },
       receiver: [
         {
           receipt,
@@ -557,8 +579,14 @@ await test('redacted evidence replays only matching control receipts, never prom
   for (const [name, phase] of Object.entries(phases)) {
     const bytes = JSON.stringify(phaseEvidence(phase))
     assert.doesNotMatch(bytes, /private/u)
+    const safe = JSON.parse(bytes)
+    assert.equal(safe.maxTokens, 2048)
+    if (name === 'review') assert.equal(safe.wire.entries[0].maxTokens, 3072)
     fs.writeFileSync(`${dir}/drift-before-${name}.json`, bytes)
   }
+  const { maxTokens: historical, ...legacy } = phases.solve
+  assert.equal(historical, 2048)
+  assert.equal('maxTokens' in JSON.parse(JSON.stringify(phaseEvidence(legacy))), false)
   const replay = rescoreRun(dir).results[0]
   assert.equal(replay.continuous, true)
   assert.equal(replay.reload.path, 'explicit reload')

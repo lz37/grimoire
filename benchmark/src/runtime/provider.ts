@@ -13,7 +13,7 @@ import { waitLog } from 'e2e/harness/wait'
 
 import { scriptedScenario, scenarioTransform } from '../calibration/scripted-scenario.ts'
 
-import { PROVIDER_PORT, REVIEW_LIMIT, solveLimit } from './config.ts'
+import { DELEGATED_SOLVE_LIMIT, PROVIDER_PORT, REVIEW_LIMIT, solveLimit } from './config.ts'
 import { stop } from './lab.ts'
 import { modelResponse } from './model.ts'
 
@@ -37,6 +37,7 @@ export async function provider(
   options: ProviderOptions = {},
 ) {
   const { live, model, gateway, key } = config
+  const maxTokens = config.maxTokens[task]
   const port = PROVIDER_PORT
   const token = randomUUID()
   const api = live ? 'anthropic-messages' : 'openai-completions'
@@ -52,7 +53,7 @@ export async function provider(
         models:
           - id: ${JSON.stringify(model)}
             contextWindow: 65536
-            maxTokens: 1536
+            maxTokens: ${maxTokens}
             input: [text]
 - id: agent-default-model
   config:
@@ -72,6 +73,7 @@ export async function provider(
   const liveMeasure = createRequestMeasurement()
   let current: {
     requests: number
+    requestLimit: number
     auxiliaryRejected: number
     initialMessages: number
     priorAssistant: boolean
@@ -83,6 +85,7 @@ export async function provider(
     tools?: ToolAudit
   } = {
     ...blankWire,
+    requestLimit: solveLimit(task),
     entries: [],
     calls: [],
   }
@@ -96,7 +99,7 @@ export async function provider(
     const gate = `${dir}/provider.go`
     const scenario = scriptedScenario(task, options)
     fs.writeFileSync(file, JSON.stringify(scenario))
-    const transformModule = scenarioTransform(task)
+    const transformModule = scenarioTransform(task, options.path)
     const child = start(
       process.execPath,
       [
@@ -133,6 +136,7 @@ export async function provider(
     return {
       token,
       yaml,
+      maxTokens,
       ready: async () => {
         await readyLogs()
         fs.writeFileSync(gate, 'ready')
@@ -184,7 +188,6 @@ export async function provider(
     await gate.promise
     const active = phase
     const counters = current
-    const limit = active === 'review' ? REVIEW_LIMIT : solveLimit(task)
     try {
       const chunks: Buffer[] = []
       for await (const chunk of req) {
@@ -196,21 +199,22 @@ export async function provider(
       if (
         !record(parsed) ||
         !Array.isArray(parsed.messages) ||
-        typeof parsed.max_tokens !== 'number'
+        typeof parsed.max_tokens !== 'number' ||
+        !Number.isInteger(parsed.max_tokens) ||
+        parsed.max_tokens < 1
       ) {
         counters.error = 'invalid inference request'
         res.writeHead(400).end(counters.error)
         return
       }
-      const tools: unknown[] = Array.isArray(parsed.tools) ? parsed.tools : []
-      // dsh also asks for a tool-free session title with a larger budget. It is
-      // neither a benchmark step nor a reason to spend extra gateway tokens.
-      if (!tools.length && parsed.max_tokens > 1536) {
+      // As in scripted calibration, tool-free title requests are not task turns.
+      // Their budget can be smaller than a large task's response limit.
+      if (!Array.isArray(parsed.tools) || !parsed.tools.length) {
         counters.auxiliaryRejected++
-        res.writeHead(400).end('auxiliary inference exceeds benchmark cap')
+        res.writeHead(400).end('auxiliary inference is not a benchmark step')
         return
       }
-      if (counters.requests >= limit) {
+      if (counters.requests >= counters.requestLimit) {
         counters.error = 'request cap reached'
         res.writeHead(400).end(counters.error)
         return
@@ -239,7 +243,7 @@ export async function provider(
         res.writeHead(400).end(counters.error)
         return
       }
-      if (parsed.model !== model || parsed.max_tokens > 1536) {
+      if (parsed.model !== model || parsed.max_tokens > maxTokens) {
         counters.error = 'unexpected model or token cap'
         res.writeHead(400).end('benchmark model or output cap exceeded')
         return
@@ -251,11 +255,7 @@ export async function provider(
       }
       if (typeof req.headers['anthropic-beta'] === 'string')
         headers['anthropic-beta'] = req.headers['anthropic-beta']
-      if (
-        counters.surface === undefined &&
-        Array.isArray(parsed.tools) &&
-        parsed.tools.length > 0
-      ) {
+      if (counters.surface === undefined) {
         const inspected = auditTools(parsed.tools)
         counters.surface = inspected.surface
         counters.tools = inspected.audit
@@ -266,6 +266,7 @@ export async function provider(
         index: request,
         kind: 'pending',
         phase: active,
+        maxTokens: parsed.max_tokens,
         toolCalls: 0,
         ...measured,
       }
@@ -316,14 +317,20 @@ export async function provider(
     },
     token,
     yaml,
+    maxTokens,
     ready: async () => {
       await readyLogs()
       gate.resolve()
+    },
+    onSubagentStarted() {
+      // Keep the shared count intact, even if several children start.
+      if (phase === 'solve') current.requestLimit = DELEGATED_SOLVE_LIMIT
     },
     beginReview: () => {
       phase = 'review'
       current = {
         ...blankWire,
+        requestLimit: REVIEW_LIMIT,
         entries: [],
         calls: [],
       }

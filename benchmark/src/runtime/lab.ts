@@ -15,6 +15,8 @@ import type { ChildProcess } from 'node:child_process'
 
 import type { Task } from '../tasks/catalog.ts'
 
+import type { BenchmarkEntry } from './config.ts'
+
 // Mount dependency closures, not /nix/store: it can contain unrelated private sources.
 function sandbox(runtime: string, weaved: string): string[] {
   const libraries = execFileSync('ldd', [weaved], { encoding: 'utf8' })
@@ -93,9 +95,11 @@ export async function lab(
   task: Task,
   runtime: string,
   port: number,
-  options: { seed?: number } = {},
+  options: { seed?: number; entry?: BenchmarkEntry } = {},
 ) {
   const dual = task === 'drift'
+  const impactLike = task === 'impact' || (task === 'cli' && options.entry === 'paired')
+  const impactSource = path.join(questions, 'impact')
   const work = path.join(dir, 'work')
   const workB = path.join(dir, 'work-b')
   const source = path.join(questions, task)
@@ -114,7 +118,7 @@ export async function lab(
       description: 'Project: /work',
       machine: 'lab-b',
     })
-  for (const folder of ['work', 'bus', 'submit', 'grading', 'feedback'])
+  for (const folder of ['work', 'bus', 'submit', 'grading', 'feedback', 'observations'])
     fs.mkdirSync(path.join(dir, folder))
   if (dual) for (const folder of ['work-b', 'bus-b']) fs.mkdirSync(path.join(dir, folder))
   fs.chmodSync(path.join(dir, 'feedback'), 0o700)
@@ -182,16 +186,19 @@ export async function lab(
           },
         }),
       )
-    } else if (task === 'repair' || task === 'impact') {
-      fs.cpSync(`${source}/project`, work, { recursive: true })
-      if (task === 'impact') {
-        // A second sandbox owns the answer map and the same-query LSP log.
-        // The solver sees only three stdio endpoints, never either file.
+    } else if (task === 'repair' || impactLike) {
+      fs.cpSync(`${impactLike ? impactSource : source}/project`, work, { recursive: true })
+      if (impactLike) {
+        // A second sandbox owns the answer map, server traces and the
+        // same-query LSP log. The solver sees only three stdio endpoints.
         const services = launch(
           [
             '--bind',
             `${dir}/bus`,
             '/bus',
+            '--bind',
+            `${dir}/observations`,
+            '/observations',
             '--ro-bind',
             work,
             '/work',
@@ -199,7 +206,7 @@ export async function lab(
             path.resolve(questions, '../../e2e/src/semantic/fixtures'),
             '/fixtures',
             '--ro-bind',
-            `${source}/owners.json`,
+            `${impactSource}/owners.json`,
             '/owners.json',
             '--chdir',
             '/work',
@@ -207,9 +214,9 @@ export async function lab(
             '-ec',
             `source /runtime/paths
           for server in semantic broken; do
-            socat UNIX-LISTEN:/bus/$server,fork EXEC:"/bin/node /fixtures/lsp-server.mjs $server /work /dev/null /tmp/observations" &
+            socat UNIX-LISTEN:/bus/$server,fork EXEC:"/bin/node /fixtures/lsp-server.mjs $server /work /observations/lsp-$server.jsonl /observations/lsp-references.jsonl" &
           done
-          exec socat UNIX-LISTEN:/bus/owner,fork EXEC:"/bin/node /fixtures/mcp-server.mjs /owners.json /dev/null /tmp/observations"`,
+          exec socat UNIX-LISTEN:/bus/owner,fork EXEC:"/bin/node /fixtures/mcp-server.mjs /owners.json /observations/mcp-owner.jsonl /observations/lsp-references.jsonl"`,
           ],
           'semantic.log',
         )

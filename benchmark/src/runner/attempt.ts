@@ -14,9 +14,10 @@ import { nodeFacts, play } from './play.ts'
 import type { ResultCalibration } from '../calibration/result-calibration.ts'
 import type { FailureCall } from '../metrics/activity.ts'
 import type { TurnMetrics } from '../metrics/metrics.ts'
-import type { BenchmarkConfig } from '../runtime/config.ts'
+import type { BenchmarkConfig, BenchmarkEntry, PairedArm } from '../runtime/config.ts'
 import type { Lab } from '../runtime/lab.ts'
 import type { Task } from '../tasks/catalog.ts'
+import type { dispatchStats } from '../tasks/dispatch-evidence.ts'
 
 import type { AttemptOptions } from './play.ts'
 
@@ -118,6 +119,8 @@ export interface TurnDiagnosis {
 export interface AttemptSample {
   readonly task: Task
   readonly variant: string
+  readonly entry: BenchmarkEntry
+  readonly path: PairedArm | null
   readonly callMode: 'serial' | 'multi' | null
   readonly seed: number | null
   readonly pass: boolean
@@ -133,6 +136,7 @@ export interface AttemptSample {
   readonly calls: number
   readonly errors: number
   readonly ms: number
+  readonly maxTokens: number
   readonly tokens: number | null
   readonly cached: number | null
   readonly output: number | null
@@ -149,10 +153,19 @@ export interface AttemptSample {
   readonly nodes: readonly NodeFact[]
   readonly resultCalibration: ResultCalibration | null
   readonly metrics: { readonly solve: TurnMetrics; readonly review: TurnMetrics }
+  readonly effects?: ReturnType<typeof dispatchStats>
   readonly diagnosis: { readonly solve: TurnDiagnosis; readonly review: TurnDiagnosis }
   readonly unknowns: string[]
   readonly failureReasons: string[]
-  readonly evidenceIndex: { readonly solve: string; readonly review: string }
+  readonly evidenceIndex: {
+    readonly solve: string
+    readonly review: string
+    readonly transcript: string
+  }
+}
+
+export function transcriptFile(task: Task, variant: string) {
+  return `transcripts/${task}-${variant}.jsonl`
 }
 
 function targetsOf(rows: readonly { tool: string; status: string; result: string }[]) {
@@ -208,8 +221,11 @@ export async function attempt(
 ): Promise<AttemptSample> {
   const { out, runId, config } = context
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grimoire-bench-'))
+  const transcript = transcriptFile(task, variant)
+  const transcriptPath = path.join(out, transcript)
   const workspace = workspaceProjection()
-  const limited = task === 'drift' || task === 'impact'
+  const limited =
+    task === 'drift' || task === 'impact' || (task === 'cli' && options.entry === 'paired')
   const save = (phase: string, value: unknown) => {
     const prepared = limited ? phaseEvidence(value, workspace) : value
     fs.writeFileSync(
@@ -235,7 +251,10 @@ export async function attempt(
       },
       path.join(base, 'packages/dsh-grimoire'),
     )
-    const env: Lab = await lab(base, dir, task, runtimePath, RUN_PORT, { seed: options.seed })
+    const env: Lab = await lab(base, dir, task, runtimePath, RUN_PORT, {
+      seed: options.seed,
+      entry: options.entry,
+    })
     try {
       const {
         solve,
@@ -247,10 +266,15 @@ export async function attempt(
         verdict,
         solveMetrics,
         reviewMetrics,
+        effects,
         chain,
         calibrated,
         resultCalibration,
-      } = await play(env, task, variant, save, options, { runId, config })
+      } = await play(env, task, variant, save, options, {
+        runId,
+        config,
+        transcript: transcriptPath,
+      })
       const summary = verdictSummary(verdict, pass, solve.ok)
       if (task !== 'drift' && task !== 'impact') summary.detail = null
       const targets = targetsOf(solve.rows).filter(
@@ -264,7 +288,14 @@ export async function attempt(
         for (const gap of turn.gaps ?? [])
           failureReasons.push(`${name} request ${gap.request} ${gap.tool}: ${gap.boundary}`)
       }
-      if (chain === false) failureReasons.push('missing or invalid semantic execution chain')
+      if (chain === false)
+        failureReasons.push(
+          options.path === 'code-mode'
+            ? 'missing or invalid code-mode execution chain'
+            : options.path === 'bridge'
+              ? 'missing or invalid command bridge execution chain'
+              : 'missing or invalid semantic execution chain',
+        )
       if (!review.ok) failureReasons.push(`review turn incomplete: ${review.reason}`)
       if (!calibrated) failureReasons.push('incomplete review or invalid reload calibration')
       if (resultCalibration && !resultCalibration.pass)
@@ -293,6 +324,8 @@ export async function attempt(
       return {
         task,
         variant,
+        entry: options.entry ?? 'baseline',
+        path: options.path ?? null,
         callMode: options.callMode ?? null,
         seed: task === 'drift' ? (options.seed ?? 1) : null,
         pass,
@@ -311,6 +344,7 @@ export async function attempt(
         calls: solve.calls,
         errors: solve.failed,
         ms: solve.elapsedMs,
+        maxTokens: solve.maxTokens,
         tokens: solve.tokens,
         cached: solve.cache,
         output: solve.output,
@@ -338,12 +372,14 @@ export async function attempt(
         nodes: nodeFacts(env),
         resultCalibration,
         metrics: { solve: solveMetrics, review: reviewMetrics },
+        effects,
         diagnosis,
         unknowns: [...new Set(unknowns)],
         failureReasons,
         evidenceIndex: {
           solve: `${task}-${variant}-solve.json`,
           review: `${task}-${variant}-review.json`,
+          transcript,
         },
       }
     } finally {

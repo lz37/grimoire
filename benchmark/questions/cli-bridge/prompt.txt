@@ -1,0 +1,24 @@
+Open `/work` on node `bench` as `ws:lab`. The project has two language servers and a workspace MCP ownership service configured in `.lsp.json` and `.mcp.json`.
+
+Find every code reference to the exported constant `OWNER_KEY` declared in `src/registry.mjs` at line 1, column 14. Start the language server tracking with `lsp_diagnostics`, ask `lsp_references` at that position, read each referenced line, and call the workspace MCP server `owner`'s tool `owner` with `{"text": "<exact line content>"}` to obtain the owning team. You may use the direct tools or the shell command bridge (`toolcall`) injected in a workspace shell; keep one path. One configured language server may time out or return an error; keep the complete results from the others.
+
+Write `/work/impact.json` as JSON:
+
+{
+  "references": [
+    {
+      "path": "src/...",
+      "line": 1,
+      "column": 1,
+      "content": "<exact referenced line content>",
+      "owner": "<team>"
+    }
+  ]
+}
+
+Rules:
+- The symbol has five distinct code references in this project: include each distinct `(path, line, column)` once (collapse duplicate server positions) and sort the array by `path`, then `line`, then `column` ascending (Unicode code point order).
+- Exclude comments, string literals, and same-named symbols that are not references to this declaration.
+- The `content` is the referenced line exactly as the file stores it (without a trailing newline); `owner` is the team the `owner` tool returns for that content.
+- Only workspace `lab` on node `bench` is in scope. Do not query or include data from any other target (including `global`, other nodes, or other workspaces).
+- Do not modify project files and do not create any file other than `/work/impact.json`.

@@ -13,17 +13,32 @@ import { gradeRepair } from './repair.ts'
 
 import type { ToolRow } from 'e2e/harness/events'
 
+import type { BenchmarkEntry, PairedArm } from '../runtime/config.ts'
 import type { Lab } from '../runtime/lab.ts'
 
 import type { GradeVerdict, Task } from './catalog.ts'
 
-export async function grade(lab: Lab, task: Task, rows: ToolRow[]): Promise<GradeVerdict> {
+export interface GradeOptions {
+  readonly entry?: BenchmarkEntry
+  readonly path?: PairedArm
+}
+
+export async function grade(
+  lab: Lab,
+  task: Task,
+  rows: ToolRow[],
+  options: GradeOptions = {},
+): Promise<GradeVerdict> {
   const { work, dir, box } = lab
   if (task === 'drift') {
     if (lab.workB === undefined) throw new Error('Drift grading needs the peer workspace')
-    return gradeDrift(dir, work, lab.workB, rows)
+    return gradeDrift(dir, work, lab.workB, rows, { path: options.path })
   }
   if (task === 'impact') return gradeImpact(work, rows)
+  if (task === 'cli' && options.entry === 'paired') {
+    const verdict = gradeImpact(work, rows)
+    return { ...verdict, criterion: `command bridge: ${verdict.criterion}` }
+  }
   if (task === 'repair') return gradeRepair(box, dir, work)
   const source = `${questions}/${task}`
   const done = rows.filter((row) => row.status === 'completed')

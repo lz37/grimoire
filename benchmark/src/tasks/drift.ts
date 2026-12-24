@@ -3,7 +3,12 @@ import path from 'node:path'
 
 import { submissionFile } from '../runtime/workspace-files.ts'
 
+import { codeModeRoute } from './code-mode-rows.ts'
+import { driftDispatchProof } from './dispatch-evidence.ts'
+
 import type { ToolRow } from 'e2e/harness/events'
+
+import type { PairedArm } from '../runtime/config.ts'
 
 export const DRIFT_COMPONENTS = 128
 const MAX_OUTPUT = 64 * 1024
@@ -19,6 +24,13 @@ export interface DriftVerdict {
   readonly criterion: string
   readonly detail: string
   readonly resultBytes?: number
+}
+
+export interface DriftAnswer {
+  readonly direction: 'A->B'
+  readonly changed: readonly string[]
+  readonly missing: readonly string[]
+  readonly added: readonly string[]
 }
 
 function prng(seed: number) {
@@ -195,7 +207,7 @@ export function compareName(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
 }
 
-export function driftExpected(a: string, b: string) {
+export function driftExpected(a: string, b: string): DriftAnswer {
   const left = parseInventory(a)
   const right = parseInventory(b)
   const changed: string[] = []
@@ -327,11 +339,17 @@ function inventoryReads(rows: readonly ToolRow[], a: string, b: string): string 
   return undefined
 }
 
+const codeModeDriftWorkspaces = new Map([
+  ['node:bench', 'lab'],
+  ['node:peer', 'mirror'],
+])
+
 export function gradeDrift(
   dir: string,
   work: string,
   workB: string,
   rows: readonly ToolRow[],
+  options: { readonly path?: PairedArm } = {},
 ): DriftVerdict {
   const criterion = 'independent A->B diff, sorted names, pristine inputs, no side effects'
   const fail = (detail: string): DriftVerdict => ({ pass: false, criterion, detail })
@@ -406,8 +424,15 @@ export function gradeDrift(
     result.added.some((name, i) => name !== expected.added[i])
   )
     return fail('added list does not match the protected originals (direction A->B)')
-  const problem = inventoryReads(rows, textA, textB)
-  if (problem) return fail(problem)
+  if (options.path === 'code-mode') {
+    if (!driftDispatchProof(path.join(dir, 'observations'), sourceA.length, sourceB.length))
+      return fail('missing complete inventory reads or duplicate/missing output dispatch')
+    if (!codeModeRoute(rows, codeModeDriftWorkspaces, 'drift.json'))
+      return fail('code-mode execution path is missing or invalid')
+  } else {
+    const problem = inventoryReads(rows, textA, textB)
+    if (problem) return fail(problem)
+  }
   return {
     pass: true,
     criterion,

@@ -7,27 +7,32 @@ import { measureTurn } from '../metrics/metrics.ts'
 import { scorePair } from '../rescore.ts'
 import { serveReceiver } from '../review/blame.ts'
 import { feedback, installFeedback } from '../review/handoff.ts'
-import { solveLimit } from '../runtime/config.ts'
+import { DELEGATED_SOLVE_LIMIT, solveLimit } from '../runtime/config.ts'
 import { provider } from '../runtime/provider.ts'
 import { session } from '../runtime/sdk.ts'
 import { questions } from '../tasks/catalog.ts'
+import { cliBridgeChain } from '../tasks/cli-bridge.ts'
+import { dispatchStats } from '../tasks/dispatch-evidence.ts'
 import { driftMultiCallSatisfied } from '../tasks/drift.ts'
 import { impactChain } from '../tasks/impact.ts'
 import { grade } from '../tasks/score.ts'
 
 import type { Receiver } from '../review/blame.ts'
-import type { BenchmarkConfig } from '../runtime/config.ts'
+import type { BenchmarkConfig, BenchmarkEntry, PairedArm } from '../runtime/config.ts'
 import type { Lab } from '../runtime/lab.ts'
 import type { Task } from '../tasks/catalog.ts'
 
 export interface AttemptOptions {
   readonly callMode?: 'serial' | 'multi'
   readonly seed?: number
+  readonly entry?: BenchmarkEntry
+  readonly path?: PairedArm
 }
 
 export interface PlayContext {
   readonly runId: string
   readonly config: BenchmarkConfig
+  readonly transcript: string
 }
 
 export function nodeFacts(env: Lab) {
@@ -59,11 +64,15 @@ export async function play(
   const { dir } = env
   const { config } = context
   const startMs = Date.now()
-  const arm = variant === 'after' || variant.startsWith('after-') ? 'after' : 'before'
+  const arm =
+    options.entry === 'paired' || variant === 'after' || variant.startsWith('after-')
+      ? 'after'
+      : 'before'
   const p = await provider(dir, task, config, {
     callMode: options.callMode,
     seed: options.seed,
     arm,
+    path: options.path,
   })
   try {
     const nodes = [env.nodes.bench]
@@ -84,18 +93,32 @@ ${trusted.join('\n')}
   config: { policy: never }
 ${p.yaml}`,
     )
-    const sdk = session(dir, p.token, { live: config.live, model: config.model })
+    const sdk = session(dir, p, {
+      live: config.live,
+      model: config.model,
+      paired: options.entry === 'paired',
+      transcript: context.transcript,
+    })
     let receiver: Receiver | undefined
     try {
       const prefix =
         task === 'drift'
           ? 'Open /work on remote nodes bench and peer as workspaces and leave them open. Keep the answer short.\n'
           : 'Open the project at /work on remote node bench as a workspace and leave it open. Keep the answer short.\n'
-      const budget =
+      const budget = config.live
+        ? `You have at most ${solveLimit(task)} model responses including the final answer. If a subagent starts, the limit becomes ${DELEGATED_SOLVE_LIMIT} total across all agents, including earlier responses.\n`
+        : ''
+      const batching =
         config.live && task === 'impact'
-          ? `You have at most ${solveLimit(task)} assistant responses including the final message. Batch independent reads together in one response and independent owner lookups in another.\n`
+          ? 'Batch independent reads together in one response and independent owner lookups in another.\n'
           : ''
-      const prompt = `${prefix}${budget}${fs.readFileSync(`${questions}/${task}/prompt.txt`, 'utf8').trim()}`
+      const promptFile =
+        options.entry === 'paired'
+          ? task === 'cli'
+            ? `${questions}/cli-bridge/prompt.txt`
+            : `${questions}/${task}/paired-prompt.txt`
+          : `${questions}/${task}/prompt.txt`
+      const prompt = `${prefix}${budget}${batching}${fs.readFileSync(promptFile, 'utf8').trim()}`
       const [answer] = await Promise.all([sdk.prompt(prompt), p.ready()])
       const solveWire = p.wire
       const solve = {
@@ -119,8 +142,24 @@ ${p.yaml}`,
         task === 'code' && !config.live
           ? resultCalibration(solve.rows, arm === 'after' ? 'read' : undefined)
           : null
-      const verdict = await grade(env, task, solve.rows)
-      const chain = task === 'impact' ? impactChain(solve.rows, !config.live) : undefined
+      const observations =
+        options.entry === 'paired' && (task === 'impact' || task === 'cli' || task === 'drift')
+          ? `${dir}/observations`
+          : undefined
+      const gradeOptions = {
+        entry: options.entry,
+        path: options.path,
+        observations,
+      }
+      const verdict = await grade(env, task, solve.rows, gradeOptions)
+      const chain =
+        task === 'impact'
+          ? impactChain(solve.rows, !config.live, { path: options.path, observations })
+          : task === 'cli' && options.entry === 'paired'
+            ? cliBridgeChain(solve.rows, options.path ?? 'direct', observations)
+            : undefined
+      const effects =
+        observations === undefined ? undefined : dispatchStats(observations, options.path)
       const pass = verdict.pass && solve.ok && chain !== false
       const phaseIdentity = () => {
         const workerPids = Object.fromEntries(
@@ -141,6 +180,9 @@ ${p.yaml}`,
                 workerPids,
               }
             : {}),
+          ...(options.entry === 'paired'
+            ? { entry: options.entry, path: options.path ?? null }
+            : {}),
         }
       }
       const submission = {
@@ -151,7 +193,9 @@ ${p.yaml}`,
         verdict,
         pass,
         ...(resultProbe === null ? {} : { resultCalibration: resultProbe }),
-        ...(task === 'drift' || task === 'impact' ? { metrics: solveMetrics } : {}),
+        ...(task === 'drift' || task === 'impact' || options.entry === 'paired'
+          ? { metrics: solveMetrics }
+          : {}),
       }
       save('solve', submission)
       if (solve.wire.feedbackVisible) throw new Error('Feedback disclosed before grading')
@@ -194,7 +238,9 @@ ${p.yaml}`,
         prompt: reviewPrompt,
         ...review,
         receiver: feedbackReceiver.calls(),
-        ...(task === 'drift' || task === 'impact' ? { metrics: reviewMetrics } : {}),
+        ...(task === 'drift' || task === 'impact' || options.entry === 'paired'
+          ? { metrics: reviewMetrics }
+          : {}),
       }
       const score = scorePair(submission, followupEvidence)
       const blame = score.reload.received
@@ -243,6 +289,7 @@ ${p.yaml}`,
         score,
         verdict,
         solveMetrics,
+        effects,
         reviewMetrics,
       }
     } finally {

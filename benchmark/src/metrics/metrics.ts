@@ -55,6 +55,7 @@ export interface ProviderMetrics {
     readonly entries: boolean
     readonly surface: boolean
     readonly requests: number | null
+    readonly requestLimit: number | null
   }
 }
 
@@ -316,6 +317,7 @@ export function measureTurn(input: {
       entries: wire?.entries !== undefined,
       surface: wire?.surface !== undefined,
       requests: typeof wire?.requests === 'number' ? wire.requests : null,
+      requestLimit: typeof wire?.requestLimit === 'number' ? wire.requestLimit : null,
     },
   }
 

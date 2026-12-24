@@ -9,6 +9,7 @@ export interface RequestReceipt {
   readonly kind?: string
   readonly delegated?: boolean
   readonly phase?: string
+  readonly maxTokens?: number
   readonly priorAssistant?: boolean
   readonly feedbackVisible?: boolean
   readonly tools?: number
@@ -30,6 +31,7 @@ export interface RequestReceipt {
 export interface TurnWire {
   readonly error?: string
   readonly requests?: number
+  readonly requestLimit?: number
   readonly titles?: number | null
   readonly calls?: readonly ProviderCall[]
   readonly entries?: readonly RequestReceipt[]
