@@ -108,7 +108,7 @@ toolcall mcp ws github search_code -j '{"query":"createTarget"}' --json
 mcp__github_search_code --json @github-args.json
 ```
 
-Named options use `--name value` or `--name=value` and preserve schema property names (including `snake_case`). Boolean flags accept `--flag`, `--flag=true|false`, `--no-flag`, or `--flag true|false`. An array flag may repeat or take a JSON array; an object takes JSON or dotted fields such as `--arguments.query value`. `-j`, `@file`, and `-` supply the complete business object and cannot be combined with named options. `@file` and stdin are read as UTF-8 JSON; `--path @file` and `--path -` stay literal string values. The target is fixed by the command route; `--target` or a `target` field in `-j` is rejected with exit 2.
+Named options use `--name value` or `--name=value` and preserve schema property names (including `snake_case`). Boolean flags accept `--flag`, `--flag=true|false`, `--no-flag`, or `--flag true|false`. An array flag may repeat or take a JSON array; an object takes JSON or dotted fields such as `--arguments.query value`. `-j`, `@file`, and `-` supply the complete business object and cannot be combined with named options. `@file` and stdin are read as UTF-8 JSON; `--path @file` and `--path -` stay literal string values. LSP commands reject `--target` or a top-level `target` in `-j` with exit 2. An MCP tool may accept `target` as a business argument if its schema allows it; it never changes the command route.
 
 ### Output and exits
 

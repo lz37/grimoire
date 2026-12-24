@@ -1,0 +1,29 @@
+# Benchmark harness
+
+Own task fixtures, isolated workspaces, independent graders, review feedback and reports. Reuse
+[the E2E harness](../e2e/AGENTS.md) for transport. Keep product fixes out of the grader.
+
+## Choose the comparison
+
+- `pnpm benchmark impact` compares a frozen baseline with the working build, offline. Use either
+  `BENCH_REV` or a prebuilt `BENCH_BEFORE`, never both. The baseline cannot be the working tree.
+- `pnpm benchmark cli --entry=paired` compares direct calls with the command bridge on one build.
+  For `drift` and `impact`, the paired alternative is Code Mode. Unset baseline overrides and
+  omit `--calls`. Paired entry is offline only.
+- `pnpm benchmark:live impact` compares revisions with paid inference. Require explicit approval;
+  keep `LITELLM_BASE_URL` and `LITELLM_API_KEY` out of offline runs and child environments.
+
+Check `pnpm benchmark --help` and [the entry script](scripts/compare.sh) for current prerequisites,
+limits and options. Build the [host and node](../docs/development/testing.md#cross-process-changes)
+first. Preserve the isolated lab's network and file boundaries, including protected grader inputs.
+
+## Interpret evidence
+
+Freeze the independent solve verdict before review. Keep failed and incomplete attempts visible.
+Distinguish provider intent, SDK delivery, dispatch and server arrival. A correct file alone cannot
+prove the selected route. Do not present scripted calibration as autonomous model behavior.
+
+Read `report.txt` and `summary.json` under `e2e/.artifacts/benchmark/<run>/` first. Private
+transcripts may contain tool inputs and results; never publish them or use them as a grading input.
+Use [rescore](src/rescore.ts) for offline analysis, not to replace recorded scores. Check harness
+changes with `pnpm --filter benchmark typecheck` and the affected tests under [src](src/).
