@@ -149,26 +149,39 @@ void test('an unsupported construct degrades instead of failing the call', async
   assert.ok(rendered.rawSchema.includes('patternProperties'))
 })
 
-void test('the SDK keeps the caller order and renames collisions deterministically', async () => {
+void test('the SDK preserves original names and distinct argument types on each server', async () => {
   const schema = await core()
   const document = schema.renderCodeModeSdk([
     { server: 's', name: 'a_b', inputSchema: { type: 'object' } },
+    { server: 's.dev', name: 'a_b', inputSchema: { type: 'integer' } },
     { server: 's', name: 'a-b', inputSchema: { type: 'object' } },
     { server: 's', name: '123' },
     { server: 's', name: '日本' },
   ])
-  assert.ok(document.includes('type S_ABArgs = Record<string, unknown>;'))
-  assert.ok(document.includes('type S_ABArgs_2 = Record<string, unknown>;'))
-  assert.ok(document.includes('type S_T123Args = unknown;'))
-  assert.ok(document.includes('type S_TArgs = unknown;'))
-  assert.ok(
-    document.indexOf('  a_b(input: S_ABArgs_2)') <
-      document.indexOf('  "a-b"(input: S_ABArgs): Promise<unknown>;'),
-    'members follow the caller array, names follow the sorted assignment',
+  assert.equal(
+    document,
+    `type S_ABArgs_2 = Record<string, unknown>;
+type SDev_ABArgs = number;
+type S_ABArgs = Record<string, unknown>;
+type S_T123Args = unknown;
+type S_TArgs = unknown;
+
+type McpCatalogTarget = {
+  mcp: {
+    "s": {
+      "a_b"(input: S_ABArgs_2): Promise<unknown>;
+      "a-b"(input: S_ABArgs): Promise<unknown>;
+      "123"(input: S_T123Args): Promise<unknown>;
+      "日本"(input: S_TArgs): Promise<unknown>;
+    };
+    "s.dev": {
+      "a_b"(input: SDev_ABArgs): Promise<unknown>;
+    };
+  };
+};
+`,
   )
-  assert.ok(document.includes('  "123"(input: S_T123Args): Promise<unknown>;'))
-  assert.ok(document.includes('  "日本"(input: S_TArgs): Promise<unknown>;'))
-  assert.equal(schema.renderCodeModeSdk([]), 'declare const tools: {};\n')
+  assert.equal(schema.renderCodeModeSdk([]), 'type McpCatalogTarget = { mcp: {} };\n')
 })
 
 void test('calls are deterministic', async () => {

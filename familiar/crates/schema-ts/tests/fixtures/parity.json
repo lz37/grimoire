@@ -157,6 +157,7 @@
         "op": "renderCodeModeSdk",
         "tools": [
           { "server": "s", "name": "a_b", "inputSchema": { "type": "object" } },
+          { "server": "s.dev", "name": "a_b", "inputSchema": { "type": "integer" } },
           { "server": "s", "name": "a-b", "inputSchema": { "type": "object" } },
           { "server": "s", "name": "123" },
           { "server": "s", "name": "日本" },

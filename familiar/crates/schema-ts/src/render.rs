@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
-use crate::{RenderedTool, ToolSchema};
+use crate::{MAX_RENDER_BYTES, RenderBudgetExceeded, RenderedTool, ToolSchema, normalize};
 
 pub(crate) fn base_type_name(server: &str, tool: &str) -> String {
   format!("{}_{}Args", pascal(server), pascal(tool))
@@ -34,8 +35,12 @@ pub(crate) fn quote_property(value: &str) -> String {
   if is_identifier(value) {
     value.to_string()
   } else {
-    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+    quoted_string(value)
   }
+}
+
+fn quoted_string(value: &str) -> String {
+  serde_json::to_string(value).expect("strings always serialize to JSON")
 }
 
 fn is_identifier(value: &str) -> bool {
@@ -57,8 +62,8 @@ pub(crate) fn escape_doc(value: &str) -> String {
 pub(crate) fn mcp_call(tool: &ToolSchema<'_>, args_name: &str) -> String {
   format!(
     "mcp_tool_call({{\n  server: {},\n  tool: {},\n  arguments: {args_name},\n  timeout: 30000,\n}});",
-    serde_json::to_string(tool.server).unwrap_or_else(|_| "\"\"".to_string()),
-    serde_json::to_string(tool.name).unwrap_or_else(|_| "\"\"".to_string()),
+    quoted_string(tool.server),
+    quoted_string(tool.name),
   )
 }
 
@@ -123,57 +128,71 @@ pub(crate) fn mcp_describe(tool: &ToolSchema<'_>, rendered: &RenderedTool) -> St
 }
 
 pub(crate) fn code_mode_sdk(tools: &[ToolSchema<'_>]) -> String {
-  let assigned = assigned_names(tools);
-  let mut remaining = crate::MAX_RENDER_BYTES;
-  let mut rendered = Vec::with_capacity(tools.len());
-  for (tool, name) in tools.iter().zip(assigned) {
-    let tool = crate::render_tool_named_within(tool, name, remaining);
-    remaining = remaining.saturating_sub(tool.args_type.len());
-    rendered.push(tool);
-  }
-  assemble_sdk(tools, &rendered)
+  assemble_sdk(tools, false).expect("borrowed SDK rendering degrades over-budget input types")
 }
 
-/// Render the SDK declaration, refusing a tool whose type exhausts the budget.
-///
-/// The budget is the request's, not the tool's: each declaration spends what the
-/// earlier ones left, and the first one that runs past it refuses the request.
-pub(crate) fn try_code_mode_sdk(
-  tools: &[ToolSchema<'_>],
-) -> Result<String, crate::RenderBudgetExceeded> {
-  let assigned = assigned_names(tools);
-  let mut remaining = crate::MAX_RENDER_BYTES;
-  let mut rendered = Vec::with_capacity(tools.len());
-  for (tool, name) in tools.iter().zip(assigned) {
-    let tool = crate::try_render_tool_named_within(tool, name, remaining)?;
-    remaining = remaining.saturating_sub(tool.args_type.len());
-    rendered.push(tool);
-  }
-  Ok(assemble_sdk(tools, &rendered))
+/// Render one target's SDK receiver under a shared budget, refusing oversized output.
+pub(crate) fn try_code_mode_sdk(tools: &[ToolSchema<'_>]) -> Result<String, RenderBudgetExceeded> {
+  assemble_sdk(tools, true)
 }
 
-fn assemble_sdk(tools: &[ToolSchema<'_>], rendered: &[RenderedTool]) -> String {
-  let mut type_declarations = String::new();
-  let mut members = String::new();
+fn assemble_sdk(tools: &[ToolSchema<'_>], strict: bool) -> Result<String, RenderBudgetExceeded> {
+  if tools.is_empty() {
+    return Ok("type McpCatalogTarget = { mcp: {} };\n".to_string());
+  }
 
-  for (tool, rendered) in tools.iter().zip(rendered) {
-    type_declarations.push_str(&rendered.args_type);
-    type_declarations.push('\n');
-    if let Some(description) = tool.description
-      && !description.is_empty()
-    {
-      members.push_str(&format!("  /** {} */\n", escape_doc(description)));
+  let names = assigned_names(tools);
+  let mut output = String::new();
+  let mut server_indexes = BTreeMap::new();
+  let mut groups = Vec::new();
+  for (index, (tool, name)) in tools.iter().zip(&names).enumerate() {
+    let remaining = MAX_RENDER_BYTES.saturating_sub(output.len());
+    let rendered = normalize::Context::with_budget(tool.input_schema, remaining).render();
+    let body = match &rendered {
+      Ok(body) => body.as_str(),
+      Err(_) if !strict => "unknown",
+      Err(error) => return Err(*error),
+    };
+    let _ = writeln!(output, "type {name} = {body};");
+    if strict && output.len() > MAX_RENDER_BYTES {
+      return Err(RenderBudgetExceeded);
     }
-    members.push_str(&format!(
-      "  {}(input: {}): Promise<unknown>;\n",
-      rendered.code_mode_member, rendered.args_name
-    ));
+
+    let group = *server_indexes.entry(tool.server).or_insert_with(|| {
+      let index = groups.len();
+      groups.push((tool.server, Vec::new()));
+      index
+    });
+    groups[group].1.push(index);
   }
 
-  if type_declarations.is_empty() {
-    return "declare const tools: {};\n".to_string();
+  output.push_str("\ntype McpCatalogTarget = {\n  mcp: {\n");
+  for (server, members) in groups {
+    let _ = writeln!(output, "    {}: {{", quoted_string(server));
+    for index in members {
+      let tool = &tools[index];
+      if let Some(description) = tool.description
+        && !description.is_empty()
+      {
+        let _ = writeln!(output, "      /** {} */", escape_doc(description));
+      }
+      let _ = writeln!(
+        output,
+        "      {}(input: {}): Promise<unknown>;",
+        quoted_string(tool.name),
+        names[index]
+      );
+      if strict && output.len() > MAX_RENDER_BYTES {
+        return Err(RenderBudgetExceeded);
+      }
+    }
+    output.push_str("    };\n");
   }
-  format!("{type_declarations}\ndeclare const tools: {{\n{members}}};\n")
+  output.push_str("  };\n};\n");
+  if strict && output.len() > MAX_RENDER_BYTES {
+    return Err(RenderBudgetExceeded);
+  }
+  Ok(output)
 }
 
 fn assigned_names(tools: &[ToolSchema<'_>]) -> Vec<String> {

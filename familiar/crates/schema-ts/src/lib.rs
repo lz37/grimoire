@@ -33,8 +33,7 @@ pub const MAX_DEPTH: usize = 20;
 /// anyway, so no render that used to succeed is affected. Unlike the envelope
 /// check this bound is enforced *while* the schema is normalized, so sibling
 /// `$ref`s that would expand exponentially stop at the budget instead of
-/// building the whole tree first. A SDK render spends it across the tools in
-/// order, exactly like the response the declarations end up in.
+/// building the whole tree first. An SDK render shares it across the catalog.
 pub(crate) const MAX_RENDER_BYTES: usize = MAX_OUTPUT_BYTES;
 
 /// A render that spent [`MAX_RENDER_BYTES`] before it could finish.
@@ -52,7 +51,7 @@ pub struct ToolSchema<'a> {
   pub description: Option<&'a str>,
   /// The tool's `inputSchema`.
   pub input_schema: &'a Value,
-  /// The tool's `outputSchema`, when present. Reserved for the SDK projection.
+  /// The tool's `outputSchema`, when present. Accepted and not rendered.
   pub output_schema: Option<&'a Value>,
 }
 
@@ -65,7 +64,7 @@ pub struct RenderedTool {
   pub args_type: String,
   /// `mcp_tool_call({ ... })` fragment.
   pub mcp_call: String,
-  /// Property spelling used inside the future `tools` object.
+  /// TypeScript member spelling of the original tool name.
   pub code_mode_member: String,
   /// Deterministic reasons a construct degraded to `unknown`.
   pub degraded: Vec<String>,
@@ -81,12 +80,15 @@ pub struct RenderedTool {
 /// case as `budget_exceeded` instead.
 #[must_use]
 pub fn render_tool(tool: &ToolSchema<'_>) -> RenderedTool {
-  render_tool_named(tool, render::base_type_name(tool.server, tool.name))
+  try_render_tool(tool)
+    .unwrap_or_else(|_| rendered_tool(tool, "unknown", vec!["render_budget_exceeded".to_string()]))
 }
 
 /// Render one tool, refusing a schema that exhausts the render budget.
 pub(crate) fn try_render_tool(tool: &ToolSchema<'_>) -> Result<RenderedTool, RenderBudgetExceeded> {
-  try_render_tool_named(tool, render::base_type_name(tool.server, tool.name))
+  let mut context = normalize::Context::with_budget(tool.input_schema, MAX_RENDER_BYTES);
+  let body = context.render()?;
+  Ok(rendered_tool(tool, &body, context.degraded()))
 }
 
 /// Render the model-facing `mcp describe` document.
@@ -95,66 +97,17 @@ pub fn render_mcp_describe(tool: &ToolSchema<'_>) -> String {
   render::mcp_describe(tool, &render_tool(tool))
 }
 
-/// Render the future code-mode SDK declaration for a stable tool order.
+/// Render `McpCatalogTarget`, the MCP receiver type for one target's catalog.
+///
+/// Server groups follow their first occurrence; methods within a group follow
+/// the catalog order. This is a type only: no runtime binding is declared.
 #[must_use]
 pub fn render_code_mode_sdk(tools: &[ToolSchema<'_>]) -> String {
   render::code_mode_sdk(tools)
 }
 
-fn render_tool_named(tool: &ToolSchema<'_>, args_name: String) -> RenderedTool {
-  render_tool_named_within(tool, args_name, MAX_RENDER_BYTES)
-}
-
-/// Total render under an explicit budget: a schema that spends it degrades.
-pub(crate) fn render_tool_named_within(
-  tool: &ToolSchema<'_>,
-  args_name: String,
-  budget: usize,
-) -> RenderedTool {
-  match try_render_tool_named_within(tool, args_name.clone(), budget) {
-    Ok(rendered) => rendered,
-    Err(RenderBudgetExceeded) => degraded_tool(tool, args_name),
-  }
-}
-
-fn try_render_tool_named(
-  tool: &ToolSchema<'_>,
-  args_name: String,
-) -> Result<RenderedTool, RenderBudgetExceeded> {
-  try_render_tool_named_within(tool, args_name, MAX_RENDER_BYTES)
-}
-
-/// Render one tool under an explicit budget, refusing a schema that spends it.
-pub(crate) fn try_render_tool_named_within(
-  tool: &ToolSchema<'_>,
-  args_name: String,
-  budget: usize,
-) -> Result<RenderedTool, RenderBudgetExceeded> {
-  let mut context = normalize::Context::with_budget(tool.input_schema, budget);
-  let body = normalize::type_of(tool.input_schema, &mut context, 0, &mut Default::default());
-  if context.exhausted() {
-    return Err(RenderBudgetExceeded);
-  }
-  Ok(rendered_tool(tool, args_name, body, context.degraded()))
-}
-
-/// The bounded stand-in for a render that ran past the budget: the construct is
-/// unsupported *for this renderer*, exactly like any other degradation.
-fn degraded_tool(tool: &ToolSchema<'_>, args_name: String) -> RenderedTool {
-  rendered_tool(
-    tool,
-    args_name,
-    "unknown".to_string(),
-    vec!["render_budget_exceeded".to_string()],
-  )
-}
-
-fn rendered_tool(
-  tool: &ToolSchema<'_>,
-  args_name: String,
-  body: String,
-  degraded: Vec<String>,
-) -> RenderedTool {
+fn rendered_tool(tool: &ToolSchema<'_>, body: &str, degraded: Vec<String>) -> RenderedTool {
+  let args_name = render::base_type_name(tool.server, tool.name);
   let args_type = format!("type {args_name} = {body};");
   let code_mode_member = render::quote_property(tool.name);
   let mcp_call = render::mcp_call(tool, &args_name);

@@ -80,26 +80,51 @@ fn describes_one_tool_with_type_call_and_raw_schema() {
 }
 
 #[test]
-fn renders_the_future_code_mode_sdk() {
-  let empty = json!({ "type": "object" });
-  let schema = read_file_schema();
+fn sdk_groups_raw_names_by_server_without_merging_same_named_tools() {
+  let text = json!({ "type": "string" });
+  let number = json!({ "type": "integer" });
+  let unsupported = json!({ "type": "object", "patternProperties": { "^x": {} } });
+  let first = ToolSchema {
+    server: "svc.beta",
+    name: "query/one",
+    description: None,
+    input_schema: &text,
+    output_schema: None,
+  };
   let tools = [
-    tool(&schema),
+    first,
     ToolSchema {
-      server: "e2e",
-      name: "tool-39",
-      description: None,
-      input_schema: &empty,
-      output_schema: None,
+      server: "svc-alpha",
+      input_schema: &number,
+      ..first
+    },
+    ToolSchema {
+      name: "look\"up",
+      description: Some("Look up a value."),
+      input_schema: &unsupported,
+      ..first
     },
   ];
-  let sdk = render_code_mode_sdk(&tools);
+  assert_eq!(
+    render_code_mode_sdk(&tools),
+    r#"type SvcBeta_QueryOneArgs = string;
+type SvcAlpha_QueryOneArgs = number;
+type SvcBeta_LookUpArgs = unknown;
 
-  assert!(sdk.contains("type E2e_ReadFileArgs = {"));
-  assert!(sdk.contains("type E2e_Tool39Args = Record<string, unknown>;"));
-  assert!(sdk.contains("declare const tools: {"));
-  assert!(sdk.contains("read_file(input: E2e_ReadFileArgs): Promise<unknown>;"));
-  assert!(sdk.contains("\"tool-39\"(input: E2e_Tool39Args): Promise<unknown>;"));
+type McpCatalogTarget = {
+  mcp: {
+    "svc.beta": {
+      "query/one"(input: SvcBeta_QueryOneArgs): Promise<unknown>;
+      /** Look up a value. */
+      "look\"up"(input: SvcBeta_LookUpArgs): Promise<unknown>;
+    };
+    "svc-alpha": {
+      "query/one"(input: SvcAlpha_QueryOneArgs): Promise<unknown>;
+    };
+  };
+};
+"#
+  );
 }
 
 #[test]
@@ -442,7 +467,7 @@ fn sdk_renames_colliding_type_names_deterministically() {
   assert!(sdk.contains("type S_ABArgs = Record<string, unknown>;"));
   assert!(sdk.contains("type S_ABArgs_2 = Record<string, unknown>;"));
   assert!(sdk.contains("\"a-b\"(input: S_ABArgs): Promise<unknown>;"));
-  assert!(sdk.contains("a_b(input: S_ABArgs_2): Promise<unknown>;"));
+  assert!(sdk.contains("\"a_b\"(input: S_ABArgs_2): Promise<unknown>;"));
 }
 
 #[test]
@@ -557,7 +582,16 @@ fn shared_ref_expansion_stops_at_the_render_budget() {
   let sdk = render_code_mode_sdk(&[render_named_tool(&schema)]);
   assert_eq!(
     sdk,
-    "type S_TArgs = unknown;\n\ndeclare const tools: {\n  t(input: S_TArgs): Promise<unknown>;\n};\n"
+    r#"type S_TArgs = unknown;
+
+type McpCatalogTarget = {
+  mcp: {
+    "s": {
+      "t"(input: S_TArgs): Promise<unknown>;
+    };
+  };
+};
+"#
   );
 
   // Every envelope operation refuses it promptly with the stable output error.

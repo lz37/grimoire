@@ -30,11 +30,11 @@
     },
     {
       "name": "sdk-ordering-and-names",
-      "response": "{\"version\":1,\"ok\":true,\"text\":\"type S_ABArgs_2 = Record<string, unknown>;\\ntype S_ABArgs = Record<string, unknown>;\\ntype S_T123Args = unknown;\\ntype S_TArgs = unknown;\\ntype S_ReadFileArgs = {\\n  path: string;\\n};\\n\\ndeclare const tools: {\\n  a_b(input: S_ABArgs_2): Promise<unknown>;\\n  \\\"a-b\\\"(input: S_ABArgs): Promise<unknown>;\\n  \\\"123\\\"(input: S_T123Args): Promise<unknown>;\\n  \\\"日本\\\"(input: S_TArgs): Promise<unknown>;\\n  /** Read. */\\n  read_file(input: S_ReadFileArgs): Promise<unknown>;\\n};\\n\"}"
+      "response": "{\"version\":1,\"ok\":true,\"text\":\"type S_ABArgs_2 = Record<string, unknown>;\\ntype SDev_ABArgs = number;\\ntype S_ABArgs = Record<string, unknown>;\\ntype S_T123Args = unknown;\\ntype S_TArgs = unknown;\\ntype S_ReadFileArgs = {\\n  path: string;\\n};\\n\\ntype McpCatalogTarget = {\\n  mcp: {\\n    \\\"s\\\": {\\n      \\\"a_b\\\"(input: S_ABArgs_2): Promise<unknown>;\\n      \\\"a-b\\\"(input: S_ABArgs): Promise<unknown>;\\n      \\\"123\\\"(input: S_T123Args): Promise<unknown>;\\n      \\\"日本\\\"(input: S_TArgs): Promise<unknown>;\\n      /** Read. */\\n      \\\"read_file\\\"(input: S_ReadFileArgs): Promise<unknown>;\\n    };\\n    \\\"s.dev\\\": {\\n      \\\"a_b\\\"(input: SDev_ABArgs): Promise<unknown>;\\n    };\\n  };\\n};\\n\"}"
     },
     {
       "name": "sdk-empty",
-      "response": "{\"version\":1,\"ok\":true,\"text\":\"declare const tools: {};\\n\"}"
+      "response": "{\"version\":1,\"ok\":true,\"text\":\"type McpCatalogTarget = { mcp: {} };\\n\"}"
     },
     {
       "name": "error-unsupported-version",

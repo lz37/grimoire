@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use crate::MAX_DEPTH;
 use crate::render::{escape_doc, quote_property};
+use crate::{MAX_DEPTH, RenderBudgetExceeded};
 
 pub(crate) struct Context<'a> {
   root: &'a Value,
@@ -28,13 +28,21 @@ impl<'a> Context<'a> {
     self.degraded.into_iter().collect()
   }
 
+  pub(crate) fn render(&mut self) -> Result<String, RenderBudgetExceeded> {
+    let body = convert(self.root, self, 0, &mut BTreeSet::new(), "");
+    if self.exhausted() {
+      return Err(RenderBudgetExceeded);
+    }
+    Ok(body)
+  }
+
   /// `true` once this render produced more type text than
   /// [`crate::MAX_RENDER_BYTES`] allows.
   ///
   /// Callers stop expanding at that point: an exhausted context answers every
   /// further conversion with `unknown`, so a tree of shared `$ref`s cannot spend
   /// exponential work before the envelope notices the size.
-  pub(crate) fn exhausted(&self) -> bool {
+  fn exhausted(&self) -> bool {
     self.spent > self.budget
   }
 
@@ -49,15 +57,6 @@ impl<'a> Context<'a> {
   fn degrade(&mut self, reason: &str) {
     self.degraded.insert(reason.to_string());
   }
-}
-
-pub(crate) fn type_of(
-  schema: &Value,
-  context: &mut Context<'_>,
-  depth: usize,
-  seen: &mut BTreeSet<String>,
-) -> String {
-  convert(schema, context, depth, seen, "")
 }
 
 fn convert(

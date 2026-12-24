@@ -13,7 +13,8 @@
 //! ```
 //!
 //! `op` is one of `renderTool`, `renderMcpDescribe` or `renderCodeModeSdk`.
-//! `renderTool`/`renderMcpDescribe` take `tool`; `renderCodeModeSdk` takes `tools`.
+//! `renderTool`/`renderMcpDescribe` take `tool`; `renderCodeModeSdk` takes `tools`
+//! from one target and emits its MCP receiver type.
 //! A tool's `inputSchema` may be absent or `null`, which means `{}`; `outputSchema`
 //! is accepted and does not change rendering.
 //!
@@ -26,8 +27,9 @@
 //! ```
 //!
 //! An unsupported *schema construct* is not a transport error: the response stays
-//! `ok: true` and the rendered type degrades to `unknown` with `degraded` reasons
-//! and the raw schema beside it. Only envelope-level failures set `ok: false`.
+//! `ok: true` and the rendered type degrades to `unknown`. `renderTool` includes
+//! degradation reasons and the raw schema, and `renderMcpDescribe` displays the
+//! raw schema. Only envelope-level failures set `ok: false`.
 //!
 //! # Stable codes
 //!
@@ -139,7 +141,7 @@ pub struct RenderedToolDto {
   pub args_type: String,
   /// `mcp_tool_call({ ... })` fragment.
   pub mcp_call: String,
-  /// Property spelling used inside the future `tools` object.
+  /// TypeScript member spelling of the original tool name.
   pub code_mode_member: String,
   /// Deterministic reasons a construct degraded to `unknown`.
   pub degraded: Vec<String>,
@@ -173,7 +175,7 @@ pub struct RenderRequest {
   /// The tool a single-tool operation renders.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub tool: Option<ToolSchemaDto>,
-  /// The tools a SDK operation renders, in the caller's order.
+  /// One target's catalog for the SDK operation, in the caller's order.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub tools: Option<Vec<ToolSchemaDto>>,
 }
@@ -542,9 +544,9 @@ mod tests {
     assert!(text.contains("type S_T123Args = unknown;"));
     assert!(text.contains("type S_TArgs = unknown;"));
     assert!(text.contains("\"a-b\"(input: S_ABArgs): Promise<unknown>;"));
-    assert!(text.contains("a_b(input: S_ABArgs_2): Promise<unknown>;"));
-    let a_b = text.find("  a_b(").expect("first member");
-    let a_dash = text.find("  \"a-b\"(").expect("second member");
+    assert!(text.contains("\"a_b\"(input: S_ABArgs_2): Promise<unknown>;"));
+    let a_b = text.find("      \"a_b\"(").expect("first member");
+    let a_dash = text.find("      \"a-b\"(").expect("second member");
     assert!(a_b < a_dash, "member order follows the caller's array");
   }
 
@@ -553,7 +555,10 @@ mod tests {
     let response = response_of(json!({
       "version": 1, "op": "renderCodeModeSdk", "tools": []
     }));
-    assert_eq!(response.text.as_deref(), Some("declare const tools: {};\n"));
+    assert_eq!(
+      response.text.as_deref(),
+      Some("type McpCatalogTarget = { mcp: {} };\n")
+    );
   }
 
   #[test]

@@ -1,0 +1,19 @@
+[package]
+name = "familiar-kernel"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "Isolated QuickJS cell executor for Familiar Code Mode"
+
+[dependencies]
+libc.workspace = true
+# reactions.rs checks and uses the QuickJS-NG 0.18.0 ABI in this version.
+rquickjs = "=0.15.0"
+rquickjs-sys = "=0.15.0"
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+swc_common = "28"
+swc_ecma_ast = "31"
+swc_ecma_parser = { version = "48", default-features = false }
+swc_ts_fast_strip = "62"
