@@ -264,6 +264,8 @@ fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
     ("McpResourceParams", "program_bytes"),
     ("McpResult", "program"),
     ("WorkspaceInfo", "registration"),
+    ("WorkspaceIdentityResult", "remote"),
+    ("WorkspaceIdentityResult", "ambiguous"),
     ("WorkspaceReleaseItem", "registration"),
     ("Request", "binding"),
     ("RequestBinding", "workspace"),

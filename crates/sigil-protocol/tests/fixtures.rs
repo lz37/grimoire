@@ -13,7 +13,8 @@ use sigil_protocol::frame::{
 };
 use sigil_protocol::keys::{decode_lower_hex, encode_lower_hex};
 use sigil_protocol::nonce::{AuthSignature, Nonce};
-use sigil_protocol::rpc::methods::METHOD_NODE_PING;
+use sigil_protocol::rpc::methods::{METHOD_NODE_PING, METHOD_WORKSPACE_IDENTITY};
+use sigil_protocol::rpc::workspace::{WorkspaceIdentityResult, WorkspaceNameParams};
 use sigil_protocol::version::{PROTOCOL_VERSION, is_compatible_version};
 
 const HELLO: &str = include_str!("../fixtures/valid/hello.json");
@@ -22,7 +23,11 @@ const AUTH: &str = include_str!("../fixtures/valid/auth.json");
 const WELCOME: &str = include_str!("../fixtures/valid/welcome.json");
 const REQUEST: &str = include_str!("../fixtures/valid/request.json");
 const REQUEST_MINIMAL: &str = include_str!("../fixtures/valid/request_minimal.json");
+const REQUEST_WORKSPACE_IDENTITY: &str =
+  include_str!("../fixtures/valid/request_workspace_identity.json");
 const RESPONSE_OK: &str = include_str!("../fixtures/valid/response_ok.json");
+const RESPONSE_WORKSPACE_IDENTITY: &str =
+  include_str!("../fixtures/valid/response_workspace_identity.json");
 const RESPONSE_ERR: &str = include_str!("../fixtures/valid/response_err.json");
 const EVENT: &str = include_str!("../fixtures/valid/event.json");
 const EVENT_LOST: &str = include_str!("../fixtures/valid/event_lost.json");
@@ -175,6 +180,33 @@ fn request_fixtures_cover_optional_audit_labels() {
   assert_eq!(request.agent, None);
   assert_eq!(request.session, None);
   assert_eq!(request.deadline_ms, 5_000);
+}
+
+#[test]
+fn workspace_identity_fixtures_match_the_typed_payloads() {
+  let frame: SigilToWeaved =
+    serde_json::from_str(REQUEST_WORKSPACE_IDENTITY).expect("request parses");
+  let SigilToWeaved::Request(request) = frame else {
+    panic!("expected a request frame");
+  };
+  assert_eq!(request.method, METHOD_WORKSPACE_IDENTITY);
+  let params: WorkspaceNameParams =
+    serde_json::from_value(request.params).expect("identity params parse");
+  assert_eq!(params.name, "proj");
+
+  let frame: WeavedToSigil =
+    serde_json::from_str(RESPONSE_WORKSPACE_IDENTITY).expect("response parses");
+  let WeavedToSigil::Response(response) = frame else {
+    panic!("expected a response frame");
+  };
+  let Response::Ok { result, .. } = response else {
+    panic!("expected a success response");
+  };
+  let result: WorkspaceIdentityResult =
+    serde_json::from_value(result).expect("identity result parses");
+  assert_eq!(result.directory, "v1-2049-42");
+  assert_eq!(result.remote.as_deref(), Some("github.com/Acme/Grimoire"));
+  assert_eq!(result.ambiguous, None);
 }
 
 #[test]
@@ -439,6 +471,16 @@ const SHARED_FIXTURES: &[Fixture] = &[
   Fixture {
     path: "valid/request_minimal.json",
     direction: Direction::SigilToWeaved,
+    accepts: true,
+  },
+  Fixture {
+    path: "valid/request_workspace_identity.json",
+    direction: Direction::SigilToWeaved,
+    accepts: true,
+  },
+  Fixture {
+    path: "valid/response_workspace_identity.json",
+    direction: Direction::WeavedToSigil,
     accepts: true,
   },
   Fixture {

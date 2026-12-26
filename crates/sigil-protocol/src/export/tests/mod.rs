@@ -55,10 +55,10 @@ use crate::rpc::shell::{
   ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
 };
 use crate::rpc::workspace::{
-  RequestBinding, WorkspaceCloseParams, WorkspaceInfo, WorkspaceLifecycle, WorkspaceListResult,
-  WorkspaceNameParams, WorkspaceOpenParams, WorkspaceReleaseItem, WorkspaceReleaseOutcome,
-  WorkspaceReleaseParams, WorkspaceReleaseResult, WorkspaceService, WorkspaceStatus,
-  WorkspaceStatusParams, WorkspaceStatusResult, WorkspaceStatusView,
+  RequestBinding, WorkspaceCloseParams, WorkspaceIdentityResult, WorkspaceInfo, WorkspaceLifecycle,
+  WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceReleaseItem,
+  WorkspaceReleaseOutcome, WorkspaceReleaseParams, WorkspaceReleaseResult, WorkspaceService,
+  WorkspaceStatus, WorkspaceStatusParams, WorkspaceStatusResult, WorkspaceStatusView,
 };
 use crate::test_fixtures::public_key;
 use crate::version::{

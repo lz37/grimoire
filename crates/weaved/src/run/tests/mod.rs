@@ -19,8 +19,8 @@ use sigil_protocol::rpc::methods::{
   METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_WAIT,
   METHOD_MCP_LIST, METHOD_MCP_RELOAD, METHOD_NODE_PING, METHOD_RESULT_LIST, METHOD_RESULT_READ,
   METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
-  METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
-  METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
+  METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_IDENTITY, METHOD_WORKSPACE_LIST,
+  METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
 };
 use sigil_protocol::rpc::result::{
   IncompleteReason, ResultListResult, ResultReadResult, ResultReleaseResult,
@@ -29,7 +29,8 @@ use sigil_protocol::rpc::search::{SearchGlobResult, SearchGrepResult};
 use sigil_protocol::rpc::shared::{CONTINUATION_MARK, REASON_JOB_UNKNOWN};
 use sigil_protocol::rpc::shell::{ShellKind, ShellRunResult, ShellStartResult};
 use sigil_protocol::rpc::workspace::{
-  WorkspaceInfo, WorkspaceListResult, WorkspaceService, WorkspaceStatus,
+  RequestBinding, WorkspaceIdentityResult, WorkspaceInfo, WorkspaceListResult, WorkspaceService,
+  WorkspaceStatus,
 };
 use sigil_protocol::version::{
   CLOSE_REPLACED, HEARTBEAT_PING_INTERVAL_MS, HEARTBEAT_PONG_TIMEOUT_MS,

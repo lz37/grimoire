@@ -84,10 +84,11 @@ use crate::rpc::shell::{
 };
 use crate::rpc::workspace::{
   ConfigChange, ConfigChangeFamily, ConfigChangeKind, EnvironmentStatus, RequestBinding,
-  WorkspaceCloseParams, WorkspaceEnvironment, WorkspaceInfo, WorkspaceLifecycle,
-  WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams, WorkspaceReleaseItem,
-  WorkspaceReleaseOutcome, WorkspaceReleaseParams, WorkspaceReleaseResult, WorkspaceService,
-  WorkspaceStatus, WorkspaceStatusParams, WorkspaceStatusResult, WorkspaceStatusView,
+  WorkspaceCloseParams, WorkspaceEnvironment, WorkspaceIdentityResult, WorkspaceInfo,
+  WorkspaceLifecycle, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
+  WorkspaceReleaseItem, WorkspaceReleaseOutcome, WorkspaceReleaseParams, WorkspaceReleaseResult,
+  WorkspaceService, WorkspaceStatus, WorkspaceStatusParams, WorkspaceStatusResult,
+  WorkspaceStatusView,
 };
 use crate::version::{
   CLOSE_BAD_FRAME, CLOSE_NAME_CONFLICT, CLOSE_OVERLOADED, CLOSE_REPLACED, CLOSE_SHUTDOWN,
@@ -649,6 +650,7 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<WorkspaceInfo>(out, cfg);
   push_type::<WorkspaceOpenParams>(out, cfg);
   push_type::<WorkspaceNameParams>(out, cfg);
+  push_type::<WorkspaceIdentityResult>(out, cfg);
   push_type::<WorkspaceStatusParams>(out, cfg);
   push_type::<WorkspaceStatusResult>(out, cfg);
   push_type::<WorkspaceStatusView>(out, cfg);

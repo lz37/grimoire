@@ -208,6 +208,12 @@ impl Backend for NodeBackend {
           self.workspace_status(params, expected)
         }))
       }
+      InlineMethod::WorkspaceIdentity => {
+        encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
+          let expected = bound_registration(request, &params.name)?;
+          self.workspaces.observe_identity(&params.name, expected)
+        }))
+      }
       InlineMethod::WorkspaceList => {
         encode(decode::<WorkspaceListParams>(request).map(|_params| self.decorated_list()))
       }

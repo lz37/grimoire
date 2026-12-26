@@ -1,0 +1,9 @@
+{
+  "type": "response",
+  "id": "01JBQ6Z3K8V7Q2N4M5X6P7R8S9",
+  "ok": true,
+  "result": {
+    "directory": "v1-2049-42",
+    "remote": "github.com/Acme/Grimoire"
+  }
+}

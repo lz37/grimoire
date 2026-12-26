@@ -57,6 +57,7 @@
 pub mod close;
 mod config_watch;
 pub mod environment;
+mod identity;
 pub mod lsp;
 pub mod mcp;
 
@@ -74,13 +75,15 @@ use sigil_protocol::node::{NODE_NAME_REGEX, validate_node_name};
 use sigil_protocol::rpc::methods::Method;
 use sigil_protocol::rpc::shared::{DETAIL_NUL, REASON_INVALID_PARAMS};
 use sigil_protocol::rpc::workspace::{
-  WorkspaceInfo, WorkspaceLifecycle, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
-  WorkspaceService, WorkspaceStatus,
+  WorkspaceIdentityResult, WorkspaceInfo, WorkspaceLifecycle, WorkspaceListResult,
+  WorkspaceNameParams, WorkspaceOpenParams, WorkspaceService, WorkspaceStatus,
 };
 use tokio::sync::watch;
 
 pub use self::close::{CloseJob, close, release};
 pub use self::environment::Environment;
+#[cfg(test)]
+pub use self::identity::REASON_DIRECTORY_CHANGED;
 pub use self::lsp::{LspRuntime, LspServer};
 pub(crate) use self::mcp::McpTransport;
 pub use self::mcp::{
@@ -88,6 +91,13 @@ pub use self::mcp::{
 };
 use crate::config::EnvironmentConfig;
 use crate::fs::path;
+
+/// Observe a directory's physical identity and static Git remote without a
+/// registered workspace. The operator-facing CLI uses this same observation as
+/// `workspace.identity`, so both report the same sanitized candidate.
+pub fn observe_identity_path(root: &Path) -> Result<WorkspaceIdentityResult, ProtocolError> {
+  identity::observe(root)
+}
 
 /// The agent identity a request that carries no `Request.agent` holds.
 ///
@@ -1211,6 +1221,40 @@ impl Registry {
       .map(|workspace| workspace.registration_token.clone())
   }
 
+  /// Observe one workspace's physical directory identity and static Git remote.
+  ///
+  /// The registration token is checked before and after the filesystem read:
+  /// a reopen, reload or close while the observation is in flight makes the
+  /// answer stale instead of describing two different registrations. The
+  /// registered canonical root must also still resolve to the same directory,
+  /// even when the workspace has no Git metadata. Remote problems never fail
+  /// the observation; they only omit the candidate or mark it ambiguous.
+  pub fn observe_identity(
+    &self,
+    name: &str,
+    expected_registration: Option<&str>,
+  ) -> Result<WorkspaceIdentityResult, ProtocolError> {
+    let (root, registration_token) = {
+      let guard = self.read();
+      let workspace = guard.get(name).ok_or_else(|| unknown(name, &guard))?;
+      if let Some(expected) = expected_registration
+        && workspace.registration_token != expected
+      {
+        return Err(stale_binding(name));
+      }
+      (workspace.path.clone(), workspace.registration_token.clone())
+    };
+    let observed = identity::observe_registered(&root, &root)?;
+    let guard = self.read();
+    let Some(current) = guard.get(name) else {
+      return Err(unknown(name, &guard));
+    };
+    if current.path != root || current.registration_token != registration_token {
+      return Err(stale_binding(name));
+    }
+    Ok(observed)
+  }
+
   /// One workspace status snapshot, refused when the registration it describes
   /// is not the registration the caller resolved.
   pub fn status_snapshot_for(
@@ -1468,8 +1512,9 @@ pub fn caller_agent(request: &Request) -> &str {
 /// This is the admission point every `fs.*`, `search.*`, `shell.*`, `lsp.*` and
 /// `mcp.*` request goes through: while the workspace is closing, none of them
 /// starts. `workspace.open` is the lease itself, and `workspace.status`,
-/// `workspace.list`, `workspace.close` and `workspace.release` must keep
-/// answering during a close. A reload is work: its `name` is the scope.
+/// `workspace.identity`, `workspace.list`, `workspace.close` and
+/// `workspace.release` must keep answering during a close. A reload is work:
+/// its `name` is the scope.
 pub fn scoped(request: &Request) -> Option<&str> {
   match Method::parse(&request.method)? {
     // The result's workspace is a durable ownership label, not a request to
@@ -1478,6 +1523,7 @@ pub fn scoped(request: &Request) -> Option<&str> {
     Method::WorkspaceOpen
     | Method::WorkspaceClose
     | Method::WorkspaceStatus
+    | Method::WorkspaceIdentity
     | Method::WorkspaceList
     | Method::WorkspaceRelease => None,
     Method::WorkspaceReload => request.params.get("name").and_then(Value::as_str),

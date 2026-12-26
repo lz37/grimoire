@@ -324,8 +324,28 @@ pub struct WorkspaceReleaseResult {
   pub workspaces: Vec<WorkspaceReleaseItem>,
 }
 
-/// Parameters of `workspace.reload` and `workspace.status`: the workspace
-/// `name` alone.
+/// `workspace.identity` result: the workspace root's opaque physical identity
+/// and, when the repository's remote can be confirmed, its normalized form.
+///
+/// `directory` is stable across reopen and node restart, and changes when the
+/// directory is replaced. `remote` omits scheme, credentials, default ports and
+/// a trailing `.git`; it is absent when no remote is configured or when the
+/// remote configuration is unusable. `ambiguous` is true when a configured
+/// remote cannot be reduced to one usable normalized remote: multiple
+/// candidates, or an invalid, unsafe, unsupported or inaccessible configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkspaceIdentityResult {
+  pub directory: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub remote: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub ambiguous: Option<bool>,
+}
+
+/// Parameters of `workspace.reload`, `workspace.status` and
+/// `workspace.identity`: the workspace `name` alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WorkspaceNameParams {
   pub name: String,

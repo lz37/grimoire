@@ -651,6 +651,119 @@ async fn a_stale_write_and_close_cannot_reach_a_reopened_same_root_registration(
 }
 
 #[test]
+fn workspace_identity_reports_physical_identity_and_static_remote() {
+  let dir = temp_dir("exec-workspace-identity");
+  std::fs::create_dir_all(dir.join(".git")).expect("create .git");
+  std::fs::write(
+    dir.join(".git").join("config"),
+    "[remote \"origin\"]\n\turl = https://user:secret@example.test/Team/Repo.git\n",
+  )
+  .expect("write config");
+  let backend = NodeBackend::new(Arc::new(Shells::detect()));
+  let info = opened(&backend, &dir);
+  let observe = |backend: &NodeBackend, value| {
+    let terminal = backend.execute(
+      &request("i1", METHOD_WORKSPACE_IDENTITY, value, 5_000),
+      &crate::observe::Watch::default(),
+    );
+    let Terminal::Ok(value) = terminal else {
+      panic!("workspace.identity must answer: {terminal:?}");
+    };
+    serde_json::from_value::<WorkspaceIdentityResult>(value).expect("identity shape")
+  };
+
+  let first = observe(&backend, serde_json::json!({ "name": info.name }));
+  assert!(first.directory.starts_with("v1-"));
+  assert_eq!(first.remote.as_deref(), Some("example.test/Team/Repo"));
+  assert_eq!(first.ambiguous, None);
+  let encoded = serde_json::to_string(&first).expect("identity encodes");
+  assert!(!encoded.contains("secret"));
+  assert!(!encoded.contains("https://"));
+
+  // The same physical directory has the same identity through a fresh backend
+  // (a node restart) and after the workspace name is reopened.
+  let rebuilt = NodeBackend::new(Arc::new(Shells::detect()));
+  let reopened = opened(&rebuilt, &dir);
+  let restarted = observe(&rebuilt, serde_json::json!({ "name": reopened.name }));
+  assert_eq!(restarted.directory, first.directory);
+
+  // A conflicting remote is reported as ambiguous, never merged.
+  std::fs::write(
+    dir.join(".git").join("config"),
+    "[remote \"origin\"]\n\turl = https://example.test/Team/One.git\n[remote \"upstream\"]\n\turl = https://example.test/Team/Two.git\n",
+  )
+  .expect("rewrite config");
+  let ambiguous = observe(&backend, serde_json::json!({ "name": info.name }));
+  assert_eq!(ambiguous.directory, first.directory);
+  assert_eq!(ambiguous.remote, None);
+  assert_eq!(ambiguous.ambiguous, Some(true));
+
+  // A stale registration binding cannot observe the reopened workspace.
+  let stale = bound_request(
+    "i2",
+    METHOD_WORKSPACE_IDENTITY,
+    serde_json::json!({ "name": info.name }),
+    "agent-a",
+    Some(workspace_binding(
+      &info.name,
+      reopened.registration.as_deref(),
+    )),
+  );
+  let Terminal::Err(error) = backend.execute(&stale, &crate::observe::Watch::default()) else {
+    panic!("a stale identity observation must be refused");
+  };
+  assert_eq!(error.code.as_str(), "precondition_failed");
+  assert_eq!(error.reason(), Some(crate::workspace::REASON_STALE_BINDING));
+
+  let missing = backend.execute(
+    &request(
+      "i3",
+      METHOD_WORKSPACE_IDENTITY,
+      serde_json::json!({ "name": "missing" }),
+      5_000,
+    ),
+    &crate::observe::Watch::default(),
+  );
+  let Terminal::Err(error) = missing else {
+    panic!("an unknown workspace must be refused");
+  };
+  assert_eq!(error.code.as_str(), "ws_unknown");
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_identity_rejects_a_redirected_registered_root_without_git() {
+  use std::os::unix::fs::symlink;
+
+  let parent = temp_dir("exec-workspace-identity-redirect");
+  let root = parent.join("project");
+  let other = parent.join("other");
+  std::fs::create_dir_all(&root).expect("create project");
+  std::fs::create_dir_all(&other).expect("create other");
+  let backend = NodeBackend::new(Arc::new(Shells::detect()));
+  let info = opened(&backend, &root);
+  std::fs::rename(&root, parent.join("moved")).expect("move original aside");
+  symlink(&other, &root).expect("replace root with symlink");
+  let terminal = backend.execute(
+    &request(
+      "r1",
+      METHOD_WORKSPACE_IDENTITY,
+      serde_json::json!({ "name": info.name }),
+      5_000,
+    ),
+    &crate::observe::Watch::default(),
+  );
+  let Terminal::Err(error) = terminal else {
+    panic!("a redirected root must be refused");
+  };
+  assert_eq!(error.code.as_str(), "precondition_failed");
+  assert_eq!(
+    error.reason(),
+    Some(crate::workspace::REASON_DIRECTORY_CHANGED)
+  );
+}
+
+#[test]
 fn close_and_release_are_stream_methods_in_the_method_table() {
   use sigil_protocol::rpc::methods::Method;
 
@@ -676,5 +789,14 @@ fn close_and_release_are_stream_methods_in_the_method_table() {
   assert!(matches!(
     Class::of(Method::WorkspaceStatus),
     Class::Inline(InlineMethod::WorkspaceStatus)
+  ));
+  assert!(METHODS.contains(&"workspace.identity"));
+  assert_eq!(
+    Method::parse("workspace.identity"),
+    Some(Method::WorkspaceIdentity)
+  );
+  assert!(matches!(
+    Class::of(Method::WorkspaceIdentity),
+    Class::Inline(InlineMethod::WorkspaceIdentity)
   ));
 }

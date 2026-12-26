@@ -283,6 +283,78 @@ async fn workspaces_are_opened_listed_reloaded_and_closed_over_the_wire() {
   server.await.expect("server task");
 }
 
+/// `workspace.identity` is answered inline over a real socket, with the same
+/// registration binding rules as the other workspace observations.
+#[tokio::test]
+async fn workspace_identity_observes_the_physical_directory_and_remote_over_the_wire() {
+  let (listener, address) = bind().await;
+  let node_id = node_id();
+  let root = temp_dir("wire-workspace-identity");
+  std::fs::create_dir_all(root.join(".git")).expect("create .git");
+  std::fs::write(
+    root.join(".git").join("config"),
+    "[remote \"origin\"]\n\turl = https://user:secret@example.test/Team/Repo.git\n",
+  )
+  .expect("write config");
+  let served = std::fs::canonicalize(&root)
+    .expect("canonical root")
+    .to_string_lossy()
+    .into_owned();
+
+  let server = tokio::spawn(async move {
+    let mut socket = handshake(&listener, &node_id).await;
+    let opened = workspace_call(
+      &mut socket,
+      "o1",
+      METHOD_WORKSPACE_OPEN,
+      serde_json::json!({ "path": served, "name": "repo" }),
+    )
+    .await
+    .expect("open works");
+    assert_eq!(opened.name, "repo");
+
+    let identity: WorkspaceIdentityResult = decoded_call(
+      &mut socket,
+      "i1",
+      METHOD_WORKSPACE_IDENTITY,
+      serde_json::json!({ "name": "repo" }),
+    )
+    .await
+    .expect("identity answers");
+    assert!(identity.directory.starts_with("v1-"));
+    assert_eq!(identity.remote.as_deref(), Some("example.test/Team/Repo"));
+    assert_eq!(identity.ambiguous, None);
+    let encoded = serde_json::to_string(&identity).expect("identity encodes");
+    assert!(!encoded.contains("secret"));
+    assert!(!encoded.contains("https://"));
+
+    let mut stale = request(
+      "i2",
+      METHOD_WORKSPACE_IDENTITY,
+      serde_json::json!({ "name": "repo" }),
+      5_000,
+    );
+    stale.binding = Some(RequestBinding {
+      node_id: node_id.clone(),
+      workspace: Some("repo".to_string()),
+      registration: Some("stale-registration".to_string()),
+    });
+    send(&mut socket, SigilToWeaved::Request(stale)).await;
+    match next_response(&mut socket).await {
+      Response::Err { error, .. } => {
+        assert_eq!(error.code.as_str(), "precondition_failed");
+        assert_eq!(error.reason(), Some(crate::workspace::REASON_STALE_BINDING));
+      }
+      Response::Ok { .. } => panic!("a stale identity observation must be refused"),
+    }
+    close(&mut socket).await;
+  });
+
+  let end = drive(&config_for(address)).await;
+  assert!(!end.reconnects());
+  server.await.expect("server task");
+}
+
 /// A named workspace is a routing context, not a fence: relative reads, writes,
 /// edits and commands are joined to its root, while an absolute path keeps its
 /// M1 behavior and is associated with the deepest registered root, or with none.

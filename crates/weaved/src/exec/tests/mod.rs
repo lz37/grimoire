@@ -5,7 +5,9 @@ use sigil_protocol::rpc::fs::{
   FsDeleteResult, FsEditResult, FsListResult, FsReadResult, FsStatResult, FsWriteResult,
 };
 use sigil_protocol::rpc::methods::*;
-use sigil_protocol::rpc::workspace::{RequestBinding, WorkspaceInfo, WorkspaceListResult};
+use sigil_protocol::rpc::workspace::{
+  RequestBinding, WorkspaceIdentityResult, WorkspaceInfo, WorkspaceListResult,
+};
 use tokio::time::timeout;
 
 use super::*;

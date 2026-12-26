@@ -9,12 +9,18 @@ weaved — node agent for the dsh sigil link
 USAGE:
     weaved [--config PATH] [--state-dir PATH]
     weaved init --sigil URL [--config PATH] [--state-dir PATH] [--name NAME] [--force]
+    weaved identity PATH
     weaved --help | --version
 
 ARGS:
-    init    Create a node identity in the state directory and print a config
-            skeleton on stdout. The config file itself is never written by weaved:
-            save the skeleton where --config points, then start the node.
+    init      Create a node identity in the state directory and print a config
+              skeleton on stdout. The config file itself is never written by weaved:
+              save the skeleton where --config points, then start the node.
+    identity  Print the directory's opaque physical identity and sanitized Git
+              remote as one JSON object. Reads .git/config statically: it never
+              runs Git, uses the network, or prints credentials or raw URLs. The
+              normalized remote form is host[:non-default port]/Org/Repo with
+              SSH/HTTPS schemes, default ports 22/443, and trailing .git removed.
 
 OPTIONS:
     --config PATH      Config file (default: $WEAVED_CONFIG, then the platform default)
@@ -30,6 +36,7 @@ OPTIONS:
 pub enum Command {
   Run(RunOptions),
   Init(InitOptions),
+  Identity(IdentityOptions),
   Help,
   Version,
 }
@@ -49,6 +56,11 @@ pub struct InitOptions {
   pub force: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityOptions {
+  pub path: PathBuf,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CliError {
   #[error("unknown argument: {0}")]
@@ -59,6 +71,8 @@ pub enum CliError {
   NotUtf8(String),
   #[error("weaved init needs --sigil URL")]
   MissingSigil,
+  #[error("weaved identity needs PATH")]
+  MissingIdentityPath,
 }
 
 pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, CliError> {
@@ -66,6 +80,8 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, CliEr
   let mut config: Option<PathBuf> = None;
   let mut state_dir: Option<PathBuf> = None;
   let mut init = false;
+  let mut identity = false;
+  let mut identity_path: Option<PathBuf> = None;
   let mut sigil: Option<String> = None;
   let mut name: Option<String> = None;
   let mut force = false;
@@ -82,7 +98,8 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, CliEr
     match text.as_str() {
       "-h" | "--help" => return Ok(Command::Help),
       "-V" | "--version" => return Ok(Command::Version),
-      "init" if !init => init = true,
+      "init" if !init && !identity => init = true,
+      "identity" if !identity && !init => identity = true,
       "--config" => config = Some(PathBuf::from(next_value(&mut iter, "--config")?)),
       "--state-dir" => {
         state_dir = Some(PathBuf::from(next_value(&mut iter, "--state-dir")?));
@@ -90,10 +107,17 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, CliEr
       "--force" if init => force = true,
       "--sigil" if init => sigil = Some(utf8_value(&mut iter, "--sigil")?),
       "--name" if init => name = Some(utf8_value(&mut iter, "--name")?),
+      _ if identity && identity_path.is_none() && !text.starts_with('-') => {
+        identity_path = Some(PathBuf::from(text));
+      }
       _ => return Err(CliError::UnknownArgument(text)),
     }
   }
 
+  if identity {
+    let path = identity_path.ok_or(CliError::MissingIdentityPath)?;
+    return Ok(Command::Identity(IdentityOptions { path }));
+  }
   if !init {
     return Ok(Command::Run(RunOptions { config, state_dir }));
   }
@@ -223,6 +247,20 @@ mod tests {
     assert_eq!(parse(args(&["--help"])), Ok(Command::Help));
     assert_eq!(parse(args(&["init", "--help"])), Ok(Command::Help));
     assert_eq!(parse(args(&["-V"])), Ok(Command::Version));
+  }
+
+  #[test]
+  fn identity_takes_one_path() {
+    assert_eq!(
+      parse(args(&["identity", "/work/proj"])),
+      Ok(Command::Identity(IdentityOptions {
+        path: PathBuf::from("/work/proj"),
+      }))
+    );
+    assert_eq!(
+      parse(args(&["identity"])),
+      Err(CliError::MissingIdentityPath)
+    );
   }
 
   #[test]

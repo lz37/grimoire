@@ -55,7 +55,7 @@ classes! {
         FsStat, FsList, FsRead, FsWrite, FsEdit, FsDelete, FsDeleteGuarded,
         JobList, JobGet, JobKill,
         ResultRead, ResultList, ResultRelease,
-        WorkspaceOpen, WorkspaceReload, WorkspaceStatus, WorkspaceList
+        WorkspaceOpen, WorkspaceReload, WorkspaceStatus, WorkspaceIdentity, WorkspaceList
     }
     stream {
         FsImage,

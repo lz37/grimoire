@@ -101,6 +101,7 @@ methods! {
     METHOD_WORKSPACE_CLOSE => WorkspaceClose => "workspace.close" => "Unbind one workspace alias.",
     METHOD_WORKSPACE_RELOAD => WorkspaceReload => "workspace.reload" => "Re-read a workspace's service configuration.",
     METHOD_WORKSPACE_STATUS => WorkspaceStatus => "workspace.status" => "Read one workspace's live state.",
+    METHOD_WORKSPACE_IDENTITY => WorkspaceIdentity => "workspace.identity" => "Observe one workspace's physical identity and normalized Git remote.",
     METHOD_WORKSPACE_LIST => WorkspaceList => "workspace.list" => "List one node's workspaces.",
     METHOD_WORKSPACE_RELEASE => WorkspaceRelease => "workspace.release" => "Release every workspace lease one disposed agent still holds.",
     METHOD_SEARCH_GLOB => SearchGlob => "search.glob" => "List paths matching a glob under one root.",

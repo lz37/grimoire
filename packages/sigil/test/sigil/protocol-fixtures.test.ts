@@ -9,6 +9,7 @@ import {
   HEARTBEAT_PING_INTERVAL_MS,
   HEARTBEAT_PONG_TIMEOUT_MS,
   METHOD_NODE_PING,
+  METHOD_WORKSPACE_IDENTITY,
   NOTIFY_MCP_IDLE_STOPPED,
   PROTOCOL_VERSION,
   REASON_METHOD_UNKNOWN,
@@ -144,6 +145,18 @@ const NODE_CASES: readonly NodeCase[] = [
     },
   },
   {
+    file: 'response_workspace_identity.json',
+    direction: 'weaved_to_sigil',
+    verify: (frame) => {
+      expect(frame).toEqual({
+        type: 'response',
+        id: REQUEST_ID,
+        ok: true,
+        result: { directory: 'v1-2049-42', remote: 'github.com/Acme/Grimoire' },
+      })
+    },
+  },
+  {
     file: 'response_err.json',
     direction: 'weaved_to_sigil',
     verify: (frame) => {
@@ -253,6 +266,20 @@ const SIGIL_CASES: readonly SigilCase[] = [
         id: REQUEST_ID,
         method: METHOD_NODE_PING,
         params: {},
+        deadline_ms: 5000,
+      })
+    },
+  },
+  {
+    file: 'request_workspace_identity.json',
+    direction: 'sigil_to_weaved',
+    type: 'request',
+    verify: (value) => {
+      expect(value).toEqual({
+        type: 'request',
+        id: REQUEST_ID,
+        method: METHOD_WORKSPACE_IDENTITY,
+        params: { name: 'proj' },
         deadline_ms: 5000,
       })
     },

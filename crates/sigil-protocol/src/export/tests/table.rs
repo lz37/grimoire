@@ -687,6 +687,14 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample(
+      "WorkspaceIdentityResult",
+      WorkspaceIdentityResult {
+        directory: "v1-2049-42".to_string(),
+        remote: Some("github.com/Acme/Grimoire".to_string()),
+        ambiguous: Some(true),
+      },
+    ),
+    sample(
       "WorkspaceStatusParams",
       WorkspaceStatusParams {
         name: "proj".to_string(),

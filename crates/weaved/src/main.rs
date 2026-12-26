@@ -55,12 +55,32 @@ fn main() -> ExitCode {
       ExitCode::SUCCESS
     }
     Ok(cli::Command::Init(options)) => init_command(&options),
+    Ok(cli::Command::Identity(options)) => identity_command(&options),
     Ok(cli::Command::Run(options)) => run_command(&options),
     Err(error) => {
       eprintln!("weaved: {error}");
       eprintln!();
       eprint!("{}", cli::USAGE);
       ExitCode::from(2)
+    }
+  }
+}
+
+fn identity_command(options: &cli::IdentityOptions) -> ExitCode {
+  match workspace::observe_identity_path(&options.path) {
+    Ok(identity) => match serde_json::to_string(&identity) {
+      Ok(text) => {
+        println!("{text}");
+        ExitCode::SUCCESS
+      }
+      Err(error) => {
+        eprintln!("weaved: cannot encode workspace identity: {error}");
+        ExitCode::FAILURE
+      }
+    },
+    Err(error) => {
+      eprintln!("weaved: {}", error.message);
+      ExitCode::FAILURE
     }
   }
 }

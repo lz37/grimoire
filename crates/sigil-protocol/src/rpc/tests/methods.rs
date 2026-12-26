@@ -14,6 +14,7 @@ fn method_names_are_the_frozen_rpc_surface() {
   assert_eq!(METHOD_WORKSPACE_CLOSE, "workspace.close");
   assert_eq!(METHOD_WORKSPACE_RELOAD, "workspace.reload");
   assert_eq!(METHOD_WORKSPACE_STATUS, "workspace.status");
+  assert_eq!(METHOD_WORKSPACE_IDENTITY, "workspace.identity");
   assert_eq!(METHOD_WORKSPACE_LIST, "workspace.list");
   assert_eq!(METHOD_SEARCH_GLOB, "search.glob");
   assert_eq!(METHOD_SEARCH_GREP, "search.grep");

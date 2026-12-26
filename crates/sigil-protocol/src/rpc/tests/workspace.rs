@@ -143,6 +143,45 @@ fn workspace_payloads_report_services_and_states() {
 }
 
 #[test]
+fn workspace_identity_result_reports_identity_and_omits_absent_remote_fields() {
+  assert_eq!(
+    to_json(WorkspaceIdentityResult {
+      directory: "v1-2049-42".to_string(),
+      remote: None,
+      ambiguous: None,
+    }),
+    json!({ "directory": "v1-2049-42" })
+  );
+  assert_eq!(
+    to_json(WorkspaceIdentityResult {
+      directory: "v1-2049-42".to_string(),
+      remote: Some("github.com/Acme/Grimoire".to_string()),
+      ambiguous: None,
+    }),
+    json!({
+        "directory": "v1-2049-42",
+        "remote": "github.com/Acme/Grimoire",
+    })
+  );
+  assert_eq!(
+    to_json(WorkspaceIdentityResult {
+      directory: "v1-2049-42".to_string(),
+      remote: None,
+      ambiguous: Some(true),
+    }),
+    json!({
+        "directory": "v1-2049-42",
+        "ambiguous": true,
+    })
+  );
+  let parsed: WorkspaceIdentityResult =
+    serde_json::from_str(r#"{"directory":"v1-2049-42"}"#).expect("parses");
+  assert_eq!(parsed.directory, "v1-2049-42");
+  assert_eq!(parsed.remote, None);
+  assert_eq!(parsed.ambiguous, None);
+}
+
+#[test]
 fn absent_workspace_keeps_the_m1_json_byte_for_byte() {
   assert_eq!(
     serde_json::to_string(&FsStatParams {
