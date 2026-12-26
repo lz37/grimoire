@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { Context } from '@deepseek-ai/cordis'
+import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
 import { SIGIL_WS_PATH } from 'sigil'
 import { recordingLogger } from 'sigil/testing'
 
@@ -30,7 +31,9 @@ export interface FakeAgentOptions {
   /** Preset name the session header reports, the table's preferred lookup key. */
   readonly agentPreset?: string
   /** Durable session origin; it survives a cold resume. */
-  readonly origin?: string
+  readonly origin?: 'subagent'
+  /** Supply an existing Session when inherited or restored history matters. */
+  readonly session?: Session
 }
 
 /** One live fake agent: identity plus the scoped registry face. */
@@ -38,13 +41,7 @@ export interface FakeAgent {
   readonly id: string
   /** The lifecycle state the host would report; a notice must not change it. */
   readonly status: 'idle' | 'running'
-  /** The session face the preset table reads: only the preset header matters here. */
-  readonly session: {
-    readonly header: {
-      readonly agentPreset?: string
-      readonly origin?: string
-    }
-  }
+  readonly session: Session
   readonly ctx: {
     readonly tools: AgentToolScope & { setExecutor(executor: ToolExecutor): () => void }
     get(name: string): unknown
@@ -207,10 +204,13 @@ export interface PluginHostOptions {
   /** Optional language-server overrides, e.g. `{ formatOnWrite: true }`. */
   readonly lsp?: Partial<Config['lsp']>
   readonly codeMode?: Partial<Config['codeMode']>
+  readonly memory?: Config['memory']
   /** Optional liveness budget; omitted keeps the protocol defaults. */
   readonly heartbeat?: Config['heartbeat']
   /** Which session preset the mode row installs for; defaults to `*`. */
   readonly modePreset?: string
+  /** Mount mode before the host publishes its service. */
+  readonly modeBeforeHost?: boolean
   /**
    * Optional services this deployment mounts, exposed to the plugin through
    * `ctx.get(name)`. `attachments` and `llm` are the two optional services the
@@ -255,17 +255,23 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
       string,
       Set<(session: unknown, event: { readonly type: string }) => void>
     >()
+    const sessionId = SessionId(id)
+    const session =
+      agentOptions.session ??
+      Session.create(sessionId, undefined, {
+        version: SESSION_FORMAT_VERSION,
+        id: sessionId,
+        createdAt: 0,
+        isSeeded: false,
+        ...(agentOptions.agentPreset === undefined
+          ? {}
+          : { agentPreset: agentOptions.agentPreset }),
+        ...(agentOptions.origin === undefined ? {} : { origin: agentOptions.origin }),
+      })
     return {
       id,
       status: 'idle',
-      session: {
-        header: {
-          ...(agentOptions.agentPreset === undefined
-            ? {}
-            : { agentPreset: agentOptions.agentPreset }),
-          ...(agentOptions.origin === undefined ? {} : { origin: agentOptions.origin }),
-        },
-      },
+      session,
       ctx: {
         tools: {
           ...registry.scope(id),
@@ -362,6 +368,9 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     },
   } as unknown as Context
 
+  const mountMode = () => applyMode(ctx, { preset: options.modePreset ?? '*' })
+  if (options.modeBeforeHost) mountMode()
+
   // `Config` supplies the heartbeat defaults the loader would have applied.
   // Arcanist's LSP hints are opt-in here: they make detection requests after an
   // open or mutation, so a test that is not about them keeps its wire quiet.
@@ -380,6 +389,7 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
         heartbeat: options.heartbeat,
         lsp: { configHints: false, ...options.lsp },
         ...(options.codeMode === undefined ? {} : { codeMode: options.codeMode }),
+        ...(options.memory === undefined ? {} : { memory: options.memory }),
         ...(options.preset === undefined ? {} : { preset: options.preset }),
         ...(options.mcp === undefined ? {} : { mcp: options.mcp }),
         ...(options.results ? { results: options.results } : {}),
@@ -389,7 +399,7 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     if (previous === undefined) delete process.env['DSH_HOME']
     else process.env['DSH_HOME'] = previous
   }
-  applyMode(ctx, { preset: options.modePreset ?? '*' })
+  if (!options.modeBeforeHost) mountMode()
 
   const server = createServer()
   server.on('upgrade', (req, socket, head) => {

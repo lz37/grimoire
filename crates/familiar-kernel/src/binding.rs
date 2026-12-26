@@ -10,15 +10,22 @@ pub(crate) type Released = RefCell<Vec<u64>>;
 pub(crate) struct Binding {
   pub(crate) handle: u64,
   pub(crate) address: String,
+  pub(crate) generation: String,
   pub(crate) issued: Cell<bool>,
   released: Weak<Released>,
 }
 
 impl Binding {
-  pub(crate) fn new(handle: u64, address: String, released: &Rc<Released>) -> Self {
+  pub(crate) fn new(
+    handle: u64,
+    address: String,
+    generation: String,
+    released: &Rc<Released>,
+  ) -> Self {
     Self {
       handle,
       address,
+      generation,
       issued: Cell::new(false),
       released: Rc::downgrade(released),
     }

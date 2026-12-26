@@ -377,6 +377,7 @@ export async function executeContract(
       ctx.dispatch === undefined
         ? await run()
         : await ctx.dispatch.run(resolved, contract.adapter, args, run)
+    ctx.dispatch?.checkDelivery()
     return projectOutcome(contract, outcome)
   } catch (error) {
     const failure = codedFailure(error)

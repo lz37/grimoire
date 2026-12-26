@@ -9,6 +9,7 @@ import {
   configChangesText,
   CoreError,
   createArcanist,
+  createMemoryRuntime,
   evaluateTarget,
   formatTarget,
 } from 'arcanist'
@@ -28,6 +29,7 @@ import {
 import { GRIMOIRE_HOST, setGrimoireHost } from '#dsh-grimoire/contract'
 import { ActivationLedger, ActivationTable } from '#dsh-grimoire/host/activation'
 import { ShellCommands } from '#dsh-grimoire/host/commands'
+import { memoryConfig, memoryMessages, recallMessage } from '#dsh-grimoire/host/memory'
 import { buildPorts } from '#dsh-grimoire/host/ports'
 import { DEFAULT_PRESET_CONFIG, grimoirePreset } from '#dsh-grimoire/host/preset'
 import { createAgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
@@ -56,8 +58,17 @@ import { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
 import type { Context, Logger } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
+import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import type { Arcanist, HostMcpPort, PushPort, Target, WorkspaceLocation } from 'arcanist'
+import type {
+  Arcanist,
+  HostMcpPort,
+  MemoryConfig,
+  MemoryRuntime,
+  PushPort,
+  Target,
+  WorkspaceLocation,
+} from 'arcanist'
 import type { SigilLink, HeartbeatBudget, NodeNotice } from 'sigil'
 
 import type { GrimoireHost } from '#dsh-grimoire/contract'
@@ -163,6 +174,7 @@ export interface Config {
   readonly results: ResultsConfig
   /** Limits on resident kernels and a single script, never on cumulative calls. */
   readonly codeMode: KernelLimits
+  readonly memory: MemoryConfig
 }
 
 /** Runtime configuration schema for the sigil plugin. */
@@ -209,6 +221,7 @@ export const Config: z<any, Config> = z.object({
   // Keep unknown fields for the same network-only validator at startup and
   // on updates. Stripping a mixed entry's command would silently accept it.
   mcp: z.dict(z.any()).default({}),
+  memory: memoryConfig,
   codeMode: z
     .object({
       memoryMiB: z.natural().min(1).default(DEFAULT_KERNEL_LIMITS.memoryMiB),
@@ -329,8 +342,8 @@ export function apply(ctx: Context, config?: Config): void {
     broker,
     /** The built-in `subagent` replacement every Agent scope registers. */
     subagentTool,
-    /** Agents whose mode plane installed the remote surface; notices stay here. */
-    modeAgents: new Set<string>(),
+    /** One token per mode mount, even if a later mount reuses the Agent id. */
+    modeAgents: new Map<string, symbol>(),
     /** Listeners the host surface publishes to the preset-scoped mode plane. */
     agentCreated: new Set<(agent: Agent) => void>(),
     agentPresetChanged: new Set<Parameters<GrimoireHost['onAgentPresetChanged']>[0]>(),
@@ -348,22 +361,25 @@ export function apply(ctx: Context, config?: Config): void {
 
   openStorageDomains(host)
   installHostPlane(host)
-  const { arcanist, lspAdvice, contextPush } = installArcanist(
+  const parts = installArcanist(
     host,
     config?.codeMode ?? DEFAULT_KERNEL_LIMITS,
+    config?.memory ?? {},
   )
+  const { arcanist } = parts
   const deliverNotice = createNotices(host, arcanist, config)
   locateWorkspace = (name) => arcanist.locateWorkspace(name)
-  installHostSurface(host, arcanist)
+  // Publishing the surface can synchronously mount a waiting mode and scan live Agents.
+  installAgentPlane(host, arcanist)
+  installHostSurface(host, parts)
   installPreset(host, presetConfig)
-  installNodeReplacement(host, { arcanist, lspAdvice, contextPush })
+  installNodeReplacement(host, parts)
   installSigilRoute(host)
   // A notice answers no request: it is delivered to the agents that could have
   // used what it describes, and settles nothing.
   host.hub.onNotify((link, notice) => {
     deliverNotice(link, notice)
   })
-  installAgentPlane(host, arcanist)
 }
 
 /** Everything one plugin instance owns, named once so the phases can share it. */
@@ -384,7 +400,7 @@ interface Host {
   readonly broker: HostBroker
   /** The `subagent` definition the mode plane registers in every scope. */
   readonly subagentTool: ToolDefinition
-  readonly modeAgents: Set<string>
+  readonly modeAgents: Map<string, symbol>
   readonly agentCreated: Set<(agent: Agent) => void>
   readonly agentPresetChanged: Set<Parameters<GrimoireHost['onAgentPresetChanged']>[0]>
   readonly agentDisposed: Set<(agent: Agent) => void>
@@ -670,7 +686,10 @@ function createNotices(
     if (target?.inject === undefined) return false
     try {
       target.inject(
-        createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }),
+        createUserMessage({
+          content: [{ type: 'text', text }],
+          source: { kind: 'grimoire-notice', form: 'notice' },
+        }),
       )
       // Any message this host injects interrupts a parked wait: the Agent has
       // something new to read, and the wait's caller should decide what to do
@@ -694,7 +713,7 @@ function createNotices(
     try {
       const message = createUserMessage({
         content: [{ type: 'text', text }],
-        source: { kind: 'user' },
+        source: { kind: 'grimoire-notice', form: 'notice' },
       })
       if (target.status === 'idle') target.followup(message)
       else target.inject(message)
@@ -726,7 +745,7 @@ function createNotices(
   const deliverChanges = (target: Target, changes: unknown, owner?: string): void => {
     const text = configChangesText(formatTarget(target), changes)
     if (!text) return
-    for (const id of modeAgents) {
+    for (const id of modeAgents.keys()) {
       const permissions = host.access.get(id)?.permissions
       if (permissions && evaluateTarget(permissions, target, owner) === 'allow') {
         injectAgentMessage(id, text)
@@ -852,6 +871,7 @@ function createNotices(
 
 interface ArcanistParts {
   readonly arcanist: Arcanist
+  readonly memory?: MemoryRuntime
   readonly lspAdvice: LspAdvice
   readonly contextPush: ContextPush
 }
@@ -862,7 +882,7 @@ interface ArcanistParts {
  * @param host - the plugin's shared state.
  * @returns the runtime and the two objects whose lifetimes its listeners own.
  */
-function installArcanist(host: Host, limits: KernelLimits): ArcanistParts {
+function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfig): ArcanistParts {
   const { ctx, hub, log, access, releases, disposeHooks, compactHooks } = host
   const { formatOnWrite, configHints } = host
 
@@ -936,33 +956,44 @@ function installArcanist(host: Host, limits: KernelLimits): ArcanistParts {
     },
   }
 
-  const arcanist: Arcanist = createArcanist({
-    ...buildPorts(ctx, hub, {
-      // The one index the core consults: roots answer from this process, managed
-      // Sessions answer from the durable medium, and an absent row stays absent.
+  const ports = buildPorts(ctx, hub, {
+    // Roots answer from this process, managed Sessions from the durable medium.
+    access,
+    formatOnWrite,
+    advice: lspAdvice.provider,
+    push,
+    // Host results and MCP each refuse its own `global` target if absent.
+    ...(host.results === undefined ? {} : { hostResults: host.results }),
+    resultIndex: host.results?.index ?? null,
+    hostMcp: host.mcp,
+    releases,
+    wait: createWaitPort({ hub, ledger: host.ledger, broker: host.broker }),
+  })
+  const memory = createMemoryRuntime(
+    {
       access,
-      formatOnWrite,
-      advice: lspAdvice.provider,
-      push,
-      // The host plane's own two providers. Both are absent only when this
-      // deployment has none, and each refuses its own `global` target instead of
-      // borrowing a node's.
-      ...(host.results === undefined ? {} : { hostResults: host.results }),
-      resultIndex: host.results?.index ?? null,
-      hostMcp: host.mcp,
-      releases,
-      wait: createWaitPort({
-        hub,
-        ledger: host.ledger,
-        broker: host.broker,
-      }),
-    }),
+      isRoot: (id) => access.isRoot(id),
+      isNodeOnline: (nodeId) => hub.linkFor(nodeId) !== undefined,
+      rpc: ports.rpc,
+      arcanist: () => arcanist,
+    },
+    dshHomePath('grimoire', 'memory'),
+    settings,
+  )
+  if (memory) {
+    compactHooks.add((id) => memory.compacted(id))
+    ctx.effect(() => () => memory.close())
+  }
+  const arcanist: Arcanist = createArcanist({
+    ...ports,
+    memory,
     codeMode: (call, input) => kernels.run(call, input),
     shellCommands: (call, scope) => commands.open(call, scope),
   })
   const kernels = new KernelPool(arcanist, limits, host.results)
   const commands = new ShellCommands(arcanist, hub, limits.concurrency)
   disposeHooks.add((owner) => {
+    memory?.release(owner)
     kernels.remove(owner)
     commands.remove(owner)
   })
@@ -970,34 +1001,57 @@ function installArcanist(host: Host, limits: KernelLimits): ArcanistParts {
     commands.dispose()
     kernels.dispose()
   })
-  ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, messages, signal, step }, next) => {
+    const id = String(agent.id)
+    const grant = host.modeAgents.get(id)
     const decision = await next()
-    if (decision.kind !== 'enter' || signal.aborted) return decision
-    const notice = kernels.takeNotice(String(agent.id))
-    if (!notice) return decision
-    const message = createUserMessage({
-      content: [{ type: 'text', text: notice }],
-      source: { kind: 'user' },
-    })
-    return { ...decision, messages: [...decision.messages, message] }
+    if (
+      decision.kind !== 'enter' ||
+      signal.aborted ||
+      grant === undefined ||
+      host.modeAgents.get(id) !== grant
+    )
+      return decision
+    if (!decision.messages.length && (step === 1 || messages.length > 0)) return decision
+    const extra = []
+    const recalled = await memory
+      ?.beforeStep(id, memoryMessages(messages, decision.messages), signal)
+      .catch(() => undefined)
+    if (signal.aborted || host.modeAgents.get(id) !== grant) return decision
+    if (recalled !== undefined) extra.push(recallMessage(recalled))
+    const notice = kernels.takeNotice(id)
+    if (notice)
+      extra.push(
+        createUserMessage({
+          content: [{ type: 'text', text: notice }],
+          source: { kind: 'grimoire-notice', form: 'notice' },
+        }),
+      )
+    return extra.length ? { ...decision, messages: [...decision.messages, ...extra] } : decision
   })
   const releaseMirror = (nodeId: string, name: string, registration: string): void => {
     arcanist.forgetWorkspace(nodeId, name, registration)
   }
   releases.onReleased(releaseMirror)
-  return { arcanist, lspAdvice, contextPush }
+  return { arcanist, lspAdvice, contextPush, memory }
 }
 
 /** Publish the host plane's one service to the preset-scoped mode plane. */
-function installHostSurface(host: Host, arcanist: Arcanist): void {
+function installHostSurface(host: Host, { arcanist, memory }: ArcanistParts): void {
   const { ctx, toolErrors, modeAgents, agentCreated, agentPresetChanged, agentDisposed } = host
   const hostSurface: GrimoireHost = {
     contextFor: arcanist.contextFor,
     toolSpecs: arcanist.toolSpecs,
     subagentTool: host.subagentTool,
     errorBoundary: toolErrors,
-    claimModeAgent: (agentId) => modeAgents.add(agentId),
-    releaseModeAgent: (agentId) => modeAgents.delete(agentId),
+    memoryRole: (agentId) => memory?.role(agentId) ?? 'off',
+    claimModeAgent: (agentId) => {
+      modeAgents.set(agentId, Symbol())
+      memory?.claim(agentId)
+    },
+    releaseModeAgent: (agentId) => {
+      if (modeAgents.delete(agentId)) memory?.release(agentId)
+    },
     isModeAgent: (agentId) => modeAgents.has(agentId),
     listAgents: () => ctx.agents.list(),
     onAgentCreated: (listener) => {
@@ -1102,7 +1156,7 @@ function installNodeReplacement(host: Host, parts: ArcanistParts): void {
         agent.inject(
           createUserMessage({
             content: [{ type: 'text', text }],
-            source: { kind: 'user' },
+            source: { kind: 'grimoire-notice', form: 'notice' },
           }),
         )
         host.broker.announce(String(agent.id))
@@ -1151,21 +1205,21 @@ function installSigilRoute({ ctx, hub, releases }: Host): void {
   })
 }
 
-/**
- * Install and remove one Agent's facts as its scope comes and goes.
- *
- * The model-facing surface is arcanist's 41 flat contract tools plus the host
- * `subagent` wrapper — `read`, `write`, `edit`, `delete`, `glob`, `grep`,
- * `node_ls`, `node_info`, `ws_*`, the `mcp_*` and `lsp_*` families, `result_*`,
- * `shell`, `job_*`, `get_default_target`, `set_default_target`, `wait`, and
- * `subagent` — and every one
- * of them is registered into each Agent scope, so an agent that cannot be
- * served remotely keeps no read, write, edit, shell, or search rather than
- * falling back to this machine. Nothing is registered globally: a process with no agents has
- * an empty model surface, and masking the inherited local tools is the closed
- * state rather than a fallback. The tool descriptions live in the core; this
- * module only decides what they run against.
- */
+/** A restored child can carry its own descriptor without a header origin. */
+function isRootSession(session: Session): boolean {
+  if (session.header.origin !== undefined) return false
+  // Ignore descriptors copied from the source of an ordinary fork. The owned
+  // event's presence is enough to withhold root authority even if its payload
+  // cannot be resumed by this version of dsh.
+  const end = session.seq
+  for (let seq: number = session.inheritedEventCount; seq < end; seq++) {
+    // oxlint-disable-next-line typescript/no-deprecated -- The pinned dsh exposes no other unconditional synchronous read of owned log-only events.
+    if (session.eventAt(seq as SessionSeq)?.type === 'subagent/descriptor') return false
+  }
+  return true
+}
+
+/** Install and remove one Agent's facts before the mode composes its tool surface. */
 function installAgentPlane(host: Host, arcanist: Arcanist): void {
   const {
     ctx,
@@ -1176,24 +1230,10 @@ function installAgentPlane(host: Host, arcanist: Arcanist): void {
     disposeHooks,
     compactHooks,
   } = host
-  /**
-   * Install one Agent's in-memory root policy.
-   *
-   * The Session's durable origin is the only classification fact: a delegated
-   * or resumed child is managed even when no live creator remains, and an
-   * ordinary fork is a root even when its header carries a `parentSession`.
-   * Runtime ownership is not consulted — it is published only after the
-   * activation this plugin writes, so it cannot stand in for the durable row.
-   *
-   * A managed child is not a root: its policy row is written before the child
-   * is published, and a durable record always wins over the in-memory root map.
-   * A session marked `subagent` whose row is missing therefore answers "no
-   * access" and every tool call fails closed instead of inheriting the
-   * unrestricted policy of a root. No default target is inherited from the
-   * creator either; the flat surface reads only the per-Agent access row.
-   */
   const attachAgent = (agent: Agent): void => {
-    if (agent.session.header.origin !== 'subagent') {
+    // Durable access rows still take precedence. A child with no row receives
+    // no access, regardless of whether its runtime owner is available.
+    if (isRootSession(agent.session)) {
       access.registerRoot(String(agent.id))
     }
     agent.ctx.on('session/event', (_session, event) => {

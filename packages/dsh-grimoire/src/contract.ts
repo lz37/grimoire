@@ -68,6 +68,8 @@ export interface GrimoireHost {
   contextFor(call: CallContext): ToolContext
   /** The arcanist contract tools; the mode plane adds the subagent wrapper. */
   readonly toolSpecs: readonly ToolSpec[]
+  /** Decided by the host before mounting a mode, never by tool arguments. */
+  memoryRole(agentId: string): 'off' | 'reader' | 'writer'
   /**
    * The `subagent` replacement every mode Agent scope registers.
    *

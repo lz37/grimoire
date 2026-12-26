@@ -20,12 +20,20 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { MemoryAgentAccessStore } from '#arcanist/domain/access'
 import { CoreError } from '#arcanist/domain/errors'
-import { ProgramSession, programValue } from '#arcanist/program/session'
+import { formatTarget } from '#arcanist/domain/target'
+import {
+  MEMORY_PREFLIGHT_CONCURRENCY,
+  MEMORY_PREFLIGHT_DEADLINE_MS,
+  ProgramSession,
+  programValue,
+} from '#arcanist/program/session'
 import { ProgramBudget } from '#arcanist/runtime/budget'
 import { createArcanist } from '#arcanist/runtime/compose'
 
+import type { MemoryRequest, MemoryResult } from 'legendlore'
 import type { RequestBinding } from 'sigil'
 
+import type { MemoryBinding, MemoryPort } from '#arcanist/ports/memory'
 import type { GlobalStorePort, NodeRegistryPort, RpcPort } from '#arcanist/ports/types'
 import type { ProgramBudgetOptions } from '#arcanist/runtime/budget'
 import type { Arcanist, RuntimePorts } from '#arcanist/runtime/types'
@@ -87,7 +95,7 @@ function programFor(
   }
 }
 
-function createHarness(global?: GlobalStorePort) {
+function createHarness(global?: GlobalStorePort, memory?: MemoryPort) {
   const access = new MemoryAgentAccessStore()
   access.registerRoot('parent')
   access.registerRoot('child')
@@ -104,6 +112,12 @@ function createHarness(global?: GlobalStorePort) {
   let held:
     | {
         readonly path: string
+        readonly markEntered: () => void
+        readonly released: Promise<void>
+      }
+    | undefined
+  let heldMcp:
+    | {
         readonly markEntered: () => void
         readonly released: Promise<void>
       }
@@ -226,6 +240,10 @@ function createHarness(global?: GlobalStorePort) {
       }
       if (method === METHOD_MCP_START) return { servers: [] } as T
       if (method === METHOD_MCP_LIST) {
+        if (heldMcp !== undefined) {
+          heldMcp.markEntered()
+          await heldMcp.released
+        }
         const last = input?.selector !== undefined
         return {
           servers: [
@@ -341,12 +359,14 @@ function createHarness(global?: GlobalStorePort) {
       return nodeId === undefined ? undefined : { name, online: true, nodeId }
     },
     nodeId: (name) => nodeIds.get(name),
+    aliases: () => nodeIds.keys(),
   }
 
   const ports: RuntimePorts = {
     access,
     rpc,
     registry,
+    ...(memory === undefined ? {} : { memory }),
     global: global ?? {
       async list() {
         return []
@@ -413,6 +433,16 @@ function createHarness(global?: GlobalStorePort) {
     return { entered: entered.promise, open: () => released.resolve() }
   }
 
+  const holdMcp = (): ReadGate => {
+    const entered = Promise.withResolvers<void>()
+    const released = Promise.withResolvers<void>()
+    heldMcp = {
+      markEntered: () => entered.resolve(),
+      released: released.promise,
+    }
+    return { entered: entered.promise, open: () => released.resolve() }
+  }
+
   return {
     access,
     arcanist,
@@ -422,6 +452,7 @@ function createHarness(global?: GlobalStorePort) {
     call,
     seed,
     holdRead,
+    holdMcp,
     setReadProgram(program: ProgramData | undefined): void {
       readProgram = program
     },
@@ -990,6 +1021,619 @@ describe('dispatch B4 authority around the budget queue', () => {
     } finally {
       budget.close()
     }
+  })
+})
+
+function memoryHarness() {
+  const executed: Array<{
+    readonly agentId: string
+    readonly binding: MemoryBinding
+    readonly request: MemoryRequest
+  }> = []
+  const prepared: Array<{ readonly agentId: string; readonly binding: MemoryBinding }> = []
+  let writable: (agentId: string) => boolean = (agentId) => agentId === 'parent'
+  let available: (binding: MemoryBinding, agentId: string) => boolean = () => true
+  let generation = 0
+  let prepare: (
+    binding: MemoryBinding,
+    agentId: string,
+    signal: AbortSignal,
+  ) => Promise<boolean> = async () => true
+  const port: MemoryPort = {
+    canWrite: (agentId) => writable(agentId),
+    capture() {
+      const current = generation
+      return () => {
+        if (current !== generation) {
+          throw new CoreError('target_denied', 'memory mode changed', {
+            reason: 'memory_mode_changed',
+          })
+        }
+      }
+    },
+    available: (binding, agentId) => available(binding, agentId),
+    async prepare(binding, agentId, signal) {
+      prepared.push({ agentId, binding })
+      return await prepare(binding, agentId, signal)
+    },
+    async execute(call, request): Promise<MemoryResult> {
+      executed.push({ agentId: call.agentId, binding: call, request })
+      if (request.action === 'recall') {
+        return {
+          source: 'local',
+          items: [
+            {
+              id: 'memory-1',
+              revision: 'rev-1',
+              kind: 'record',
+              text: 'build uses pnpm',
+              time: '2026-01-01T00:00:00.000Z',
+              actions: ['recall', 'memory_edit', 'forget', 'memory_delete'],
+            },
+          ],
+        }
+      }
+      return { source: 'local', id: 'memory-1', revision: 'rev-1', status: 'saved' }
+    },
+  }
+  const h = createHarness(undefined, port)
+  return {
+    h,
+    executed,
+    prepared,
+    setWritable(next: (agentId: string) => boolean): void {
+      writable = next
+    },
+    setAvailable(next: (binding: MemoryBinding, agentId: string) => boolean): void {
+      available = next
+    },
+    setPrepare(
+      next: (binding: MemoryBinding, agentId: string, signal: AbortSignal) => Promise<boolean>,
+    ): void {
+      prepare = next
+    },
+    invalidateMode(): void {
+      generation += 1
+    },
+  }
+}
+
+function memoryRunner(arcanist: Arcanist, agentId: string) {
+  const session = new ProgramSession(arcanist)
+  const call = { agentId, signal: new AbortController().signal, log: () => {} }
+  const program = { maxBytes: 32_768 }
+  let tokens: Readonly<Record<string, string>> = {}
+  const handles = new Map<number, string | undefined>()
+  return {
+    session,
+    call,
+    table: async (grant?: () => void) => {
+      const table = await session.methodTable({ ...call, program }, grant)
+      tokens = table.tokens ?? {}
+      return table
+    },
+    run: (
+      method: string,
+      args: Record<string, unknown> = {},
+      options: { target?: string; handle?: number; generation?: string } = {},
+    ) => {
+      const target = options.target ?? 'ws:repo'
+      const handle = options.handle ?? 1
+      let generation: string | undefined
+      if (handles.has(handle)) {
+        generation = handles.get(handle)
+      } else {
+        generation = options.generation ?? tokens[target]
+        handles.set(handle, generation)
+      }
+      return session
+        .invoke({ ...call, program }, { target, handle, method, args, generation })
+        .then(programValue)
+    },
+  }
+}
+
+function builtinNames(value: unknown): string[] {
+  const row = recordOf(value)
+  return Array.isArray(row?.builtin) ? row.builtin.map((item) => String(recordOf(item)?.name)) : []
+}
+
+describe('program memory surface', () => {
+  it('projects memory methods by exact target, availability and root role without leaking', async () => {
+    const mem = memoryHarness()
+    await mem.h.seed()
+    await mem.h.access.registerManaged('child', {
+      permissions: { allow: [{ kind: 'workspace', workspace: 'repo' }] },
+    })
+    const root = memoryRunner(mem.h.arcanist, 'parent')
+    const child = memoryRunner(mem.h.arcanist, 'child')
+
+    const rootTable = await root.table()
+    expect(Object.keys(rootTable.targets ?? {}).sort()).toEqual([
+      'global',
+      'node:alpha',
+      'node:beta',
+      'ws:other',
+      'ws:repo',
+    ])
+    expect(rootTable.ws).not.toContain('recall')
+    expect(rootTable.targets?.['ws:repo']).toEqual(
+      expect.arrayContaining(['recall', 'retain', 'memory_edit', 'forget', 'memory_delete']),
+    )
+    expect(mem.prepared.every(({ binding }) => binding.target.kind === 'workspace')).toBe(true)
+
+    const childTable = await child.table()
+    expect(Object.keys(childTable.targets ?? {})).toEqual(['ws:repo'])
+    expect(childTable.targets?.['ws:repo']).toContain('recall')
+    expect(childTable.targets?.['ws:repo']).not.toContain('retain')
+    expect(childTable.ws).not.toContain('recall')
+
+    const rootTools = await root.run('tools')
+    expect(builtinNames(rootTools)).toEqual(
+      expect.arrayContaining(['recall', 'retain', 'memory_edit', 'forget', 'memory_delete']),
+    )
+    const childTools = await child.run('tools')
+    expect(builtinNames(childTools)).toContain('recall')
+    expect(builtinNames(childTools)).not.toContain('retain')
+    expect(builtinNames(childTools)).not.toContain('memory_edit')
+    expect(builtinNames(childTools)).not.toContain('forget')
+    expect(builtinNames(childTools)).not.toContain('memory_delete')
+
+    const described = recordOf(await root.run('describe', { name: 'retain' }))
+    const parameters = recordOf(described?.parameters)
+    expect(Object.keys(recordOf(parameters?.properties) ?? {})).toEqual(['text'])
+    expect(parameters?.required).toEqual(['text'])
+    await expect(child.run('describe', { name: 'retain' })).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'name' },
+    })
+    const recalled = recordOf(await child.run('describe', { name: 'recall' }))
+    expect(Object.keys(recordOf(recordOf(recalled?.parameters)?.properties) ?? {}).sort()).toEqual([
+      'limit',
+      'query',
+      'receipt',
+    ])
+
+    mem.setAvailable((binding) => formatTarget(binding.target) !== 'ws:repo')
+    const unavailable = builtinNames(await root.run('tools'))
+    expect(unavailable).not.toContain('recall')
+    expect(unavailable).not.toContain('retain')
+    await expect(root.run('recall')).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'method' },
+    })
+    await expect(root.run('fs.readFile', { path: 'a.txt' })).resolves.toBe('hello')
+  })
+
+  it('preflights every authorized workspace before exposing memory methods and fails closed', async () => {
+    const mem = memoryHarness()
+    await mem.h.seed()
+    mem.setPrepare(async (binding) => formatTarget(binding.target) !== 'ws:other')
+    const root = memoryRunner(mem.h.arcanist, 'parent')
+    const table = await root.table()
+    const token = table.tokens?.['ws:repo']
+    expect(token).toBeTruthy()
+    expect(table.targets?.['ws:repo']).toContain('retain')
+    expect(table.targets?.['ws:other']).toBeUndefined()
+    expect(mem.prepared.some(({ binding }) => formatTarget(binding.target) === 'ws:repo')).toBe(
+      true,
+    )
+    expect(mem.prepared.some(({ binding }) => formatTarget(binding.target) === 'ws:other')).toBe(
+      true,
+    )
+    await expect(root.run('recall', {}, { target: 'ws:other' })).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'method' },
+    })
+
+    mem.setPrepare(async () => {
+      throw new Error('identity probe failed')
+    })
+    const failed = await root.table()
+    expect(failed.targets?.['ws:repo']).toBeUndefined()
+    expect(failed.targets?.['ws:other']).toBeUndefined()
+    expect(failed.targets?.['global']).toContain('recall')
+    await expect(
+      root.run('recall', { query: 'drift' }, { handle: 7, generation: token }),
+    ).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_registration' },
+    })
+
+    mem.setAvailable(() => false)
+    const empty = await root.table()
+    expect(empty.targets).toBeUndefined()
+    expect(empty.ws).not.toContain('recall')
+    expect(empty.node).not.toContain('recall')
+    expect(empty.global).not.toContain('recall')
+  })
+
+  it('rechecks write authority and workspace binding on each use', async () => {
+    const mem = memoryHarness()
+    await mem.h.seed()
+    const root = memoryRunner(mem.h.arcanist, 'parent')
+    await root.table()
+    await expect(root.run('recall', { query: 'build' })).resolves.toMatchObject({
+      source: 'local',
+    })
+    await expect(root.run('retain', { text: 'note' })).resolves.toMatchObject({
+      id: 'memory-1',
+      status: 'saved',
+    })
+
+    mem.setWritable(() => false)
+    expect(builtinNames(await root.run('tools'))).not.toContain('retain')
+    expect(builtinNames(await root.run('tools'))).toContain('recall')
+    await expect(root.run('describe', { name: 'retain' })).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'name' },
+    })
+    await expect(root.run('retain', { text: 'second' })).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'method' },
+    })
+    expect(mem.executed.filter(({ request }) => request.action === 'retain')).toHaveLength(1)
+    await expect(root.run('recall', { query: 'again' })).resolves.toMatchObject({
+      source: 'local',
+    })
+
+    mem.h.workspaces.set('alpha', [
+      { name: 'repo', path: '/roots/alpha/repo', registration: 'reg-alpha-2' },
+    ])
+    await mem.h.call('ws_ls', {})
+    await expect(root.run('recall', { query: 'stale' })).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'method' },
+    })
+    await expect(root.run('tools')).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_registration' },
+    })
+    expect(builtinNames(await root.run('tools', {}, { handle: 5 }))).not.toContain('recall')
+    await expect(root.run('describe', { name: 'recall' }, { handle: 5 })).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'name' },
+    })
+
+    await root.table()
+    await expect(root.run('recall', { query: 'stale-handle' })).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_registration' },
+    })
+    await expect(root.run('recall', { query: 'fresh' }, { handle: 2 })).resolves.toMatchObject({
+      source: 'local',
+    })
+
+    mem.h.workspaces.set('alpha', [])
+    await mem.h.call('ws_ls', {})
+    await expect(root.run('recall', { query: 'gone' }, { handle: 2 })).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'method' },
+    })
+  })
+
+  it('preserves the MemoryPort receiver when preflighting workspaces', async () => {
+    class ReceiverPort implements MemoryPort {
+      readonly seen: string[] = []
+      canWrite(): boolean {
+        return true
+      }
+      capture(): () => void {
+        return () => {}
+      }
+      available(): boolean {
+        return true
+      }
+      async prepare(binding: MemoryBinding): Promise<boolean> {
+        this.seen.push(formatTarget(binding.target))
+        return true
+      }
+      async execute(): Promise<MemoryResult> {
+        return { source: 'local' }
+      }
+    }
+    const port = new ReceiverPort()
+    const h = createHarness(undefined, port)
+    await h.seed()
+    const root = memoryRunner(h.arcanist, 'parent')
+    const table = await root.table()
+    expect(table.targets?.['ws:repo']).toContain('recall')
+    expect(port.seen).toContain('ws:repo')
+  })
+
+  it('bounds concurrent workspace preflight', async () => {
+    const mem = memoryHarness()
+    await mem.h.seed()
+    mem.h.workspaces.set(
+      'alpha',
+      Array.from({ length: 10 }, (_, index) => ({
+        name: `w${index}`,
+        path: `/roots/alpha/w${index}`,
+        registration: `reg-w${index}`,
+      })),
+    )
+    mem.h.workspaces.set('beta', [])
+    await mem.h.call('ws_ls', {})
+    const hold = Promise.withResolvers<void>()
+    const reached = Promise.withResolvers<void>()
+    let active = 0
+    let max = 0
+    let started = 0
+    mem.setPrepare(async (_binding, _agentId, signal) => {
+      active += 1
+      started += 1
+      max = Math.max(max, active)
+      if (started >= MEMORY_PREFLIGHT_CONCURRENCY) reached.resolve()
+      await hold.promise
+      active -= 1
+      return !signal.aborted
+    })
+    const root = memoryRunner(mem.h.arcanist, 'parent')
+    const pending = root.table()
+    await reached.promise
+    expect(started).toBe(MEMORY_PREFLIGHT_CONCURRENCY)
+    expect(max).toBe(MEMORY_PREFLIGHT_CONCURRENCY)
+    hold.resolve()
+    const table = await pending
+    expect(started).toBe(10)
+    expect(max).toBe(MEMORY_PREFLIGHT_CONCURRENCY)
+    expect(Object.keys(table.targets ?? {})).toEqual(
+      expect.arrayContaining(Array.from({ length: 10 }, (_, index) => `ws:w${index}`)),
+    )
+  })
+
+  it('uses one shared deadline for workspace preflight', async () => {
+    const mem = memoryHarness()
+    await mem.h.seed()
+    mem.h.workspaces.set('alpha', [
+      { name: 'one', path: '/roots/alpha/one', registration: 'r1' },
+      { name: 'two', path: '/roots/alpha/two', registration: 'r2' },
+    ])
+    await mem.h.call('ws_ls', {})
+    let started = 0
+    mem.setPrepare((_binding, _agentId, signal) => {
+      started += 1
+      const result = Promise.withResolvers<boolean>()
+      if (signal.aborted) result.resolve(false)
+      else signal.addEventListener('abort', () => result.resolve(false), { once: true })
+      return result.promise
+    })
+    vi.useFakeTimers()
+    try {
+      const root = memoryRunner(mem.h.arcanist, 'parent')
+      const pending = root.table()
+      await vi.advanceTimersByTimeAsync(MEMORY_PREFLIGHT_DEADLINE_MS)
+      const table = await pending
+      expect(started).toBe(3)
+      expect(table.targets?.['ws:one']).toBeUndefined()
+      expect(table.targets?.['ws:two']).toBeUndefined()
+      expect(table.targets?.['ws:other']).toBeUndefined()
+      expect(table.targets?.['global']).toContain('recall')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('validates only the prepared route per call without rescanning the catalog', async () => {
+    const mem = memoryHarness()
+    await mem.h.seed()
+    const root = memoryRunner(mem.h.arcanist, 'parent')
+    await root.table()
+    const spy = vi.spyOn(mem.h.arcanist, 'memoryTargets')
+    try {
+      await expect(root.run('recall', { query: 'x' })).resolves.toMatchObject({
+        source: 'local',
+      })
+      expect(builtinNames(await root.run('tools'))).toContain('recall')
+      await expect(root.run('describe', { name: 'recall' })).resolves.toMatchObject({
+        name: 'recall',
+      })
+      expect(spy).not.toHaveBeenCalled()
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('distinguishes a lost memory route from an initially unbound workspace', async () => {
+    const mem = memoryHarness()
+    await mem.h.seed()
+    const root = memoryRunner(mem.h.arcanist, 'parent')
+    const generation = (await root.table()).tokens?.['ws:repo']
+    expect(generation).toBeTruthy()
+    mem.setPrepare(async () => false)
+    await root.table()
+    await expect(
+      root.run('retain', { text: 'lost route' }, { handle: 7, generation }),
+    ).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_registration' },
+    })
+    await expect(
+      root.run('retain', { text: 'no route' }, { handle: 8, generation: '' }),
+    ).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'method' },
+    })
+    expect(mem.executed).toEqual([])
+  })
+
+  it('binds receiver generation at creation and rejects stale unseen handles after claim change or rebind', async () => {
+    const mem = memoryHarness()
+    await mem.h.seed()
+    const root = memoryRunner(mem.h.arcanist, 'parent')
+    const first = await root.table()
+    const oldToken = first.tokens?.['ws:repo']
+    expect(oldToken).toBeTruthy()
+
+    mem.invalidateMode()
+    const next = await root.table()
+    const newToken = next.tokens?.['ws:repo']
+    expect(newToken).toBeTruthy()
+    expect(newToken).not.toBe(oldToken)
+
+    await expect(
+      root.run('recall', { query: 'old' }, { handle: 10, generation: oldToken }),
+    ).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_registration' },
+    })
+    expect(mem.executed).toHaveLength(0)
+    await expect(
+      root.run('fs.readFile', { path: 'a.txt' }, { handle: 10, generation: oldToken }),
+    ).resolves.toBe('hello')
+    await expect(root.run('recall', { query: 'new' }, { handle: 11 })).resolves.toMatchObject({
+      source: 'local',
+    })
+
+    mem.h.workspaces.set('alpha', [
+      { name: 'repo', path: '/roots/alpha/repo', registration: 'reg-alpha-2' },
+    ])
+    await mem.h.call('ws_ls', {})
+    const rebound = await root.table()
+    const reboundToken = rebound.tokens?.['ws:repo']
+    expect(reboundToken).toBeTruthy()
+    expect(reboundToken).not.toBe(newToken)
+    const executed = mem.executed.length
+    await expect(
+      root.run('recall', { query: 'rebound' }, { handle: 12, generation: newToken }),
+    ).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_registration' },
+    })
+    expect(mem.executed).toHaveLength(executed)
+    await expect(
+      root.run('fs.readFile', { path: 'a.txt' }, { handle: 12, generation: newToken }),
+    ).resolves.toBe('hello')
+    await expect(root.run('recall', { query: 'fresh' }, { handle: 13 })).resolves.toMatchObject({
+      source: 'local',
+    })
+  })
+
+  it('fences an original grant through preparation and invocation', async () => {
+    const mem = memoryHarness()
+    await mem.h.seed()
+    const stale = memoryRunner(mem.h.arcanist, 'parent')
+    await stale.table()
+    const rejected = await stale.table(() => {
+      throw new CoreError('target_denied', 'No active memory grant.')
+    })
+    expect(rejected.targets).toBeUndefined()
+    expect(rejected.tokens).toBeUndefined()
+    await expect(stale.run('recall', { query: 'stale' })).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'method' },
+    })
+    expect(mem.executed).toHaveLength(0)
+    await expect(stale.run('fs.readFile', { path: 'a.txt' })).resolves.toBe('hello')
+
+    const live = memoryRunner(mem.h.arcanist, 'parent')
+    let active = true
+    const grant = () => {
+      if (!active) throw new CoreError('target_denied', 'No active memory grant.')
+    }
+    const table = await live.table(grant)
+    expect(table.targets?.['ws:repo']).toContain('recall')
+    active = false
+    await expect(live.run('recall', { query: 'revoked' })).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_registration' },
+    })
+    expect(mem.executed).toHaveLength(0)
+    await expect(live.run('fs.readFile', { path: 'a.txt' })).resolves.toBe('hello')
+  })
+
+  it('revalidates tools discovery after asynchronous catalog work', async () => {
+    const mem = memoryHarness()
+    await mem.h.seed()
+    const root = memoryRunner(mem.h.arcanist, 'parent')
+    await root.table()
+    expect(builtinNames(await root.run('tools'))).toContain('recall')
+    const gate = mem.h.holdMcp()
+    const pending = root.run('tools')
+    await gate.entered
+    mem.invalidateMode()
+    gate.open()
+    const names = builtinNames(await pending)
+    expect(names).not.toContain('recall')
+    expect(names).not.toContain('retain')
+    expect(names).toContain('fs.readFile')
+  })
+
+  it('invalidates remembered receivers on mode change without affecting non-memory calls', async () => {
+    const mem = memoryHarness()
+    await mem.h.seed()
+    const root = memoryRunner(mem.h.arcanist, 'parent')
+    await root.table()
+    await expect(root.run('recall', { query: 'before' })).resolves.toMatchObject({
+      source: 'local',
+    })
+    await expect(root.run('fs.readFile', { path: 'a.txt' }, { handle: 2 })).resolves.toBe('hello')
+    const before = mem.executed.length
+
+    mem.invalidateMode()
+    await expect(root.run('recall', { query: 'after' })).rejects.toMatchObject({
+      code: 'target_denied',
+      data: { reason: 'memory_mode_changed' },
+    })
+    expect(mem.executed).toHaveLength(before)
+    expect(builtinNames(await root.run('tools'))).not.toContain('recall')
+    await expect(root.run('describe', { name: 'recall' })).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'name' },
+    })
+    await expect(root.run('fs.readFile', { path: 'a.txt' })).resolves.toBe('hello')
+    await expect(root.run('recall', { query: 'handle2' }, { handle: 2 })).rejects.toMatchObject({
+      code: 'target_denied',
+      data: { reason: 'memory_mode_changed' },
+    })
+
+    await root.table()
+    await expect(root.run('recall', { query: 'old-after-table' })).rejects.toMatchObject({
+      code: 'target_denied',
+      data: { reason: 'memory_mode_changed' },
+    })
+    await expect(root.run('recall', { query: 'fresh' }, { handle: 3 })).resolves.toMatchObject({
+      source: 'local',
+    })
+  })
+
+  it('returns structured MemoryResult in Code Mode and rejects redirecting business input', async () => {
+    const mem = memoryHarness()
+    await mem.h.seed()
+    const root = memoryRunner(mem.h.arcanist, 'parent')
+    const recalled = await root.run('recall', { query: 'pnpm', limit: 5 })
+    expect(recalled).toMatchObject({
+      source: 'local',
+      items: [{ id: 'memory-1', revision: 'rev-1', text: 'build uses pnpm' }],
+    })
+    expect(mem.executed.at(-1)).toMatchObject({
+      agentId: 'parent',
+      binding: {
+        target: { kind: 'workspace', node: 'alpha', workspace: 'repo' },
+        nodeId: 'alpha-id',
+        root: '/roots/alpha/repo',
+        registration: 'reg-alpha-1',
+      },
+      request: { action: 'recall', query: 'pnpm', limit: 5 },
+    })
+
+    await expect(root.run('recall', { target: 'ws:other' })).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'target' },
+    })
+    await expect(root.run('recall', { selector: ['1'] })).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'selector' },
+    })
+    await expect(root.run('recall', { automatic: true })).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'automatic' },
+    })
+    await expect(root.run('retain', { text: 'note' })).resolves.toMatchObject({
+      id: 'memory-1',
+      revision: 'rev-1',
+      status: 'saved',
+    })
   })
 })
 

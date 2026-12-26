@@ -134,6 +134,11 @@ export type {
   SkillStore,
 } from '#arcanist/push/gather'
 export { renderPush } from '#arcanist/push/render'
+export { createMemoryRuntime } from '#arcanist/memory/runtime'
+export type { MemoryMessage } from '#arcanist/memory/context'
+export type { MemoryConfig, MemoryRuntime } from '#arcanist/memory/runtime'
+export type { MemoryBinding, MemoryCall, MemoryPort } from '#arcanist/ports/memory'
+export type { MemoryItem, MemoryRequest, MemoryResult } from 'legendlore'
 export type {
   BindingPort,
   Clock,

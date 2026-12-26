@@ -15,6 +15,7 @@ flowchart LR
   CLI[Node shell] -->|toolcall via weaved and Sigil| Catalog[MageHand host catalog]
   Catalog -->|selected command| Host
   Host --> Policy[Arcanist]
+  Policy -->|authorized memory operation| Memory[LegendLore]
   Policy -->|host port| Global[Global provider]
   Policy -->|node or workspace| Sigil[Sigil link]
   Sigil --> Node[weaved]
@@ -25,8 +26,13 @@ flowchart LR
   The host manages connections, global providers and worker lifetimes. Mode installation changes
   the selected preset, not the ordinary dsh toolset. See [modes](../modes.md).
 - **Policy.** Arcanist selects and authorizes the target, runs the operation and projects results.
-  Its sources consume ports and Sigil, not dsh internals. A program can receive structured data
-  instead of model-facing text without acquiring a second authorization path.
+  Arcanist also decides when and where to recall memory and what enters the Agent's context.
+  A program can receive structured data instead of model-facing text without acquiring a second
+  authorization path. No policy depends on dsh internals.
+- **Memory.** Arcanist calls [LegendLore](../../packages/legendlore/AGENTS.md) with an authorized
+  logical space and a way to recheck its binding. LegendLore owns provider selection, records,
+  receipts and fallback. It has no dependency on other Grimoire packages. The host supplies the
+  directory and maps dsh events and message formats, not provider semantics.
 - **Transport.** Sigil carries typed traffic. `weaved` executes on the authenticated node, owns
   its workspace services and supervises processes. A node path is not a path on the host.
 - **Storage.** The result index resolves a logical address against its owner and provider. The body
@@ -34,15 +40,16 @@ flowchart LR
 
 ## Where to make a change
 
-| Change                                 | Start here                                                                  | Follow through to                                                                                                  |
-| -------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Tool name, schema, execution or paging | [Pkl declarations](../../conformance/tools/)                                | [Pkl evaluator](../../packages/arcanist/src/contracts/pkl.macro.ts), operation, projection and installed surface   |
-| Target and grant semantics             | [Target stages](../../packages/arcanist/src/runtime/target-stages.ts)       | [Permissions](../../packages/arcanist/src/domain/permissions.ts), Agent registration and operation-specific checks |
-| Node RPC or frame                      | [Rust protocol](../../crates/sigil-protocol/src/)                           | Exporter, [Sigil](../../packages/sigil/), [daemon](../../crates/weaved/) and consuming source                      |
-| A Code Mode method                     | [Program methods](../../packages/arcanist/src/program/methods.ts)           | [Program session](../../packages/arcanist/src/program/session.ts), SDK exposure and worker transport               |
-| Shell command syntax                   | [Shared grammar](../../crates/magehand/)                                    | Node CLI input handling and the [host adapter](../../packages/magehand/src/core.ts)                                |
-| Command visibility                     | [Host command scope](../../packages/dsh-grimoire/src/host/command-scope.ts) | Live catalog, alias resolution and invocation authority                                                            |
-| Result visibility                      | [Result index](../../packages/arcanist/src/runtime/result-index.ts)         | Publication, provider identity, reconnect and read authorization                                                   |
+| Change                                 | Start here                                                                  | Follow through to                                                                                                                       |
+| -------------------------------------- | --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Tool name, schema, execution or paging | [Pkl declarations](../../conformance/tools/)                                | [Pkl evaluator](../../packages/arcanist/src/contracts/pkl.macro.ts), operation, projection and installed surface                        |
+| Target and grant semantics             | [Target stages](../../packages/arcanist/src/runtime/target-stages.ts)       | [Permissions](../../packages/arcanist/src/domain/permissions.ts), Agent registration and operation-specific checks                      |
+| Node RPC or frame                      | [Rust protocol](../../crates/sigil-protocol/src/)                           | Exporter, [Sigil](../../packages/sigil/), [daemon](../../crates/weaved/) and consuming source                                           |
+| A Code Mode method                     | [Program methods](../../packages/arcanist/src/program/methods.ts)           | [Program session](../../packages/arcanist/src/program/session.ts), SDK exposure and worker transport                                    |
+| Shell command syntax                   | [Shared grammar](../../crates/magehand/)                                    | Node CLI input handling and the [host adapter](../../packages/magehand/src/core.ts)                                                     |
+| Command visibility                     | [Host command scope](../../packages/dsh-grimoire/src/host/command-scope.ts) | Live catalog, alias resolution and invocation authority                                                                                 |
+| Result visibility                      | [Result index](../../packages/arcanist/src/runtime/result-index.ts)         | Publication, provider identity, reconnect and read authorization                                                                        |
+| Memory                                 | [Arcanist](../../packages/arcanist/AGENTS.md)                               | Target authority and context policy in Arcanist; provider contract and persistence in [LegendLore](../../packages/legendlore/AGENTS.md) |
 
 ## Shared engines
 

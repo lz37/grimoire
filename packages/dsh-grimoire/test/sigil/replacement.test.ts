@@ -80,7 +80,7 @@ describe('node identity replacement notifications', () => {
       expect(agent.injected).toHaveLength(1)
       expect(agent.injected[0]).toMatchObject({
         role: 'user',
-        source: { kind: 'user' },
+        source: { kind: 'grimoire-notice', form: 'notice' },
         content: [{ type: 'text', text }],
       })
     }

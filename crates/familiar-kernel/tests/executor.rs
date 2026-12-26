@@ -404,6 +404,121 @@ fn only_dead_receiver_bindings_are_released_after_their_last_reply() {
 }
 
 #[test]
+fn method_surface_updates_per_cell_and_overrides_exact_targets() {
+  let mut worker = Worker::start(256, 16);
+  worker.send(json!({
+    "kind": "run",
+    "run": 1,
+    "timeout": 3000,
+    "code": "\
+      const demo = target('ws:demo');\
+      const other = target('ws:other');\
+      return [\
+        Object.keys(demo).sort(),\
+        typeof other.shell,\
+        typeof other.recall,\
+        Object.keys(other).sort(),\
+        typeof globalThis.setMethods\
+      ];",
+    "methods": {
+      "ws": ["shell", "tools"],
+      "node": ["shell"],
+      "global": [],
+      "result": ["read"],
+      "targets": {
+        "ws:demo": ["shell", "tools", "recall", "retain"]
+      }
+    }
+  }));
+  let first = worker.done(1);
+  assert_eq!(
+    first["value"],
+    json!([
+      ["recall", "retain", "shell", "tools"],
+      "function",
+      "undefined",
+      ["shell", "tools"],
+      "undefined"
+    ]),
+    "{first}"
+  );
+  worker.ready(1);
+
+  worker.send(json!({
+    "kind": "run",
+    "run": 2,
+    "timeout": 3000,
+    "code": "\
+      const next = target('ws:demo');\
+      return [Object.keys(next).sort(), typeof demo.recall, typeof next.retain];",
+    "methods": {
+      "ws": ["shell"],
+      "node": [],
+      "global": [],
+      "result": ["read"],
+      "targets": {
+        "ws:demo": ["shell", "recall"]
+      }
+    }
+  }));
+  let second = worker.done(2);
+  assert_eq!(
+    second["value"],
+    json!([["recall", "shell"], "function", "undefined"]),
+    "{second}"
+  );
+  worker.ready(2);
+}
+
+#[test]
+fn receiver_generation_is_captured_at_creation_and_follows_handle() {
+  let mut worker = Worker::start(256, 16);
+  worker.send(json!({
+    "kind": "run",
+    "run": 1,
+    "timeout": 3000,
+    "code": "const saved = target('ws:demo'); await saved.shell({command:'one'}); return 'ok';",
+    "methods": {
+      "ws": ["shell"], "node": [], "global": [], "result": [],
+      "targets": { "ws:demo": ["shell"] },
+      "tokens": { "ws:demo": "generation-a" }
+    }
+  }));
+  let first = worker.call(1, "ws:demo", "shell", json!({"command":"one"}));
+  assert_eq!(first["generation"], "generation-a", "{first}");
+  let saved_handle = first["handle"].clone();
+  worker.reply(&first, json!(null));
+  assert_eq!(worker.done(1)["value"], "ok");
+  worker.ready(1);
+
+  worker.send(json!({
+    "kind": "run",
+    "run": 2,
+    "timeout": 3000,
+    "code": "\
+      const fresh = target('ws:demo');\
+      await fresh.shell({command:'fresh'});\
+      await saved.shell({command:'old'});\
+      return 'two';",
+    "methods": {
+      "ws": ["shell"], "node": [], "global": [], "result": [],
+      "targets": { "ws:demo": ["shell"] },
+      "tokens": { "ws:demo": "generation-b" }
+    }
+  }));
+  let fresh = worker.call(2, "ws:demo", "shell", json!({"command":"fresh"}));
+  assert_eq!(fresh["generation"], "generation-b", "{fresh}");
+  assert_ne!(fresh["handle"], saved_handle, "{fresh}");
+  worker.reply(&fresh, json!(null));
+  let old = worker.call(2, "ws:demo", "shell", json!({"command":"old"}));
+  assert_eq!(old["generation"], "generation-a", "{old}");
+  assert_eq!(old["handle"], saved_handle, "{old}");
+  worker.reply(&old, json!(null));
+  assert_eq!(worker.done(2)["value"], "two");
+  worker.ready(2);
+}
+
+#[test]
 fn tool_call_count_does_not_limit_a_cell_or_session() {
   let mut worker = Worker::start(256, 2);
   worker.start_run(1, "const w = target('ws:demo'); let sum = 0; for (let i = 0; i < 260; ++i) sum += await w.shell({command:String(i)}); return sum;", 5000);

@@ -315,6 +315,12 @@ export class DurableAgentAccessStore implements AgentAccessStore {
     return this.#roots.delete(agentId)
   }
 
+  /** Managed rows and unreadable records take precedence even for a reused Session id. */
+  isRoot(agentId: string): boolean {
+    const root = this.#roots.get(agentId)
+    return root !== undefined && this.get(agentId) === root
+  }
+
   get(agentId: string): AgentAccess | undefined {
     const table = this.#table
     if (table !== undefined) {

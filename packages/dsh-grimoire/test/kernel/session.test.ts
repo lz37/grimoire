@@ -1,3 +1,4 @@
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { connectFakeNode, keypair, waitFor } from 'sigil/testing'
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -61,20 +62,24 @@ function run(
 
 async function step(owner: string) {
   const agent = host.agent(owner) as unknown as Agent
+  const prompt = createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'continue' }],
+  })
   const decision = await host.events.waterfall(
     'agent/pre-step',
     {
       agent,
-      messages: [],
+      messages: [prompt],
       turn: 1,
       step: 1,
       signal: new AbortController().signal,
       modelSelection: { provider: 'offline', model: 'scripted' },
     },
-    async () => ({ kind: 'enter' as const, messages: [] }),
+    async () => ({ kind: 'enter' as const, messages: [prompt] }),
   )
   if (decision.kind === 'reject') throw new Error('step rejected')
-  return decision.messages
+  return decision.messages.filter((message) => message.source.kind === 'grimoire-notice')
 }
 
 const shell = `target('node:alpha').shell({command:'count'})`

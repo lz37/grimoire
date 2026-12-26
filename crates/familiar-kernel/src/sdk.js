@@ -3,6 +3,7 @@
   // A registration can fire during a future cell, outside its original budget.
   delete globalThis.FinalizationRegistry
   const { defineProperty, freeze } = Object
+  const hasOwn = Object.hasOwn
   const isArray = Array.isArray
   const stringMethod = (name) => Function.prototype.call.bind(String.prototype[name])
   const startsWith = stringMethod('startsWith')
@@ -19,6 +20,12 @@
   }
 
   return function installSdk(bind, call, methods) {
+    let active = methods
+    function methodsFor(kind, address) {
+      const targets = active.targets
+      if (targets && hasOwn(targets, address)) return targets[address]
+      return active[kind] || []
+    }
     function target(address) {
       if (typeof address !== 'string') throw new InvalidInput('Target must be a string')
       const kind =
@@ -30,10 +37,12 @@
               ? 'node'
               : null
       if (kind === null) throw new InvalidInput('Use ws:<name>, node:<name>, global, or result')
-      const binding = bind(address)
+      const tokens = active.tokens
+      const generation = tokens && hasOwn(tokens, address) ? tokens[address] : ''
+      const binding = bind(address, generation)
       const receiver = { __proto__: null }
       let fs
-      const names = methods[kind]
+      const names = methodsFor(kind, address)
       for (let i = 0; i < names.length; i++) {
         const method = names[i]
         const invoke = (args) => call(binding, method, input(args))
@@ -77,5 +86,8 @@
     }
 
     defineProperty(globalThis, 'target', { __proto__: null, value: target })
+    return function setMethods(next) {
+      active = next
+    }
   }
 })()

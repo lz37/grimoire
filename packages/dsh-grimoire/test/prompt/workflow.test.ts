@@ -4,8 +4,18 @@ import { describe, expect, it } from 'vitest'
 import { buildWorkflowSection } from '#dsh-grimoire/prompt/workflow'
 
 describe('workflow prompt', () => {
-  it('advertises the forty-one-tool Grimoire surface and teaches result reads through read', () => {
-    expect(CONTRACTS).toHaveLength(41)
+  it('teaches memory according to the installed authority', () => {
+    const reader = CONTRACTS.filter(
+      ({ adapter }) => !adapter.startsWith('memory.') || adapter === 'memory.recall',
+    )
+    const text = buildWorkflowSection(reader, reader)
+    expect(text).toContain('`recall`')
+    expect(text).toContain('to your parent')
+    expect(text).not.toMatch(/`(?:retain|forget|memory_edit|memory_delete)`/u)
+    expect(buildWorkflowSection(CONTRACTS)).toContain('`retain`')
+  })
+
+  it('advertises the installed surface and teaches result reads through read', () => {
     const names = CONTRACTS.map(({ name }) => name)
     expect(names).not.toContain('result_ls')
     expect(names).not.toContain('result_read')

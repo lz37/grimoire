@@ -28,6 +28,7 @@ const SURFACE = [
   'code_mode',
   'delete',
   'edit',
+  'forget',
   'get_default_target',
   'glob',
   'grep',
@@ -54,9 +55,13 @@ const SURFACE = [
   'mcp_res_ls',
   'mcp_tool_call',
   'mcp_tool_describe',
+  'memory_delete',
+  'memory_edit',
   'node_info',
   'node_ls',
   'read',
+  'recall',
+  'retain',
   'set_default_target',
   'shell',
   'subagent',
@@ -230,9 +235,7 @@ describe('parameter conversion', () => {
 describe('surface registration', () => {
   it('registers exactly the flat contract tools, per Agent and never globally', async () => {
     const { host, agent } = await serve()
-    // The catalog and the installed literal surface are the same 41 names.
-    expect(CONTRACTS).toHaveLength(41)
-    expect(SURFACE).toHaveLength(41)
+    expect(CONTRACTS.map(({ name }) => name).sort()).toEqual([...SURFACE].sort())
     expect(SPECS.map((spec) => spec.name)).toEqual(SURFACE.filter((name) => name !== 'subagent'))
     expect([...host.registry.global.keys()]).toEqual([])
     expect(host.registry.own(agent.id)).toEqual([...SURFACE].sort())

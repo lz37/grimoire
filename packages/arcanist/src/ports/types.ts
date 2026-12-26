@@ -272,6 +272,8 @@ export interface NodeInfo {
 export interface NodeRegistryPort {
   list(): Promise<readonly NodeInfo[]>
   info(name: string): Promise<NodeInfo | undefined>
+  /** Current aliases for synchronous host memory discovery, including known offline nodes. */
+  aliases?(): Iterable<string>
   /** Identity behind one name, synchronously, for the workspace mirror fence. */
   nodeId(name: string): string | undefined
   /** Current admission, independent of whether the node advertised a result store. */

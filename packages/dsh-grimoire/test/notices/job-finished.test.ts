@@ -381,7 +381,7 @@ describe('a notice over a live link', () => {
 
     // Both Agents are idle, so the notice wakes each one with its own follow-up
     // turn; neither stays asleep with an unread message.
-    expect(first.wakes[0]).toMatchObject({ role: 'user', source: { kind: 'user' } })
+    expect(first.wakes[0]).toMatchObject({ role: 'user', source: { kind: 'grimoire-notice' } })
     expect(first.injected).toHaveLength(0)
     expect(second.injected).toHaveLength(0)
   })

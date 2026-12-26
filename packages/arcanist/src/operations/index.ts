@@ -3,6 +3,7 @@ import { fsOperations } from '#arcanist/operations/fs'
 import { jobOperations } from '#arcanist/operations/job'
 import { lspOperations } from '#arcanist/operations/lsp'
 import { mcpOperations } from '#arcanist/operations/mcp'
+import { memoryOperations } from '#arcanist/operations/memory'
 import { nodeOperations } from '#arcanist/operations/node'
 import { getDefaultTarget, setDefaultTarget } from '#arcanist/operations/scope'
 import { shellOperations } from '#arcanist/operations/shell'
@@ -16,6 +17,7 @@ export const OPERATIONS = defineOperations([
   ...Object.entries(jobOperations),
   ...Object.entries(lspOperations),
   ...Object.entries(mcpOperations),
+  ...Object.entries(memoryOperations),
   ...Object.entries(nodeOperations),
   ['default_target.get', getDefaultTarget],
   ['default_target.set', setDefaultTarget],

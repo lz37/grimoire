@@ -100,6 +100,7 @@ export interface WireCall {
   readonly method: string
   readonly args: Record<string, unknown>
   readonly handle: number
+  readonly generation?: string
 }
 
 export interface WireDone {
@@ -127,6 +128,16 @@ export interface WireRelease {
 export interface WireReady {
   readonly kind: 'ready'
   readonly run: number
+}
+
+/** The host-projected method surface a guest receiver may expose. */
+export interface WireMethods {
+  readonly ws: readonly string[]
+  readonly node: readonly string[]
+  readonly global: readonly string[]
+  readonly result: readonly string[]
+  readonly targets?: Readonly<Record<string, readonly string[]>>
+  readonly tokens?: Readonly<Record<string, string>>
 }
 
 export type WireMessage =
@@ -162,14 +173,26 @@ function parseCall(raw: Record<string, unknown>): WireCall | string {
   const args = recordOf(raw.args)
   const target = raw.target
   const method = raw.method
+  const generation = raw.generation
   if (run === undefined) return 'call run must be a positive integer'
   if (id === undefined) return 'call id must be a positive integer'
   if (handle === undefined) return 'call handle must be a positive integer'
   if (args === undefined) return 'call args must be a JSON object'
   if (typeof target !== 'string') return 'call target must be a string'
   if (typeof method !== 'string') return 'call method must be a string'
+  if (generation !== undefined && typeof generation !== 'string')
+    return 'call generation must be a string'
   // JSON.parse produced the lossless payload; host keeps the object reference.
-  return { kind: 'call', run, id, target, method, args, handle }
+  return {
+    kind: 'call',
+    run,
+    id,
+    target,
+    method,
+    args,
+    handle,
+    ...(generation === undefined ? {} : { generation }),
+  }
 }
 
 function parsePending(value: unknown, concurrency: number): readonly number[] | string | undefined {

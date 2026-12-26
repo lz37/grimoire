@@ -4,6 +4,7 @@ import type { AgentAccessStore } from '#arcanist/domain/access'
 import type { Scope } from '#arcanist/domain/scope'
 import type { WorkspaceLocation } from '#arcanist/domain/target'
 import type { CodeModeInput } from '#arcanist/operations/code-mode'
+import type { MemoryBinding, MemoryPort } from '#arcanist/ports/memory'
 import type { ObservationStore } from '#arcanist/ports/types'
 import type {
   Clock,
@@ -40,6 +41,8 @@ export interface PushPort {
 export interface RuntimePorts {
   readonly codeMode?: (call: CallContext, input: CodeModeInput) => Promise<Produced>
   readonly shellCommands?: (call: CallContext, scope: Scope) => Promise<ShellChannel | undefined>
+  /** Long-term memory runtime composed with the host's trusted facts. */
+  readonly memory?: MemoryPort
   /** Agent target policies and durable defaults. */
   readonly access: AgentAccessStore
   /** The transport; routing and link policy stay outside the core. */
@@ -100,6 +103,10 @@ export interface Arcanist {
   /** Arcanist-owned contract tools; the host adds the subagent wrapper. */
   readonly toolSpecs: readonly ToolSpec[]
   readonly contextFor: ContextFor
+  /** Physically bound, authorized candidates before project identity verification. */
+  memoryTargets(agentId: string): MemoryBinding[]
+  /** Revalidate an already captured target without redirecting an in-flight operation. */
+  checkMemory(agentId: string, binding: MemoryBinding): void
   /** Register only bodies produced by the trusted host for this Agent. */
   registerProgramResult(agent: string, id: string, facts: ResultFacts): string | undefined
   /** A completion updates a previously admitted job; it cannot mint a new address. */

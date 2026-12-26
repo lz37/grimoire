@@ -20,8 +20,12 @@ cross-module change, follow both ends of the interface. Paths in commands start 
   reuse, distribution or build constraint. A different compilation target alone is not a reason.
 - Reuse the Rust core for shared native and WASM behavior. Bindings translate values; they do not
   reinterpret selectors, parse flags again, or implement a fallback when the core fails.
-- Keep dsh composition out of the domain and transport packages. Keep the command catalog out of
-  Arcanist. The host connects them through the existing ports.
+- Arcanist owns reusable Agent policy and orchestration. `dsh-grimoire` translates dsh settings,
+  events and lifecycle, and supplies capabilities the core cannot provide. A host callback is not a
+  reason to implement the feature in the adapter. Keep the command catalog out of Arcanist.
+- Memory dependencies go one way: `dsh-grimoire` → Arcanist → LegendLore. Arcanist uses only the
+  service interface. LegendLore owns storage and provider composition, with no Grimoire or dsh
+  dependencies. Keep provider details inside each implementation, not in the caller or common API.
 
 ## Preserve authority and failure semantics
 
@@ -46,6 +50,7 @@ cross-module change, follow both ends of the interface. Paths in commands start 
 ## Module guides
 
 - Host and policy: [dsh plugin](packages/dsh-grimoire/AGENTS.md), [Arcanist](packages/arcanist/AGENTS.md).
+- Memory service and providers: [LegendLore](packages/legendlore/AGENTS.md).
 - Transport and execution: [Sigil](packages/sigil/AGENTS.md), [protocol](crates/sigil-protocol/AGENTS.md),
   [weaved](crates/weaved/AGENTS.md).
 - Command bridge: [catalog](packages/magehand/AGENTS.md), [grammar and native CLI](crates/magehand/AGENTS.md).

@@ -95,6 +95,7 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   code_mode: ['code_mode.run', null, null, false, true],
   delete: ['fs.delete', ALL_TARGETS, null, false, false],
   edit: ['fs.edit', ALL_TARGETS, null, false, false],
+  forget: ['memory.forget', ALL_TARGETS, null, false, false],
   get_default_target: ['default_target.get', null, null, false, false],
   glob: ['fs.glob', NODE_WORKSPACE_TARGETS, 'logical', true, false],
   grep: ['fs.grep', NODE_WORKSPACE_TARGETS, 'logical', true, false],
@@ -121,9 +122,13 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   mcp_res_ls: ['mcp.resources', ALL_TARGETS, 'logical', true, false],
   mcp_tool_call: ['mcp.tool_call', ALL_TARGETS, null, false, true],
   mcp_tool_describe: ['mcp.tool_describe', ALL_TARGETS, 'logical', true, false],
+  memory_delete: ['memory.delete', ALL_TARGETS, null, false, false],
+  memory_edit: ['memory.edit', ALL_TARGETS, null, false, false],
   node_info: ['node.info', GLOBAL_NODE_TARGETS, 'logical', true, false],
   node_ls: ['node.list', null, 'logical', true, false],
   read: ['fs.read', ALL_TARGETS, 'image', true, false],
+  recall: ['memory.recall', ALL_TARGETS, 'logical', true, false],
+  retain: ['memory.retain', ALL_TARGETS, null, false, false],
   set_default_target: ['default_target.set', ALL_TARGETS, null, false, false],
   shell: ['shell.run', NODE_WORKSPACE_TARGETS, null, false, true],
   subagent: ['subagent.start', null, null, false, false],
@@ -154,6 +159,7 @@ const EXPECTED_REQUIRED_FIELDS: Record<string, readonly string[]> = {
   code_mode: ['code'],
   delete: ['path'],
   edit: ['new_string', 'old_string', 'path'],
+  forget: ['id', 'revision', 'target'],
   get_default_target: [],
   glob: ['pattern'],
   grep: ['pattern'],
@@ -180,9 +186,13 @@ const EXPECTED_REQUIRED_FIELDS: Record<string, readonly string[]> = {
   mcp_res_ls: ['server'],
   mcp_tool_call: ['server', 'tool'],
   mcp_tool_describe: ['server', 'tool'],
+  memory_delete: ['id', 'revision', 'scope', 'target'],
+  memory_edit: ['id', 'revision', 'target', 'text'],
   node_info: [],
   node_ls: [],
   read: ['path'],
+  recall: [],
+  retain: ['target', 'text'],
   set_default_target: [],
   shell: ['command'],
   subagent: ['description', 'permissions', 'prompt'],
@@ -295,11 +305,11 @@ function validateParameter(parameter: Parameter, path: string) {
   }
 }
 
-void test('the Pkl catalog is a unique 41-tool contract with valid nested schemas', () => {
-  assert.equal(contracts.length, 41)
+void test('the Pkl catalog is a unique 46-tool contract with valid nested schemas', () => {
+  assert.equal(contracts.length, 46)
   assert.deepEqual([...byName.keys()].toSorted(), Object.keys(EXPECTED_TOOLS).toSorted())
-  assert.equal(new Set(contracts.map(({ name }) => name)).size, 41)
-  assert.equal(new Set(contracts.map(({ adapter }) => adapter)).size, 41)
+  assert.equal(new Set(contracts.map(({ name }) => name)).size, 46)
+  assert.equal(new Set(contracts.map(({ adapter }) => adapter)).size, 46)
   assert.equal(byName.has('result_ls'), false)
   assert.equal(byName.has('result_read'), false)
   assert.equal(byName.has('ws_reload'), false)
@@ -363,12 +373,32 @@ void test('get_default_target is a no-argument Agent state read, not a target me
   }
 })
 
+void test('memory parameters cannot name host roles, providers, or automatic recall', () => {
+  const fields = {
+    forget: ['id', 'revision', 'target'],
+    memory_delete: ['id', 'revision', 'scope', 'target'],
+    memory_edit: ['id', 'revision', 'target', 'text'],
+    recall: ['limit', 'query', 'receipt', 'selector', 'target'],
+    retain: ['target', 'text'],
+  }
+  for (const [name, expected] of Object.entries(fields)) {
+    assert.deepEqual(Object.keys(getContract(name).parameters).toSorted(), expected, name)
+  }
+  const limit = getContract('recall').parameters.limit
+  assert.equal(limit.type, 'integer')
+  assert.equal(limit.minimum, 1)
+  assert.equal(limit.maximum, 100)
+  assert.equal(limit.default ?? null, null)
+  assert.equal(getContract('recall').parameters.receipt.type, 'string')
+  assert.deepEqual(getContract('memory_delete').parameters.scope.enum, ['record', 'source'])
+})
+
 void test('execution, result, next, and interruption sets match the frozen contract', () => {
   const expectedNext = Object.entries(EXPECTED_TOOLS)
     .filter(([, expected]) => expected[3])
     .map(([name]) => name)
     .toSorted()
-  assert.equal(expectedNext.length, 23)
+  assert.equal(expectedNext.length, 24)
   assert.deepEqual(
     contracts.filter(({ next_selectable }) => next_selectable).map(({ name }) => name),
     expectedNext,

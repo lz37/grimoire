@@ -97,6 +97,12 @@ return await target('node:dev').mcp_tool_call({
 
 The catalog declares members; every call is still checked against this Agent's current permissions and the receiver's actual address at execution time. A nonzero shell exit or MCP `isError` is business data. Catch dispatch failures with `try`/`catch`; an incomplete or oversized value is not returned as complete data.
 
+## Memory on a receiver
+
+Use `await target('ws:proj').recall({ query: 'release procedure' })` to search one confirmed project. Omit `query` for recent records. The reply contains structured items, not display pages. Use separate calls for separate targets. A workspace grant does not give access to the node's memory.
+
+Only the root can call `retain`, `memory_edit`, `forget` or `memory_delete`. They take the [same business arguments](memory.md) as their direct counterparts, without `target`. A captured receiver cannot authorize a later call. A Kernel reset does not clear saved memories.
+
 ## Kernel lifetime and state
 
 One Kernel belongs to one Agent in one session. Calls for that Agent are serialized until each round finishes; independent tool calls inside a round may run concurrently, and different Agents run in parallel. Changing model, compacting context, or changing the default target does not reset it.

@@ -2,17 +2,25 @@ import { FS_WATCH_TTL_MS, MAX_PROGRAM_BYTES, REASON_WATCH_EXPIRED } from 'sigil'
 
 import { CoreError } from '#arcanist/domain/errors'
 import { isRecord } from '#arcanist/domain/json'
-import { parseTarget } from '#arcanist/domain/target'
+import { formatTarget, parseTarget } from '#arcanist/domain/target'
 import { collectCatalog, sameOrigin, staleTarget } from '#arcanist/program/catalog'
 import { PROGRAM_FS } from '#arcanist/program/context'
-import { DESCRIBE, MCP_DESCRIBE, RECEIVER_METHODS } from '#arcanist/program/methods'
+import {
+  DESCRIBE,
+  MCP_DESCRIBE,
+  RECEIVER_METHODS,
+  isMemoryAdapter,
+  isMemoryWriteAdapter,
+  projectMethods,
+} from '#arcanist/program/methods'
 import { executeContract, validateArguments } from '#arcanist/tools/pipeline'
 import { programBytes, programOf } from '#arcanist/tools/produced'
 
 import type { Json } from '#arcanist/domain/errors'
+import type { MemoryBinding, MemoryPort } from '#arcanist/ports/memory'
 import type { ProgramOrigin } from '#arcanist/program/catalog'
 import type { ProgramOptions } from '#arcanist/program/context'
-import type { Receiver } from '#arcanist/program/methods'
+import type { ProgramMethod, ProgramMethods, Receiver } from '#arcanist/program/methods'
 import type { Arcanist } from '#arcanist/runtime/types'
 import type { Produced } from '#arcanist/tools/produced'
 import type { CallContext, ToolSpec } from '#arcanist/tools/spec'
@@ -30,6 +38,7 @@ export interface ProgramRequest {
   readonly target: string
   readonly method: string
   readonly args: Record<string, unknown>
+  readonly generation?: string
 }
 
 interface Authority {
@@ -50,6 +59,110 @@ interface Proof {
 interface Handle {
   readonly target: string
   authority?: Authority
+  /** Null means capture was unavailable; a function rechecks the mode that first used this receiver. */
+  memoryCheck?: (() => void) | null
+}
+
+interface PreparedRoute {
+  readonly binding: MemoryBinding
+  readonly generation: string
+}
+
+interface Prepared {
+  readonly agentId: string
+  readonly claimGeneration: number
+  readonly claimCheck?: () => void
+  readonly grantCheck?: () => void
+  readonly routes: ReadonlyMap<string, PreparedRoute>
+}
+
+interface Claim {
+  readonly agentId: string
+  readonly generation: number
+  readonly check: () => void
+}
+
+/** Workspace identity probes share one bounded preflight budget per cell. */
+export const MEMORY_PREFLIGHT_CONCURRENCY = 4
+export const MEMORY_PREFLIGHT_DEADLINE_MS = 1_500
+
+function memoryAvailable(memory: MemoryPort, binding: MemoryBinding, agentId: string): boolean {
+  try {
+    return memory.available(binding, agentId)
+  } catch {
+    return false
+  }
+}
+
+function memoryBindingValid(core: Arcanist, agentId: string, binding: MemoryBinding): boolean {
+  try {
+    core.checkMemory(agentId, binding)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function sameMemoryBinding(left: MemoryBinding, right: MemoryBinding): boolean {
+  return (
+    formatTarget(left.target) === formatTarget(right.target) &&
+    left.nodeId === right.nodeId &&
+    left.root === right.root &&
+    left.registration === right.registration
+  )
+}
+
+async function workspaceReady(
+  core: Arcanist,
+  memory: MemoryPort,
+  binding: MemoryBinding,
+  agentId: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (signal.aborted) return false
+  try {
+    if (memory.prepare && !(await memory.prepare(binding, agentId, signal))) return false
+    if (signal.aborted) return false
+    core.checkMemory(agentId, binding)
+    return memory.available(binding, agentId)
+  } catch {
+    return false
+  }
+}
+
+async function preflightWorkspaces(
+  core: Arcanist,
+  memory: MemoryPort,
+  workspaces: readonly MemoryBinding[],
+  agentId: string,
+  parent: AbortSignal,
+): Promise<Map<string, MemoryBinding>> {
+  const ready = new Map<string, MemoryBinding>()
+  if (workspaces.length === 0) return ready
+  const deadline = new AbortController()
+  const timer = setTimeout(() => deadline.abort(), MEMORY_PREFLIGHT_DEADLINE_MS)
+  const signal = AbortSignal.any([parent, deadline.signal])
+  const expired = Promise.withResolvers<void>()
+  const onAbort = () => expired.resolve()
+  if (signal.aborted) onAbort()
+  else signal.addEventListener('abort', onAbort, { once: true })
+  let next = 0
+  const worker = async (): Promise<void> => {
+    while (!signal.aborted && next < workspaces.length) {
+      const binding = workspaces[next++]
+      if ((await workspaceReady(core, memory, binding, agentId, signal)) && !signal.aborted) {
+        ready.set(formatTarget(binding.target), binding)
+      }
+    }
+  }
+  const width = Math.min(MEMORY_PREFLIGHT_CONCURRENCY, workspaces.length)
+  try {
+    await Promise.race([Promise.all(Array.from({ length: width }, worker)), expired.promise])
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', onAbort)
+  }
+  return ready
 }
 
 const RAW_ADAPTERS: Readonly<Record<string, true>> = {
@@ -142,11 +255,206 @@ export class ProgramSession {
   #proofBytes = 0
   #proofSequence = 0
   #agentId?: string
+  #claimSequence = 0
+  #claim?: Claim
+  #prepared?: Prepared
 
   constructor(core: Arcanist, options: ProgramSessionOptions = {}) {
     this.#core = core
     this.#specs = new Map(core.toolSpecs.map((spec) => [spec.name, spec]))
     this.#renderMcpSdk = options.renderMcpSdk
+  }
+
+  /**
+   * Build the current Code Mode method table for one Agent and cell.
+   *
+   * Every authorized physical candidate is gated by the host port's synchronous
+   * availability, and a workspace is additionally preflighted asynchronously so
+   * a drifted or forged identity never receives memory methods merely because a
+   * cached binding still exists. Failures remove that target's memory surface.
+   */
+  async methodTable(call: CallContext, grant?: () => void): Promise<ProgramMethods> {
+    const { agentId } = call
+    if (this.#agentId !== undefined && this.#agentId !== agentId) {
+      throw new CoreError('target_denied', 'program session belongs to a different Agent')
+    }
+    this.#agentId = agentId
+    const bindings = new Map<string, MemoryBinding>()
+    let writable = false
+    let claimGeneration = 0
+    let claimCheck: (() => void) | undefined
+    try {
+      if (grant !== undefined) grant()
+      const memory = this.#core.contextFor(call).memory
+      if (memory !== undefined) {
+        const captured = memory.capture?.(agentId)
+        let claim = this.#claim?.agentId === agentId ? this.#claim : undefined
+        if (claim !== undefined) {
+          try {
+            claim.check()
+          } catch {
+            claim = undefined
+            this.#claim = undefined
+          }
+        }
+        if (claim === undefined) {
+          if (captured !== undefined) captured()
+          claim = {
+            agentId,
+            generation: ++this.#claimSequence,
+            check: captured ?? (() => {}),
+          }
+          this.#claim = claim
+        }
+        const activeClaim = claim
+        claimGeneration = activeClaim.generation
+        claimCheck = activeClaim.check
+        writable =  memory.canWrite(agentId)
+        const workspaces: MemoryBinding[] = []
+        for (const binding of this.#core.memoryTargets(agentId)) {
+          if (!memoryBindingValid(this.#core, agentId, binding)) continue
+          if (binding.target.kind === 'workspace') {
+            workspaces.push(binding)
+            continue
+          }
+          if (memoryAvailable(memory, binding, agentId)) {
+            bindings.set(formatTarget(binding.target), binding)
+          }
+        }
+        for (const [address, binding] of await preflightWorkspaces(
+          this.#core,
+          memory,
+          workspaces,
+          agentId,
+          call.signal,
+        )) {
+          bindings.set(address, binding)
+        }
+        if (grant !== undefined) grant()
+        activeClaim.check()
+      }
+    } catch {
+      // Fail closed: a missing policy or memory failure exposes no memory methods.
+      bindings.clear()
+      writable = false
+    }
+    const previous =
+      this.#prepared !== undefined &&
+      this.#prepared.agentId === agentId &&
+      claimGeneration !== 0 &&
+      this.#prepared.claimGeneration === claimGeneration
+        ? this.#prepared.routes
+        : undefined
+    const routes = new Map<string, PreparedRoute>()
+    const tokens: Record<string, string> = {}
+    for (const [address, binding] of bindings) {
+      const old = previous?.get(address)
+      const generation =
+        old !== undefined && sameMemoryBinding(old.binding, binding)
+          ? old.generation
+          : crypto.randomUUID()
+      routes.set(address, { binding, generation })
+      tokens[address] = generation
+    }
+    this.#prepared = {
+      agentId,
+      claimGeneration,
+      ...(claimCheck === undefined ? {} : { claimCheck }),
+      ...(grant === undefined ? {} : { grantCheck: grant }),
+      routes,
+    }
+    return projectMethods(bindings, writable, tokens)
+  }
+
+  #memoryBinding(
+    call: CallContext,
+    memory: MemoryPort,
+    target: string,
+    generation: string | undefined,
+  ): { readonly binding?: MemoryBinding; readonly stale: boolean } {
+    if (this.#prepared !== undefined) {
+      if (this.#prepared.agentId !== call.agentId) return { stale: false }
+      const route = this.#prepared.routes.get(target)
+      // The kernel sends an empty token for receivers created without a memory route.
+      if (route === undefined) return { stale: Boolean(generation) }
+      if (generation === undefined || route.generation !== generation) return { stale: true }
+      try {
+        this.#prepared.grantCheck?.()
+        this.#prepared.claimCheck?.()
+      } catch {
+        return { stale: true }
+      }
+      if (!memoryBindingValid(this.#core, call.agentId, route.binding)) return { stale: false }
+      return memoryAvailable(memory, route.binding, call.agentId)
+        ? { binding: route.binding, stale: false }
+        : { stale: false }
+    }
+    let candidates: readonly MemoryBinding[] = []
+    try {
+      candidates = this.#core.memoryTargets(call.agentId)
+    } catch {
+      return { stale: false }
+    }
+    const binding = candidates.find((candidate) => formatTarget(candidate.target) === target)
+    if (binding === undefined) return { stale: false }
+    if (!memoryBindingValid(this.#core, call.agentId, binding)) return { stale: false }
+    return memoryAvailable(memory, binding, call.agentId)
+      ? { binding, stale: false }
+      : { stale: false }
+  }
+
+  #surface(
+    call: CallContext,
+    target: string,
+    receiver: Receiver,
+    memoryCheck: (() => void) | null | undefined,
+    generation: string | undefined,
+  ): {
+    readonly methods: ReadonlyMap<string, ProgramMethod>
+    readonly binding?: MemoryBinding
+    readonly writable: boolean
+    readonly stale: boolean
+  } {
+    if (receiver === 'result') {
+      return { methods: RECEIVER_METHODS.result, writable: false, stale: false }
+    }
+    let memoryValid = true
+    try {
+      memoryCheck?.()
+    } catch {
+      memoryValid = false
+    }
+    let writable = false
+    let binding: MemoryBinding | undefined
+    let stale = false
+    if (memoryValid) {
+      const memory = this.#core.contextFor(call).memory
+      if (memory !== undefined) {
+        try {
+          writable =  memory.canWrite(call.agentId)
+        } catch {
+          writable = false
+        }
+        const resolved = this.#memoryBinding(call, memory, target, generation)
+        binding = resolved.binding
+        stale = resolved.stale
+      }
+    }
+    const methods = new Map<string, ProgramMethod>()
+    for (const [name, descriptor] of RECEIVER_METHODS[receiver]) {
+      const adapter = descriptor.contract.adapter
+      if (isMemoryAdapter(adapter)) {
+        if (binding === undefined) continue
+        if (isMemoryWriteAdapter(adapter) && !writable) continue
+      }
+      methods.set(name, descriptor)
+    }
+    return {
+      methods,
+      ...(binding === undefined ? {} : { binding }),
+      writable,
+      stale,
+    }
   }
 
   /** IDs are worker-internal and only released once their queued work drains. */
@@ -232,7 +540,7 @@ export class ProgramSession {
   }
 
   async invoke(call: CallContext, request: ProgramRequest): Promise<Produced> {
-    const { handle: id, target, method, args } = request
+    const { handle: id, target, method, args, generation } = request
     if (!Number.isSafeInteger(id) || id < 0) invalid('handle', 'invalid target receiver handle')
     if (!isRecord(args)) invalid('args', 'program method arguments must be an object')
     const prototype = Reflect.getPrototypeOf(args)
@@ -241,13 +549,15 @@ export class ProgramSession {
     }
     const kind = target === 'result' ? 'result' : parseTarget(target).kind
     const receiver = kind === 'workspace' ? 'ws' : kind
-    const methods = RECEIVER_METHODS[receiver]
-    const descriptor = methods.get(method)
-    if (descriptor === undefined)
+    const staticDescriptor = RECEIVER_METHODS[receiver].get(method)
+    if (staticDescriptor === undefined)
       invalid('method', `method ${method} is not available on ${target}`)
     if (Object.hasOwn(args, 'target')) invalid('target', 'the receiver already selects the target')
     if (kind !== 'result' && Object.hasOwn(args, 'selector')) {
       invalid('selector', 'display selectors are only allowed on result.read')
+    }
+    if (isMemoryAdapter(staticDescriptor.contract.adapter) && Object.hasOwn(args, 'automatic')) {
+      invalid('automatic', 'automatic recall is host-internal')
     }
     if (kind === 'global' && method === 'fs.rm' && Object.hasOwn(args, 'recursive')) {
       invalid('recursive', 'global.fs.rm does not take a recursive argument')
@@ -262,6 +572,28 @@ export class ProgramSession {
     }
     const handle = existing ?? { target }
     if (existing === undefined) this.#handles.set(id, handle)
+    if (handle.memoryCheck === undefined) {
+      try {
+        handle.memoryCheck = this.#core.contextFor(call).memory?.capture?.(call.agentId) ?? null
+      } catch (error) {
+        handle.memoryCheck = () => {
+          throw error
+        }
+      }
+    }
+    if (isMemoryAdapter(staticDescriptor.contract.adapter)) handle.memoryCheck?.()
+    const surface =
+      method === 'tools' ||
+      method === 'describe' ||
+      isMemoryAdapter(staticDescriptor.contract.adapter)
+        ? this.#surface(call, target, receiver, handle.memoryCheck, generation)
+        : undefined
+    if (surface?.stale === true && isMemoryAdapter(staticDescriptor.contract.adapter)) {
+      throw staleTarget(target)
+    }
+    const descriptor = surface === undefined ? staticDescriptor : surface.methods.get(method)
+    if (descriptor === undefined)
+      invalid('method', `method ${method} is not available on ${target}`)
 
     const maxBytes = call.program?.maxBytes ?? MAX_PROGRAM_BYTES
     const fileRead = method === 'fs.readFile'
@@ -353,12 +685,18 @@ export class ProgramSession {
           ...(selector === undefined ? {} : { selector }),
         }),
       )
-      const value = (method === 'tools'
-        ? {
-            builtin: [...methods].map(([name, { description }]) => ({ name, description })),
-            mcp: catalog.servers,
-          }
-        : catalog) as unknown as Json
+      if (method === 'tools') {
+        const delivered = this.#surface(call, target, receiver, handle.memoryCheck, generation)
+        const value = {
+          builtin: [...delivered.methods].map(([name, { description }]) => ({
+            name,
+            description,
+          })),
+          mcp: catalog.servers,
+        } as unknown as Json
+        return { value, program: programOf(value, maxBytes) }
+      }
+      const value = catalog as unknown as Json
       return { value, program: programOf(value, maxBytes) }
     }
     if (method === 'describe') {
@@ -386,7 +724,8 @@ export class ProgramSession {
       return executeContract(
         DESCRIBE,
         async () => {
-          const found = methods.get(name)
+          const delivered = this.#surface(call, target, receiver, handle.memoryCheck, generation)
+          const found = delivered.methods.get(name)
           if (found === undefined) invalid('name', `method ${name} is not available on ${target}`)
           const value = {
             name,
@@ -401,6 +740,17 @@ export class ProgramSession {
       )
     }
 
+    if (isMemoryAdapter(descriptor.contract.adapter)) {
+      const binding = surface?.binding
+      if (binding === undefined) {
+        if (surface?.stale === true) throw staleTarget(target)
+        invalid('method', `method ${method} is not available on ${target}`)
+      }
+      if (isMemoryWriteAdapter(descriptor.contract.adapter) && surface?.writable !== true) {
+        invalid('method', `method ${method} is not available on ${target}`)
+      }
+      this.#core.checkMemory(call.agentId, binding)
+    }
     const outcome = await execute(descriptor.contract.name, { ...args, target })
     const bound = authority
     if (

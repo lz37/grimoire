@@ -9,10 +9,17 @@ import { KernelWorker } from '#dsh-grimoire/kernel/worker'
 
 import type { Json, ProgramRequest } from 'arcanist'
 
+import type { WireMethods } from '#dsh-grimoire/kernel/frames'
+
 const workers: KernelWorker[] = []
 
-function makeWorker(memoryBytes = 64 * 1024 * 1024, concurrency = 4, onExit = vi.fn()) {
-  const worker = new KernelWorker(memoryBytes, concurrency, onExit)
+function makeWorker(
+  memoryBytes = 64 * 1024 * 1024,
+  concurrency = 4,
+  onExit = vi.fn(),
+  methods?: WireMethods,
+) {
+  const worker = new KernelWorker(memoryBytes, concurrency, onExit, undefined, methods)
   workers.push(worker)
   return { worker, onExit }
 }
@@ -90,6 +97,43 @@ return { text, ok: true }`,
     const second = await worker.run('return { text }', 5000, signal(), async () => null)
     expect(second).toEqual({ value: { text: 'hello' }, pending: 0, failed: 0 })
     expect(calls).toHaveLength(1)
+  })
+
+  it('projects exact-target method overrides and updates them on each run', async () => {
+    const { worker } = makeWorker(64 * 1024 * 1024, 4, vi.fn(), {
+      ws: ['tools'],
+      node: ['shell'],
+      global: [],
+      result: ['read'],
+      targets: { 'ws:demo': ['tools', 'recall'] },
+    })
+    const first = await worker.run(
+      `const demo = target('ws:demo')
+       const other = target('ws:other')
+       return [Object.keys(demo).sort(), typeof demo.recall, typeof other.recall, typeof globalThis.setMethods]`,
+      5000,
+      signal(),
+      async () => null,
+    )
+    expect(first.value).toEqual([['recall', 'tools'], 'function', 'undefined', 'undefined'])
+
+    const second = await worker.run(
+      `const next = target('ws:demo')
+       return [Object.keys(next).sort(), typeof demo.recall, typeof next.recall]`,
+      5000,
+      signal(),
+      async () => null,
+      undefined,
+      undefined,
+      {
+        ws: ['tools'],
+        node: [],
+        global: [],
+        result: ['read'],
+        targets: { 'ws:demo': ['tools'] },
+      },
+    )
+    expect(second.value).toEqual([['tools'], 'function', 'undefined'])
   })
 
   it('translates CoreError and unexpected invoke failures into typed reply errors', async () => {

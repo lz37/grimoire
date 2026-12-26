@@ -113,6 +113,7 @@ function registryPort(hub: SigilHub): NodeRegistryPort {
       const meta = hub.registry.findByName(name)
       return meta === undefined ? undefined : projectNode(hub, meta)
     },
+    aliases: () => hub.registry.list().map(({ name }) => name),
     nodeId(name) {
       return hub.registry.findByName(name)?.node_id
     },

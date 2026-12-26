@@ -1,0 +1,24 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "recall"
+  description =
+    "Retrieve relevant or recent long-term memories from one authorized target. Returned references identify records and their revisions. Use receipt to check an earlier save without retrieving memory text, and selector to page the results."
+  adapter = "memory.recall"
+  next_selectable = true
+
+  parameters {
+    ["target"] = Tool.target
+    ["query"] = Tool.string("Non-blank search query; omit for recent memories")
+    ["limit"] = Tool.boundedInteger("Maximum number of memories to return", 1, 100)
+    ["receipt"] =
+      Tool.string(
+        "Non-blank id returned by `retain` on this target; check status only, without query or limit",
+      )
+    ["selector"] = Tool.selector
+  }
+}
+
+output {
+  value = tool
+}

@@ -2,15 +2,19 @@ import { MAX_PROGRAM_BYTES } from 'sigil'
 
 import { requireAgentAccess } from '#arcanist/domain/access'
 import { CoreError } from '#arcanist/domain/errors'
+import { isRecord } from '#arcanist/domain/json'
 import { assertTargetAllowed } from '#arcanist/domain/permissions'
 import { formatTarget } from '#arcanist/domain/target'
 import { resultPath } from '#arcanist/operations/result'
 import { BudgetError } from '#arcanist/runtime/budget'
+import { checkMemory, memoryUnavailable } from '#arcanist/runtime/memory'
 import { programBytes } from '#arcanist/tools/produced'
 
+import type { MemoryRequest, MemoryResult } from 'legendlore'
 import type { RequestBinding } from 'sigil'
 
 import type { ResolvedTarget } from '#arcanist/domain/target'
+import type { MemoryBinding, MemoryPort } from '#arcanist/ports/memory'
 import type { ObservationStore } from '#arcanist/ports/types'
 import type { WorkspaceCatalog, WorkspaceFence } from '#arcanist/runtime/bindings'
 import type { BudgetLease } from '#arcanist/runtime/budget'
@@ -19,6 +23,14 @@ import type { RuntimePorts } from '#arcanist/runtime/types'
 import type { ValidatedArgs } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
 import type { CallContext } from '#arcanist/tools/spec'
+
+interface MemoryAdmission {
+  readonly binding: MemoryBinding
+  readonly port: MemoryPort
+  readonly write: boolean
+  readonly checkSession?: () => void
+  dispatched: boolean
+}
 
 /** A call's authority is settled before any queue wait, and never selected again. */
 export class Dispatch {
@@ -30,6 +42,8 @@ export class Dispatch {
   #fence?: WorkspaceFence
   #staged?: Array<() => void>
   #lease?: BudgetLease
+  #memory?: MemoryAdmission
+  #openedWorkspace?: MemoryBinding
   origin?: Origin
 
   readonly #results?: ResultIndex
@@ -49,6 +63,7 @@ export class Dispatch {
   pin(target: ResolvedTarget | undefined): void {
     this.#target = target
     this.#fence = undefined
+    this.#memory = undefined
     this.origin = undefined
     if (target === undefined) return
     if (target.kind === 'global') {
@@ -76,14 +91,28 @@ export class Dispatch {
   }
 
   check(): void {
-    const { signal } = this.#call
-    const access = this.access()
-    if (signal.aborted) throw beforeSendCancelled()
+    const { agentId, signal } = this.#call
+    const memory = this.#memory
+    const access = memory === undefined ? this.access() : undefined
+    if (signal.aborted) {
+      if (memory?.dispatched) throw new CoreError('cancelled', 'memory execution interrupted')
+      throw beforeSendCancelled()
+    }
     this.#call.program?.checkOrigin?.()
+    if (memory !== undefined) {
+      memory.checkSession?.()
+      checkMemory(this.#ports, this.#catalog, agentId, memory.binding)
+      if (memory.write && !memory.port.canWrite(agentId)) {
+        throw new CoreError('target_denied', 'only the root agent may write memory', {
+          reason: 'memory_write_denied',
+        })
+      }
+      return
+    }
     const target = this.#target
     if (target === undefined) return
     // An owned result pins the physical route, not a new execution grant.
-    if (!this.#readingResult) {
+    if (access !== undefined && !this.#readingResult) {
       assertTargetAllowed(
         access.permissions,
         target,
@@ -116,6 +145,66 @@ export class Dispatch {
             registration: this.#fence.registration,
           }),
     }
+  }
+
+  async executeMemory(request: MemoryRequest): Promise<MemoryResult> {
+    const memory = this.#memory
+    if (memory === undefined) throw memoryUnavailable()
+    const { agentId, signal } = this.#call
+    const check = () => this.check()
+    check()
+    memory.dispatched = true
+    this.markDispatched()
+    const result = await memory.port.execute({ ...memory.binding, agentId, signal, check }, request)
+    check()
+    return result
+  }
+
+  /** Close the last await gap between dispatch and projection of a memory result. */
+  checkDelivery(): void {
+    if (this.#memory !== undefined) this.check()
+  }
+
+  /** Pin the open's own receipt, not whichever registration is visible at delivery. */
+  rememberWorkspaceOpen(binding: MemoryBinding): void {
+    this.#openedWorkspace = binding
+  }
+
+  #notifyMemoryOpen(
+    adapter: string,
+    outcome: Produced,
+    checkSession: (() => void) | undefined,
+  ): void {
+    const port = this.#ports.memory
+    const { agentId, signal } = this.#call
+    if (port?.opened === undefined || outcome.isError || signal.aborted) return
+    if (adapter !== 'node.info' && adapter !== 'workspace.open') return
+    if (!isRecord(outcome.value)) return
+
+    const target = this.#target
+    const nodeId = this.origin?.nodeId
+    let binding: MemoryBinding | undefined
+    if (adapter === 'node.info' && target?.kind === 'node' && nodeId !== undefined) {
+      if (outcome.value.nodeId === nodeId) binding = { target, nodeId }
+    } else if (adapter === 'workspace.open' && this.#openedWorkspace !== undefined) {
+      const opened = this.#openedWorkspace
+      if (
+        outcome.value.target === formatTarget(opened.target) &&
+        outcome.value.path === opened.root
+      ) {
+        binding = opened
+      }
+    }
+    if (binding === undefined) return
+    try {
+      checkSession?.()
+      this.check()
+      checkMemory(this.#ports, this.#catalog, agentId, binding)
+    } catch (error) {
+      if (error instanceof CoreError) return
+      throw error
+    }
+    port.opened(agentId, binding)
   }
 
   /** Program observations are per agent and registration, not per alias or connection. */
@@ -217,6 +306,26 @@ export class Dispatch {
     }
     this.pin(target)
     if (this.origin && !this.#readingResult) program?.pin?.(this.origin)
+    const port = this.#ports.memory
+    const checkOpenSession =
+      port?.opened !== undefined &&
+      target?.kind === 'node' &&
+      (adapter === 'node.info' || adapter === 'workspace.open')
+        ? port.capture?.(agentId)
+        : undefined
+    if (adapter.startsWith('memory.')) {
+      if (port === undefined || target === undefined || this.origin === undefined) {
+        throw memoryUnavailable()
+      }
+      const { nodeId, root, registration } = this.origin
+      this.#memory = {
+        binding: { target, nodeId, root, registration },
+        port,
+        write: adapter !== 'memory.recall',
+        checkSession: port.capture?.(agentId),
+        dispatched: false,
+      }
+    }
     const admitted =
       adapter === 'shell.run' && args.run_in_background === true && this.origin
         ? this.#results?.admitting(this.#call.agentId, this.origin)
@@ -238,6 +347,7 @@ export class Dispatch {
         ) {
           await this.#results?.recover(this.#call, target, this)
         }
+        this.#notifyMemoryOpen(adapter, outcome, checkOpenSession)
         return outcome
       }
       if (adapter === 'fs.read') this.#staged = []
@@ -257,6 +367,7 @@ export class Dispatch {
         if (outcome.program?.status === 'complete' && !signal.aborted) {
           for (const commit of this.#staged ?? []) commit()
         }
+        this.#notifyMemoryOpen(adapter, outcome, checkOpenSession)
         return outcome
       } catch (error) {
         if (produced === undefined || !(error instanceof BudgetError) || error.code !== 'bytes')
@@ -274,6 +385,7 @@ export class Dispatch {
       throw new CoreError(code, error.message, { reason: error.code, dispatched: false })
     } finally {
       this.#staged = undefined
+      this.#openedWorkspace = undefined
       admitted?.()
     }
   }

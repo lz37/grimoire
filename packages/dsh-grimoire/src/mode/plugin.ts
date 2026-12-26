@@ -1,4 +1,5 @@
 import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import { CONTRACTS } from 'arcanist'
 
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
 import { getGrimoireHost, onGrimoireHost } from '#dsh-grimoire/contract'
@@ -69,13 +70,28 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
     host.subagentTool,
   ]
 
-  const workflow = buildWorkflowSection(definitions)
-  const installer = new RemoteToolInstaller({
-    log,
-    errorBoundary: host.errorBoundary,
-    definitions,
-    maskedNames: MASKED_TOOL_NAMES,
-  })
+  const memoryNames = CONTRACTS.filter(({ adapter }) => adapter.startsWith('memory.')).map(
+    ({ name }) => name,
+  )
+  function surface(role: ReturnType<GrimoireHost['memoryRole']>) {
+    const contracts = CONTRACTS.filter(
+      ({ adapter }) =>
+        !adapter.startsWith('memory.') ||
+        role === 'writer' ||
+        (role === 'reader' && adapter === 'memory.recall'),
+    )
+    const names = new Set(contracts.map(({ name }) => name))
+    const visible = definitions.filter(({ name }) => names.has(name))
+    const workflow = buildWorkflowSection(visible, contracts)
+    const installer = new RemoteToolInstaller({
+      log,
+      errorBoundary: host.errorBoundary,
+      definitions: visible,
+      maskedNames: [...MASKED_TOOL_NAMES, ...memoryNames],
+    })
+    return { workflow, installer }
+  }
+  const surfaces = { off: surface('off'), reader: surface('reader'), writer: surface('writer') }
 
   const claimed = new Map<string, () => void>()
   const claim = (agent: Agent, disposePrompt: () => void): void => {
@@ -84,7 +100,7 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
   }
   const remove = (agent: Agent): void => {
     const id = String(agent.id)
-    installer.remove(id)
+    for (const { installer } of Object.values(surfaces)) installer.remove(id)
     claimed.get(id)?.()
     if (claimed.delete(id)) host.releaseModeAgent(id)
   }
@@ -116,6 +132,7 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
       nativeAgents.add(agent)
     }
     try {
+      const { installer, workflow } = surfaces[host.memoryRole(id)]
       installer.install(target(agent))
       claim(
         agent,
@@ -167,7 +184,7 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
       offCreated()
       offPresetChanged?.()
       offDisposed()
-      void installer.dispose(standalone)
+      for (const { installer } of Object.values(surfaces)) void installer.dispose(standalone)
       for (const [agentId, disposePrompt] of claimed) {
         disposePrompt()
         host.releaseModeAgent(agentId)

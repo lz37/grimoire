@@ -1,7 +1,7 @@
 # Grimoire mode acceptance
 
 Historical records below are retained for the revisions and dates they name.
-The current contract registers 41 flat tools (including `code_mode`) and reads
+The current contract scopes [memory tools](memory.md) by role and reads
 stored results only through `read` with `target: "result"`; historical runs
 mentioning other tool counts, `result_read`, `result_ls`, or result ids are
 history and do not establish acceptance of the current surface.

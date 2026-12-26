@@ -21,6 +21,7 @@ export const READ_CAPABILITIES = {
   'global.list': { action: 'global.list' },
   'node.list': { action: 'node.list' },
   'node.info': { action: 'node.info' },
+  'memory.recall': { action: 'memory.recall' },
   'workspace.list': { action: 'workspace.list' },
   'workspace.status': { action: 'workspace.status' },
   'job.list': { action: 'job.list' },

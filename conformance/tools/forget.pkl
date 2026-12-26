@@ -1,0 +1,28 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "forget"
+  description =
+    "Remove one memory record from future retrieval without promising physical erasure. Use the record's current revision from `recall`."
+  adapter = "memory.forget"
+
+  parameters {
+    ["target"] =
+      Tool.targetParameter(
+        "Explicit memory target: global, node:<node>, or ws:<workspace>",
+        Tool.allTargetKinds,
+      )
+    ["id"] = Tool.string("Reference to the record")
+    ["revision"] = Tool.string("Current revision of that record")
+  }
+
+  required {
+    "target"
+    "id"
+    "revision"
+  }
+}
+
+output {
+  value = tool
+}

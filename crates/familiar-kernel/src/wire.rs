@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::time::Instant;
@@ -14,6 +15,10 @@ pub(crate) struct Methods {
   node: Vec<String>,
   global: Vec<String>,
   result: Vec<String>,
+  #[serde(default)]
+  targets: BTreeMap<String, Vec<String>>,
+  #[serde(default)]
+  tokens: BTreeMap<String, String>,
 }
 
 pub(crate) enum Input {
@@ -25,6 +30,7 @@ pub(crate) enum Input {
     run: u64,
     code: String,
     timeout: u64,
+    methods: Option<Methods>,
   },
   Reply {
     run: u64,
@@ -133,6 +139,7 @@ pub(crate) enum Output<'a> {
     method: &'a str,
     args: &'a RawValue,
     handle: u64,
+    generation: &'a str,
   },
   Seal {
     run: u64,
@@ -246,6 +253,7 @@ fn decode(bytes: &[u8]) -> io::Result<Input> {
       timeout: envelope
         .timeout
         .ok_or_else(|| invalid("missing cell timeout"))?,
+      methods: envelope.methods,
     },
     Kind::Reply => Input::Reply {
       run: envelope

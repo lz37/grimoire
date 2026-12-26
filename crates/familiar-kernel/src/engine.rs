@@ -35,7 +35,9 @@ pub(crate) fn serve(
     // Do not permit a blocking Atomics.wait() to stall the only JS thread.
     unsafe { qjs::JS_SetCanBlock(qjs::JS_GetRuntime(ctx.as_raw().as_ptr()), false) };
     let bridge = Rc::new(Bridge::new(&ctx, Rc::clone(&limits), concurrency, output)?);
-    bridge.install(&ctx, methods).map_err(|error| exception(&ctx, None, error, "code_mode_engine").message)?;
+    let set_methods = bridge
+      .install(&ctx, methods)
+      .map_err(|error| exception(&ctx, None, error, "code_mode_engine").message)?;
     let mut options = EvalOptions::default();
     // The outer (sloppy) parameter keeps the original `eval` even when a
     // script writes globalThis.eval. All actual cell code is strict.
@@ -50,6 +52,7 @@ pub(crate) fn serve(
       ctx,
       bridge,
       evaluator,
+      set_methods,
       limits,
       input,
       reactions: &reactions,
@@ -70,6 +73,7 @@ struct Kernel<'a, 'js> {
   ctx: Ctx<'js>,
   bridge: Rc<Bridge<'js>>,
   evaluator: Function<'js>,
+  set_methods: Function<'js>,
   limits: Rc<Limits>,
   input: Reader,
   reactions: &'a Reactions<'js>,
@@ -78,9 +82,25 @@ struct Kernel<'a, 'js> {
 impl<'js> Kernel<'_, 'js> {
   fn serve(&mut self) -> io::Result<()> {
     while let Some(input) = self.input.read(None)? {
-      let Input::Run { run, code, timeout } = input else {
+      let Input::Run {
+        run,
+        code,
+        timeout,
+        methods,
+      } = input
+      else {
         return Err(invalid("expected run between cells"));
       };
+      if let Some(methods) = methods {
+        let next: Value<'js> = self
+          .ctx
+          .json_parse(serde_json::to_vec(&methods).map_err(io::Error::other)?)
+          .map_err(|error| io::Error::other(error.to_string()))?;
+        let _: () = self
+          .set_methods
+          .call((next,))
+          .map_err(|error| io::Error::other(error.to_string()))?;
+      }
       let deadline = Instant::now()
         .checked_add(Duration::from_millis(timeout))
         .filter(|_| timeout != 0)

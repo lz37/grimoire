@@ -41,6 +41,11 @@ const implementedKeys = [
   'mcp.resources',
   'mcp.tool_call',
   'mcp.tool_describe',
+  'memory.delete',
+  'memory.edit',
+  'memory.forget',
+  'memory.recall',
+  'memory.retain',
   'node.info',
   'node.list',
   'shell.run',
@@ -60,7 +65,7 @@ const stages: ContractStages = {
 }
 
 describe('P3 operation composition', () => {
-  it('binds exactly the 40 existing implementations and names the later adapter', () => {
+  it('binds every core contract and leaves subagent registration to the host', () => {
     expect(Object.keys(OPERATIONS).toSorted()).toEqual(implementedKeys)
     expect(
       CONTRACTS.filter((contract) => !(contract.adapter in OPERATIONS))

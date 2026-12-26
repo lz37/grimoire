@@ -1,0 +1,26 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "retain"
+  description =
+    "Explicitly save reusable information in one authorized target's long-term memory. Returns a receipt identifying the saved record or source."
+  adapter = "memory.retain"
+
+  parameters {
+    ["target"] =
+      Tool.targetParameter(
+        "Explicit memory target: global, node:<node>, or ws:<workspace>",
+        Tool.allTargetKinds,
+      )
+    ["text"] = Tool.string("Non-blank information to save, up to 64 KiB of UTF-8 text")
+  }
+
+  required {
+    "target"
+    "text"
+  }
+}
+
+output {
+  value = tool
+}

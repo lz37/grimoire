@@ -140,7 +140,7 @@ describe('a notice over a live link', () => {
     await waitFor(() => covered.injected.length === 1)
     expect(covered.injected[0]).toMatchObject({
       role: 'user',
-      source: { kind: 'user' },
+      source: { kind: 'grimoire-notice', form: 'notice' },
     })
     expect(covered.injected[0]?.content).toEqual([
       { type: 'text', text: mcpIdleStoppedText('alpha', RECLAIM) },

@@ -1,3 +1,11 @@
+import {
+  SESSION_FORMAT_VERSION,
+  Session,
+  SessionId,
+  SessionLogOffset,
+  SessionSeq,
+} from '@deepseek-ai/dsh-session'
+import { SUBAGENT_DESCRIPTOR_VERSION } from '@deepseek-ai/dsh-subagent'
 import { evaluateTarget, requireAgentAccess } from 'arcanist'
 import { keypair } from 'sigil/testing'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -5,6 +13,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { getGrimoireHost } from '#dsh-grimoire/contract'
 
 import { startPlugin } from './support/plugin.js'
+
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 
 import type { GrimoireHost } from '#dsh-grimoire/contract'
 
@@ -67,5 +77,54 @@ describe('host Agent access classification', () => {
 
     host.disposeAgent('child')
     expectMissing(grimoire, 'child')
+  })
+
+  it('denies a restored child with its own descriptor but not an ordinary fork of it', async () => {
+    const { host, grimoire } = await serve()
+    const childId = SessionId('restored-child')
+    const forkId = SessionId('ordinary-fork')
+    const history: SessionEvent[] = [
+      { type: 'session/end-seed', seq: SessionSeq(0), time: 0, data: { inherited: true } },
+      {
+        type: 'subagent/descriptor',
+        seq: SessionSeq(1),
+        time: 0,
+        data: {
+          version: SUBAGENT_DESCRIPTOR_VERSION,
+          mode: 'continuable',
+          provider: 'local',
+          label: 'Check restoration',
+        },
+      },
+    ]
+    const fork = Session.create(
+      forkId,
+      history,
+      {
+        version: SESSION_FORMAT_VERSION,
+        id: forkId,
+        createdAt: 0,
+        isSeeded: true,
+        parentSession: childId,
+      },
+      SessionLogOffset(history.length),
+    )
+    const restored = Session.fromRestore(
+      childId,
+      history,
+      { version: SESSION_FORMAT_VERSION, id: childId, createdAt: 0, isSeeded: true },
+      SessionLogOffset(0),
+      'detached',
+    )
+
+    host.createAgent(childId, { session: restored })
+    host.createAgent(forkId, { session: fork })
+
+    expectMissing(grimoire, childId)
+    expect(host.tool(childId, 'recall')?.name).toBe('recall')
+    expect(host.tool(childId, 'retain')).toBeUndefined()
+    const access = requireAgentAccess(accessFor(grimoire, forkId), forkId)
+    expect(evaluateTarget(access.permissions, { kind: 'global' })).toBe('allow')
+    expect(host.tool(forkId, 'retain')?.name).toBe('retain')
   })
 })

@@ -2,6 +2,7 @@ import type { ToolContract } from '#arcanist/contracts/types'
 import type { AgentAccess } from '#arcanist/domain/access'
 import type { Target } from '#arcanist/domain/target'
 import type { CodeModeInput } from '#arcanist/operations/code-mode'
+import type { MemoryPort } from '#arcanist/ports/memory'
 import type { BindingPort, Metrics } from '#arcanist/ports/types'
 import type { AdviceSeam } from '#arcanist/runtime/advice'
 import type { ProgramBudget } from '#arcanist/runtime/budget'
@@ -60,6 +61,7 @@ export interface CallContext {
 /** The port set the adapter builds once per plugin. */
 export interface Runtime {
   readonly codeMode?: (input: CodeModeInput) => Promise<Produced>
+  readonly memory?: MemoryPort
   /** Authenticated identity behind an alias, including while offline. */
   readonly nodeId: (alias: string) => string | undefined
   readonly bindings: BindingPort

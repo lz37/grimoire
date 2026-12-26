@@ -6,6 +6,7 @@ import { makeContext } from '../support/context.js'
 
 import type { ToolContract } from '#arcanist/contracts/types'
 import type { MemoryAgentAccessStore } from '#arcanist/domain/access'
+import type { MemoryPort } from '#arcanist/ports/memory'
 import type {
   GlobalStorePort,
   HostMcpPort,
@@ -16,7 +17,7 @@ import type {
 import type { RuntimePorts } from '#arcanist/runtime/types'
 import type { WaitSource } from '#arcanist/sources/types'
 import type { Operation } from '#arcanist/tools/pipeline'
-import type { ToolContext } from '#arcanist/tools/spec'
+import type { CallContext, ToolContext } from '#arcanist/tools/spec'
 
 export function contract(name: string): ToolContract {
   const found = CONTRACTS.find((candidate) => candidate.name === name)
@@ -37,6 +38,12 @@ export interface ComposedRuntimeOptions {
   readonly read?: (node: string, agent?: string) => Promise<string>
   readonly hostResults?: HostResultPort
   readonly shellResultId?: string
+  readonly memory?: MemoryPort
+  readonly workspaceList?: (node: string) => readonly {
+    name: string
+    path: string
+    registration?: string
+  }[]
 }
 
 /** One composed core whose transport and host ports record every call. */
@@ -63,16 +70,11 @@ export function composedRuntime(
       calls.requests.push({ node, method, params })
       if (method === 'workspace.list') {
         return {
-          workspaces: [
-            {
-              name: 'repo',
-              path: '/roots/alpha/repo',
-              status: 'running',
-              lsp: [],
-              mcp: [],
-              registration: 'registration-1',
-            },
-          ],
+          workspaces: (
+            options.workspaceList?.(node) ?? [
+              { name: 'repo', path: '/roots/alpha/repo', registration: 'registration-1' },
+            ]
+          ).map((row) => ({ ...row, status: 'running', lsp: [], mcp: [] })),
         } as T
       }
       if (method === 'workspace.open' || method === 'workspace.status') {
@@ -187,6 +189,7 @@ export function composedRuntime(
         ? { name, online: true, nodeId: `${name}-id` }
         : undefined
     },
+    aliases: () => nodes,
     nodeId: (name) => (nodes.includes(name as (typeof nodes)[number]) ? `${name}-id` : undefined),
     resultRetention: () => ({
       store_id: 'a'.repeat(32),
@@ -265,6 +268,7 @@ export function composedRuntime(
     rpc,
     registry,
     global,
+    memory: options.memory,
     hostMcp,
     hostResults,
     image: {
@@ -278,7 +282,12 @@ export function composedRuntime(
   }
   const arcanist = createArcanist(ports)
   const specs = new Map(arcanist.toolSpecs.map((spec) => [spec.name, spec]))
-  const call = (name: string, args: object, agentId: string) => {
+  const call = (
+    name: string,
+    args: object,
+    agentId: string,
+    overrides: Partial<Pick<CallContext, 'program' | 'signal'>> = {},
+  ) => {
     const spec = specs.get(name)
     if (spec === undefined) throw new Error(`missing spec ${name}`)
     return spec.execute(
@@ -287,6 +296,7 @@ export function composedRuntime(
         agentId,
         signal: new AbortController().signal,
         log: () => {},
+        ...overrides,
       }),
     )
   }

@@ -89,6 +89,11 @@ list of tools, targets or live services available to a particular Agent.
 | `mcp_res`                | `target?`, `server`, `uri`, `selector?`                                                                | Read one MCP resource by URI.                                       |
 | `mcp_reload`             | `target?`, `server?`, `timeout?`                                                                       | Reconcile MCP configuration and restart servers.                    |
 | `lsp_ls` … `lsp_request` | `target?` (`ws:`), operation arguments, `timeout?`                                                     | Fifteen workspace-only language-server tools; see `docs/lsp.md`.    |
+| `recall`                 | `target?`, `query?`, `limit?`, `receipt?`, `selector?`                                                 | Search one space, list recent records or check a save receipt.      |
+| `retain`                 | `target`, `text`                                                                                       | Save a verified fact explicitly (root only).                        |
+| `memory_edit`            | `target`, `id`, `revision`, `text`                                                                     | Correct one editable record (root only).                            |
+| `forget`                 | `target`, `id`, `revision`                                                                             | Suppress a record without promising erasure (root only).            |
+| `memory_delete`          | `target`, `id`, `revision`, `scope`                                                                    | Request deletion of one record or an entire source (root only).     |
 | `subagent`               | `description`, `prompt`, `default_target?`, `permissions`                                              | Start a managed child with fixed target permissions.                |
 | `wait`                   | `jobs?`, `subagents?`, `mode?`, `timeout?`                                                             | Wait for jobs and subagents until one settles or a message arrives. |
 
@@ -101,7 +106,7 @@ seconds, between 5 and 300 when supplied; `docs/lsp.md` has the argument table a
 
 The surface does not grow with the number of nodes, workspaces, servers, or jobs: those are values inside results, and the listing tools report them. A row returns the alias or name the next target is built from, and a job row returns its own `target` spelling.
 
-The surface is 41 flat tools. Static views and catalogs page their own documents and never create a stored result; four operations can hand back a stored result (`code_mode`, `shell`, `mcp_tool_call`, `lsp_request`), and `wait` is the one interruptible call. `read` lists or pages stored results only when its target is `result`.
+With [memory](memory.md) enabled, a root has 46 flat tools and a managed child has 42. Disabling memory leaves 41. Static views and catalogs page their own documents and never create a stored result; four operations can hand back a stored result (`code_mode`, `shell`, `mcp_tool_call`, `lsp_request`), and `wait` is the one interruptible call. `read` lists or pages stored results only when its target is `result`.
 
 Every reading tool shares one `selector` grammar and one line profile. Directory, search, status, and catalog selectors count lines of the rendered document, including headings and table headers.
 
@@ -232,6 +237,7 @@ Field-validation failures are schema errors raised before the call, not `path_in
 - `docs/workspaces.md` — `ws_open`/`ws_close`/`ws_ls`/`ws_stat`, leases, services, the `open` context push, MCP.
 - `docs/files.md` — `read` (files and stored results), `write`, `edit`, `delete`, images, path shapes.
 - `docs/code-mode.md` — `code_mode`, receivers, Kernel lifetime, budgets, host configuration, results.
+- [Memory](memory.md) — project confirmation, explicit saves, recall, correction, fallback and privacy.
 - `docs/shell.md` — the `shell` tool, families, workdirs, environment, results, command bridge.
 - `docs/jobs.md` — `job_ls`, `job_kill`, `wait`, stored output, statuses, lifetime and limits.
 - `docs/search.md` — `glob` and `grep`.

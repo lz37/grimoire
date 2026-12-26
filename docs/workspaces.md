@@ -177,6 +177,8 @@ Use the affected `target` and `server` with `mcp_reload` (milliseconds) or `lsp_
 
 A successful `ws_open` may append one prose block: the rules and skill index that apply to the workspace, read at open time. It is part of the result, not a separate message and not a system message.
 
+For a [confirmed project](memory.md), the next model step may also receive recent project memories as untrusted context. This does not change the tool result or its page numbers. A lease with no usable workspace target is not enough. A project may be shared across machines without sharing file access.
+
 Entries are fields, not addresses:
 
 ```json

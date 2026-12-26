@@ -276,6 +276,9 @@ importers:
 
   packages/arcanist:
     dependencies:
+      legendlore:
+        specifier: workspace:*
+        version: link:../legendlore
       sigil:
         specifier: workspace:*
         version: link:../sigil

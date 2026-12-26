@@ -14,6 +14,7 @@ import type {
   WireChunk,
   WireDone,
   WireError,
+  WireMethods,
   WireReady,
   WireRelease,
 } from '#dsh-grimoire/kernel/frames'
@@ -117,6 +118,7 @@ export class KernelWorker {
     concurrency: number,
     onExit: (reason: string) => void,
     onRelease?: (handles: readonly number[]) => void,
+    methods: WireMethods = PROGRAM_METHODS,
   ) {
     if (!Number.isSafeInteger(memoryBytes) || memoryBytes < 1)
       throw new RangeError('memoryBytes must be a positive integer')
@@ -149,7 +151,7 @@ export class KernelWorker {
 
     const init = JSON.stringify({
       kind: 'init',
-      methods: PROGRAM_METHODS,
+      methods,
       concurrency: this.#concurrency,
     })
     const rejected = this.#sendLine(init)
@@ -174,6 +176,7 @@ export class KernelWorker {
     invoke: (request: ProgramRequest) => Promise<Json>,
     drain?: () => number,
     onChunk?: (text: string) => void,
+    methods?: WireMethods,
   ): Promise<KernelReply> {
     if (typeof code !== 'string') throw new TypeError('code must be a string')
     if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout < 1)
@@ -207,7 +210,13 @@ export class KernelWorker {
     }
 
     const run = ++this.#runSequence
-    const line = JSON.stringify({ kind: 'run', run, code, timeout: timeoutMs })
+    const line = JSON.stringify({
+      kind: 'run',
+      run,
+      code,
+      timeout: timeoutMs,
+      ...(methods === undefined ? {} : { methods }),
+    })
     if (Buffer.byteLength(line) > MAX_MESSAGE_BYTES)
       return failure('bad_frame', 'Run message exceeds the 16 MiB frame limit', false)
 
@@ -415,6 +424,7 @@ export class KernelWorker {
       method: call.method,
       handle: call.handle,
       args: call.args,
+      ...(call.generation === undefined ? {} : { generation: call.generation }),
     }
     let promise: Promise<Json>
     try {

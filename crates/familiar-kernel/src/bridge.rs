@@ -82,17 +82,29 @@ impl<'js> Bridge<'js> {
     })
   }
 
-  pub(crate) fn install(self: &Rc<Self>, ctx: &Ctx<'js>, methods: Methods) -> JsResult<()> {
+  pub(crate) fn install(
+    self: &Rc<Self>,
+    ctx: &Ctx<'js>,
+    methods: Methods,
+  ) -> JsResult<Function<'js>> {
     let bridge = Rc::downgrade(self);
-    let bind = Function::new(ctx.clone(), move |ctx: Ctx<'js>, target: JsString<'js>| {
-      let bridge = bridge.upgrade().expect("live kernel");
-      let handle = bridge.next_handle.get();
-      bridge.next_handle.set(handle + 1);
-      Class::instance(
-        ctx,
-        Binding::new(handle, target.to_string()?, &bridge.released),
-      )
-    })?;
+    let bind = Function::new(
+      ctx.clone(),
+      move |ctx: Ctx<'js>, target: JsString<'js>, generation: JsString<'js>| {
+        let bridge = bridge.upgrade().expect("live kernel");
+        let handle = bridge.next_handle.get();
+        bridge.next_handle.set(handle + 1);
+        Class::instance(
+          ctx,
+          Binding::new(
+            handle,
+            target.to_string()?,
+            generation.to_string()?,
+            &bridge.released,
+          ),
+        )
+      },
+    )?;
     let bridge = Rc::downgrade(self);
     let request = Function::new(ctx.clone(), move |ctx: Ctx<'js>, binding, method, input| {
       bridge
@@ -103,7 +115,8 @@ impl<'js> Bridge<'js> {
     let sdk: Function = ctx.eval(include_str!("sdk.js"))?;
     let methods =
       ctx.json_parse(serde_json::to_vec(&methods).expect("serializable method table"))?;
-    sdk.call((bind, request, methods))
+    let setter: Function = sdk.call((bind, request, methods))?;
+    Ok(setter)
   }
 
   pub(crate) fn begin(&self, run: u64) {
@@ -366,6 +379,7 @@ impl<'js> Bridge<'js> {
           method: request.method.as_str(),
           args,
           handle: binding.handle,
+          generation: &binding.generation,
         });
         if sent.is_ok() {
           binding.issued.set(true);

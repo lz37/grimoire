@@ -3,6 +3,11 @@
 Use the [mode docs](../../docs/modes.md) for deployment and preset behavior.
 Keep host services independent of which tools an Agent sees.
 
+- This package adapts dsh; [Arcanist](../arcanist/AGENTS.md) owns reusable behavior.
+  For memory, supply trusted settings and a data directory, adapt lifecycle events and
+  message formats, and deliver the resulting context. Do not import the memory engine or
+  a provider SDK, authorize a space, choose automatic recall queries or implement fallback.
+
 - Wire the Sigil hub, Agent access and lease lifecycle, global storage, MCP and
   results in the [host plugin](src/host/plugin.ts). Implement deployment I/O in
   [host ports](src/host/ports.ts) and share the runtime with mode through

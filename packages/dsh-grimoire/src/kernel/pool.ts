@@ -25,6 +25,7 @@ interface Submission {
   readonly input: CodeModeInput
   readonly deadline: number
   readonly cancel: AbortController
+  readonly grant?: () => void
   readonly complete: (output: Produced) => void
 }
 
@@ -93,6 +94,14 @@ export class KernelPool {
     const result = Promise.withResolvers<Produced>()
     const cancel = new AbortController()
     const deadline = performance.now() + timeout
+    let grant: (() => void) | undefined
+    try {
+      grant = this.#core.contextFor(call).memory?.capture?.(call.agentId)
+    } catch (error) {
+      grant = () => {
+        throw error
+      }
+    }
     const stop = (expired: boolean): void => {
       if (slot.queue.delete(item)) {
         item.complete(
@@ -109,6 +118,7 @@ export class KernelPool {
       input,
       deadline,
       cancel,
+      ...(grant === undefined ? {} : { grant }),
       complete(output) {
         clearTimeout(timer)
         call.signal.removeEventListener('abort', abort)
@@ -204,6 +214,7 @@ export class KernelPool {
     const inner = { ...call, signal, program: { budget, maxBytes: MAX_PROGRAM_BYTES } }
     let result: KernelReply
     try {
+      const methods = await sdk.methodTable(inner, item.grant)
       const remaining = Math.ceil(deadline - performance.now())
       if (remaining < 1) return refused('timeout', 'Expired during startup.')
       result = await worker.run(
@@ -224,6 +235,7 @@ export class KernelPool {
         },
         () => budget.sealAdmission(),
         (chunk) => receipts.append(chunk),
+        methods,
       )
     } catch (error) {
       result = { fatal: true, error: { code: 'code_mode_crash', message: describeError(error) } }

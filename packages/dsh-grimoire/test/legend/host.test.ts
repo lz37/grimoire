@@ -1,0 +1,304 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { connectFakeNode, keypair, waitFor } from 'sigil/testing'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { getGrimoireHost } from '#dsh-grimoire/contract'
+
+import { startPlugin } from '../support/plugin.js'
+
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { MemoryResult } from 'arcanist'
+import type { WorkspaceIdentityResult } from 'sigil'
+import type { FakeNode } from 'sigil/testing'
+
+import type { FakeAgent, PluginHost } from '../support/plugin.js'
+
+let host: PluginHost
+
+afterEach(async () => {
+  await host?.close()
+})
+
+async function call(agent: FakeAgent, name: string, args: object, installedBy = agent.id) {
+  const tool = host.tool(installedBy, name)
+  if (!tool) throw new Error(`missing ${name}`)
+  return (await tool.execute(args, {
+    agent,
+    signal: new AbortController().signal,
+    token: Symbol('call'),
+  } as unknown as ToolRunContext)) as { isError: boolean; value: MemoryResult & { code?: string } }
+}
+
+async function step(
+  agent: FakeAgent,
+  text?: string,
+  redact = false,
+  beforeEnter?: () => Promise<void>,
+) {
+  const messages = text
+    ? [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })]
+    : []
+  const decision = await host.events.waterfall(
+    'agent/pre-step',
+    {
+      agent: agent as unknown as Agent,
+      messages,
+      turn: 1,
+      step: text ? 1 : 2,
+      signal: new AbortController().signal,
+      modelSelection: { provider: 'offline', model: 'scripted' },
+    },
+    async () => {
+      if (beforeEnter) await beforeEnter()
+      return { kind: 'enter' as const, messages: redact ? [] : messages }
+    },
+  )
+  if (decision.kind !== 'enter') throw new Error('unexpected rejection')
+  return decision.messages
+    .filter((message) => message.source.kind === 'grimoire-memory')
+    .flatMap((message) => message.content.map((block) => (block.type === 'text' ? block.text : '')))
+    .join('')
+}
+
+describe('host memory', () => {
+  it('never promotes a resumed child or a standard session and refuses a captured write definition', async () => {
+    host = await startPlugin({ trusted: [], modePreset: 'grimoire' })
+    const root = host.createAgent('root', { agentPreset: 'grimoire' })
+    const resumed = host.createAgent('child', { agentPreset: 'grimoire', origin: 'subagent' })
+    const standard = host.createAgent('local', { agentPreset: 'standard' })
+    const saved = await call(root, 'retain', { target: 'global', text: 'orchard verified' })
+    expect(saved.isError).toBe(false)
+    expect(host.tool(resumed.id, 'recall')).toBeDefined()
+    expect(host.tool(standard.id, 'recall')).toBeUndefined()
+    for (const action of ['retain', 'memory_edit', 'forget', 'memory_delete']) {
+      expect(host.tool(resumed.id, action)).toBeUndefined()
+      expect(host.tool(standard.id, action)).toBeUndefined()
+    }
+    for (const agent of [resumed, standard]) {
+      const failure = await call(
+        agent,
+        'retain',
+        { target: 'global', text: 'orchard forged' },
+        root.id,
+      )
+      expect(failure).toMatchObject({ isError: true, value: { code: 'target_denied' } })
+      expect(await step(agent, 'orchard')).toBe('')
+    }
+    expect(
+      (await call(root, 'recall', { target: 'global' })).value.items?.map((item) => item.text),
+    ).toEqual(['orchard verified'])
+  })
+
+  it('keeps defaults read-only and only changes the next injected revision after compaction', async () => {
+    host = await startPlugin({ trusted: [] })
+    const agent = host.createAgent('writer')
+    const other = host.createAgent('reader')
+    const saved = await call(agent, 'retain', { target: 'global', text: 'orchard old rule' })
+    expect(saved.value.id).toBeTruthy()
+    expect(
+      (await call(other, 'recall', { target: 'global', receipt: saved.value.id })).value,
+    ).toMatchObject({ status: 'saved', id: saved.value.id, revision: saved.value.revision })
+    expect((await call(other, 'recall', {})).value.code).toBe('target_invalid')
+    await call(other, 'set_default_target', { target: 'global' })
+    await expect(call(other, 'retain', { text: 'must never be saved' })).rejects.toThrow(
+      'missing required property "target"',
+    )
+    expect((await call(other, 'recall', {})).value.items?.map((item) => item.text)).toEqual([
+      'orchard old rule',
+    ])
+    expect(await step(other, 'hello!')).toBe('')
+    expect(await step(other, 'orchard', true)).toBe('')
+    expect(await step(other, 'orchard')).toContain('orchard old rule')
+    expect(await step(other, 'orchard')).toBe('')
+    const updated = await call(agent, 'memory_edit', {
+      target: 'global',
+      id: saved.value.id,
+      revision: saved.value.revision,
+      text: 'orchard new rule',
+    })
+    expect(updated.isError).toBe(false)
+    other.emit('compaction/end')
+    const refreshed = await step(other)
+    expect(refreshed).toContain('orchard new rule')
+    expect(refreshed).not.toContain('old rule')
+    expect(other.wakes).toEqual([])
+    expect(
+      (
+        await call(agent, 'forget', {
+          target: 'global',
+          id: saved.value.id,
+          revision: updated.value.revision,
+        })
+      ).isError,
+    ).toBe(false)
+    other.emit('compaction/end')
+    expect(await step(other)).toBe('')
+  })
+
+  it('skips private tasks and invalidates an old mode claim even if the same id returns', async () => {
+    host = await startPlugin({ trusted: [] })
+    const writer = host.createAgent('writer')
+    await call(writer, 'retain', { target: 'global', text: 'orchard password policy' })
+    expect(await step(writer, 'orchard password=private')).toBe('')
+    const agent = host.createAgent('same', { origin: 'subagent' })
+    const service = getGrimoireHost()!
+    const port = service.contextFor({
+      agentId: agent.id,
+      signal: new AbortController().signal,
+      log: () => {},
+    }).memory!
+    const grant = port.capture!(agent.id)
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const stale = step(agent, 'orchard', false, () => {
+      entered.resolve()
+      return resume.promise
+    })
+    await entered.promise
+    host.disposeAgent(agent.id)
+    const back = host.createAgent(agent.id)
+    resume.resolve()
+    expect(() => grant()).toThrow(/grant/u)
+    expect(await stale).toBe('')
+    expect(await step(back, 'orchard')).toContain('orchard password policy')
+  })
+
+  it('shares only approved projects and fences reopens, directory changes and altered remotes', async () => {
+    const keys = [keypair(), keypair()]
+    const remote = 'forge.example/Team/Repo'
+    const names = ['alpha', 'beta']
+    const projects = names.map((node) => ({ node, path: '/work', project: 'atlas', remote }))
+    host = await startPlugin({
+      trusted: names.map((name, index) => ({ name, key: keys[index].publicKey })),
+      memory: { projects },
+    })
+    const agent = host.createAgent('root')
+    const identities: WorkspaceIdentityResult[] = names.map((directory) => ({ directory, remote }))
+    let sequence = 0
+    const links: FakeNode[] = []
+    try {
+      for (const [index, name] of names.entries()) {
+        const link = connectFakeNode({
+          url: host.url,
+          keys: keys[index],
+          name,
+          nodeId: `node-${index}`,
+          answer(request) {
+            const result =
+              request.method === 'workspace.list'
+                ? {
+                    workspaces: [
+                      {
+                        name,
+                        path: '/work',
+                        registration: `${name}-${sequence}`,
+                        status: 'running',
+                        mcp: [],
+                        lsp: [],
+                      },
+                    ],
+                  }
+                : identities[index]
+            link.send({ type: 'response', id: request.id, ok: true, result })
+          },
+        })
+        links.push(link)
+      }
+      await waitFor(
+        () => host.logs.filter((line) => line.message.includes('is online')).length >= 2,
+      )
+      const refresh = async () => {
+        sequence++
+        for (const name of names)
+          expect((await call(agent, 'ws_ls', { target: `node:${name}` })).isError).toBe(false)
+      }
+      await refresh()
+      expect(
+        (await call(agent, 'retain', { target: 'ws:alpha', text: 'Atlas release manual' })).isError,
+      ).toBe(false)
+      const read = () => call(agent, 'recall', { target: 'ws:beta' })
+      const shared = await read()
+      expect(shared.value.items).toMatchObject([
+        { text: 'Atlas release manual', differentEnvironment: true },
+      ])
+      expect(JSON.stringify(shared)).not.toContain('alpha')
+      await refresh()
+      expect((await read()).value.items?.[0].text).toBe('Atlas release manual')
+      for (const changed of [
+        { directory: 'beta', remote: 'forge.example/Fork/Repo' },
+        { directory: 'beta', ambiguous: true },
+        { directory: 'replacement', remote },
+      ]) {
+        identities[1] = changed
+        expect(await read()).toMatchObject({ isError: true, value: { code: 'target_denied' } })
+      }
+      expect((await call(agent, 'recall', { target: 'ws:alpha' })).value.items?.[0].text).toBe(
+        'Atlas release manual',
+      )
+      expect((await call(agent, 'recall', { target: 'node:alpha' })).value.items).toEqual([])
+    } finally {
+      for (const link of links) link.close()
+    }
+  })
+
+  it('does not expose the private home or throw a raw filesystem error if storage fails', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'private-memory-storage-'))
+    vi.stubEnv('DSH_HOME', home)
+    try {
+      await mkdir(join(home, 'grimoire'))
+      await writeFile(join(home, 'grimoire', 'memory'), 'a file cannot host a database')
+      const isolated = await startPlugin({ trusted: [], results: false })
+      host = isolated
+      const agent = host.createAgent('root')
+      const result = await call(agent, 'retain', { target: 'global', text: 'sample' })
+      expect(result).toMatchObject({ isError: true, value: { code: 'upstream_error' } })
+      expect(JSON.stringify(result)).not.toContain(home)
+      expect(await step(agent, 'sample')).toBe('')
+    } finally {
+      vi.unstubAllEnvs()
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    { name: 'an unknown provider', memory: { provider: 'not-installed' } },
+    { name: 'unrecognized provider options', memory: { options: { url: 'unused' } } },
+  ])(
+    'rejects $name at first authorized use instead of falling back to local',
+    async ({ memory }) => {
+      host = await startPlugin({ trusted: [], memory })
+      const root = host.createAgent('root')
+      expect(await call(root, 'retain', { target: 'global', text: 'sample' })).toMatchObject({
+        isError: true,
+        value: { code: 'scope_invalid' },
+      })
+    },
+  )
+
+  it('can disable local automatic recall without disabling explicit reads and writes', async () => {
+    host = await startPlugin({ trusted: [], memory: { autoRecall: false, options: {} } })
+    const agent = host.createAgent('root')
+    const retained = await call(agent, 'retain', { target: 'global', text: 'orchard memo' })
+    expect(retained.isError).toBe(false)
+    expect(await step(agent, 'orchard')).toBe('')
+    agent.emit('compaction/end')
+    expect(await step(agent)).toBe('')
+    expect((await call(agent, 'recall', { target: 'global' })).value.items).toMatchObject([
+      { text: 'orchard memo' },
+    ])
+  })
+
+  it('does not advertise or read memory when the host explicitly disables it', async () => {
+    host = await startPlugin({ trusted: [], memory: { enabled: false } })
+    const agent = host.createAgent('off')
+    expect(host.tool(agent.id, 'recall')).toBeUndefined()
+    expect(host.tool(agent.id, 'retain')).toBeUndefined()
+    expect(host.tool(agent.id, 'read')).toBeDefined()
+    expect(await step(agent, 'orchard')).toBe('')
+  })
+})
