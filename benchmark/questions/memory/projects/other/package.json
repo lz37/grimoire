@@ -1,0 +1,8 @@
+{
+  "name": "other-service",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  },
+  "packageManager": "npm@10.0.0"
+}

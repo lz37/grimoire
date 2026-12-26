@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path'
 import { artifactPaths, REPO_ROOT } from 'e2e/harness/context'
 import { isListening } from 'e2e/harness/ports'
 
+import { resolveMemoryOptions } from './memory/options.ts'
+import { runMemoryBenchmark } from './memory/runner.ts'
 import { savedSolve } from './rescore.ts'
 import { attempt, transcriptFile } from './runner/attempt.ts'
 import { buildFacts, buildProvenance, sameBuildProvenance } from './runner/provenance.ts'
@@ -31,31 +33,118 @@ async function main() {
   let callModeArg: string | undefined
   let seedArg: string | undefined
   let entryArg: string | undefined
+  let casesArg: string | undefined
+  let armsArg: string | undefined
+  let taskLimitArg: string | undefined
+  let hindsightArg: string | undefined
+  let bankArg: string | undefined
+  let singleTagGuard = false
   const selected: string[] = []
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]
     if (arg === '--live') continue
-    if (arg === '--calls' || arg === '--seed' || arg === '--entry') {
+    if (arg === '--single-tag-guard') {
+      singleTagGuard = true
+      continue
+    }
+    if (
+      arg === '--calls' ||
+      arg === '--seed' ||
+      arg === '--entry' ||
+      arg === '--cases' ||
+      arg === '--arms' ||
+      arg === '--task-limit' ||
+      arg === '--hindsight' ||
+      arg === '--bank'
+    ) {
       const value = argv[++index]
       if (value === undefined) throw new Error(`${arg} requires a value`)
       if (arg === '--calls') callModeArg = value
       else if (arg === '--entry') entryArg = value
-      else seedArg = value
+      else if (arg === '--seed') seedArg = value
+      else if (arg === '--cases') casesArg = value
+      else if (arg === '--arms') armsArg = value
+      else if (arg === '--task-limit') taskLimitArg = value
+      else if (arg === '--hindsight') hindsightArg = value
+      else bankArg = value
     } else if (arg.startsWith('--calls=')) callModeArg = arg.slice('--calls='.length)
     else if (arg.startsWith('--seed=')) seedArg = arg.slice('--seed='.length)
     else if (arg.startsWith('--entry=')) entryArg = arg.slice('--entry='.length)
+    else if (arg.startsWith('--cases=')) casesArg = arg.slice('--cases='.length)
+    else if (arg.startsWith('--arms=')) armsArg = arg.slice('--arms='.length)
+    else if (arg.startsWith('--task-limit=')) taskLimitArg = arg.slice('--task-limit='.length)
+    else if (arg.startsWith('--hindsight=')) hindsightArg = arg.slice('--hindsight='.length)
+    else if (arg.startsWith('--bank=')) bankArg = arg.slice('--bank='.length)
     else if (arg.startsWith('--')) throw new Error(`Unknown benchmark option: ${arg}`)
     else selected.push(arg)
   }
-  if (entryArg !== undefined && entryArg !== 'baseline' && entryArg !== 'paired')
-    throw new Error('--entry must be baseline or paired')
-  const entry: BenchmarkEntry = entryArg ?? 'baseline'
+  if (
+    entryArg !== undefined &&
+    entryArg !== 'baseline' &&
+    entryArg !== 'paired' &&
+    entryArg !== 'memory'
+  )
+    throw new Error('--entry must be baseline, paired or memory')
+  const inferredEntry = entryArg === undefined && selected.includes('memory') ? 'memory' : entryArg
+  const entry: BenchmarkEntry = inferredEntry ?? 'baseline'
+  if (selected.some((name) => !tasks.some((task) => task === name)))
+    throw new Error(`Expected one or more of: ${tasks.join(', ')}`)
+  const memoryOnlyOption =
+    casesArg !== undefined ||
+    armsArg !== undefined ||
+    taskLimitArg !== undefined ||
+    hindsightArg !== undefined ||
+    bankArg !== undefined ||
+    singleTagGuard
+  if (memoryOnlyOption && entry !== 'memory')
+    throw new Error(
+      '--cases, --arms, --task-limit, --hindsight, --bank and --single-tag-guard require the memory entry',
+    )
+  if (entry === 'memory') {
+    if (selected.some((name) => name !== 'memory'))
+      throw new Error('The memory entry supports only the memory task')
+    if (selected.length === 0) selected.push('memory')
+    if (callModeArg !== undefined || seedArg !== undefined)
+      throw new Error('--calls and --seed are not supported with the memory entry')
+    if (before !== undefined || process.env.BENCH_REV !== undefined)
+      throw new Error(
+        'The memory entry uses the working tree only; unset BENCH_REV and BENCH_BEFORE',
+      )
+    const options = resolveMemoryOptions({
+      live: config.live,
+      casesArg,
+      armsArg,
+      taskLimitArg,
+      hindsightArg,
+      bankArg,
+      singleTagGuard,
+      env: process.env,
+    })
+    const { runId, logRoot: out } = artifactPaths(
+      'benchmark',
+      config.live ? 'live-memory-' : 'memory-',
+    )
+    fs.mkdirSync(dirname(out), { recursive: true, mode: 0o700 })
+    fs.mkdirSync(out, { mode: 0o700 })
+    console.log(
+      `${config.mode} memory · ${config.model} · ${out} · cases=${options.cases.join(',')} arms=${options.arms.join(',')} plannedDshTasks=${options.plannedDshTasks} limit=${options.taskLimit ?? 'none'}`,
+    )
+    for (const n of [RUN_PORT, PROVIDER_PORT])
+      if (await isListening(n)) throw new Error(`Port in use: ${n}`)
+    await runMemoryBenchmark({
+      base: REPO_ROOT,
+      runtime,
+      out,
+      runId,
+      config,
+      options,
+    })
+    return
+  }
   if (entry === 'paired' && config.live)
     throw new Error('--entry=paired is for offline calibration only')
   if (entry === 'baseline' && !before)
     throw new Error('Start with pnpm benchmark or pnpm benchmark:live')
-  if (selected.some((name) => !tasks.some((task) => task === name)))
-    throw new Error(`Expected one or more of: ${tasks.join(', ')}`)
   if (entry === 'paired') {
     const paired = ['drift', 'impact', 'cli']
     if (selected.some((name) => !paired.includes(name)))
@@ -104,7 +193,7 @@ async function main() {
     } else if (
       selected.length
         ? !selected.includes(task)
-        : task === 'repair' || task === 'drift' || task === 'impact'
+        : task === 'repair' || task === 'drift' || task === 'impact' || task === 'memory'
     )
       continue
     const arms: {

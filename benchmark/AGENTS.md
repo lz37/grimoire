@@ -12,10 +12,21 @@ Own task fixtures, isolated workspaces, independent graders, review feedback and
   omit `--calls`. Paired entry is offline only.
 - `pnpm benchmark:live impact` compares revisions with paid inference. Require explicit approval;
   keep `LITELLM_BASE_URL` and `LITELLM_API_KEY` out of offline runs and child environments.
+- `pnpm benchmark memory` runs the same-build memory contrast over isolated fixtures. Offline
+  `hindsight-contract` is loopback contract/fault evidence only, never an intelligent result; the
+  `hindsight-real` arm requires explicit loopback `--hindsight`/`--bank` and readiness/retrieval
+  polling, and sets `memory.provider: 'hindsight'` with `memory.options.singleTagGuard: true`
+  only when the operator explicitly selects the dedicated guarded lab with `--single-tag-guard`
+  (never assumed for other banks).
+  Live memory runs surface independent dsh tasks (scripted seed/probe/readback sessions are
+  excluded) and enforce a per-invocation `--task-limit` guard (default 10). This guard is not
+  authorization. Account separately for retries and any shared E2E and benchmark allowance.
 
 Check `pnpm benchmark --help` and [the entry script](scripts/compare.sh) for current prerequisites,
 limits and options. Build the [host and node](../docs/development/testing.md#cross-process-changes)
 first. Preserve the isolated lab's network and file boundaries, including protected grader inputs.
+Memory benchmark evidence stays under `e2e/.artifacts/benchmark/<memory-run>/`; never commit its
+transcripts, and distinguish scripted calibration from autonomous model adoption.
 
 ## Interpret evidence
 

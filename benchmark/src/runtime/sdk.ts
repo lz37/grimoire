@@ -16,6 +16,13 @@ import type { DshEvent } from 'e2e/harness/events'
 import type { SdkEvidence } from '../trace/inference.ts'
 import type { ObservedRow } from '../trace/rows.ts'
 
+interface CompactionEvent {
+  readonly type: 'compaction/start' | 'compaction/end'
+  readonly id: string
+  readonly commandId: string
+  readonly failed: boolean
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -208,6 +215,7 @@ export function session(
     readonly model: string
     readonly paired?: boolean
     readonly transcript?: string
+    readonly patch?: string
   },
 ) {
   const cwd = `${dir}/home`
@@ -215,7 +223,7 @@ export function session(
   const transcript = createTranscript(sessionId, options.transcript)
   const child = start(
     process.env.DSH_BIN ?? 'dsh',
-    ['--profile', 'benchmark', '--patch', `${dir}/patch.yml`],
+    ['--profile', 'benchmark', '--patch', options.patch ?? `${dir}/patch.yml`],
     {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -250,8 +258,10 @@ export function session(
   let readyForShutdown = false
   let previousEnd = -1
   let phase: 'solve' | 'review' = 'solve'
+  let compactedSincePrompt = false
   // One outstanding RPC. Notifications can precede even the prompt ack.
   let current = capture()
+  let compactionEvents: CompactionEvent[] | undefined
   async function* responses() {
     for await (const line of lines) {
       const frame: unknown = JSON.parse(line)
@@ -271,7 +281,23 @@ export function session(
         frame.params.sessionId === sessionId &&
         record(frame.params.event)
       ) {
-        current.observe(frame.params.event)
+        const event = frame.params.event
+        const { type, data } = event
+        if (compactionEvents && (type === 'compaction/start' || type === 'compaction/end')) {
+          if (
+            !record(data) ||
+            typeof data.compactionId !== 'string' ||
+            typeof data.sourceCommandId !== 'string'
+          )
+            throw new Error('Invalid SDK native compaction event')
+          compactionEvents.push({
+            type,
+            id: data.compactionId,
+            commandId: data.sourceCommandId,
+            failed: data.error !== undefined,
+          })
+        }
+        current.observe(event)
       }
       if (frame.id !== undefined) yield frame
     }
@@ -306,7 +332,8 @@ export function session(
         })
       }
       if (previousEnd !== -1) {
-        phase = 'review'
+        if (!compactedSincePrompt) phase = 'review'
+        compactedSincePrompt = false
         current = capture()
       }
       const ack = await request('session/prompt', {
@@ -331,6 +358,45 @@ export function session(
       clearTimeout(timer)
     }
   }
+  async function compact() {
+    if (previousEnd === -1) throw new Error('SDK /compact needs a completed prompt')
+    const timer = setTimeout(() => child.kill('SIGKILL'), options.live ? 120_000 : 45_000)
+    const lifecycle: CompactionEvent[] = []
+    compactionEvents = lifecycle
+    try {
+      const result = await request('session/query', {
+        sessionId,
+        contentBlocks: [{ type: 'text', text: '/compact' }],
+      })
+      if (result.kind === 'prompt')
+        throw new Error('SDK /compact became a prompt; native command is unavailable')
+      if (result.kind !== 'command' || !record(result.execution))
+        throw new Error('SDK /compact did not settle as a command')
+      const { commandId, result: settlement } = result.execution
+      if (typeof commandId !== 'string') throw new Error('SDK /compact missing command id')
+      // Drain events on both sides of the acknowledgement before continuing.
+      await request('session/wait', { sessionId })
+      if (!record(settlement) || settlement.kind !== 'success')
+        throw new Error('SDK /compact command failed')
+      const [start, end] = lifecycle
+      if (
+        lifecycle.length !== 2 ||
+        start?.type !== 'compaction/start' ||
+        end?.type !== 'compaction/end' ||
+        start.id !== end.id ||
+        start.commandId !== commandId ||
+        end.commandId !== commandId ||
+        start.failed ||
+        end.failed
+      )
+        throw new Error('SDK /compact did not complete a matching compaction successfully')
+      compactedSincePrompt = true
+      return { commandId, compactionEnd: true }
+    } finally {
+      compactionEvents = undefined
+      clearTimeout(timer)
+    }
+  }
   async function close() {
     if (!readyForShutdown || transportError || child.exitCode !== null || child.signalCode !== null)
       return stop(child)
@@ -345,5 +411,5 @@ export function session(
       await stop(child)
     }
   }
-  return { prompt, close, transcript: transcript.file }
+  return { prompt, compact, close, transcript: transcript.file }
 }

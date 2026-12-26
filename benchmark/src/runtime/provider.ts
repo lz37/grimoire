@@ -9,9 +9,10 @@ import { auditTools, createRequestMeasurement, measureRequest } from 'e2e/harnes
 import { waitPort } from 'e2e/harness/ports'
 import { start } from 'e2e/harness/process'
 import { messagesCompat } from 'e2e/harness/profile'
-import { waitLog } from 'e2e/harness/wait'
+import { sleep } from 'e2e/harness/wait'
 
 import { scriptedScenario, scenarioTransform } from '../calibration/scripted-scenario.ts'
+import { analyzeRequestBody, appendAudit } from '../memory/audit.ts'
 
 import { DELEGATED_SOLVE_LIMIT, PROVIDER_PORT, REVIEW_LIMIT, solveLimit } from './config.ts'
 import { stop } from './lab.ts'
@@ -26,6 +27,44 @@ import type { Task } from '../tasks/catalog.ts'
 import type { BenchmarkConfig } from './config.ts'
 import type { RequestReceipt } from './wire.ts'
 
+type TrustedNode = 'bench' | 'peer'
+
+export interface RuntimeProviderOptions extends ProviderOptions {
+  readonly trustedNodes?: readonly TrustedNode[]
+  readonly compaction?: { readonly text: string }
+}
+
+interface NodeLog {
+  readonly node: TrustedNode
+  readonly file: string
+  readonly offset: number
+}
+
+async function waitForAuthentication(logs: readonly NodeLog[]) {
+  await Promise.all(
+    logs.map(async ({ node, file, offset }) => {
+      const fd = fs.openSync(file, 'r')
+      try {
+        const deadline = performance.now() + 20_000
+        let scanned = offset
+        while (performance.now() < deadline) {
+          const { size } = fs.fstatSync(fd)
+          if (size > scanned) {
+            const tail = Buffer.allocUnsafe(size - offset)
+            const read = fs.readSync(fd, tail, 0, tail.length, offset)
+            if (tail.subarray(0, read).includes('weaved: authenticated;')) return
+            scanned = offset + read
+          }
+          await sleep(100)
+        }
+        throw new Error(`Isolated weaved ${node} did not authenticate for this SDK process`)
+      } finally {
+        fs.closeSync(fd)
+      }
+    }),
+  )
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -34,13 +73,31 @@ export async function provider(
   dir: string,
   task: Task,
   config: BenchmarkConfig,
-  options: ProviderOptions = {},
+  options: RuntimeProviderOptions = {},
 ) {
   const { live, model, gateway, key } = config
   const maxTokens = config.maxTokens[task]
   const port = PROVIDER_PORT
+  const logDir = options.logDir ?? dir
+  const nodeDir = options.nodeDir ?? dir
+  // A lab can outlive several SDK processes. Snapshot before spawning this SDK,
+  // not when ready() is called: its authentication might already have landed.
+  const trustedNodes: readonly TrustedNode[] =
+    options.trustedNodes ?? (task === 'drift' ? ['bench', 'peer'] : ['bench'])
+  const nodeLogs = trustedNodes.map((node) => {
+    const file = `${nodeDir}/${node === 'peer' ? 'node-b' : 'node'}.log`
+    return { node, file, offset: fs.statSync(file).size }
+  })
   const token = randomUUID()
   const api = live ? 'anthropic-messages' : 'openai-completions'
+  const compaction =
+    options.compaction === undefined
+      ? undefined
+      : {
+          model: `${model}-compaction`,
+          text: options.compaction.text,
+          maxTokens: Math.min(maxTokens, 256),
+        }
   const yaml = `- id: llm-pi-ai
   config:
     providers:
@@ -55,7 +112,23 @@ export async function provider(
             contextWindow: 65536
             maxTokens: ${maxTokens}
             input: [text]
-- id: agent-default-model
+${
+  compaction === undefined
+    ? ''
+    : `          - id: ${JSON.stringify(compaction.model)}
+            contextWindow: 65536
+            maxTokens: ${compaction.maxTokens}
+            input: [text]
+- id: compaction-basic
+  config:
+    auto: false
+    retainTokens: 0
+    headroomTokens: 1024
+    summarizationProvider: bench
+    summarizationModel: ${JSON.stringify(compaction.model)}
+    maxTokens: ${compaction.maxTokens}
+`
+}- id: agent-default-model
   config:
     provider: bench
     model: ${JSON.stringify(model)}
@@ -89,23 +162,27 @@ export async function provider(
     entries: [],
     calls: [],
   }
-  const readyLogs = async () => {
-    await waitLog(`${dir}/node.log`, 'authenticated', 'isolated weaved', 20000)
-    if (task === 'drift')
-      await waitLog(`${dir}/node-b.log`, 'authenticated', 'isolated weaved peer', 20000)
-  }
   if (!live) {
-    const file = `${dir}/scenario.json`
-    const gate = `${dir}/provider.go`
-    const scenario = scriptedScenario(task, options)
-    fs.writeFileSync(file, JSON.stringify(scenario))
+    const file = `${logDir}/scenario.json`
+    const gate = `${logDir}/provider.go`
+    const scenario = options.scenario ?? scriptedScenario(task, options)
+    fs.mkdirSync(logDir, { recursive: true, mode: 0o700 })
+    fs.rmSync(gate, { force: true })
+    fs.writeFileSync(
+      file,
+      JSON.stringify(
+        compaction === undefined
+          ? scenario
+          : { ...scenario, compaction: { model: compaction.model, text: compaction.text } },
+      ),
+    )
     const transformModule = scenarioTransform(task, options.path)
     const child = start(
       process.execPath,
       [
         fileURLToPath(import.meta.resolve('e2e/servers/provider')),
         file,
-        dir,
+        logDir,
         'provider',
         String(port),
         ...(transformModule ? [transformModule] : []),
@@ -121,28 +198,29 @@ export async function provider(
     let offset = 0
     let callOffset = 0
     let titleOffset = 0
-    const allRequests = () =>
-      readNdjson<
-        ProviderEntry & {
-          priorAssistant?: boolean
-          feedbackVisible?: boolean
-          phase?: string
-          delegated?: boolean
-          toolCalls?: number
-        } & RequestReceipt
-      >(`${dir}/provider-requests.ndjson`)
-    const requests = () => allRequests().filter((entry) => entry.kind !== 'title')
-    const calls = () => readNdjson<ProviderCall>(`${dir}/provider-calls.ndjson`)
+    function readRequests() {
+      const steps: (ProviderEntry & RequestReceipt)[] = []
+      let titles = 0
+      for (const entry of readNdjson<ProviderEntry & RequestReceipt>(
+        `${logDir}/provider-requests.ndjson`,
+      )) {
+        if (entry.kind === 'title') titles++
+        else if (entry.kind !== 'compact') steps.push(entry)
+      }
+      return { steps, titles }
+    }
+    const calls = () => readNdjson<ProviderCall>(`${logDir}/provider-calls.ndjson`)
     return {
       token,
       yaml,
       maxTokens,
       ready: async () => {
-        await readyLogs()
+        await waitForAuthentication(nodeLogs)
         fs.writeFileSync(gate, 'ready')
       },
       get wire() {
-        const steps = requests().slice(offset)
+        const { steps: requests, titles } = readRequests()
+        const steps = requests.slice(offset)
         const surface = steps.find(
           (entry) => entry.delegated !== true && entry.surface !== undefined,
         )
@@ -150,9 +228,7 @@ export async function provider(
           requests: steps.length,
           feedbackVisible: steps.some((entry) => entry.feedbackVisible),
           priorAssistant: steps[0]?.priorAssistant,
-          titles: allRequests()
-            .filter((entry) => entry.kind === 'title')
-            .slice(titleOffset).length,
+          titles: titles - titleOffset,
           ...(surface?.surface === undefined ? {} : { surface: surface.surface }),
           ...(surface?.toolAudit === undefined ? {} : { tools: surface.toolAudit }),
           calls: calls().slice(callOffset),
@@ -162,9 +238,10 @@ export async function provider(
       },
       beginReview() {
         // Only a committed end of the scripted solve may advance the fixture.
-        offset = requests().length
+        const { steps, titles } = readRequests()
+        offset = steps.length
         callOffset = calls().length
-        titleOffset = allRequests().filter((entry) => entry.kind === 'title').length
+        titleOffset = titles
         if (offset !== scenario.steps.findIndex((step) => 'text' in step) + 1)
           throw new Error('Calibration steps crossed the solve/review boundary')
       },
@@ -175,6 +252,50 @@ export async function provider(
     throw new Error('Live comparison requires LITELLM_BASE_URL and LITELLM_API_KEY')
   const gate = Promise.withResolvers<void>()
   const abort = new AbortController()
+  const forward = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    body: Buffer<ArrayBuffer> | string,
+    counters: { error: string },
+    observation?: {
+      write(chunk: Uint8Array): void
+      finish(httpStatus: number | undefined, disconnected: boolean): void
+    },
+  ) => {
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      'x-api-key': key,
+      'anthropic-version': '2023-06-01',
+    }
+    if (typeof req.headers['anthropic-beta'] === 'string')
+      headers['anthropic-beta'] = req.headers['anthropic-beta']
+    let httpStatus: number | undefined
+    let disconnected = true
+    try {
+      const remote = await fetch(`${gateway}/v1/messages`, {
+        method: 'POST',
+        headers,
+        body,
+        signal: abort.signal,
+        redirect: 'error',
+      })
+      httpStatus = remote.status
+      if (!remote.ok)
+        counters.error = `${observation === undefined ? 'compaction gateway' : 'gateway'} HTTP ${httpStatus}`
+      res.writeHead(remote.status, {
+        'content-type': remote.headers.get('content-type') ?? 'text/event-stream',
+      })
+      if (remote.body)
+        for await (const chunk of remote.body) {
+          res.write(chunk)
+          if (remote.ok) observation?.write(chunk)
+        }
+      disconnected = false
+    } finally {
+      observation?.finish(httpStatus, disconnected)
+    }
+    res.end()
+  }
   // The ephemeral local key, not the gateway credential, goes into the dsh process.
   const server = http.createServer(async (req, res) => {
     if (
@@ -207,8 +328,22 @@ export async function provider(
         res.writeHead(400).end(counters.error)
         return
       }
+      if (compaction !== undefined && parsed.model === compaction.model) {
+        if (
+          (parsed.tools !== undefined && !Array.isArray(parsed.tools)) ||
+          parsed.max_tokens > compaction.maxTokens
+        ) {
+          counters.error = 'invalid compaction inference request'
+          res.writeHead(400).end(counters.error)
+          return
+        }
+        // Native compaction replays tool definitions with its history. Route by
+        // the auxiliary alias without counting it as a solve or memory delivery.
+        parsed.model = model
+        await forward(req, res, JSON.stringify(parsed), counters)
+        return
+      }
       // As in scripted calibration, tool-free title requests are not task turns.
-      // Their budget can be smaller than a large task's response limit.
       if (!Array.isArray(parsed.tools) || !parsed.tools.length) {
         counters.auxiliaryRejected++
         res.writeHead(400).end('auxiliary inference is not a benchmark step')
@@ -248,21 +383,21 @@ export async function provider(
         res.writeHead(400).end('benchmark model or output cap exceeded')
         return
       }
-      const headers: Record<string, string> = {
-        'content-type': 'application/json',
-        'x-api-key': key,
-        'anthropic-version': '2023-06-01',
-      }
-      if (typeof req.headers['anthropic-beta'] === 'string')
-        headers['anthropic-beta'] = req.headers['anthropic-beta']
       if (counters.surface === undefined) {
         const inspected = auditTools(parsed.tools)
         counters.surface = inspected.surface
         counters.tools = inspected.audit
       }
       const request = counters.requests++
+      if (options.audit) {
+        appendAudit(options.audit.path, {
+          request,
+          phase: active,
+          ...analyzeRequestBody(parsed, options.audit.sentinels, options.audit.probes),
+        })
+      }
       const measured = measureRequest(liveMeasure, parsed, body.length)
-      const logged = {
+      const entry = {
         index: request,
         kind: 'pending',
         phase: active,
@@ -270,33 +405,14 @@ export async function provider(
         toolCalls: 0,
         ...measured,
       }
-      counters.entries.push(logged)
+      counters.entries.push(entry)
       const trace = modelResponse(request, parsed.stream === true, counters.calls)
-      let httpStatus: number | undefined
-      let disconnected = true
-      try {
-        const remote = await fetch(`${gateway}/v1/messages`, {
-          method: 'POST',
-          headers,
-          body,
-          signal: abort.signal,
-          redirect: 'error',
-        })
-        httpStatus = remote.status
-        if (!remote.ok) counters.error = `gateway HTTP ${httpStatus}`
-        res.writeHead(remote.status, {
-          'content-type': remote.headers.get('content-type') ?? 'text/event-stream',
-        })
-        if (remote.body)
-          for await (const chunk of remote.body) {
-            res.write(chunk)
-            if (remote.ok) trace.write(chunk)
-          }
-        disconnected = false
-      } finally {
-        Object.assign(logged, trace.finish(httpStatus, disconnected))
-      }
-      res.end()
+      await forward(req, res, body, counters, {
+        write: (chunk) => trace.write(chunk),
+        finish(httpStatus, disconnected) {
+          Object.assign(entry, trace.finish(httpStatus, disconnected))
+        },
+      })
     } catch {
       if (!abort.signal.aborted) counters.error = 'gateway connection failed'
       res.destroy()
@@ -319,7 +435,7 @@ export async function provider(
     yaml,
     maxTokens,
     ready: async () => {
-      await readyLogs()
+      await waitForAuthentication(nodeLogs)
       gate.resolve()
     },
     onSubagentStarted() {

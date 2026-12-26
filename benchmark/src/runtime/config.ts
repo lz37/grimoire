@@ -2,7 +2,7 @@ import { tasks } from '../tasks/catalog.ts'
 
 import type { Task } from '../tasks/catalog.ts'
 
-export type BenchmarkEntry = 'baseline' | 'paired'
+export type BenchmarkEntry = 'baseline' | 'paired' | 'memory'
 export type PairedArm = 'direct' | 'code-mode' | 'bridge'
 
 export const RUN_PORT = 43856
@@ -11,6 +11,7 @@ export const REVIEW_LIMIT = 8
 export const DELEGATED_SOLVE_LIMIT = 16
 
 export function solveLimit(task: Task) {
+  if (task === 'memory') return 24
   return task === 'computer' || task === 'drift' || task === 'impact' ? 12 : 9
 }
 
@@ -43,6 +44,7 @@ export function benchmarkConfig(
     repair: 4096,
     drift: 4096,
     impact: 4096,
+    memory: 4096,
   }
   if (live) {
     for (const task of tasks) {

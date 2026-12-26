@@ -13,6 +13,21 @@ export interface ProviderOptions {
   readonly seed?: number
   readonly arm?: 'before' | 'after'
   readonly path?: PairedArm
+  /** Benchmark-supplied scripted steps (used by the memory suite). */
+  readonly scenario?: {
+    readonly steps: readonly ScriptStep[]
+    readonly child?: { readonly task: string; readonly steps: readonly ScriptStep[] }
+  }
+  /** Separate provider logs from the lab directory when seeding. */
+  readonly logDir?: string
+  /** Directory holding the lab node logs. */
+  readonly nodeDir?: string
+  /** Append sanitized per-request memory observations for live runs. */
+  readonly audit?: {
+    readonly path: string
+    readonly sentinels: readonly string[]
+    readonly probes: readonly string[]
+  }
 }
 
 export function scenarioTransform(task: Task, path?: PairedArm) {
@@ -26,6 +41,8 @@ export function scenarioTransform(task: Task, path?: PairedArm) {
       return undefined
     case 'code':
       return fileURLToPath(new URL('./result-transform.ts', import.meta.url))
+    case 'memory':
+      return fileURLToPath(new URL('../memory/transforms.ts', import.meta.url))
     default:
       return undefined
   }
@@ -188,6 +205,7 @@ export function scriptedScenario(task: Task, options: ProviderOptions = {}) {
             { transform: 'driftWrite' },
           ],
           impact: task === 'impact' ? impactSteps(target, options.callMode === 'multi') : [],
+          memory: [],
         }[task]
       : pairedSteps
   const review: ScriptStep[] = [

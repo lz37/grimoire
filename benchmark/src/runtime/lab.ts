@@ -19,14 +19,29 @@ import type { BenchmarkEntry } from './config.ts'
 
 // Mount dependency closures, not /nix/store: it can contain unrelated private sources.
 function sandbox(runtime: string, weaved: string): string[] {
-  const libraries = execFileSync('ldd', [weaved], { encoding: 'utf8' })
-  const roots = new Set([
-    runtime,
-    ...(`${process.execPath}\n${libraries}`.match(/\/nix\/store\/[^/\s]+/gu) ?? []),
-  ])
-  const closure = execFileSync('nix-store', ['-qR', ...roots], { encoding: 'utf8' })
-    .trim()
-    .split('\n')
+  const manifest = process.env.GRIMOIRE_MEMORY_BENCH_CLOSURE
+  let closure: string[]
+  if (manifest !== undefined) {
+    // The outer memory-lab sandbox cannot query Nix; it binds this trusted
+    // closure manifest read-only for the nested benchmark sandboxes.
+    const listed = fs
+      .readFileSync(manifest, 'utf8')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith('/nix/store/'))
+    if (listed.length === 0) throw new Error('Memory benchmark closure manifest is empty')
+    const nodeRoots = `${process.execPath}\n`.match(/\/nix\/store\/[^/\s]+/gu) ?? []
+    closure = [...new Set([runtime, ...nodeRoots, ...listed])]
+  } else {
+    const libraries = execFileSync('ldd', [weaved], { encoding: 'utf8' })
+    const roots = new Set([
+      runtime,
+      ...(`${process.execPath}\n${libraries}`.match(/\/nix\/store\/[^/\s]+/gu) ?? []),
+    ])
+    closure = execFileSync('nix-store', ['-qR', ...roots], { encoding: 'utf8' })
+      .trim()
+      .split('\n')
+  }
   return [
     '--unshare-all',
     '--unshare-user',
@@ -95,9 +110,13 @@ export async function lab(
   task: Task,
   runtime: string,
   port: number,
-  options: { seed?: number; entry?: BenchmarkEntry } = {},
+  options: {
+    seed?: number
+    entry?: BenchmarkEntry
+    memory?: { readonly bench: string; readonly peer?: string }
+  } = {},
 ) {
-  const dual = task === 'drift'
+  const dual = task === 'drift' || (task === 'memory' && options.memory?.peer !== undefined)
   const impactLike = task === 'impact' || (task === 'cli' && options.entry === 'paired')
   const impactSource = path.join(questions, 'impact')
   const work = path.join(dir, 'work')
@@ -122,7 +141,7 @@ export async function lab(
     fs.mkdirSync(path.join(dir, folder))
   if (dual) for (const folder of ['work-b', 'bus-b']) fs.mkdirSync(path.join(dir, folder))
   fs.chmodSync(path.join(dir, 'feedback'), 0o700)
-  const children: ChildProcess[] = []
+  const children = new Set<ChildProcess>()
   function launch(args: string[], log: string) {
     const fd = fs.openSync(path.join(dir, log), 'a')
     try {
@@ -131,7 +150,8 @@ export async function lab(
         env: { PATH: process.env.PATH },
         stdio: ['ignore', fd, fd],
       })
-      children.push(child)
+      children.add(child)
+      child.once('close', () => children.delete(child))
       return child
     } finally {
       fs.closeSync(fd)
@@ -140,7 +160,7 @@ export async function lab(
   const links = [relay(port)]
   if (dual) links.push(relay(port))
   async function close() {
-    await Promise.all(children.map(stop))
+    await Promise.all(Array.from(children, stop))
     for (const link of links) if (link.listening) link.close()
   }
   try {
@@ -231,6 +251,12 @@ export async function lab(
           await sleep(40)
         }
       }
+    } else if (task === 'memory' && options.memory !== undefined) {
+      fs.cpSync(options.memory.bench, work, { recursive: true })
+      if (options.memory.peer !== undefined) {
+        if (workB === undefined) throw new Error('Memory peer fixture requires a second workdir')
+        fs.cpSync(options.memory.peer, workB, { recursive: true })
+      }
     } else if (task === 'drift') {
       if (!dual || workB === undefined) throw new Error('Drift requires two nodes')
       const seed = options.seed ?? 1
@@ -277,20 +303,36 @@ export async function lab(
         ],
         log,
       )
-    const worker = launchNode(node, work, `${dir}/bus`, 43800, 'node.log')
-    const peerWorker = dual
-      ? launchNode(peerNode, workB, `${dir}/bus-b`, 43801, 'node-b.log')
+    const startBench = () => launchNode(node, work, `${dir}/bus`, 43800, 'node.log')
+    const startPeer = () => launchNode(peerNode, workB, `${dir}/bus-b`, 43801, 'node-b.log')
+    const benchNode = { alias: node.alias, key, worker: startBench(), work, dir: node.dir }
+    const peer = dual
+      ? {
+          alias: peerNode.alias,
+          key: peerKey!,
+          worker: startPeer(),
+          work: workB,
+          dir: peerNode.dir,
+        }
       : undefined
-    const benchNode = { alias: node.alias, key, worker, work, dir: node.dir }
-    const peer = peerWorker
-      ? { alias: peerNode.alias, key: peerKey!, worker: peerWorker, work: workB, dir: peerNode.dir }
-      : undefined
+    // Each memory phase starts a different dsh with its own trust list. Preserve
+    // physical roots and identities, not a closing workspace or a rejected link.
+    async function restartNodes() {
+      await Promise.all(
+        peer ? [stop(benchNode.worker), stop(peer.worker)] : [stop(benchNode.worker)],
+      )
+      benchNode.worker = startBench()
+      if (peer) peer.worker = startPeer()
+    }
     return {
       work,
       workB: dual ? workB : undefined,
       key,
       dir,
-      worker,
+      get worker() {
+        return benchNode.worker
+      },
+      restartNodes,
       close,
       box,
       nodes: peer ? { bench: benchNode, peer } : { bench: benchNode },

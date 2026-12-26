@@ -1,0 +1,431 @@
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import http from 'node:http'
+
+import type { AddressInfo } from 'node:net'
+
+interface FixtureDocument {
+  id: string
+  tag: string
+  revision: string
+  items: FixtureItem[]
+}
+
+interface FixtureItem {
+  id: string
+  documentId: string
+  tag: string
+  text: string
+  state: 'valid' | 'invalidated'
+  updatedAt: string
+  mentionedAt: string
+}
+
+interface FixtureOperation {
+  id: string
+  type: 'batch_retain'
+  status: 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled'
+}
+
+export interface FixtureStats {
+  calls: number
+  routes: Record<string, number>
+  unscoped: number
+  versionChecks: number
+}
+
+export interface HindsightFixture {
+  readonly url: string
+  readonly bank: string
+  readonly stats: () => FixtureStats
+  readonly close: () => Promise<void>
+  /** Switch the same loopback URL/domain into a 503 availability outage. */
+  readonly fail?: () => void
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string') ? value : []
+}
+
+function exactTags(value: unknown) {
+  const tags = stringList(value)
+  return tags.length === 1 &&
+    tags[0] !== undefined &&
+    tags[0].trim().length > 0 &&
+    !tags[0].includes('*')
+    ? tags[0]
+    : undefined
+}
+
+function revisionOf(metadata: unknown): string | undefined {
+  if (!record(metadata)) return undefined
+  const revision = metadata.grimoire_legend_revision
+  return typeof revision === 'string' && revision.length > 0 ? revision : undefined
+}
+
+/**
+ * Loopback Hindsight 1.3.0 contract fixture for the memory benchmark.
+ * It is explicitly offline contract/fault evidence, never an intelligent-result
+ * arm: no model runs behind it and its responses are derived from the retained
+ * text. Only localhost receives connections.
+ */
+export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<HindsightFixture> {
+  let tick = 0
+  let failed = false
+  const clock = () => new Date(Date.UTC(2026, 0, 1) + tick++ * 1000).toISOString()
+  const documents = new Map<string, FixtureDocument>()
+  const operations = new Map<string, FixtureOperation>()
+  const stats: FixtureStats = { calls: 0, routes: {}, unscoped: 0, versionChecks: 0 }
+
+  function bump(route: string) {
+    stats.calls += 1
+    stats.routes[route] = (stats.routes[route] ?? 0) + 1
+  }
+
+  function itemRow(item: FixtureItem, document: FixtureDocument) {
+    return {
+      id: item.id,
+      text: item.text,
+      fact_type: 'world',
+      state: item.state,
+      tags: [item.tag],
+      document_id: item.documentId,
+      metadata: { grimoire_legend_revision: document.revision },
+      updated_at: item.updatedAt,
+      mentioned_at: item.mentionedAt,
+      source_memory_ids: [] as string[],
+    }
+  }
+
+  function documentRow(document: FixtureDocument) {
+    return {
+      id: document.id,
+      bank_id: bank,
+      tags: [document.tag],
+      document_metadata: { grimoire_legend_revision: document.revision },
+      memory_unit_count: document.items.length,
+    }
+  }
+
+  function bankItems(tag: string) {
+    return [...documents.values()]
+      .filter((document) => document.tag === tag)
+      .flatMap((document) => document.items.map((item) => ({ item, document })))
+  }
+
+  function send(res: http.ServerResponse, status: number, value: unknown) {
+    res.writeHead(status, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(value))
+  }
+
+  async function body(req: http.IncomingMessage): Promise<Record<string, unknown> | undefined> {
+    const chunks: Buffer[] = []
+    for await (const chunk of req) {
+      if (Buffer.isBuffer(chunk)) chunks.push(chunk)
+      else if (typeof chunk === 'string') chunks.push(Buffer.from(chunk))
+    }
+    if (chunks.length === 0) return {}
+    try {
+      const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      return record(parsed) ? parsed : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    if (failed) {
+      bump('503 outage')
+      res.writeHead(503, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ detail: 'synthetic availability outage' }))
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/version') {
+      bump('GET /version')
+      stats.versionChecks += 1
+      send(res, 200, { api_version: '1.3.0', features: { observations: false } })
+      return
+    }
+    if (req.method === 'GET' && url.pathname === '/health/ready') {
+      bump('GET /health/ready')
+      send(res, 200, { status: 'ready' })
+      return
+    }
+    const prefix = `/v1/default/banks/${encodeURIComponent(bank)}`
+    if (!url.pathname.startsWith(prefix)) {
+      send(res, 404, { detail: 'unknown bank route' })
+      return
+    }
+    const route = url.pathname.slice(prefix.length) || '/'
+    const routeKey = `${req.method ?? 'GET'} ${route
+      .replace(/\/memories\/[^/]+$/u, '/memories/:id')
+      .replace(/\/documents\/[^/]+$/u, '/documents/:id')
+      .replace(/\/operations\/[^/]+$/u, '/operations/:id')}`
+    bump(routeKey)
+
+    if (req.method === 'POST' && route === '/memories') {
+      const payload = await body(req)
+      const operationId = payload?.operation_id
+      const items = Array.isArray(payload?.items) ? payload.items : []
+      const first = record(items.length === 1 ? items[0] : undefined) ? items[0] : undefined
+      const tag = exactTags(first?.tags)
+      const documentId = first?.document_id
+      const revision = revisionOf(first?.metadata)
+      const content = first?.content
+      if (
+        typeof operationId !== 'string' ||
+        typeof documentId !== 'string' ||
+        typeof revision !== 'string' ||
+        typeof content !== 'string' ||
+        tag === undefined ||
+        payload?.async !== true
+      ) {
+        send(res, 400, { detail: 'invalid retain request' })
+        return
+      }
+      const createdAt = clock()
+      const item: FixtureItem = {
+        id: randomUUID(),
+        documentId,
+        tag,
+        text: content,
+        state: 'valid',
+        updatedAt: createdAt,
+        mentionedAt: createdAt,
+      }
+      documents.set(documentId, { id: documentId, tag, revision, items: [item] })
+      operations.set(operationId, { id: operationId, type: 'batch_retain', status: 'completed' })
+      send(res, 200, {
+        success: true,
+        bank_id: bank,
+        items_count: 1,
+        async: true,
+        operation_id: operationId,
+      })
+      return
+    }
+
+    const operationMatch = /^\/operations\/([^/]+)$/u.exec(route)
+    if (req.method === 'GET' && operationMatch) {
+      const id = decodeURIComponent(operationMatch[1] ?? '')
+      const operation = operations.get(id)
+      send(res, 200, {
+        operation_id: id,
+        operation_type: 'batch_retain',
+        status: operation?.status ?? 'not_found',
+      })
+      return
+    }
+
+    if (req.method === 'POST' && route === '/memories/recall') {
+      const payload = await body(req)
+      const tag = exactTags(payload?.tags)
+      if (tag === undefined || payload?.tags_match !== 'exact') {
+        stats.unscoped += 1
+        send(res, 400, { detail: 'exact scope tag is required' })
+        return
+      }
+      const query = typeof payload.query === 'string' ? payload.query.trim().toLowerCase() : ''
+      const tokens = query.split(/[^\p{L}\p{N}_.-]+/u).filter((token) => token.length >= 2)
+      const ranked = bankItems(tag)
+        .filter(({ item }) => item.state === 'valid')
+        .map(({ item, document }) => {
+          const text = item.text.toLowerCase()
+          const score =
+            query.length > 0 && text.includes(query)
+              ? 100
+              : tokens.filter((token) => text.includes(token)).length
+          return { item, document, score }
+        })
+        .filter(({ score }) => score > 0)
+        .sort(
+          (left, right) =>
+            right.score - left.score || right.item.updatedAt.localeCompare(left.item.updatedAt),
+        )
+      send(res, 200, {
+        results: ranked.map(({ item, document }) => ({
+          id: item.id,
+          text: item.text,
+          type: 'world',
+          tags: [item.tag],
+          document_id: item.documentId,
+          metadata: { grimoire_legend_revision: document.revision },
+        })),
+      })
+      return
+    }
+
+    if (req.method === 'GET' && route === '/memories/list') {
+      const tag = exactTags(url.searchParams.getAll('tags'))
+      if (tag === undefined || url.searchParams.get('tags_match') !== 'exact') {
+        stats.unscoped += 1
+        send(res, 400, { detail: 'exact scope tag is required' })
+        return
+      }
+      const limit = Number(url.searchParams.get('limit') ?? '100')
+      const offset = Number(url.searchParams.get('offset') ?? '0')
+      if (!Number.isInteger(limit) || limit < 0 || !Number.isInteger(offset) || offset < 0) {
+        send(res, 400, { detail: 'invalid page' })
+        return
+      }
+      const state = url.searchParams.get('state')
+      const documentId = url.searchParams.get('document_id')
+      const rows = bankItems(tag)
+        .filter(({ item }) => (state === null ? true : item.state === state))
+        .filter(({ item }) => (documentId === null ? true : item.documentId === documentId))
+        .sort((left, right) => right.item.updatedAt.localeCompare(left.item.updatedAt))
+      send(res, 200, {
+        items: rows
+          .slice(offset, offset + limit)
+          .map(({ item, document }) => itemRow(item, document)),
+        total: rows.length,
+        limit,
+        offset,
+      })
+      return
+    }
+
+    if (req.method === 'GET' && route === '/documents') {
+      const tag = exactTags(url.searchParams.getAll('tags'))
+      if (tag === undefined || url.searchParams.get('tags_match') !== 'exact') {
+        stats.unscoped += 1
+        send(res, 400, { detail: 'exact scope tag is required' })
+        return
+      }
+      const limit = Number(url.searchParams.get('limit') ?? '100')
+      const offset = Number(url.searchParams.get('offset') ?? '0')
+      const q = url.searchParams.get('q')
+      if (!Number.isInteger(limit) || limit < 0 || !Number.isInteger(offset) || offset < 0) {
+        send(res, 400, { detail: 'invalid page' })
+        return
+      }
+      const rows = [...documents.values()].filter(
+        (document) => document.tag === tag && (q === null || document.id.includes(q)),
+      )
+      send(res, 200, {
+        items: rows.slice(offset, offset + limit).map(documentRow),
+        total: rows.length,
+        limit,
+        offset,
+      })
+      return
+    }
+
+    const documentMatch = /^\/documents\/([^/]+)$/u.exec(route)
+    if (documentMatch) {
+      const id = decodeURIComponent(documentMatch[1] ?? '')
+      const document = documents.get(id)
+      if (req.method === 'GET') {
+        if (document === undefined) send(res, 404, { detail: 'document not found' })
+        else send(res, 200, documentRow(document))
+        return
+      }
+      if (req.method === 'DELETE') {
+        if (document === undefined) {
+          send(res, 404, { detail: 'document not found' })
+          return
+        }
+        const count = document.items.length
+        documents.delete(id)
+        send(res, 200, { success: true, document_id: id, memory_units_deleted: count })
+        return
+      }
+    }
+
+    const memoryMatch = /^\/memories\/([^/]+)$/u.exec(route)
+    if (req.method === 'PATCH' && memoryMatch) {
+      const id = decodeURIComponent(memoryMatch[1] ?? '')
+      const payload = await body(req)
+      const entry = [...documents.values()]
+        .flatMap((document) => document.items.map((item) => ({ item, document })))
+        .find(({ item }) => item.id === id)
+      if (entry === undefined) {
+        send(res, 404, { detail: 'memory not found' })
+        return
+      }
+      if (typeof payload?.text === 'string') {
+        entry.item.text = payload.text
+      } else if (payload?.state === 'invalidated') {
+        entry.item.state = 'invalidated'
+      } else {
+        send(res, 400, { detail: 'unsupported memory change' })
+        return
+      }
+      entry.item.updatedAt = clock()
+      send(res, 200, {
+        id: entry.item.id,
+        text: entry.item.text,
+        type: 'world',
+        document_id: entry.item.documentId,
+        tags: [entry.item.tag],
+        metadata: { grimoire_legend_revision: entry.document.revision },
+        state: entry.item.state,
+        edited_at: entry.item.updatedAt,
+      })
+      return
+    }
+
+    send(res, 404, { detail: 'unknown route' })
+  })
+
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address() as AddressInfo | null
+  if (address === null || typeof address === 'string')
+    throw new Error('fixture address unavailable')
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    bank,
+    stats: () => ({ ...stats, routes: { ...stats.routes } }) satisfies FixtureStats,
+    fail: () => {
+      failed = true
+    },
+    close: async () => {
+      const closed = once(server, 'close')
+      server.closeAllConnections()
+      server.close()
+      await closed
+    },
+  }
+}
+
+/**
+ * Owned loopback endpoint that consistently returns HTTP 503. The Hindsight
+ * transport classifies 503 as an availability fault, unlike fetch-blocked port
+ * 1 or an unrecognized transport rejection, so the fallback arm proves the
+ * real fallback path rather than a rejected request.
+ */
+export async function startHindsightFaultFixture(
+  bank = 'grimoire-bench',
+): Promise<HindsightFixture> {
+  const stats: FixtureStats = { calls: 0, routes: {}, unscoped: 0, versionChecks: 0 }
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const route = `${req.method ?? 'GET'} ${url.pathname}`
+    stats.calls += 1
+    stats.routes[route] = (stats.routes[route] ?? 0) + 1
+    res.writeHead(503, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ detail: 'synthetic availability outage' }))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address() as AddressInfo | null
+  if (address === null || typeof address === 'string')
+    throw new Error('fault fixture address unavailable')
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    bank,
+    stats: () => ({ ...stats, routes: { ...stats.routes } }) satisfies FixtureStats,
+    close: async () => {
+      const closed = once(server, 'close')
+      server.closeAllConnections()
+      server.close()
+      await closed
+    },
+  }
+}
