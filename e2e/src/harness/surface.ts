@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from './arguments.ts'
 import { REPO_ROOT } from './context.ts'
 import { readNdjson } from './events.ts'
 import { messageText } from './scripted.ts'
@@ -20,19 +21,17 @@ function requests(dir: string, runId: string) {
 }
 
 export function providerInputs(dir: string, runId: string) {
+  // oxlint-disable-next-line oxc/no-map-spread -- Attach the body without mutating the request-log entry.
   return requests(dir, runId).map((entry) => ({
     ...entry,
-    body: JSON.parse(fs.readFileSync(requestFile(dir, runId, entry.index), 'utf8')) as Request,
+    body: readProviderRequest(requestFile(dir, runId, entry.index)),
   }))
 }
 
 export function lastMessages(dir: string, runId: string, delegated: boolean) {
   const entry = requests(dir, runId).findLast((item) => Boolean(item.delegated) === delegated)
   assert(entry, delegated ? 'missing final child request' : 'missing final parent request')
-  return (
-    (JSON.parse(fs.readFileSync(requestFile(dir, runId, entry.index), 'utf8')) as Request)
-      .messages ?? []
-  )
+  return readProviderRequest(requestFile(dir, runId, entry.index)).messages ?? []
 }
 
 // A long result has only a prefix in dsh's JSON stream. Check its tail on
@@ -82,12 +81,8 @@ const markers = [
   'target_denied',
 ]
 interface Schema {
-  readonly type?: string
-  readonly properties?: Record<string, Schema>
-  readonly required?: string[]
-  readonly description?: string
-  readonly additionalProperties?: boolean
-  readonly items?: Schema
+  readonly properties?: Record<string, unknown>
+  readonly required?: readonly string[]
 }
 interface Tool {
   readonly name: string
@@ -96,9 +91,45 @@ interface Tool {
   readonly input_schema?: Schema
 }
 interface Request {
+  readonly model?: unknown
   readonly system?: unknown
   readonly messages?: readonly RawMessage[]
-  readonly tools?: readonly (Tool | { function: Tool })[]
+  readonly tools?: readonly unknown[]
+}
+
+function isRequest(value: unknown): value is Request {
+  return (
+    object(value) &&
+    (value.messages === undefined ||
+      (Array.isArray(value.messages) && value.messages.every(object))) &&
+    (value.tools === undefined || Array.isArray(value.tools))
+  )
+}
+
+export function readProviderRequest(file: string): Request {
+  const body: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert(isRequest(body), `invalid provider request: ${file}`)
+  return body
+}
+
+function isSchema(value: unknown): value is Schema {
+  return (
+    object(value) &&
+    (value.properties === undefined || object(value.properties)) &&
+    (value.required === undefined ||
+      (Array.isArray(value.required) &&
+        value.required.every((name: unknown) => typeof name === 'string')))
+  )
+}
+
+function isTool(value: unknown): value is Tool {
+  return (
+    object(value) &&
+    typeof value.name === 'string' &&
+    (value.description === undefined || typeof value.description === 'string') &&
+    (value.parameters === undefined || isSchema(value.parameters)) &&
+    (value.input_schema === undefined || isSchema(value.input_schema))
+  )
 }
 
 function text(content: unknown): string {
@@ -157,7 +188,9 @@ export function checkRequest(
     )
   const tools = new Map<string, Tool>()
   for (const entry of body.tools ?? []) {
+    assert(object(entry), 'provider tool entry is not an object')
     const tool = 'function' in entry ? entry.function : entry
+    assert(isTool(tool), 'invalid provider tool declaration')
     assert(!tools.has(tool.name), `duplicate tool: ${tool.name}`)
     tools.set(tool.name, tool)
   }
@@ -209,10 +242,14 @@ export function checkRequest(
   const executorSchema = executor?.parameters ?? executor?.input_schema
   assert.deepEqual(executorSchema?.required, ['code'], 'code_mode requires only code')
   const executorFields = executorSchema?.properties
+  // oxlint-disable-next-line unicorn/no-array-sort -- Sort the fresh property keys in place.
   assert.deepEqual(Object.keys(executorFields ?? {}).sort(), ['code', 'reset', 'timeout'])
-  assert.equal(executorFields?.code?.type, 'string')
-  assert.equal(executorFields?.reset?.type, 'boolean')
-  assert.match(executorFields?.timeout?.type ?? '', /^(integer|number)$/u)
+  const { code, reset, timeout } = executorFields ?? {}
+  assert(object(code) && object(reset) && object(timeout), 'invalid code_mode field schema')
+  assert.equal(code.type, 'string')
+  assert.equal(reset.type, 'boolean')
+  assert(typeof timeout.type === 'string', 'code_mode timeout schema has no type')
+  assert.match(timeout.type, /^(integer|number)$/u)
   const requiredOf = (name: string): readonly string[] => {
     const tool = tools.get(name)
     return (tool?.parameters ?? tool?.input_schema)?.required ?? []
@@ -234,6 +271,7 @@ export function checkRequest(
   if (memoryEnabled) {
     const fieldsOf = (name: string) => {
       const tool = tools.get(name)
+      // oxlint-disable-next-line unicorn/no-array-sort -- Sort the fresh property keys in place.
       return Object.keys((tool?.parameters ?? tool?.input_schema)?.properties ?? {}).sort()
     }
     assert.deepEqual(fieldsOf('recall'), ['limit', 'query', 'receipt', 'selector', 'target'])
@@ -259,18 +297,20 @@ export function checkRequest(
   const child = tools.get('subagent')
   const params = child?.parameters ?? child?.input_schema
   assert.deepEqual(params?.required?.toSorted(), ['description', 'permissions', 'prompt'])
-  assert.equal(params?.properties?.default_target?.type, 'string')
+  const defaultTarget = params?.properties?.default_target
+  assert(object(defaultTarget), 'missing subagent default target schema')
+  assert.equal(defaultTarget.type, 'string')
   const policy = params?.properties?.permissions
-  assert.equal(policy?.additionalProperties, false)
-  for (const list of ['allow', 'deny']) {
-    const rule = policy?.properties?.[list]
-    assert.equal(rule?.type, 'array')
-    assert.equal(rule?.items?.type, 'string')
+  assert(object(policy) && object(policy.properties), 'missing subagent permissions schema')
+  assert.equal(policy.additionalProperties, false)
+  const { allow, deny } = policy.properties
+  for (const rule of [allow, deny]) {
+    assert(object(rule) && object(rule.items), 'invalid subagent permission list schema')
+    assert.equal(rule.type, 'array')
+    assert.equal(rule.items.type, 'string')
   }
-  assert.match(
-    policy?.properties?.allow?.description ?? '',
-    /omitted allows every target before deny/u,
-  )
+  assert(object(allow) && typeof allow.description === 'string')
+  assert.match(allow.description, /omitted allows every target before deny/u)
 }
 
 /** Keep counts separate for first and later requests, including the final text turn. */
@@ -298,7 +338,7 @@ export function auditProviderSurface(
     const file = requestFile(logDir, runId, index)
     try {
       const memory = memoryEnabled ? (delegated ? 'child' : 'root') : 'disabled'
-      checkRequest(JSON.parse(fs.readFileSync(file, 'utf8')) as Request, mode, memory)
+      checkRequest(readProviderRequest(file), mode, memory)
     } catch (error) {
       throw new Error(`${file}: ${String(error)}`, { cause: error })
     }

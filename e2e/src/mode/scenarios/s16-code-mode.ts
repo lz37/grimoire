@@ -2,11 +2,12 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from '../../harness/arguments.ts'
 import { PACKAGE_ROOT } from '../../harness/context.ts'
 import { readNdjson, terminalFinal } from '../../harness/events.ts'
 import { homeOf } from '../../harness/profile.ts'
 import { isResultPath, parseResultReadHint } from '../../harness/result-hints.ts'
-import { correlatedResults } from '../../harness/scripted.ts'
+import { correlatedResults, parseJsonObject } from '../../harness/scripted.ts'
 import { lastMessages } from '../../harness/surface.ts'
 import { waitLog } from '../../harness/wait.ts'
 import { CONTEXT, NODES, ROOT_A, ROOT_B } from '../config.ts'
@@ -202,7 +203,7 @@ export const s16CodeMode: Scenario = {
     const [summary, importAttempt, large, first, tail, listed] = child
     const hint = parseResultReadHint(large.content)
     assert(hint && isResultPath(hint.path), 'aggregate overflow must have a durable result address')
-    const payload = JSON.parse(summary.content)
+    const payload = parseJsonObject(summary.content)
     const [pinned, closed, reopened] = parent.filter(({ tool }) => tool === 'code_mode')
     const [foreign, foreignList] = parent.filter(({ tool }) => tool === 'read')
     const deny = /target_denied|outside this agent's permissions/iu
@@ -216,17 +217,25 @@ export const s16CodeMode: Scenario = {
     ])
     assert.deepEqual(payload.endpoints, ['left-endpoint code_mode', 'right-endpoint code_mode'])
     assert.deepEqual(payload.globals, ['undefined', 'undefined', 'undefined', 'undefined'])
-    assert.equal(payload.outside.length, 4)
-    for (const rejection of payload.outside) assert.match(rejection, deny)
+    const { outside, reenter, routedRead, pagedRead, conflict, discovery: catalog } = payload
+    assert(Array.isArray(outside), 'missing out-of-scope call results')
+    assert.equal(outside.length, 4)
+    for (const rejection of outside) {
+      assert(typeof rejection === 'string', 'invalid out-of-scope call result')
+      assert.match(rejection, deny)
+    }
+    assert(typeof reenter === 'string' && typeof routedRead === 'string')
+    assert(typeof pagedRead === 'string' && typeof conflict === 'string')
     assert.match(
-      payload.reenter,
+      reenter,
       /not a function|recurs|not (?:available|exposed|allowed)|unknown|unsupported/iu,
     )
-    assert.match(payload.routedRead, /target|bad_frame|invalid/iu)
-    assert.match(payload.pagedRead, /selector|bad_frame|invalid/iu)
-    assert.match(payload.conflict, /stale|precondition|changed/iu)
+    assert.match(routedRead, /target|bad_frame|invalid/iu)
+    assert.match(pagedRead, /selector|bad_frame|invalid/iu)
+    assert.match(conflict, /stale|precondition|changed/iu)
     assert.equal(payload.exit, 17)
-    const { mcpSdk, mcpExample, ...discovery } = payload.discovery
+    assert(object(catalog), 'missing Code Mode discovery evidence')
+    const { mcpSdk, mcpExample, ...discovery } = catalog
     assert.deepEqual(discovery, {
       shell: true,
       fs: true,
@@ -237,7 +246,7 @@ export const s16CodeMode: Scenario = {
       mcpName: 'code_mode',
       mcpExtra: true,
     })
-    assert.equal(typeof mcpSdk, 'string', 'MCP description omitted the Familiar SDK declaration')
+    assert(typeof mcpSdk === 'string', 'MCP description omitted the Familiar SDK declaration')
     assert(mcpSdk.includes('type McpCatalogTarget'))
     assert(mcpSdk.includes(`${JSON.stringify(server)}: {`))
     assert(mcpSdk.includes('"code_mode"(input:'))
@@ -250,6 +259,7 @@ export const s16CodeMode: Scenario = {
       [NODES.a, ROOT_A, 'left', aText, payload.aShell],
       [NODES.b, ROOT_B, 'right', bText, payload.bShell],
     ] as const) {
+      assert(object(output), `missing ${tag} shell receipt`)
       assert.equal(output.exit_code, 0)
       assert.equal(output.stdout, `home=${homeOf(node)}\n${root}\n${text}`)
       const calls = readNdjson<{
@@ -281,8 +291,9 @@ export const s16CodeMode: Scenario = {
     assert(!foreignList.content.includes(hint.path))
     assert(pinned.content.includes('first-crlf'))
     assert.equal(closed.content, 'target_invalid')
-    assert.equal(JSON.parse(reopened.content).stale, 'precondition_failed')
-    assert.equal(JSON.parse(reopened.content).fresh, 'replacement component\n')
+    const reopenedResult = parseJsonObject(reopened.content)
+    assert.equal(reopenedResult.stale, 'precondition_failed')
+    assert.equal(reopenedResult.fresh, 'replacement component\n')
     return [
       [
         first.args.code ===

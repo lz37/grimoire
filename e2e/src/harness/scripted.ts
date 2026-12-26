@@ -1,6 +1,8 @@
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
+import { object as record } from './arguments.ts'
+
 export interface ScriptCall {
   readonly tool: string
   readonly args?: unknown
@@ -79,8 +81,10 @@ export type ScriptedTransform = (
 
 export type ScriptedTransforms = Readonly<Record<string, ScriptedTransform>>
 
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+export function parseJsonObject(content: string): Record<string, unknown> {
+  const value: unknown = JSON.parse(content)
+  if (!record(value)) throw new Error('expected a JSON object')
+  return value
 }
 
 export function messageText(message: RawMessage): string {
@@ -295,6 +299,7 @@ export async function loadTransforms(specifier: string): Promise<ScriptedTransfo
   const transforms: Record<string, ScriptedTransform> = {}
   for (const [name, fn] of Object.entries(table)) {
     if (typeof fn !== 'function') continue
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Trusted ESM supplies the callable; the provider validates its result.
     transforms[name] = fn as ScriptedTransform
   }
   if (Object.keys(transforms).length === 0)

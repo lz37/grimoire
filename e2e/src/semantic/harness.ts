@@ -6,6 +6,7 @@ import path from 'node:path'
 import { createArcanist, MemoryAgentAccessStore } from 'arcanist'
 import { parseTrustedKeys, SigilHub } from 'sigil'
 
+import { object } from '../harness/arguments.ts'
 import { start } from '../harness/process.ts'
 import {
   configOf,
@@ -121,9 +122,7 @@ const silentLog: SigilLogger = {
 }
 
 function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+  return object(value) ? value : undefined
 }
 
 function arrayOf(value: unknown): readonly unknown[] {
@@ -134,9 +133,14 @@ async function waitOnline(hub: SigilHub, alias: string): Promise<void> {
   const deadline = Date.now() + 15_000
   while (Date.now() < deadline) {
     if (hub.registry.findByName(alias)?.status === 'online') return
+    // oxlint-disable-next-line no-await-in-loop -- poll the node registry until online
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
   throw new Error(`node ${alias} did not authenticate`)
+}
+
+async function outside(): Promise<never> {
+  throw new Error('Unexpected non-workspace operation')
 }
 
 function seedWorkspace(
@@ -319,11 +323,18 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
   const logFiles: fs.WriteStream[] = []
   let activeHub: SigilHub | undefined
   try {
-    for (const node of nodes) {
-      const key = await ensureIdentity(node, CONTEXT.weaved, url)
-      writeNodeConfig(node, { url, description: 'semantic fixture node', machine: 'semantic-lab' })
-      trusted.push(...parseTrustedKeys([{ name: node.alias, key }]))
-    }
+    const identities = await Promise.all(
+      nodes.map(async (node) => {
+        const key = await ensureIdentity(node, CONTEXT.weaved, url)
+        writeNodeConfig(node, {
+          url,
+          description: 'semantic fixture node',
+          machine: 'semantic-lab',
+        })
+        return { name: node.alias, key }
+      }),
+    )
+    trusted.push(...parseTrustedKeys(identities))
 
     const hub = new SigilHub({
       trusted,
@@ -348,7 +359,7 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
       child.stderr?.pipe(log)
       processes.push({ alias: node.alias, dir: node.dir, process: child })
     }
-    for (const node of nodes) await waitOnline(hub, node.alias)
+    await Promise.all(nodes.map((node) => waitOnline(hub, node.alias)))
 
     const bindingLog: BindingObservation[] = []
     const rpc: RpcPort = {
@@ -391,9 +402,6 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
       nodeId: (name) => hub.registry.findByName(name)?.node_id,
       onlineGeneration: (id) => hub.registry.onlineGeneration(id),
       resultRetention: (id) => hub.registry.resultRetention(id),
-    }
-    const outside = async (): Promise<never> => {
-      throw new Error('Unexpected non-workspace operation')
     }
     const global: GlobalStorePort = {
       list: outside,
@@ -500,6 +508,7 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
     ]
     let invisibleOpened = false
     for (const workspace of workspaces) {
+      // oxlint-disable-next-line no-await-in-loop -- open workspaces in declared order before semantic queries
       const opened = await call('setup', 'ws_open', {
         target: `node:${workspace.node}`,
         path: workspace.root,
@@ -553,6 +562,7 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
     const reads: { path: string; line: number; column: number; content: string }[] = []
     const owners: OwnerObservation[] = []
     for (const location of locations) {
+      // oxlint-disable-next-line no-await-in-loop -- read reference lines in sorted order
       const line = await call('semantic', 'read', {
         target: 'ws:alpha',
         path: location.path,
@@ -562,6 +572,7 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
       if (typeof content !== 'string')
         throw new Error('Reference read returned no text: ' + line.text)
       reads.push({ ...location, content })
+      // oxlint-disable-next-line no-await-in-loop -- owner call consumes the line just read
       const owner = await call('semantic', 'mcp_tool_call', {
         target: 'ws:alpha',
         server: 'owner',

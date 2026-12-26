@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 
+import { object } from '../harness/arguments.ts'
 import { correlatedResults } from '../harness/scripted.ts'
 import { providerInputs } from '../harness/surface.ts'
 import { assertSdk, memoryBlocks } from '../mode/memory-evidence.ts'
@@ -45,8 +46,11 @@ export async function memoryFaults(test: Case) {
       raw += chunk
     })
     request.on('end', () => {
-      hit.body = JSON.parse(raw) as Record<string, unknown>
-      const query = hit.body.query
+      const parsed: unknown = JSON.parse(raw)
+      assert(object(parsed), 'memory recall request body must be an object')
+      const body = parsed
+      hit.body = body
+      const query = body.query
       if (query === task) {
         const received = performance.now()
         response.once('close', () => {
@@ -105,7 +109,9 @@ export async function memoryFaults(test: Case) {
       ({ args }) => args.query === unavailable || args.query === empty,
     ))
       assertSdk(rows, call)
-    const queryHits = hits.filter(({ method, path }) => method === 'POST' && path === endpoint)
+    const queryHits = hits.filter(
+      ({ method, path: requestPath }) => method === 'POST' && requestPath === endpoint,
+    )
     assert.deepEqual(
       queryHits.map(({ body }) => body?.query),
       [task, denied, unavailable, empty],

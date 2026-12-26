@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 
-import { toolArguments } from '../harness/arguments.ts'
+import { object, toolArguments } from '../harness/arguments.ts'
 import { forwardLocal, LIVE_MEMORY_LIMIT } from '../harness/live-provider.ts'
 import {
   auditTools,
@@ -21,6 +21,7 @@ import {
 
 import type { LiveModel } from '../harness/live-provider.ts'
 import type {
+  RawMessage,
   ScriptBranch,
   ScriptStep,
   ScriptedTransforms,
@@ -48,6 +49,7 @@ if (
 
 const port = Number(portText)
 const gate = process.env.E2E_GATE
+// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- trusted scenario JSON written by the harness
 const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8')) as ProviderScenario
 // Runtime plugin loading: the trusted module path comes from harness code, never
 // from scenario JSON, request bodies or model output. A scenario only names an
@@ -102,6 +104,7 @@ async function waitForGate(): Promise<void> {
   if (gate === undefined) return
   for (let at = 0; at < 600; at += 1) {
     if (fs.existsSync(gate)) return
+    // oxlint-disable-next-line no-await-in-loop -- poll for the harness-created gate file
     await sleep(50)
   }
   throw new Error(`gate ${gate} did not appear within 30s`)
@@ -162,16 +165,8 @@ function textChunks(model: string, text: string): Record<string, unknown>[] {
   ]
 }
 
-interface Message {
-  readonly role: string
-  readonly content: string | readonly { text?: string }[] | null
-  readonly tool_call_id?: string
-  readonly name?: string
-  readonly tool_calls?: unknown
-}
-
 /** Only a tool result or an actual completion message can supply a continuation. */
-function substitute(value: unknown, messages: readonly Message[]): unknown {
+function substitute(value: unknown, messages: readonly RawMessage[]): unknown {
   const tool = messages.findLast((message) => message.role === 'tool')
   const latest = tool === undefined ? '' : messageText(tool)
   const discoveredTarget = (pattern: RegExp): string => {
@@ -265,21 +260,19 @@ type ResolvedStep =
   | { readonly kind: 'text'; readonly text: string }
 
 function checkedCalls(value: unknown, label: string): readonly ResolvedCall[] {
-  if (!Array.isArray(value) || value.length === 0)
-    throw new Error(`${label} must be a non-empty array`)
-  return value.map((call, position) => {
-    if (typeof call !== 'object' || call === null)
-      throw new Error(`${label}[${position}] requires a string tool`)
-    const tool = 'tool' in call ? call.tool : undefined
+  const calls: readonly unknown[] = Array.isArray(value) ? value : []
+  if (calls.length === 0) throw new Error(`${label} must be a non-empty array`)
+  return calls.map((call, position) => {
+    if (!object(call)) throw new Error(`${label}[${position}] requires a string tool`)
+    const tool = call['tool']
     if (typeof tool !== 'string') throw new Error(`${label}[${position}] requires a string tool`)
-    const args = 'args' in call ? call.args : undefined
-    return { tool, args }
+    return { tool, args: call['args'] }
   })
 }
 
 async function resolveStep(
   step: ScriptStep,
-  messages: readonly Message[],
+  messages: readonly RawMessage[],
   context: () => TransformContext,
   registry: ScriptedTransforms,
 ): Promise<ResolvedStep> {
@@ -353,14 +346,17 @@ const server = http.createServer(async (req, res) => {
   let body: Record<string, unknown>
   try {
     const parsed: unknown = JSON.parse(bodyText)
-    if (typeof parsed !== 'object' || parsed === null) throw new Error('not an object')
-    body = parsed as Record<string, unknown>
+    if (!object(parsed)) throw new Error('not an object')
+    body = parsed
   } catch {
     res.writeHead(400).end()
     return
   }
   const model = typeof body.model === 'string' ? body.model : 'grimoire-smoke'
-  const messages = (body.messages ?? []) as Message[]
+  const rawMessages = body.messages
+  const messages: readonly RawMessage[] = Array.isArray(rawMessages)
+    ? rawMessages.filter((message): message is RawMessage => object(message))
+    : []
   const serialized = JSON.stringify(messages)
   const tools = Array.isArray(body.tools) ? body.tools.length : 0
   const isTitle = /Create a concise title/iu.test(serialized) || tools === 0

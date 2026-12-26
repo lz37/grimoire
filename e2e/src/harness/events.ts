@@ -1,5 +1,7 @@
 import fs from 'node:fs'
 
+import { object } from './arguments.ts'
+
 /** The dsh `--json` event stream: one object per line, a truncated tail allowed. */
 export interface DshEvent {
   readonly type?: string
@@ -79,6 +81,7 @@ export function readNdjson<T>(file: string): T[] {
   for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
     if (line.trim().length === 0) continue
     try {
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The caller supplies the type of its known log producer.
       entries.push(JSON.parse(line) as T)
     } catch {
       // a truncated tail is not an entry
@@ -171,9 +174,7 @@ export function terminalFinal(events: readonly DshEvent[]): DshEvent | undefined
 export function valueOf(row: ToolRow): Record<string, unknown> | undefined {
   try {
     const value: unknown = JSON.parse(row.result)
-    return typeof value === 'object' && value !== null
-      ? (value as Record<string, unknown>)
-      : undefined
+    return object(value) ? value : undefined
   } catch {
     return undefined
   }

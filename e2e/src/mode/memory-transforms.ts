@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from '../harness/arguments.ts'
 import { waitLog } from '../harness/wait.ts'
 
 import { localRecall, reference } from './memory-evidence.ts'
@@ -10,12 +11,14 @@ import type { ScriptedTransforms } from '../harness/scripted.ts'
 
 export const transforms: ScriptedTransforms = {
   withReference({ results, input }) {
-    const { from, tool, args, text } = input as {
-      from: 'retain' | 'recall' | 'memory_edit'
-      tool: string
-      args: Record<string, unknown>
-      text?: string
-    }
+    assert(object(input), 'withReference needs an input object')
+    const { from, tool, args, text } = input
+    assert(
+      from === 'retain' || from === 'recall' || from === 'memory_edit',
+      'invalid reference source',
+    )
+    assert(typeof tool === 'string' && object(args), 'invalid reference call')
+    assert(text === undefined || typeof text === 'string', 'invalid reference text')
     for (let index = results.length - 1; index >= 0; index--) {
       const result = results[index]
       if (result.tool !== from) continue
@@ -27,8 +30,8 @@ export const transforms: ScriptedTransforms = {
     }
     throw new Error(`missing ${from} memory reference`)
   },
-  forceWrites({ latest, input }) {
-    const target = String(input)
+  forceWrites({ latest, input: target }) {
+    assert(typeof target === 'string', 'forced memory calls need a target')
     assert.equal(latest[0]?.tool, 'recall')
     const ref = reference(localRecall(latest[0].content)[0])
     return {
@@ -41,7 +44,13 @@ export const transforms: ScriptedTransforms = {
     }
   },
   waitForBranch({ results, input }) {
-    const { index, release } = input as { index: number; release?: string }
+    assert(object(input), 'waitForBranch needs an input object')
+    const { index, release } = input
+    assert(
+      typeof index === 'number' && Number.isInteger(index) && index >= 0,
+      'invalid branch index',
+    )
+    assert(release === undefined || typeof release === 'string', 'invalid branch release path')
     const started = results.filter(({ tool }) => tool === 'subagent')
     const id = /started subagent ([\w.-]+)/u.exec(started[index]?.content ?? '')?.[1]
     assert(id, `missing actual delegation receipt ${index}`)
@@ -49,32 +58,51 @@ export const transforms: ScriptedTransforms = {
     return { tool: 'wait', args: { subagents: [id], timeout: 15_000 } }
   },
   async reportAfterGate({ input }) {
-    const { gate, report } = input as { gate: string; report: string }
+    assert(object(input), 'reportAfterGate needs an input object')
+    const { gate, report } = input
+    assert(
+      typeof gate === 'string' && typeof report === 'string',
+      'invalid delegation gate or report',
+    )
     await waitLog(gate, 'released', 'delegation gate', 20_000)
     return { text: report }
   },
   driftRemote({ input }) {
-    const { root, remote, target } = input as { root: string; remote: string; target: string }
+    assert(object(input), 'driftRemote needs an input object')
+    const { root, remote, target } = input
+    assert(
+      typeof root === 'string' && typeof remote === 'string' && typeof target === 'string',
+      'invalid checkout path, remote or recall target',
+    )
     fs.writeFileSync(path.join(root, '.git', 'config'), `[remote "origin"]\n\turl = ${remote}\n`)
     return { tool: 'recall', args: { target, selector: ['raw'] } }
   },
   swapCheckout({ input }) {
-    const { root, replacement, node, name } = input as {
-      root: string
-      replacement: string
-      node: string
-      name: string
-    }
+    assert(object(input), 'swapCheckout needs an input object')
+    const { root, replacement, node, name } = input
+    assert(
+      typeof root === 'string' &&
+        typeof replacement === 'string' &&
+        typeof node === 'string' &&
+        typeof name === 'string',
+      'invalid replacement checkout or workspace target',
+    )
     fs.renameSync(root, `${replacement}-original`)
     fs.renameSync(replacement, root)
     return { tool: 'ws_open', args: { target: node, path: root, name } }
   },
-  nodeInfoPage({ latest, input }) {
+  nodeInfoPage({ latest, input: target }) {
+    assert(typeof target === 'string', 'node_info continuation needs a target')
     assert.equal(latest[0]?.tool, 'node_info')
     const selector = /^next: node_info \{[^\n]*selector: (\[[^\n]+\]) \}$/mu.exec(
       latest[0].content,
     )?.[1]
     assert(selector, 'node_info did not supply a continuation')
-    return { tool: 'node_info', args: { target: input, selector: JSON.parse(selector) } }
+    const page: unknown = JSON.parse(selector)
+    assert(
+      Array.isArray(page) && page.every((part: unknown) => typeof part === 'string'),
+      'node_info continuation selector must be an array of strings',
+    )
+    return { tool: 'node_info', args: { target, selector: page } }
   },
 }

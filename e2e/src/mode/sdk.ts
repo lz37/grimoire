@@ -199,20 +199,25 @@ export async function driveSdk(options: Options): Promise<DshEvent[]> {
   try {
     for (const turn of options.turns) {
       if (!sdk || turn.restart) {
+        // oxlint-disable-next-line no-await-in-loop -- Shut down the old host before reusing its port.
         await sdk?.shutdown()
+        // oxlint-disable-next-line no-await-in-loop -- Apply this turn's boot configuration before launch.
         await options.beforeBoot(turn)
         sdk = launch(options, ++boot, receipts)
+        // oxlint-disable-next-line no-await-in-loop -- Initialize this SDK process before waiting for host readiness.
         await sdk.request('initialize', {
           cwd: options.cwd,
           provider: 'local',
           model: 'grimoire-smoke',
         })
+        // oxlint-disable-next-line no-await-in-loop -- Reconnect fixture nodes before prompting this host.
         await options.hostReady(boot)
         sessionId = ''
       }
       if (turn.compact) {
         assert(sessionId && !turn.fresh, 'compact needs the previous live Session')
-        const start = receipts.length
+        const compactStart = receipts.length
+        // oxlint-disable-next-line no-await-in-loop -- Compact the existing session before its next prompt.
         const command = await sdk.request('session/query', {
           sessionId,
           contentBlocks: [{ type: 'text', text: '/compact' }],
@@ -226,9 +231,10 @@ export async function driveSdk(options: Options): Promise<DshEvent[]> {
             typeof execution.result.sourceEventSeq === 'number',
           '/compact did not commit a summary',
         )
+        // oxlint-disable-next-line no-await-in-loop -- Read committed compaction events before checking the lifecycle.
         await sdk.request('session/wait', { sessionId })
         const lifecycle = receipts
-          .slice(start)
+          .slice(compactStart)
           .filter((row) => row.sessionId === sessionId && row.type?.startsWith('compaction/'))
         assert.deepEqual(
           lifecycle.map((row) => row.type),
@@ -239,14 +245,16 @@ export async function driveSdk(options: Options): Promise<DshEvent[]> {
         for (const event of lifecycle) assert.equal(event.commandId, execution.commandId)
       }
       if (!sessionId || turn.fresh) sessionId = `session-${randomUUID()}`
-      const start = receipts.length
+      const turnStart = receipts.length
+      // oxlint-disable-next-line no-await-in-loop -- Prompts share the SDK reply stream and session history.
       const { messageId } = await sdk.request('session/prompt', {
         sessionId,
         contentBlocks: [{ type: 'text', text: turn.prompt }],
       })
       assert.equal(typeof messageId, 'string', 'SDK prompt was not acknowledged')
+      // oxlint-disable-next-line no-await-in-loop -- Consume the committed turn before advancing to the next prompt.
       await sdk.request('session/wait', { sessionId })
-      const current = receipts.slice(start).filter((row) => row.sessionId === sessionId)
+      const current = receipts.slice(turnStart).filter((row) => row.sessionId === sessionId)
       assert(
         current.some((row) => row.type === 'user/message' && row.related === messageId),
         'prompt was not committed',

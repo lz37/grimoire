@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { object } from '../harness/arguments.ts'
 import { PACKAGE_ROOT } from '../harness/context.ts'
 import { finalText, readNdjson, terminalFinal, toolOutcomes } from '../harness/events.ts'
 import { isListening, waitPort } from '../harness/ports.ts'
@@ -114,13 +115,21 @@ async function stop(proc: ChildProcess | undefined) {
   clearTimeout(timer)
 }
 
+function requestMessages(body: string): readonly RawMessage[] {
+  const parsed: unknown = JSON.parse(body)
+  if (!object(parsed)) throw new Error('provider request carries no message array')
+  const messages = parsed['messages']
+  if (!Array.isArray(messages)) throw new Error('provider request carries no message array')
+  return messages.filter((message): message is RawMessage => object(message))
+}
+
 export function requests(id: string) {
   const dir = path.join(logRoot, id)
   return readNdjson<ProviderEntry>(path.join(dir, `${id}-requests.ndjson`))
     .filter((row) => row.kind !== 'title')
     .map(({ index }) => {
       const body = fs.readFileSync(path.join(dir, `${id}-request-${String(index)}.json`), 'utf8')
-      const { messages } = JSON.parse(body) as { messages: { role: string; content: unknown }[] }
+      const messages = requestMessages(body)
       return messages.filter((m) => m.role === 'user').map((m) => JSON.stringify(m.content))
     })
 }
@@ -132,16 +141,15 @@ export function providerRequests(id: string, delegated: boolean) {
     .filter((row) => row.kind !== 'title' && Boolean(row.delegated) === delegated)
     .map(({ index }) => {
       const body = fs.readFileSync(path.join(dir, `${id}-request-${String(index)}.json`), 'utf8')
-      const { messages } = JSON.parse(body) as { messages: RawMessage[] }
-      return { index, messages }
+      return { index, messages: requestMessages(body) }
     })
 }
 
 export async function execute(test: Case): Promise<ToolRow[]> {
   const { id, dir, host, steps } = test
   const logs = path.join(logRoot, id)
-  for (const port of [PROVIDER_PORT, SIGIL_PORT])
-    assert(!(await isListening(port)), `busy port ${port}`)
+  assert(!(await isListening(PROVIDER_PORT)), `busy port ${PROVIDER_PORT}`)
+  assert(!(await isListening(SIGIL_PORT)), `busy port ${SIGIL_PORT}`)
   const node = { alias: 'net-node', dir: path.join(dir, 'node') }
   const url = sigilUrl(SIGIL_PORT)
   const trusted = []

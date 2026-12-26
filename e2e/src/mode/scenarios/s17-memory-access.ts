@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import path from 'node:path'
 
+import { object } from '../../harness/arguments.ts'
 import { PACKAGE_ROOT } from '../../harness/context.ts'
 import { readNdjson } from '../../harness/events.ts'
-import { correlatedResults, messageText } from '../../harness/scripted.ts'
+import { correlatedResults, messageText, parseJsonObject } from '../../harness/scripted.ts'
 import { providerInputs } from '../../harness/surface.ts'
 import { CONTEXT, NODES, ROOT_A, ROOT_B } from '../config.ts'
 import { put } from '../fixtures.ts'
@@ -73,18 +74,15 @@ const fault = `async (run) => {
   catch (error) { return { code: error.code ?? null, message: error.message, data: error.data ?? null }; }
 }`
 
-interface GuestFault {
-  readonly code: string | null
-  readonly message: string
-  readonly data: unknown
-}
-
-function assertMissingMethod(error: GuestFault) {
+function assertMissingMethod(error: unknown) {
+  assert(object(error), 'missing Code Mode refusal')
   assert.equal(error.code, null, 'unexposed method must not dispatch')
+  assert(typeof error.message === 'string', 'missing Code Mode refusal message')
   assert.match(error.message, /not a function/u)
 }
 
-function assertStaleReceiver(error: GuestFault) {
+function assertStaleReceiver(error: unknown) {
+  assert(object(error), 'missing stale receiver refusal')
   assert.equal(error.code, 'precondition_failed')
   assert.deepEqual(error.data, { reason: 'stale_registration', dispatched: false })
 }
@@ -314,22 +312,22 @@ return {
       ({ tool }) => tool === 'code_mode',
     )
     assertSdk(rows, manualWrite)
-    const manualResult = JSON.parse(manualWrite.content)
+    const manualResult = parseJsonObject(manualWrite.content)
     assert.deepEqual(manualResult.visible, WRITES)
     assert.deepEqual(
       reference(manualResult.receipt),
       reference(localRecall(find('recall', manual)[0].content)[0]),
     )
-    const undiscoverable = JSON.parse(unbound.content)
+    const undiscoverable = parseJsonObject(unbound.content)
     assert.equal(undiscoverable.recall, false)
     assertMissingMethod(undiscoverable.error)
     assert.deepEqual(JSON.parse(pinned.content), [shared])
     for (const call of [stale, restoredCode, reopenedCode]) assertSdk(rows, call)
-    const rejectedReceiver = JSON.parse(stale.content)
+    const rejectedReceiver = parseJsonObject(stale.content)
     assert.equal(rejectedReceiver.recall, false)
     assertMissingMethod(rejectedReceiver.fresh)
     assertStaleReceiver(rejectedReceiver.held)
-    const repaired = JSON.parse(restoredCode.content)
+    const repaired = parseJsonObject(restoredCode.content)
     assert.deepEqual(repaired.fresh, [{ ...sharedRef, text: shared }])
     assertStaleReceiver(repaired.held)
     assertStaleReceiver(JSON.parse(reopenedCode.content))
@@ -349,25 +347,30 @@ return {
       const onWire = childCalls.find(({ tool }) => tool === 'code_mode')!
       assertSdk(rows, onWire)
       if (branch < 3) {
-        const result = JSON.parse(onWire.content)
-        assert.equal(result.result.source, 'local')
+        const evidence = parseJsonObject(onWire.content)
+        const { result, hidden, errors } = evidence
+        assert(object(result) && Array.isArray(result.items), 'invalid Code Mode recall receipt')
+        assert.equal(result.source, 'local')
         assert.deepEqual(
-          result.result.items.map(({ text, actions }: { text: string; actions: string[] }) => [
-            text,
-            actions,
-          ]),
+          result.items.map((item: unknown) => {
+            assert(object(item), 'invalid Code Mode memory record')
+            return [item.text, item.actions]
+          }),
           [[[globalOnly, shared, nodeOnly][branch], []]],
         )
-        assert.deepEqual(result.arguments, ['limit', 'query', 'receipt'])
-        assert.equal(result.recall, true)
-        assert.deepEqual(result.writers, [])
-        assert.equal(result.hidden.code, 'bad_frame')
-        assert.deepEqual(result.hidden.data, { reason: 'invalid_arguments', field: 'name' })
-        assert.match(result.hidden.message, /method retain is not available/u)
-        assert.equal(result.errors.length, WRITES.length)
-        for (const error of result.errors) assertMissingMethod(error)
+        assert.deepEqual(evidence.arguments, ['limit', 'query', 'receipt'])
+        assert.equal(evidence.recall, true)
+        assert.deepEqual(evidence.writers, [])
+        assert(object(hidden), 'missing hidden method refusal')
+        assert.equal(hidden.code, 'bad_frame')
+        assert.deepEqual(hidden.data, { reason: 'invalid_arguments', field: 'name' })
+        assert(typeof hidden.message === 'string')
+        assert.match(hidden.message, /method retain is not available/u)
+        assert(Array.isArray(errors), 'missing Code Mode write refusals')
+        assert.equal(errors.length, WRITES.length)
+        for (const error of errors) assertMissingMethod(error)
       } else {
-        const error = JSON.parse(onWire.content)
+        const error = parseJsonObject(onWire.content)
         if (error.code !== 'target_denied') assertMissingMethod(error)
       }
       const forced = childCalls.filter((call) => WRITES.some((name) => name === call.tool))
@@ -426,12 +429,7 @@ return {
       const memory = memoryBlocks(body.messages).join('\n')
       assert(!memory.includes(privateFork) && !memory.includes(globalOnly))
     }
-    assert.match(
-      calls(2)
-        .filter(({ tool }) => tool === 'recall')
-        .at(-1)!.content,
-      TARGET_DENIED,
-    )
+    assert.match(calls(2).findLast(({ tool }) => tool === 'recall')!.content, TARGET_DENIED)
     for (const { body } of branches(3)) assert.deepEqual(memoryBlocks(body.messages), [])
     assert.match(calls(3)[0].content, TARGET_DENIED)
     const lastRoot = branches().at(-1)?.body.messages ?? []

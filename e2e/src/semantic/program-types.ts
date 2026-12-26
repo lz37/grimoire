@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from '../harness/arguments.ts'
+
 import type { CallContext } from 'arcanist'
 
 export type ProgramContext = NonNullable<CallContext['program']>
@@ -276,10 +278,7 @@ export interface ProgramExerciseInput {
 
 export function observed(produced: ProgramResult): Observed {
   const candidate = produced.program
-  const record =
-    typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate)
-      ? (candidate as Record<string, unknown>)
-      : undefined
+  const record = recordOf(candidate)
   const status = record?.['status']
   const program: ProgramData | undefined =
     status === 'complete' || status === 'partial' || status === 'limit'
@@ -300,9 +299,7 @@ export function observed(produced: ProgramResult): Observed {
 }
 
 export function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+  return object(value) ? value : undefined
 }
 
 export function arrayOf(value: unknown): readonly unknown[] {

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 
 import { ProgramBudget } from 'arcanist'
 
+import { object } from '../harness/arguments.ts'
+
 import type { Produced, ResultEntry, ResultIndexStore, RpcPort } from 'arcanist'
 
 import type { ProgramContext } from './program-types.ts'
@@ -15,6 +17,10 @@ type Call = (
 
 function size(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value))
+}
+
+function recordOf(value: unknown): Record<string, unknown> | undefined {
+  return object(value) ? value : undefined
 }
 
 /** Measure decoded RPC payloads, not framing, TCP traffic or filesystem overhead. */
@@ -43,13 +49,14 @@ export function resultTransfer(transport: RpcPort) {
     ) {
       const reply = await transport.request<T>(node, method, params, options)
       if (recording) {
-        const text = (reply as { text?: string }).text
+        const record = recordOf(reply)
+        const text = record?.['text']
         requests.push({
           node,
           method,
-          selector: (params as { selector?: unknown }).selector,
+          selector: recordOf(params)?.['selector'],
           responseBytes: size(reply),
-          bodyBytes: text === undefined ? 0 : Buffer.byteLength(text),
+          bodyBytes: typeof text === 'string' ? Buffer.byteLength(text) : 0,
         })
       }
       return reply
@@ -78,6 +85,7 @@ export function resultTransfer(transport: RpcPort) {
       const receipts: NonNullable<NonNullable<Produced['execution']>['stored']>[] = []
       const entriesBefore = store.load(agent)
       for (const workspace of ['alpha', 'beta']) {
+        // oxlint-disable-next-line no-await-in-loop -- produce receipts in asserted request order
         const output = await run('produce', 'shell', {
           target: `ws:${workspace}`,
           command: `awk 'BEGIN { for (i=1;i<=4096;i++) printf "${workspace}-%05d-0123456789abcdef\\n",i }'`,
@@ -102,17 +110,20 @@ export function resultTransfer(transport: RpcPort) {
       for (const receipt of receipts) assert(list.text?.includes(receipt.path))
       for (const [i, receipt] of receipts.entries()) {
         const workspace = i === 0 ? 'alpha' : 'beta'
+        // oxlint-disable-next-line no-await-in-loop -- read pages in the asserted request order
         const tail = await run('tail', 'read', receipt)
         assert(
           tail.text?.includes(`${workspace}-04096-`) && !tail.text.includes(`${workspace}-00001-`),
         )
+        // oxlint-disable-next-line no-await-in-loop -- first page follows the tail page
         const first = await run('first', 'read', { ...receipt, selector: ['1-1'] })
         assert(
           first.text?.includes(`${workspace}-00001-`) &&
             !first.text.includes(`${workspace}-00002-`),
         )
-        const next = (first.value as { next_selector?: string[] }).next_selector
+        const next = recordOf(first.value)?.['next_selector']
         assert.deepEqual(next, ['2-2'])
+        // oxlint-disable-next-line no-await-in-loop -- next page continues from the first page selector
         const second = await run('next', 'read', { ...receipt, selector: next })
         assert(
           second.text?.includes(`${workspace}-00002-`) &&

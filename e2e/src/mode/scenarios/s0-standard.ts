@@ -1,5 +1,6 @@
 import path from 'node:path'
 
+import { object } from '../../harness/arguments.ts'
 import { lastMessages } from '../../harness/surface.ts'
 import { STANDARD_ROOT } from '../config.ts'
 import { memoryBlocks } from '../memory-evidence.ts'
@@ -25,10 +26,8 @@ export const s0Standard: Scenario = {
       `local read returns the host file: ${read?.status} ${read?.result?.slice(0, 200)}`,
     ])
     const input = read?.input
-    const inputRecord =
-      typeof input === 'object' && input !== null ? (input as Record<string, unknown>) : undefined
     checks.push([
-      typeof inputRecord?.file_path === 'string' && inputRecord.path === undefined,
+      object(input) && typeof input.file_path === 'string' && input.path === undefined,
       `local read uses file_path, not the remote path field: ${JSON.stringify(read?.input)}`,
     ])
 

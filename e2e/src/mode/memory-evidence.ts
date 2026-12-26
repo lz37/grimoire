@@ -46,6 +46,7 @@ export function localRecall(content: string): RecordReceipt[] {
     header && typeof header === 'object' && 'source' in header && header.source === 'local',
     content,
   )
+  // oxlint-disable-next-line oxc/no-map-spread -- Project a distinct receipt without mutating the reference or raw row.
   return items.map((item) => {
     const ref = reference(item)
     assert(item && typeof item === 'object' && 'text' in item && typeof item.text === 'string')

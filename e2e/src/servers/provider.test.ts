@@ -30,6 +30,10 @@ import type { ProviderEntry } from '../harness/events.ts'
 
 const providerPath = path.join(import.meta.dirname, 'provider.ts')
 
+function userMessage(content: string) {
+  return { role: 'user', content }
+}
+
 void test('request measurement separates tool definitions, first results and retransmitted history by UTF8 bytes', () => {
   const state = createRequestMeasurement()
   const tools = [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }]
@@ -290,17 +294,20 @@ interface ParsedChunk {
 }
 
 function parseSse(text: string): ParsedChunk[] {
-  return text
-    .split('\n\n')
-    .map((frame) =>
-      frame
-        .split('\n')
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).trimStart())
-        .join('\n'),
-    )
-    .filter((data) => data.length > 0 && data !== '[DONE]')
-    .map((data) => JSON.parse(data) as ParsedChunk)
+  return (
+    text
+      .split('\n\n')
+      .map((frame) =>
+        frame
+          .split('\n')
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5).trimStart())
+          .join('\n'),
+      )
+      .filter((data) => data.length > 0 && data !== '[DONE]')
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- trusted SSE JSON from the local provider stub
+      .map((data) => JSON.parse(data) as ParsedChunk)
+  )
 }
 
 async function post(
@@ -774,7 +781,6 @@ void test('provider emits multi-call turns, data-dependent transforms and scalar
 void test('interleaved delegated branches keep their own steps and do not capture later parent notices', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grimoire-provider-branches-'))
   const tools = [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }]
-  const user = (content: string) => ({ role: 'user', content })
   const assistant = { role: 'assistant', content: 'earlier answer' }
   try {
     fs.writeFileSync(
@@ -797,26 +803,31 @@ void test('interleaved delegated branches keep their own steps and do not captur
     const { child, port } = await startProvider(dir, 'branches', { observe: false })
     try {
       for (const [messages, expected] of [
-        [[user('root task')], 'parent opened'],
-        [[user('delegated orchard task')], 'orchard started'],
-        [[user('delegated river task')], 'river started'],
+        [[userMessage('root task')], 'parent opened'],
+        [[userMessage('delegated orchard task')], 'orchard started'],
+        [[userMessage('delegated river task')], 'river started'],
         [
-          [user('delegated orchard task'), assistant, user('the delegated river task finished')],
+          [
+            userMessage('delegated orchard task'),
+            assistant,
+            userMessage('the delegated river task finished'),
+          ],
           'orchard done',
         ],
         [
-          [user('root task'), assistant, user('the delegated orchard task finished')],
+          [userMessage('root task'), assistant, userMessage('the delegated orchard task finished')],
           'parent closed',
         ],
-        [[user('delegated river task')], 'river done'],
+        [[userMessage('delegated river task')], 'river done'],
       ] as const) {
+        // oxlint-disable-next-line no-await-in-loop -- each request consumes the next scripted branch step
         const reply = await post(port, { model: 'grimoire-smoke', tools, messages })
         assert.equal(reply.status, 200)
         assert.equal(reply.chunks[0]?.choices?.[0]?.delta?.content, expected)
       }
       const summary = await post(port, {
         model: 'summary-route',
-        messages: [user('Summarize prior context')],
+        messages: [userMessage('Summarize prior context')],
         tools,
       })
       assert.equal(summary.chunks[0]?.choices?.[0]?.delta?.content, 'checkpoint text')

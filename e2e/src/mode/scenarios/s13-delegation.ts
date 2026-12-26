@@ -13,6 +13,9 @@ const id = 's13-delegation'
 const target = 'ws:proj'
 const node = `node:${NODES.a.alias}`
 
+const startedId = (call?: { content: string }) =>
+  /^started (\S+) \(/mu.exec(call?.content ?? '')?.[1]
+
 /** Parent and child issue requests concurrently; inspect each conversation separately. */
 export const s13Delegation: Scenario = {
   id,
@@ -99,8 +102,6 @@ export const s13Delegation: Scenario = {
       (call) => call.tool === 'read' && call.args.target === node,
     )
     const deniedMemory = child.callsOf('recall').find(({ args }) => args.target === node)
-    const startedId = (call?: { content: string }) =>
-      /^started (\S+) \(/mu.exec(call?.content ?? '')?.[1]
     const shells = child.callsOf('shell')
     const guard = startedId(shells[0])
     const job = startedId(shells[1])

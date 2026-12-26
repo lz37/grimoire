@@ -155,9 +155,13 @@ export async function runScenario(scenario: Scenario, keys: NodeKeys): Promise<S
   const hostReady = async (boot: number) => {
     if (scenario.standard !== true) {
       await waitPort(SIGIL_PORT, 'dsh webserver')
-      for (const proc of startedNodes.splice(0)) await kill(proc)
+      for (const proc of startedNodes.splice(0)) {
+        // oxlint-disable-next-line no-await-in-loop -- Stop old fixture nodes in startup order.
+        await kill(proc)
+      }
       for (const key of scenario.nodes) {
         const logFile = path.join(logDir, `weaved-${key}${boot === 1 ? '' : `-${boot}`}.log`)
+        // oxlint-disable-next-line no-await-in-loop -- Authenticate each node before starting the next.
         await startNode(nodes[key], logFile, startedNodes, env)
       }
     }
@@ -176,7 +180,10 @@ export async function runScenario(scenario: Scenario, keys: NodeKeys): Promise<S
         turns: [{ prompt: scenario.task }, ...scenario.turns],
         async beforeBoot({ replaceNode }) {
           if (replaceNode === undefined) return
-          for (const proc of startedNodes.splice(0)) await kill(proc)
+          for (const proc of startedNodes.splice(0)) {
+            // oxlint-disable-next-line no-await-in-loop -- Stop old nodes in order before replacing their identity fixture.
+            await kill(proc)
+          }
           const { alias } = nodes[replaceNode]
           const url = sigilUrl(SIGIL_PORT)
           const replacement = { alias, dir: path.join(cwd, `replacement-${replaceNode}`) }

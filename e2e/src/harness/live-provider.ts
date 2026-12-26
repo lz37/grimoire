@@ -55,6 +55,7 @@ export async function forwardLocal(
     response.writeHead(200, { 'content-type': 'text/event-stream' })
     const reader = upstream.body.getReader()
     while (true) {
+      // oxlint-disable-next-line no-await-in-loop -- Forward each SSE chunk before reading the next.
       const part = await reader.read()
       if (part.done) break
       response.write(part.value)

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from '../../harness/arguments.ts'
 import { PACKAGE_ROOT } from '../../harness/context.ts'
 import { readNdjson } from '../../harness/events.ts'
 import { correlatedResults, messageText } from '../../harness/scripted.ts'
-import { providerInputs } from '../../harness/surface.ts'
+import { providerInputs, readProviderRequest } from '../../harness/surface.ts'
 import { NODES, ROOT_B } from '../config.ts'
 import {
   assertSdk,
@@ -19,7 +19,6 @@ import {
 import { COMPACTION_MODEL, COMPACTION_SUMMARY } from '../patch.ts'
 
 import type { ProviderEntry } from '../../harness/events.ts'
-import type { RawMessage } from '../../harness/scripted.ts'
 import type { Scenario } from '../scenario.ts'
 
 const id = 's18-memory-context'
@@ -39,7 +38,10 @@ const otherCedar = Array.from(
 )
 const open = { tool: 'ws_open', args: { target: node, path: ROOT_B, name: target.slice(3) } }
 const getDefault = { tool: 'get_default_target' }
-const retain = (target: string, text: string) => ({ tool: 'retain', args: { target, text } })
+const retain = (address: string, text: string) => ({
+  tool: 'retain',
+  args: { target: address, text },
+})
 
 export const s18MemoryContext: Scenario = {
   id,
@@ -157,10 +159,10 @@ return result.items.map(({id,revision,text}) => ({id,revision,starts:text.starts
     const beforeCompact = correlatedResults(phase('topic-switch')[0].body.messages ?? [])
     const opens = beforeCompact.filter(({ tool }) => tool === 'ws_open')
     assert.equal(opens.length, 2)
-    for (const open of opens) {
-      assertSdk(rows, open)
-      assert.match(open.content, /target=ws:memory-lab/u)
-      assert(!open.content.includes(wsHead), 'memory changed the business response')
+    for (const call of opens) {
+      assertSdk(rows, call)
+      assert.match(call.content, /target=ws:memory-lab/u)
+      assert(!call.content.includes(wsHead), 'memory changed the business response')
     }
     const pages = beforeCompact.filter(({ tool }) => tool === 'node_info')
     assert.equal(pages.length, 2)
@@ -188,12 +190,12 @@ return result.items.map(({id,revision,text}) => ({id,revision,starts:text.starts
       ({ kind }) => kind === 'compact',
     )
     assert.equal(summary.length, 1, 'native command did not make one scripted summary request')
-    const summaryInput = JSON.parse(
-      fs.readFileSync(path.join(logDir, `${id}-request-${String(summary[0].index)}.json`), 'utf8'),
-    ) as { model: string; messages: RawMessage[] }
+    const summaryInput = readProviderRequest(
+      path.join(logDir, `${id}-request-${String(summary[0].index)}.json`),
+    )
     assert.equal(summaryInput.model, COMPACTION_MODEL)
     assert(
-      summaryInput.messages.some((message) => messageText(message).includes('Cedar inventory')),
+      summaryInput.messages?.some((message) => messageText(message).includes('Cedar inventory')),
       'native summary request did not contain the original client input',
     )
     const next = phase('after-compact')[0]
@@ -224,7 +226,12 @@ return result.items.map(({id,revision,text}) => ({id,revision,starts:text.starts
     assert.equal(localRecall(existing.content)[0].text, lantern)
     assert.deepEqual(localRecall(forgotten.content), [])
     assert.equal(localRecall(search('waxwing5703')[0].content)[0].text, nodeMemo)
-    const [large] = JSON.parse(persisted.find(({ tool }) => tool === 'code_mode')!.content)
+    const workspaceRecords: unknown = JSON.parse(
+      persisted.find(({ tool }) => tool === 'code_mode')!.content,
+    )
+    assert(Array.isArray(workspaceRecords), 'invalid Code Mode recall receipt')
+    const large: unknown = workspaceRecords[0]
+    assert(object(large), 'missing workspace memory record')
     const seededWorkspace = rows.find(
       (row) =>
         row.tool === 'retain' &&
@@ -235,12 +242,17 @@ return result.items.map(({id,revision,text}) => ({id,revision,starts:text.starts
     )
     assert(seededWorkspace)
     assert.deepEqual(reference(large), reference(JSON.parse(seededWorkspace.result)))
-    assert(large.starts && large.ends, 'automatic budget unexpectedly truncated stored bytes')
+    assert(
+      large.starts === true && large.ends === true,
+      'automatic budget unexpectedly truncated stored bytes',
+    )
     const all = localRecall(
       persisted.find(({ tool, args }) => tool === 'recall' && args.query === undefined)!.content,
     )
     assert.deepEqual(
+      // oxlint-disable-next-line unicorn/no-array-sort -- Sort the freshly projected texts in place.
       all.map(({ text }) => text).sort(),
+      // oxlint-disable-next-line unicorn/no-array-sort -- Sort the fresh fixture list without copying it again.
       [corrected, lantern, ...otherCedar].sort(),
       'compaction or dialogue caused an undeclared write',
     )

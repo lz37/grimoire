@@ -81,6 +81,7 @@ export async function run(): Promise<number> {
   const url = sigilUrl(SIGIL_PORT)
   const keys: Record<string, string> = {}
   for (const node of Object.values(NODES)) {
+    // oxlint-disable-next-line no-await-in-loop -- Provision identities and configs in fixture order.
     keys[node.alias] = await ensureIdentity(node, CONTEXT.weaved, url)
     writeNodeConfig(node, {
       url,
@@ -97,7 +98,9 @@ export async function run(): Promise<number> {
     if (only.length > 0 ? !only.includes(scenario.id) : scenario.live) continue
     const started = Date.now()
     try {
+      // oxlint-disable-next-line no-await-in-loop -- Scenarios share ports and fixture roots.
       const ctx = await runScenario(scenario, keys)
+      // oxlint-disable-next-line no-await-in-loop -- Check evidence before the next scenario reseeds the fixtures.
       const checks: Check[] = await scenario.check(ctx)
       // The scripted turn must have consumed exactly its steps and ended on the
       // text it was given: an exhausted script means a tool call produced an
