@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import http from 'node:http'
+import path from 'node:path'
+
+import { correlatedResults } from '../harness/scripted.ts'
+import { providerInputs } from '../harness/surface.ts'
+import { assertSdk, memoryBlocks } from '../mode/memory-evidence.ts'
+
+import { script } from './kit.ts'
+import { logRoot } from './profile.ts'
+
+import type { Case } from './profile.ts'
+
+interface Hit {
+  readonly path: string | undefined
+  readonly method: string | undefined
+  body?: Record<string, unknown>
+  cancelledMs?: number
+}
+
+/** Exercise the production HTTP adapter, not Hindsight's inference or storage. */
+export async function memoryFaults(test: Case) {
+  const task = 'Inspect the synthetic memory timeout fixture.'
+  const denied = 'permission fixture'
+  const unavailable = 'availability fixture'
+  const empty = 'no matching memory'
+  const upstreamPrivate = 'UPSTREAM_PRIVATE_DIAGNOSTIC_6910'
+  const endpoint = '/v1/default/banks/legend-e2e/memories/recall'
+  const hits: Hit[] = []
+  const peer = http.createServer((request, response) => {
+    const hit: Hit = { path: request.url, method: request.method }
+    hits.push(hit)
+    response.setHeader('content-type', 'application/json')
+    if (request.method === 'GET' && request.url === '/version') {
+      response.end('{"api_version":"1.3.0","features":{"observations":false}}')
+      return
+    }
+    if (request.method !== 'POST' || request.url !== endpoint) {
+      response.writeHead(404).end('{}')
+      return
+    }
+    let raw = ''
+    request.setEncoding('utf8').on('data', (chunk: string) => {
+      raw += chunk
+    })
+    request.on('end', () => {
+      hit.body = JSON.parse(raw) as Record<string, unknown>
+      const query = hit.body.query
+      if (query === task) {
+        const received = performance.now()
+        response.once('close', () => {
+          if (!response.writableFinished) hit.cancelledMs = performance.now() - received
+        })
+        // Never respond: dsh must cancel its own automatic-recall request.
+        return
+      }
+      if (query === denied) response.writeHead(401).end(JSON.stringify({ detail: upstreamPrivate }))
+      else if (query === unavailable) response.writeHead(503).end('{}')
+      else if (query === empty) response.end('{"results":[]}')
+      else response.writeHead(400).end('{}')
+    })
+  })
+  const listening = Promise.withResolvers<void>()
+  peer.once('error', listening.reject)
+  peer.listen(0, '127.0.0.1', listening.resolve)
+  await listening.promise
+  const address = peer.address()
+  assert(address && typeof address !== 'string')
+  test.task = task
+  test.memory = {
+    provider: 'hindsight',
+    options: { url: `http://127.0.0.1:${address.port}`, bank: 'legend-e2e', timeoutMs: 6000 },
+  }
+  const plan = script(test)
+  plan.step('get_default_target', {}, ['default target not set'])
+  for (const [query, expected] of [
+    [denied, /401|auth|permission|rejected/iu],
+    [unavailable, /"source":"fallback"/u],
+    [empty, /"source":"hindsight"/u],
+  ] as const) {
+    plan.step('recall', { target: 'global', query, selector: ['raw'] }, (row) => {
+      assert.match(row.result, expected)
+      assert(!row.result.includes(upstreamPrivate), 'upstream diagnostic leaked')
+      if (query === denied)
+        assert(
+          !row.result.includes('"source":"fallback"'),
+          'authentication error triggered fallback',
+        )
+    })
+  }
+  plan.step('recall', { target: 'result', query: 'cannot reach provider' }, (row) => {
+    assert.match(row.result, /kind_not_allowed|target_invalid|execution target/iu)
+  })
+  const logDir = path.join(logRoot, test.id)
+  try {
+    const rows = await plan.verify()
+    const requests = providerInputs(logDir, test.id)
+    for (const { body } of requests) {
+      assert.deepEqual(memoryBlocks(body.messages), [])
+      assert(!JSON.stringify(body).includes(upstreamPrivate))
+    }
+    const calls = correlatedResults(requests.at(-1)?.body.messages ?? [])
+    for (const call of calls.filter(
+      ({ args }) => args.query === unavailable || args.query === empty,
+    ))
+      assertSdk(rows, call)
+    const queryHits = hits.filter(({ method, path }) => method === 'POST' && path === endpoint)
+    assert.deepEqual(
+      queryHits.map(({ body }) => body?.query),
+      [task, denied, unavailable, empty],
+    )
+    assert.equal(hits.length, 8, 'unexpected upstream retry, list, write, or invalid-route request')
+    for (const hit of queryHits) {
+      assert.equal(hit.body?.tags_match, 'exact')
+      const tags = hit.body?.tags
+      assert(
+        Array.isArray(tags) &&
+          tags.length === 1 &&
+          typeof tags[0] === 'string' &&
+          tags[0].length > 0,
+      )
+      assert.deepEqual(tags, queryHits[0].body?.tags, 'same global target changed service scope')
+    }
+    const cancelled = queryHits[0].cancelledMs
+    assert(
+      cancelled !== undefined && cancelled < 5000,
+      'automatic recall outlived its pre-step budget',
+    )
+  } finally {
+    fs.writeFileSync(
+      path.join(logDir, 'memory-service.ndjson'),
+      `${hits.map((hit) => JSON.stringify(hit)).join('\n')}\n`,
+    )
+    const closed = Promise.withResolvers<void>()
+    peer.close(() => closed.resolve())
+    peer.closeAllConnections()
+    await closed.promise
+  }
+}

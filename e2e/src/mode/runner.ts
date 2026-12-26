@@ -3,29 +3,46 @@ import path from 'node:path'
 
 import { PACKAGE_ROOT } from '../harness/context.ts'
 import { finalText, readNdjson, toolOutcomes } from '../harness/events.ts'
+import { localLiveModel } from '../harness/live-provider.ts'
 import { isListening, waitPort } from '../harness/ports.ts'
 import { start } from '../harness/process.ts'
-import { configOf, homeOf, stateOf } from '../harness/profile.ts'
+import {
+  configOf,
+  ensureIdentity,
+  homeOf,
+  sigilUrl,
+  stateOf,
+  writeNodeConfig,
+  writeProfile,
+} from '../harness/profile.ts'
+import { scriptBranches } from '../harness/scripted.ts'
 import { auditProviderSurface } from '../harness/surface.ts'
 import { sleep, waitLog } from '../harness/wait.ts'
 
 import { CONTEXT, NODES, PATCH, PROVIDER_PORT, SIGIL_PORT, STANDARD_PATCH } from './config.ts'
 import { seedRoots, seedStandard } from './fixtures.ts'
+import { COMPACTION_MODEL, COMPACTION_SUMMARY, headlessPatchBody, writePatch } from './patch.ts'
+import { driveSdk } from './sdk.ts'
 
 import type { ChildProcess } from 'node:child_process'
 
-import type { DshEvent } from '../harness/events.ts'
+import type { DshEvent, ProviderEntry } from '../harness/events.ts'
 import type { Node } from '../harness/profile.ts'
 
-import type { Scenario, ScenarioInput } from './scenario.ts'
+import type { NodeKeys, Scenario, ScenarioInput } from './scenario.ts'
 
 const PROVIDER = path.join(PACKAGE_ROOT, 'src', 'servers', 'provider.ts')
 
 /** Start one weaved node and wait until the plugin authenticated it. */
-async function startNode(node: Node, logFile: string, started: ChildProcess[]): Promise<void> {
+async function startNode(
+  node: Node,
+  logFile: string,
+  started: ChildProcess[],
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
   const stream = fs.createWriteStream(logFile, { flags: 'a' })
   const child = start(CONTEXT.weaved, ['--config', configOf(node), '--state-dir', stateOf(node)], {
-    env: { ...process.env, HOME: homeOf(node) },
+    env: { ...env, HOME: homeOf(node) },
   })
   // Register before waiting: a node that stays alive but never authenticates
   // must still be killed by this scenario's finally block.
@@ -35,13 +52,23 @@ async function startNode(node: Node, logFile: string, started: ChildProcess[]): 
   await waitLog(logFile, 'authenticated', node.alias)
 }
 
+async function kill(child: ChildProcess) {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  const done = Promise.withResolvers<void>()
+  child.once('close', done.resolve)
+  child.kill('SIGKILL')
+  await Promise.race([done.promise, sleep(5000)])
+}
+
 /**
  * Run one scenario end to end; returns what its check needs.
  *
  * Seed, boot the stub, boot dsh, connect the nodes, open the gate, let the
  * scripted turn finish, then tear everything down.
  */
-export async function runScenario(scenario: Scenario): Promise<ScenarioInput> {
+export async function runScenario(scenario: Scenario, keys: NodeKeys): Promise<ScenarioInput> {
+  const live =
+    scenario.live === undefined ? undefined : { ...localLiveModel(), prompt: scenario.live }
   const logDir = path.join(CONTEXT.logRoot, scenario.id)
   fs.rmSync(logDir, { recursive: true, force: true })
   fs.mkdirSync(logDir, { recursive: true })
@@ -50,15 +77,57 @@ export async function runScenario(scenario: Scenario): Promise<ScenarioInput> {
   scenario.prepare?.(logDir)
 
   const scenarioFile = path.join(logDir, 'scenario.json')
+  const sdk = scenario.turns !== undefined
+  const compact = scenario.turns?.some((turn) => turn.compact) ?? false
   fs.writeFileSync(
     scenarioFile,
-    JSON.stringify({ steps: scenario.steps, child: scenario.child }, null, 2),
+    JSON.stringify(
+      {
+        steps: scenario.steps,
+        child: scenario.child,
+        ...(live === undefined ? {} : { live }),
+        ...(compact ? { compaction: { model: COMPACTION_MODEL, text: COMPACTION_SUMMARY } } : {}),
+      },
+      null,
+      2,
+    ),
   )
   const gate = path.join(logDir, 'gate')
   const ndjson = path.join(logDir, 'dsh.stdout.log')
   const dshErr = path.join(logDir, 'dsh.stderr.log')
   const profile = scenario.standard === true ? 'standard' : 'headless'
-  const patch = scenario.standard === true ? STANDARD_PATCH : PATCH
+  const isolated = scenario.memory !== undefined || sdk
+  const cwd = isolated ? path.join(CONTEXT.runRoot, scenario.id) : CONTEXT.runRoot
+  const dshHome = isolated ? path.join(cwd, 'dsh-home') : CONTEXT.dshHome
+  const patch = isolated
+    ? path.join(cwd, 'patch.yml')
+    : scenario.standard === true
+      ? STANDARD_PATCH
+      : PATCH
+  if (isolated) {
+    writeProfile({
+      dshHome,
+      name: profile,
+      bundles: [
+        '@deepseek-ai/dsh-base',
+        sdk ? '@deepseek-ai/dsh-sdk-app' : '@deepseek-ai/dsh-headless',
+        'dsh-grimoire',
+      ],
+      generator: 'e2e/src/mode/runner.ts',
+      linkPlugin: true,
+      patchBody: headlessPatchBody(sdk),
+    })
+    writePatch(keys, { file: patch, memory: scenario.memory, compact })
+  }
+  const env = {
+    PATH: process.env.PATH,
+    HOME: cwd,
+    DSH_HOME: dshHome,
+    TMPDIR: cwd,
+    DSH_LOCAL_API_KEY: 'stub-token',
+    DSH_TELEMETRY_DISABLED: '1',
+    LANG: 'C.UTF-8',
+  }
 
   if (await isListening(PROVIDER_PORT)) throw new Error(`port ${PROVIDER_PORT} is already in use`)
   if (scenario.standard !== true && (await isListening(SIGIL_PORT)))
@@ -75,72 +144,99 @@ export async function runScenario(scenario: Scenario): Promise<ScenarioInput> {
       ...(scenario.transforms === undefined ? [] : [scenario.transforms]),
     ],
     {
-      env: { ...process.env, E2E_GATE: gate },
+      env: { ...env, E2E_GATE: gate },
     },
   )
   provider.stderr?.pipe(fs.createWriteStream(path.join(logDir, 'provider.stderr.log')))
-  await waitPort(PROVIDER_PORT, 'provider')
-
-  const out = fs.createWriteStream(ndjson)
-  const err = fs.createWriteStream(dshErr)
-  const dsh = start(
-    CONTEXT.dsh,
-    ['--profile', profile, '--patch', patch, '--json', scenario.task],
-    {
-      env: {
-        ...process.env,
-        DSH_HOME: CONTEXT.dshHome,
-        TMPDIR: CONTEXT.runRoot,
-        DSH_LOCAL_API_KEY: 'stub-token',
-      },
-    },
-  )
-  dsh.stdout?.pipe(out)
-  dsh.stderr?.pipe(err)
-  const exited = Promise.withResolvers<number>()
-  dsh.on('close', (code) => exited.resolve(code ?? -1))
-  const deadline = setTimeout(() => dsh.kill('SIGKILL'), 600_000)
-
   const startedNodes: ChildProcess[] = []
+  const nodes = { ...NODES }
   let during: Record<string, unknown> | undefined
-  try {
-    if (scenario.standard === true) {
-      fs.writeFileSync(gate, 'go\n')
-    } else {
+  let events: DshEvent[]
+  const hostReady = async (boot: number) => {
+    if (scenario.standard !== true) {
       await waitPort(SIGIL_PORT, 'dsh webserver')
+      for (const proc of startedNodes.splice(0)) await kill(proc)
       for (const key of scenario.nodes) {
-        await startNode(NODES[key], path.join(logDir, `weaved-${key}.log`), startedNodes)
+        const logFile = path.join(logDir, `weaved-${key}${boot === 1 ? '' : `-${boot}`}.log`)
+        await startNode(nodes[key], logFile, startedNodes, env)
       }
-      fs.writeFileSync(gate, 'go\n')
     }
-    // A scenario that has to touch the live link itself (a raw WebSocket probe,
-    // say) does it here: the server is up, every node is authenticated, and the
-    // model's turn has not finished yet.
-    during = scenario.during === undefined ? undefined : await scenario.during({ logDir })
-    const code = await exited.promise
-    if (code !== 0) {
-      throw new Error(`dsh exited ${code}; see ${dshErr}`)
+    fs.writeFileSync(gate, 'go\n')
+  }
+  const args = ['--profile', profile, '--patch', patch]
+  try {
+    await waitPort(PROVIDER_PORT, 'provider')
+    if (scenario.turns !== undefined) {
+      events = await driveSdk({
+        command: CONTEXT.dsh,
+        args,
+        env,
+        cwd,
+        logDir,
+        turns: [{ prompt: scenario.task }, ...scenario.turns],
+        async beforeBoot({ replaceNode }) {
+          if (replaceNode === undefined) return
+          for (const proc of startedNodes.splice(0)) await kill(proc)
+          const { alias } = nodes[replaceNode]
+          const url = sigilUrl(SIGIL_PORT)
+          const replacement = { alias, dir: path.join(cwd, `replacement-${replaceNode}`) }
+          const key = await ensureIdentity(replacement, CONTEXT.weaved, url)
+          writeNodeConfig(replacement, {
+            url,
+            machine: 'e2e-lab',
+            description: 'trusted replacement node',
+          })
+          writePatch({ ...keys, [alias]: key }, { file: patch, memory: scenario.memory, compact })
+          nodes[replaceNode] = replacement
+        },
+        hostReady,
+      })
+    } else {
+      const stdout = fs.openSync(ndjson, 'w')
+      const stderr = fs.openSync(dshErr, 'w')
+      let dsh: ChildProcess
+      try {
+        dsh = start(CONTEXT.dsh, [...args, '--json', scenario.task], {
+          cwd,
+          env,
+          stdio: ['ignore', stdout, stderr],
+          timeout: 90_000,
+          killSignal: 'SIGKILL',
+        })
+      } finally {
+        fs.closeSync(stdout)
+        fs.closeSync(stderr)
+      }
+      const exited = Promise.withResolvers<number | null>()
+      dsh.once('close', exited.resolve)
+      try {
+        await hostReady(1)
+        during = await scenario.during?.({ logDir })
+        const code = await exited.promise
+        if (code !== 0) throw new Error(`dsh exited ${code}; see ${dshErr}`)
+      } finally {
+        await kill(dsh)
+      }
+      events = readNdjson<DshEvent>(ndjson)
     }
   } finally {
-    // Every exit path frees the two fixed ports, or the next scenario refuses to
-    // start: the nodes and the provider are killed, and a dsh that failed mid-turn
-    // is killed and reaped rather than left holding the listener.
-    clearTimeout(deadline)
-    for (const child of startedNodes) child.kill('SIGKILL')
-    provider.kill('SIGKILL')
-    dsh.kill('SIGKILL')
-    await Promise.race([exited.promise, sleep(5000)])
-    await sleep(150)
+    await Promise.all([...startedNodes, provider].map(kill))
   }
 
+  const liveRequests =
+    live === undefined
+      ? 0
+      : readNdjson<ProviderEntry>(path.join(logDir, `${scenario.id}-requests.ndjson`)).filter(
+          ({ kind }) => kind === 'live',
+        ).length
   auditProviderSurface(
     logDir,
     scenario.id,
     scenario.standard === true,
-    scenario.steps.length,
-    scenario.child?.steps.length ?? 0,
+    scenario.steps.length + liveRequests,
+    scriptBranches(scenario.child).reduce((total, child) => total + child.steps.length, 0),
+    scenario.memory?.enabled !== false,
   )
-  const events = readNdjson<DshEvent>(ndjson)
   const rows = toolOutcomes(events)
   fs.writeFileSync(
     path.join(logDir, 'tool-calls.jsonl'),

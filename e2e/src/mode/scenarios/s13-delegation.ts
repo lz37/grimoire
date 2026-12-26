@@ -4,6 +4,7 @@ import { isResultPath, parseFinishedJobNotice } from '../../harness/result-hints
 import { correlatedResults, messageText } from '../../harness/scripted.ts'
 import { lastMessages } from '../../harness/surface.ts'
 import { NODES, ROOT_A } from '../config.ts'
+import { recall, TARGET_DENIED } from '../memory-evidence.ts'
 
 import type { Scenario } from '../scenario.ts'
 
@@ -41,6 +42,7 @@ export const s13Delegation: Scenario = {
       { tool: 'get_default_target', args: {} },
       { tool: 'read', args: { path: 'hello.txt' } },
       { tool: 'read', args: { target: node, path: path.join(ROOT_A, 'hello.txt') } },
+      recall(node),
       // The node may report a terminal job before it publishes its notice.
       // Keep wait(all) parked until the message arrives, then cancel the guard.
       {
@@ -96,6 +98,7 @@ export const s13Delegation: Scenario = {
     const readNodeResult = child.calls.find(
       (call) => call.tool === 'read' && call.args.target === node,
     )
+    const deniedMemory = child.callsOf('recall').find(({ args }) => args.target === node)
     const startedId = (call?: { content: string }) =>
       /^started (\S+) \(/mu.exec(call?.content ?? '')?.[1]
     const shells = child.callsOf('shell')
@@ -134,6 +137,10 @@ export const s13Delegation: Scenario = {
           readNodeResult.content.includes(`${node} is outside this agent's permissions`) &&
           !readNodeResult.content.includes('hello from node a'),
         'child read via default workspace succeeds and its node-targeted read is denied by call ID',
+      ],
+      [
+        deniedMemory !== undefined && TARGET_DENIED.test(deniedMemory.content),
+        'workspace-only child cannot recall its workspace owner node',
       ],
       [
         job !== undefined &&

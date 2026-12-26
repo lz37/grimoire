@@ -1,6 +1,8 @@
 import path from 'node:path'
 
+import { lastMessages } from '../../harness/surface.ts'
 import { STANDARD_ROOT } from '../config.ts'
+import { memoryBlocks } from '../memory-evidence.ts'
 
 import type { Check, Scenario } from '../scenario.ts'
 
@@ -13,7 +15,7 @@ export const s0Standard: Scenario = {
     { tool: 'read', args: { file_path: path.join(STANDARD_ROOT, 'hello.txt') } },
     { text: 'standard baseline complete' },
   ],
-  check({ rows }) {
+  check({ rows, logDir }) {
     const [read] = rows
     const checks: Check[] = []
     checks.push([
@@ -30,6 +32,10 @@ export const s0Standard: Scenario = {
       `local read uses file_path, not the remote path field: ${JSON.stringify(read?.input)}`,
     ])
 
+    checks.push([
+      memoryBlocks(lastMessages(logDir, 's0-standard', false)).length === 0,
+      'Standard receives no Grimoire memory context',
+    ])
     return checks
   },
 }

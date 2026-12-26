@@ -2,10 +2,11 @@
 
 Version-controlled end-to-end harness for Grimoire. Three suites, one package:
 
-- `src/bin/mode.ts` — the static suite: a real `dsh` headless profile, one or two
-  real `weaved` nodes, real plugin load, WebSocket handshake, MCP/LSP child
-  processes, shell/job, and the attachment store. The model is a loopback
-  OpenAI-completions stub that emits literal tool calls, so every turn is exact.
+- `src/bin/mode.ts` — the static suite: real `dsh` headless and SDK profiles,
+  real `weaved` nodes, plugin load, WebSocket handshake, MCP/LSP child processes,
+  shell/job, and the attachment store. The model is a loopback OpenAI-completions
+  stub that emits literal tool calls. Only the explicitly selected local live
+  memory case forwards inference.
 - `src/bin/full.ts` — the real-model suite: the same stack against a LiteLLM
   gateway model, with a checklist prompt and assertions about the tools the model
   actually reached.
@@ -83,6 +84,9 @@ an inner stored result becomes unavailable while its node is offline and
 readable again after reconnect, without repeating the upstream call.
 `command-bridge` checks real `toolcall` and PATH aliases, their permissions,
 argument formats, and a background job's use of the reloaded MCP server.
+`memory-faults` records tagged requests to a loopback HTTP fault fixture and
+checks auto-recall cancellation, authentication denial, fallback, and healthy
+zero hits. It is not Hindsight ingestion or inference acceptance.
 Run these separately from the mode suite: they share ports. Receipts are under
 `e2e/.artifacts/mode/<run>/net/`.
 
@@ -90,6 +94,41 @@ Run these separately from the mode suite: they share ports. Receipts are under
 pnpm --filter e2e e2e:mode s16-code-mode
 pnpm --filter e2e e2e:net code-mode-reconnect command-bridge
 ```
+
+## LegendLore acceptance
+
+After rebuilding the plugin and node, run these serially with fresh run IDs.
+On systems without `/bin/bash`, set `E2E_BASH` to the absolute Bash path from the devshell.
+
+```bash
+GRIMOIRE_E2E_RUN_ID=memory-mode-$(date +%s) pnpm --filter e2e e2e:mode \
+  s0-standard s13-delegation s16-code-mode s17-memory-access s18-memory-context
+GRIMOIRE_E2E_RUN_ID=memory-net-$(date +%s) pnpm --filter e2e e2e:net memory-faults
+```
+
+`s17-memory-access` checks the first and later provider requests of a real
+nested SDK session tree, forced write refusals, Code Mode discovery, independent
+readback, and project isolation after remote drift and physical replacement.
+`s18-memory-context` uses the real SDK `/compact` command on a live session,
+checks the next actual model request, then verifies the same committed records
+in a new `dsh` process and isolation after trusted node identity replacement.
+Includes workspace and node events, paging, UTF-8 budgets, quoted memory text,
+and a no-implicit-write control. The only scripted component
+in those cases is the loopback LLM, including the compaction summary text.
+
+The guided `s19-memory-live` is excluded from default runs. Only with an approved
+live acceptance task and a dedicated local tool-capable model (not a gateway or
+forwarding proxy):
+
+```bash
+E2E_MEMORY_LIVE_URL='http://127.0.0.1:<port>/v1' E2E_MEMORY_LIVE_MODEL='<local-model-id>' \
+  pnpm --filter e2e e2e:mode s19-memory-live
+```
+
+Use a fresh run ID. The synthetic seed is scripted; the one live task is limited
+to three forwarded chat requests. It must return the known label and produce a
+matching SDK `recall` result for the seed reference; text alone cannot pass. This
+is a guided tool-delivery check, not an autonomous route-choice comparison.
 
 ## Benchmark
 
@@ -232,8 +271,8 @@ PASS s12-wait (11 checks)
 ```
 
 `s0-standard` boots a no-plugin `standard` profile and proves the native local
-`read` surface, the absence of the remote addressing tools, and the absence of
-the `grimoire-workflow` prompt section. The current flat surface registers 41
+`read` surface and the absence of remote addressing, Grimoire memory tools,
+and the Grimoire workflow and memory context. The pre-memory flat surface had 41
 contract tools (`ws_open`, `get_default_target`, `set_default_target`, `read`,
 `write`, `edit`, `delete`, `glob`, `grep`, `node_ls`/`node_info`,
 `ws_ls`/`ws_stat`/`ws_close`, the 15 `lsp_*`, the six `mcp_*`, `shell`,
@@ -241,6 +280,8 @@ contract tools (`ws_open`, `get_default_target`, `set_default_target`, `read`,
 and read through `read` with `target: "result"`; the retired public
 `result_ls`/`result_read` tools have no aliases or old parameters, and the grouped
 `node`/`workspace`/`anchor`/`global`/`result`/`mcp`/`lsp`/`job` tools do not exist.
+With memory enabled a Grimoire root has 46 contract tools; a descendant has 42
+because it receives `recall` but none of the four memory writes.
 
 The flat-surface baseline above records the earlier 42-tool cutover. U1 moved
 stored-result listing and paging to `read`; Code Mode adds an executor without

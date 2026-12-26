@@ -94,15 +94,17 @@ export async function run(): Promise<number> {
   let failures = 0
   const records: ScenarioRecord[] = []
   for (const scenario of SCENARIOS) {
-    if (only.length > 0 && !only.includes(scenario.id)) continue
+    if (only.length > 0 ? !only.includes(scenario.id) : scenario.live) continue
     const started = Date.now()
     try {
-      const ctx = await runScenario(scenario)
+      const ctx = await runScenario(scenario, keys)
       const checks: Check[] = await scenario.check(ctx)
       // The scripted turn must have consumed exactly its steps and ended on the
       // text it was given: an exhausted script means a tool call produced an
       // extra model turn nobody planned for.
-      const expected = scenario.steps.toReversed().find((step) => step.text)?.text
+      const expected = scenario.live
+        ? undefined
+        : scenario.steps.findLast((step) => step.text)?.text
       if (expected !== undefined) {
         checks.unshift([
           ctx.text === expected,

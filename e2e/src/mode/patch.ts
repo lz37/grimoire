@@ -7,8 +7,12 @@ import { NODES, PATCH, PROVIDER_PORT, SIGIL_PORT, STANDARD_PATCH } from './confi
 
 import type { NodeKeys } from './scenario.ts'
 
+export const COMPACTION_MODEL = 'grimoire-compaction'
+export const COMPACTION_SUMMARY =
+  'E2E checkpoint: earlier conversation summarized without tool data.'
+
 /** The stub provider every profile shares. */
-const stubProvider = (): string => `- id: llm-pi-ai
+const stubProvider = (compact = false): string => `- id: llm-pi-ai
   config:
     providers:
       local:
@@ -25,7 +29,25 @@ const stubProvider = (): string => `- id: llm-pi-ai
             contextWindow: 32768
             maxTokens: 2048
             input: [text]
+${
+  compact
+    ? `          - id: ${COMPACTION_MODEL}
+            name: Grimoire offline compaction
+            contextWindow: 32768
+            maxTokens: 1024
+            input: [text]
 
+- id: compaction-basic
+  config:
+    auto: false
+    retainTokens: 0
+    headroomTokens: 1024
+    summarizationProvider: local
+    summarizationModel: ${COMPACTION_MODEL}
+    maxTokens: 256
+`
+    : ''
+}
 - id: agent-default-model
   config:
     provider: local
@@ -33,7 +55,10 @@ const stubProvider = (): string => `- id: llm-pi-ai
 `
 
 /** Write the overlay patch: both trusted keys, the stub provider, no hints. */
-export function writePatch(keys: NodeKeys): void {
+export function writePatch(
+  keys: NodeKeys,
+  options: { file?: string; memory?: object; compact?: boolean } = {},
+): void {
   const trusted = Object.values(NODES)
     .map((node) => `      - name: ${node.alias}\n        key: "${keys[node.alias]}"`)
     .join('\n')
@@ -44,9 +69,9 @@ export function writePatch(keys: NodeKeys): void {
 ${trusted}
     lsp:
       configHints: false
-
-${stubProvider()}`
-  fs.writeFileSync(PATCH, text)
+${options.memory === undefined ? '' : `    memory: ${JSON.stringify(options.memory)}\n`}
+${stubProvider(options.compact)}`
+  fs.writeFileSync(options.file ?? PATCH, text)
 }
 
 /** Write the no-plugin provider patch used by the standard baseline. */
@@ -58,15 +83,33 @@ ${stubProvider()}`,
   )
 }
 
-/** Everything after the header line of the headless profile's `cordis.patch.yml`. */
-export function headlessPatchBody(): string {
+/** Compose the same Grimoire mode under either of the real dsh transports. */
+export function headlessPatchBody(sdk = false): string {
   const preset = fs.readFileSync(path.join(PACKAGE_ROOT, 'fixtures', 'presets.yml'), 'utf8')
+  // The SDK bundle already mounts the scheduler and adds unrelated desktop tools.
+  const transport = sdk
+    ? `- id: tool-office
+  disabled: true
+- id: tool-ask-user
+  disabled: true
+- id: present
+  disabled: true
+- id: tool-plugin-manager
+  disabled: true
+- id: workspace-dependencies
+  disabled: true
+`
+    : `    - id: schedule
+      name: '@deepseek-ai/dsh-schedule'
+    - id: tool-schedule
+      name: '@deepseek-ai/dsh-tool-schedule'
+`
   return `- insert:
     - id: host-webserver
       name: "@deepseek-ai/dsh-host-webserver"
       config:
         host: 127.0.0.1
         port: ${SIGIL_PORT}
-
+${transport}
 ${preset}`
 }

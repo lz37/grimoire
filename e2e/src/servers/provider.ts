@@ -3,6 +3,7 @@ import http from 'node:http'
 import path from 'node:path'
 
 import { toolArguments } from '../harness/arguments.ts'
+import { forwardLocal, LIVE_MEMORY_LIMIT } from '../harness/live-provider.ts'
 import {
   auditTools,
   BYTE_ATTRIBUTION,
@@ -13,16 +14,24 @@ import { parseFinishedJobNotice, parseResultReadHint } from '../harness/result-h
 import {
   loadTransforms,
   messageText,
+  scriptBranches,
   transformContext,
   validateTransformResult,
 } from '../harness/scripted.ts'
 
-import type { RequestMeasurementState } from '../harness/metrics.ts'
-import type { ScriptStep, ScriptedTransforms, TransformContext } from '../harness/scripted.ts'
+import type { LiveModel } from '../harness/live-provider.ts'
+import type {
+  ScriptBranch,
+  ScriptStep,
+  ScriptedTransforms,
+  TransformContext,
+} from '../harness/scripted.ts'
 
 interface ProviderScenario {
   readonly steps: readonly ScriptStep[]
-  readonly child?: { readonly task: string; readonly steps: readonly ScriptStep[] }
+  readonly child?: ScriptBranch | readonly ScriptBranch[]
+  readonly compaction?: { readonly model: string; readonly text: string }
+  readonly live?: LiveModel & { readonly prompt: string }
 }
 
 const [scenarioPath, logDir, runId, portText, transformModule] = process.argv.slice(2)
@@ -45,15 +54,23 @@ const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8')) as ProviderSc
 // entry in this table.
 const transforms: ScriptedTransforms =
   transformModule === undefined ? {} : await loadTransforms(transformModule)
-const steps = [...scenario.steps]
-const childSteps = [...(scenario.child?.steps ?? [])]
+function branchState(steps: readonly ScriptStep[]) {
+  return {
+    steps: [...steps],
+    next: 0,
+    phase: 'solve',
+    recordedPhase: undefined as string | undefined,
+    finished: false,
+    measurement: createRequestMeasurement(),
+  }
+}
+const children = scriptBranches(scenario.child).map(({ task, steps }) => ({
+  task,
+  state: branchState(steps),
+}))
+const parent = branchState(scenario.steps)
 fs.mkdirSync(logDir, { recursive: true })
 const logPath = path.join(logDir, `${runId}-requests.ndjson`)
-const measurements: Record<'parent' | 'child', RequestMeasurementState> = {
-  parent: createRequestMeasurement(),
-  child: createRequestMeasurement(),
-}
-const recordedPhase: { parent?: string; child?: string } = {}
 
 function record(entry: Record<string, unknown>): void {
   fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`)
@@ -312,12 +329,7 @@ async function resolveStep(
 }
 
 let received = 0
-let parentStep = 0
-let childStep = 0
-let parentPhase = 'solve'
-let childPhase = 'solve'
-let parentFinished = false
-let childFinished = false
+let forwarded = 0
 
 /**
  * The deterministic OpenAI-completions stub. Each non-title chat request
@@ -355,6 +367,14 @@ const server = http.createServer(async (req, res) => {
   const index = received
   received += 1
 
+  // Native compaction replays the original tool catalog on its own model route.
+  if (scenario.compaction?.model === model) {
+    record({ index, runId, kind: 'compact', tools })
+    fs.writeFileSync(path.join(logDir, `${runId}-request-${index}.json`), bodyText)
+    sse(res, textChunks(model, scenario.compaction.text))
+    return
+  }
+
   if (isTitle) {
     record({ index, runId, kind: 'title', tools })
     sse(res, textChunks(model, 'E2E harness'))
@@ -362,32 +382,43 @@ const server = http.createServer(async (req, res) => {
   }
 
   await waitForGate()
-  const child = scenario.child
-  const delegated =
-    child !== undefined &&
-    messages.some((m) => m.role === 'user' && messageText(m).includes(child.task))
-  const branchSteps = delegated ? childSteps : steps
-  const stepIndex = delegated ? childStep : parentStep
-  const rawStep = branchSteps.shift()
-  const step: ScriptStep = rawStep ?? {
-    text: `SCRIPT_EXHAUSTED after ${index} requests`,
+  // Route by the delegated task, not by later notices describing another Agent.
+  const firstAssistant = messages.findIndex((message) => message.role === 'assistant')
+  const opening = firstAssistant === -1 ? messages : messages.slice(0, firstAssistant)
+  const child = children.findIndex(({ task: marker }) =>
+    opening.some((message) => message.role === 'user' && messageText(message).includes(marker)),
+  )
+  const delegated = child !== -1
+  const branch = delegated ? children[child].state : parent
+  const identity = { delegated, ...(delegated && children.length > 1 ? { branch: child } : {}) }
+  const stepIndex = branch.next
+  const rawStep = branch.steps.shift()
+  const live = scenario.live
+  if (
+    rawStep === undefined &&
+    !delegated &&
+    live !== undefined &&
+    opening.some((message) => message.role === 'user' && messageText(message).includes(live.prompt))
+  ) {
+    if (forwarded >= LIVE_MEMORY_LIMIT) {
+      record({ index, runId, kind: 'script_error', delegated, error: 'live request limit' })
+      res.writeHead(429).end('live memory acceptance request limit reached')
+      return
+    }
+    forwarded += 1
+    record({ index, runId, kind: 'live', delegated, tools })
+    fs.writeFileSync(path.join(logDir, `${runId}-request-${index}.json`), bodyText, { mode: 0o600 })
+    await forwardLocal(live, body, res)
+    return
   }
-  if (rawStep !== undefined) {
-    if (delegated) childStep += 1
-    else parentStep += 1
-  }
-  const priorPhase = delegated ? childPhase : parentPhase
-  const finished = delegated ? childFinished : parentFinished
-  let phase = priorPhase
-  if (typeof step.phase === 'string') phase = step.phase
-  else if (!delegated && finished && priorPhase === 'solve') phase = 'review'
-  if (delegated) childPhase = phase
-  else parentPhase = phase
+  const step: ScriptStep = rawStep ?? { text: `SCRIPT_EXHAUSTED after ${index} requests` }
+  if (rawStep !== undefined) branch.next += 1
+  if (typeof step.phase === 'string') branch.phase = step.phase
+  else if (!delegated && branch.finished && branch.phase === 'solve') branch.phase = 'review'
+  const phase = branch.phase
 
   const observe = process.env.E2E_CALL_SHAPES === '1'
-  const measurement = observe
-    ? measureRequest(measurements[delegated ? 'child' : 'parent'], body, bodyBytes)
-    : undefined
+  const measurement = observe ? measureRequest(branch.measurement, body, bodyBytes) : undefined
   let resolved: ResolvedStep
   try {
     resolved = await resolveStep(
@@ -400,6 +431,7 @@ const server = http.createServer(async (req, res) => {
           delegated,
           phase,
           input: step.input,
+          tools: body.tools,
         }),
       transforms,
     )
@@ -408,7 +440,7 @@ const server = http.createServer(async (req, res) => {
       index,
       runId,
       kind: 'script_error',
-      delegated,
+      ...identity,
       phase,
       error: error instanceof Error ? error.name : 'Error',
     })
@@ -416,15 +448,13 @@ const server = http.createServer(async (req, res) => {
     return
   }
   const callCount = resolved.kind === 'calls' ? resolved.calls.length : 0
-  const branch = delegated ? 'child' : 'parent'
-  const definitions =
-    observe && recordedPhase[branch] !== phase ? auditTools(body.tools) : undefined
+  const definitions = observe && branch.recordedPhase !== phase ? auditTools(body.tools) : undefined
   const measured = measurement ?? {}
   record({
     index,
     runId,
     kind: resolved.kind === 'calls' ? 'tool' : 'text',
-    delegated,
+    ...identity,
     phase,
     ...(observe
       ? {
@@ -441,7 +471,7 @@ const server = http.createServer(async (req, res) => {
     tools,
     messageCount: Array.isArray(body.messages) ? body.messages.length : 0,
   })
-  if (definitions !== undefined) recordedPhase[branch] = phase
+  if (definitions !== undefined) branch.recordedPhase = phase
   if (!observe) fs.writeFileSync(path.join(logDir, `${runId}-request-${index}.json`), bodyText)
   if (step.delay_ms) await sleep(step.delay_ms)
 
@@ -460,14 +490,13 @@ const server = http.createServer(async (req, res) => {
           tool: call.tool,
           ...toolArguments(call.tool, call.args),
           elapsedMs,
-          delegated,
+          ...identity,
           phase,
         }
         fs.appendFileSync(path.join(logDir, `${runId}-calls.ndjson`), `${JSON.stringify(entry)}\n`)
       }
     }
-    if (delegated) childFinished = false
-    else parentFinished = false
+    branch.finished = false
     sse(
       res,
       toolCallsChunks(
@@ -481,8 +510,7 @@ const server = http.createServer(async (req, res) => {
     )
     return
   }
-  if (delegated) childFinished = true
-  else parentFinished = true
+  branch.finished = true
   sse(res, textChunks(model, resolved.text))
 })
 

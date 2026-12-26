@@ -9,14 +9,30 @@ import { messageText } from './scripted.ts'
 import type { ProviderEntry } from './events.ts'
 import type { RawMessage } from './scripted.ts'
 
-export function lastMessages(dir: string, runId: string, delegated: boolean) {
-  const entry = readNdjson<ProviderEntry>(path.join(dir, runId + '-requests.ndjson')).findLast(
-    (item) => item.kind !== 'title' && Boolean(item.delegated) === delegated,
+function requestFile(dir: string, runId: string, index: unknown) {
+  return path.join(dir, `${runId}-request-${String(index)}.json`)
+}
+
+function requests(dir: string, runId: string) {
+  return readNdjson<ProviderEntry>(path.join(dir, `${runId}-requests.ndjson`)).filter(
+    ({ kind }) => kind !== 'title' && kind !== 'compact',
   )
+}
+
+export function providerInputs(dir: string, runId: string) {
+  return requests(dir, runId).map((entry) => ({
+    ...entry,
+    body: JSON.parse(fs.readFileSync(requestFile(dir, runId, entry.index), 'utf8')) as Request,
+  }))
+}
+
+export function lastMessages(dir: string, runId: string, delegated: boolean) {
+  const entry = requests(dir, runId).findLast((item) => Boolean(item.delegated) === delegated)
   assert(entry, delegated ? 'missing final child request' : 'missing final parent request')
-  const file = path.join(dir, `${runId}-request-${String(entry.index)}.json`)
-  const body = JSON.parse(fs.readFileSync(file, 'utf8')) as { messages: RawMessage[] }
-  return body.messages
+  return (
+    (JSON.parse(fs.readFileSync(requestFile(dir, runId, entry.index), 'utf8')) as Request)
+      .messages ?? []
+  )
 }
 
 // A long result has only a prefix in dsh's JSON stream. Check its tail on
@@ -35,6 +51,8 @@ const names = fs
   .filter((name) => name.endsWith('.pkl'))
   .map((name) => path.basename(name, '.pkl'))
 const catalog = new Set(names)
+const memoryWrites = ['retain', 'memory_edit', 'forget', 'memory_delete'] as const
+const memoryTools = new Set<string>(['recall', ...memoryWrites])
 
 export function publicTool(tool: string) {
   return catalog.has(tool) ? tool : 'other'
@@ -79,7 +97,7 @@ interface Tool {
 }
 interface Request {
   readonly system?: unknown
-  readonly messages?: readonly { role: string; content: unknown }[]
+  readonly messages?: readonly RawMessage[]
   readonly tools?: readonly (Tool | { function: Tool })[]
 }
 
@@ -97,7 +115,11 @@ function text(content: unknown): string {
 }
 
 /** Check what the provider received, never the task text or tool descriptions as instructions. */
-export function checkRequest(body: Request, mode: 'standard' | 'grimoire' | 'ptc'): void {
+export function checkRequest(
+  body: Request,
+  mode: 'standard' | 'grimoire' | 'ptc',
+  memory: 'root' | 'child' | 'disabled' = 'root',
+): void {
   const system = [
     text(body.system),
     ...(body.messages ?? [])
@@ -118,6 +140,21 @@ export function checkRequest(body: Request, mode: 'standard' | 'grimoire' | 'ptc
   }
   assert.equal(system.split(anchor).length - 1, remote ? 1 : 0, `${mode}: workflow copies`)
   for (const marker of markers) assert.equal(system.includes(marker), remote, `${mode}: ${marker}`)
+  const memoryEnabled = remote && memory !== 'disabled'
+  const workflow = remote ? system.slice(system.indexOf(anchor)) : ''
+  assert.equal(workflow.includes('`recall`'), memoryEnabled, 'memory workflow visibility')
+  if (memoryEnabled && memory === 'child')
+    assert.match(workflow, /Report reusable verified findings.*with your normal result/u)
+  const writer = memoryEnabled && memory === 'root'
+  assert.equal(workflow.includes('`retain`'), writer, 'explicit save guidance')
+  if (!writer)
+    for (const name of memoryWrites) assert(!workflow.includes(`\`${name}\``), `${name} guidance`)
+  if (!memoryEnabled)
+    assert(
+      !system.includes('<memories>') &&
+        !(body.messages ?? []).some((message) => messageText(message).includes('<memories>')),
+      'memory context delivered outside an enabled Grimoire Agent',
+    )
   const tools = new Map<string, Tool>()
   for (const entry of body.tools ?? []) {
     const tool = 'function' in entry ? entry.function : entry
@@ -160,11 +197,14 @@ export function checkRequest(body: Request, mode: 'standard' | 'grimoire' | 'ptc
   if (!remote) return
   assert.deepEqual(schema.required?.toSorted(), ['path'], 'read requires only path')
   assert(Object.hasOwn(schema.properties, 'selector'), 'read selector schema missing')
-  for (const name of names) assert(tools.has(name), `missing catalog tool: ${name}`)
+  const exposed = names.filter(
+    (name) => !memoryTools.has(name) || (memoryEnabled && (memory === 'root' || name === 'recall')),
+  )
+  for (const name of exposed) assert(tools.has(name), `missing catalog tool: ${name}`)
   for (const name of tools.keys()) {
-    assert(catalog.has(name) || hostTools.has(name), `unexpected tool: ${name}`)
+    assert(exposed.includes(name) || hostTools.has(name), `unexpected tool: ${name}`)
   }
-  assert.equal(names.length, 41, 'Grimoire exposes 41 catalog tools')
+  assert.equal(names.length, 46, 'Grimoire declares 46 catalog tools')
   const executor = tools.get('code_mode')
   const executorSchema = executor?.parameters ?? executor?.input_schema
   assert.deepEqual(executorSchema?.required, ['code'], 'code_mode requires only code')
@@ -191,6 +231,26 @@ export function checkRequest(body: Request, mode: 'standard' | 'grimoire' | 'ptc
     ['server', 'tool'],
     'mcp_tool_call requires server and tool',
   )
+  if (memoryEnabled) {
+    const fieldsOf = (name: string) => {
+      const tool = tools.get(name)
+      return Object.keys((tool?.parameters ?? tool?.input_schema)?.properties ?? {}).sort()
+    }
+    assert.deepEqual(fieldsOf('recall'), ['limit', 'query', 'receipt', 'selector', 'target'])
+    assert.deepEqual(requiredOf('recall'), [])
+    if (memory === 'root') {
+      assert.deepEqual(requiredOf('retain').toSorted(), ['target', 'text'])
+      assert.deepEqual(fieldsOf('retain'), ['target', 'text'])
+      assert.deepEqual(requiredOf('memory_edit').toSorted(), ['id', 'revision', 'target', 'text'])
+      assert.deepEqual(requiredOf('forget').toSorted(), ['id', 'revision', 'target'])
+      assert.deepEqual(requiredOf('memory_delete').toSorted(), [
+        'id',
+        'revision',
+        'scope',
+        'target',
+      ])
+    }
+  }
   const getter = tools.get('get_default_target')
   const getterParams = getter?.parameters ?? getter?.input_schema
   assert(getterParams, 'get_default_target schema missing')
@@ -220,25 +280,25 @@ export function auditProviderSurface(
   standard: boolean,
   expectedParent: number,
   expectedChild: number,
+  memoryEnabled = true,
 ): void {
-  const rows = readNdjson<ProviderEntry>(path.join(logDir, `${runId}-requests.ndjson`)).filter(
-    ({ kind }) => kind !== 'title',
-  )
+  const rows = requests(logDir, runId)
   const child = rows.filter(({ delegated }) => delegated).length
   const parent = rows.length - child
   assert.equal(parent, expectedParent, `${runId}: missing or extra parent requests`)
   assert.equal(child, expectedChild, `${runId}: missing or extra child requests`)
   assert(parent > 0, 'no parent provider requests')
   const mode = standard ? 'standard' : 'grimoire'
-  for (const { index, kind } of rows) {
+  for (const { index, kind, delegated } of rows) {
     assert.notEqual(
       kind,
       'script_error',
       `${runId}: scripted transform failed at request ${String(index)}`,
     )
-    const file = path.join(logDir, `${runId}-request-${String(index)}.json`)
+    const file = requestFile(logDir, runId, index)
     try {
-      checkRequest(JSON.parse(fs.readFileSync(file, 'utf8')) as Request, mode)
+      const memory = memoryEnabled ? (delegated ? 'child' : 'root') : 'disabled'
+      checkRequest(JSON.parse(fs.readFileSync(file, 'utf8')) as Request, mode, memory)
     } catch (error) {
       throw new Error(`${file}: ${String(error)}`, { cause: error })
     }

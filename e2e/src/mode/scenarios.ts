@@ -15,6 +15,9 @@ import { s13Delegation } from './scenarios/s13-delegation.ts'
 import { s14Config } from './scenarios/s14-config.ts'
 import { s15Semantic } from './scenarios/s15-semantic.ts'
 import { s16CodeMode } from './scenarios/s16-code-mode.ts'
+import { s17MemoryAccess } from './scenarios/s17-memory-access.ts'
+import { s18MemoryContext } from './scenarios/s18-memory-context.ts'
+import { s19MemoryLive } from './scenarios/s19-memory-live.ts'
 
 import type { Scenario } from './scenario.ts'
 
@@ -37,4 +40,7 @@ export const SCENARIOS: readonly Scenario[] = [
   s14Config,
   s15Semantic,
   s16CodeMode,
+  s17MemoryAccess,
+  s18MemoryContext,
+  s19MemoryLive,
 ]

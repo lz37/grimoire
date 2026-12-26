@@ -47,6 +47,7 @@ export interface ToolAudit {
 export interface ProviderEntry {
   readonly kind?: unknown
   readonly delegated?: boolean
+  readonly branch?: number
   readonly index?: unknown
   readonly runId?: unknown
   readonly tools?: unknown

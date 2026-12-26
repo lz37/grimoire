@@ -18,6 +18,15 @@ export interface ScriptStep {
   readonly phase?: string
 }
 
+export interface ScriptBranch {
+  readonly task: string
+  readonly steps: readonly ScriptStep[]
+}
+
+export function scriptBranches(child: ScriptBranch | readonly ScriptBranch[] | undefined) {
+  return child === undefined ? [] : 'task' in child ? [child] : child
+}
+
 export interface RawMessage {
   readonly role?: unknown
   readonly content?: unknown
@@ -53,6 +62,7 @@ export interface TransformContext {
   readonly delegated: boolean
   readonly phase: string
   readonly input: unknown
+  readonly tools?: unknown
   readonly messages: readonly ScriptedMessage[]
   readonly results: readonly ScriptedResult[]
   readonly latest: readonly ScriptedResult[]
@@ -233,6 +243,7 @@ export function transformContext(
     readonly delegated: boolean
     readonly phase: string
     readonly input: unknown
+    readonly tools?: unknown
   },
 ): TransformContext {
   const { messages, results, latest } = parseScriptedMessages(raw)

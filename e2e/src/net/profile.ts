@@ -42,6 +42,8 @@ export interface Case {
   steps: Step[]
   child?: { task: string; steps: Step[] }
   host: Record<string, unknown>
+  task?: string
+  memory?: object
   endpoints: Endpoint[]
   node?: Record<string, object>
   idleMs?: number
@@ -164,7 +166,7 @@ export async function execute(test: Case): Promise<ToolRow[]> {
     }
   }
   const dshHome = path.join(dir, 'dsh-home')
-  const config = { trusted, lsp: { configHints: false }, mcp: host }
+  const config = { trusted, lsp: { configHints: false }, mcp: host, memory: test.memory }
   writeProfile({
     dshHome,
     name: 'headless',
@@ -223,7 +225,7 @@ export async function execute(test: Case): Promise<ToolRow[]> {
     try {
       hostProcess = start(
         dsh,
-        ['--profile', 'headless', '--patch', STANDARD_PATCH, '--json', task],
+        ['--profile', 'headless', '--patch', STANDARD_PATCH, '--json', test.task ?? task],
         {
           cwd: dir,
           timeout: 90_000,

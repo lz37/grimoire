@@ -9,11 +9,7 @@
 - id: tool-executor-ptc
   disabled: false
 - insert:
-    - id: schedule
-      name: '@deepseek-ai/dsh-schedule'
-    - id: tool-schedule
-      name: '@deepseek-ai/dsh-tool-schedule'
     - id: grimoire-mode
-      name: 'dsh-grimoire/mode'
+      name: "dsh-grimoire/mode"
       config:
-        preset: '*'
+        preset: "*"

@@ -1,5 +1,5 @@
 import type { DshEvent, ToolRow } from '../harness/events.ts'
-import type { ScriptCall } from '../harness/scripted.ts'
+import type { ScriptBranch, ScriptCall } from '../harness/scripted.ts'
 
 /** One assertion: the outcome, and the line printed when it fails. */
 export type Check = readonly [ok: boolean, detail: string]
@@ -36,8 +36,17 @@ export interface ScenarioInput {
   readonly text: string
 }
 
+export interface ScenarioTurn {
+  readonly prompt: string
+  readonly fresh?: true
+  readonly compact?: true
+  readonly restart?: true
+  /** At a process restart, provision a new trusted identity under this node's old alias. */
+  readonly replaceNode?: NodeKey
+}
+
 /**
- * What a scenario is: one scripted model turn, the stack it runs on, and the
+ * What a scenario is: a scripted conversation, the stack it runs on, and the
  * assertions over what came back.
  */
 export interface Scenario {
@@ -47,8 +56,14 @@ export interface Scenario {
   /** Runs against a no-plugin profile instead of the headless one. */
   readonly standard?: boolean
   readonly steps: readonly Step[]
-  /** A separately scripted child; parent and child requests can interleave. */
-  readonly child?: { readonly task: string; readonly steps: readonly Step[] }
+  /** Separately scripted delegated tasks; requests can interleave at any depth. */
+  readonly child?: ScriptBranch | readonly ScriptBranch[]
+  /** Scenario-specific trusted memory configuration, in a fresh dsh home. */
+  readonly memory?: { readonly enabled?: boolean; readonly projects?: readonly object[] }
+  /** Additional SDK prompts after the opening task; omitted for one-shot headless runs. */
+  readonly turns?: readonly ScenarioTurn[]
+  /** Opt-in prompt: forward only after the deterministic setup steps are consumed. */
+  readonly live?: string
   /** Trusted scripted provider transform module, resolved by the harness. */
   readonly transforms?: string
   /** Add scenario-specific files after the common workspace fixtures. */

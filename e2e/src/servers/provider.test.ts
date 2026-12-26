@@ -770,3 +770,73 @@ void test('provider emits multi-call turns, data-dependent transforms and scalar
 
   assert.equal((await loadTransforms(transformsPath)).combine !== undefined, true)
 })
+
+void test('interleaved delegated branches keep their own steps and do not capture later parent notices', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grimoire-provider-branches-'))
+  const tools = [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }]
+  const user = (content: string) => ({ role: 'user', content })
+  const assistant = { role: 'assistant', content: 'earlier answer' }
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'scenario.json'),
+      JSON.stringify({
+        steps: [{ text: 'parent opened' }, { text: 'parent closed' }],
+        child: [
+          {
+            task: 'delegated orchard task',
+            steps: [{ text: 'orchard started' }, { text: 'orchard done' }],
+          },
+          {
+            task: 'delegated river task',
+            steps: [{ text: 'river started' }, { text: 'river done' }],
+          },
+        ],
+        compaction: { model: 'summary-route', text: 'checkpoint text' },
+      }),
+    )
+    const { child, port } = await startProvider(dir, 'branches', { observe: false })
+    try {
+      for (const [messages, expected] of [
+        [[user('root task')], 'parent opened'],
+        [[user('delegated orchard task')], 'orchard started'],
+        [[user('delegated river task')], 'river started'],
+        [
+          [user('delegated orchard task'), assistant, user('the delegated river task finished')],
+          'orchard done',
+        ],
+        [
+          [user('root task'), assistant, user('the delegated orchard task finished')],
+          'parent closed',
+        ],
+        [[user('delegated river task')], 'river done'],
+      ] as const) {
+        const reply = await post(port, { model: 'grimoire-smoke', tools, messages })
+        assert.equal(reply.status, 200)
+        assert.equal(reply.chunks[0]?.choices?.[0]?.delta?.content, expected)
+      }
+      const summary = await post(port, {
+        model: 'summary-route',
+        messages: [user('Summarize prior context')],
+        tools,
+      })
+      assert.equal(summary.chunks[0]?.choices?.[0]?.delta?.content, 'checkpoint text')
+    } finally {
+      await stopProvider(child)
+    }
+    const entries = readNdjson<ProviderEntry>(path.join(dir, 'branches-requests.ndjson'))
+    assert.deepEqual(
+      entries.map(({ branch, kind }) => [kind, branch]),
+      [
+        ['text', undefined],
+        ['text', 0],
+        ['text', 1],
+        ['text', 0],
+        ['text', undefined],
+        ['text', 1],
+        ['compact', undefined],
+      ],
+    )
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
