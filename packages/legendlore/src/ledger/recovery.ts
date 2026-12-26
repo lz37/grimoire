@@ -129,7 +129,7 @@ export class LegendReplay {
     }
     ctx.check()
     ctx.signal.throwIfAborted()
-    const { op, claim } = this.#host.write((db) => {
+    const { state, claim } = this.#host.write((db) => {
       const op = findRemoteOp(db, ctx.space, 'delete_source', source.id)
       if (op === undefined) {
         throw new MemoryError('gone', 'memory source was not found', { reason: 'not_found' })
@@ -142,11 +142,14 @@ export class LegendReplay {
           reason: 'stale_version',
         })
       }
-      return { op, claim: claimRemoteOp(db, op, Date.now(), this.#host.maxAttempts, true) }
+      return {
+        state: op.state,
+        claim: claimRemoteOp(db, op, Date.now(), this.#host.maxAttempts, true),
+      }
     })
-    if (op.state === 'deleted') return { status: 'deleted', note: '外部输入来源已删除' }
+    if (state === 'deleted') return { status: 'deleted', note: '外部输入来源已删除' }
     if (claim === undefined) {
-      return cleanupResult(op.state === 'failed' ? 'pending' : op.state, '已有删除尝试尚未完成')
+      return cleanupResult(state === 'failed' ? 'pending' : state, '已有删除尝试尚未完成')
     }
     const result = await this.#runCleanup(ctx, claim)
     await ctx.verify()

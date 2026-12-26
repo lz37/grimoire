@@ -50,19 +50,55 @@ async function call(request: MemoryRequest, scope = ctx) {
   return result
 }
 
+async function poll<T>(
+  interval: number,
+  timeout: string,
+  probe: () => Promise<T | undefined>,
+): Promise<T> {
+  const deadline = Date.now() + 90_000
+  for (;;) {
+    // oxlint-disable-next-line no-await-in-loop -- Only a pending observation warrants another request.
+    const result = await probe()
+    if (result !== undefined) return result
+    assert(Date.now() < deadline, timeout)
+    // oxlint-disable-next-line no-await-in-loop -- Leave time for the worker to advance before polling again.
+    await delay(interval, undefined, { signal })
+  }
+}
+
 async function settle(saved: MemoryResult, expected: 'ready' | 'no_facts' | 'failed', scope = ctx) {
   assert.equal(saved.status, 'accepted')
-  assert(saved.id && saved.revision)
-  const deadline = Date.now() + 90_000
+  const { id, revision } = saved
+  assert(id && revision)
   let last: string | undefined
-  for (;;) {
-    const { status } = await store.status(scope, saved.id, saved.revision)
+  await poll(1000, `worker did not reach ${expected}`, async () => {
+    const { status } = await store.status(scope, id, revision)
     if (last !== status) console.log(JSON.stringify({ receipt: status }))
-    if (status === expected) return
+    if (status === expected) return status
     assert(status === 'accepted' || status === 'processing', `wanted ${expected}, got ${status}`)
-    assert(Date.now() < deadline, `worker did not reach ${expected}`)
     last = status
-    await delay(1000, undefined, { signal })
+    return undefined
+  })
+}
+
+function assertRecord(value: unknown): asserts value is Record<string, unknown> {
+  assert(
+    value && typeof value === 'object' && !Array.isArray(value),
+    'expected a lab evidence object',
+  )
+}
+
+function assertCounters<K extends string>(
+  value: unknown,
+  keys: K[],
+): asserts value is Record<K, number> {
+  assertRecord(value)
+  for (const key of keys) {
+    const count = value[key]
+    assert(
+      typeof count === 'number' && Number.isSafeInteger(count) && count >= 0,
+      `invalid ${key} counter`,
+    )
   }
 }
 
@@ -80,31 +116,40 @@ function aggregate() {
     ['-h', '127.0.0.1', '-p', '55432', '-U', 'memory_lab', '-d', 'memory_lab', '-XAt', '-c', sql],
     { encoding: 'utf8', timeout: 5000 },
   )
-  return JSON.parse(result) as { embedded: number; observations: number; multiple: number }
+  const row: unknown = JSON.parse(result)
+  assertCounters(row, ['embedded', 'observations', 'multiple'])
+  return row
 }
 
 function forwards() {
   const data = execFileSync('memory-lab', ['evidence'], { encoding: 'utf8', timeout: 5000 })
-  return JSON.parse(data) as Record<'embedding' | 'rerank', { calls: number; elapsed_ns: number }>
+  const evidence: unknown = JSON.parse(data)
+  assertRecord(evidence)
+  const { embedding, rerank } = evidence
+  assertCounters(embedding, ['calls', 'elapsed_ns'])
+  assertCounters(rerank, ['calls', 'elapsed_ns'])
+  return { embedding, rerank }
 }
 
 async function consolidation() {
   const base = `${url}/v1/default/banks/${bank}`
   const response = await fetch(`${base}/consolidate`, { method: 'POST', signal })
   assert(response.ok, `consolidation HTTP ${response.status}`)
-  const operation = (await response.json()) as { operation_id: string }
-  const deadline = Date.now() + 90_000
-  for (;;) {
-    const state = await fetch(`${base}/operations/${encodeURIComponent(operation.operation_id)}`, {
-      signal,
-    })
+  const operation: unknown = await response.json()
+  assertRecord(operation)
+  const id = operation.operation_id
+  assert(typeof id === 'string' && id.length > 0, 'missing consolidation operation id')
+  const endpoint = `${base}/operations/${encodeURIComponent(id)}`
+  await poll(1500, 'consolidation did not finish', async () => {
+    const state = await fetch(endpoint, { signal })
     assert(state.ok, `operation HTTP ${state.status}`)
-    const { status } = (await state.json()) as { status: string }
-    if (status === 'completed') break
-    assert(status === 'pending' || status === 'processing', `consolidation ${status}`)
-    assert(Date.now() < deadline, 'consolidation did not finish')
-    await delay(1500, undefined, { signal })
-  }
+    const responseBody: unknown = await state.json()
+    assertRecord(responseBody)
+    const { status } = responseBody
+    if (status === 'completed') return status
+    assert(status === 'pending' || status === 'processing', 'consolidation did not complete')
+    return undefined
+  })
   const summary = aggregate()
   console.log(JSON.stringify(summary))
   assert(summary.embedded >= 3)
@@ -113,15 +158,12 @@ async function consolidation() {
 }
 
 async function awaitFacts(ready: (facts: MemoryItem[]) => boolean) {
-  const deadline = Date.now() + 90_000
-  for (;;) {
+  return poll(1500, 'no verified matching facts before the deadline', async () => {
     const result = await call({ action: 'recall', limit: 50 })
     assert.equal(result.source, 'hindsight')
     const facts = result.items?.filter((item) => item.kind === 'fact') ?? []
-    if (ready(facts)) return facts
-    assert(Date.now() < deadline, 'no verified matching facts before the deadline')
-    await delay(1500, undefined, { signal })
-  }
+    return ready(facts) ? facts : undefined
+  })
 }
 
 function service(verb: 'fault' | 'restore', name: 'hindsight' | 'model' = 'hindsight') {

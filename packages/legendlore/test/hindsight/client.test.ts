@@ -37,7 +37,7 @@ type Handler = (request: Request, response: ServerResponse) => void
 const stops: Array<() => Promise<void>> = []
 
 afterEach(async () => {
-  for (const stop of stops.splice(0)) await stop()
+  await Promise.all(stops.splice(0).map((stop) => stop()))
 })
 
 const FEATURES = {
@@ -151,13 +151,14 @@ function observation(n: number, text: string, sourceIds: string[], updatedAt = L
   }
 }
 
-function document(source: SourceVersion, facts: number) {
+function document(source: SourceVersion, facts: number, matchedFields?: readonly string[]) {
   return {
     id: source.id,
     bank_id: 'test-bank',
     tags: [TAG],
     document_metadata: { grimoire_legend_revision: source.revision },
     memory_unit_count: facts,
+    matched_fields: matchedFields,
   }
 }
 
@@ -272,6 +273,7 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
     expect(await client.recall(scope(), undefined, 5)).toEqual([])
     for (const other of ['1.3.1', '1.3.0-rc.1', '1.30.0']) {
       version = other
+      // oxlint-disable-next-line no-await-in-loop -- Each call must see the current version reply.
       await expect(client.retain(scope(), SOURCE, 'never sent', uuid(100))).rejects.toMatchObject({
         kind: 'contract',
       })
@@ -292,15 +294,17 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
     let features: unknown = FEATURES
     const fixture = await listen(unavailableRoute, undefined, () => features)
     const unguarded = new HindsightClient({ url: fixture.url, bank: 'test-bank' })
+    const message: unknown = expect.stringContaining('single-tag guard')
     await expect(unguarded.retain(scope(), SOURCE, 'do not ingest', uuid(8))).rejects.toMatchObject(
       {
         kind: 'rejected',
-        message: expect.stringContaining('single-tag guard'),
+        message,
       },
     )
     const guarded = fixture.client()
     for (const invalid of [undefined, {}, { ...FEATURES, observations: 'false' }]) {
       features = invalid
+      // oxlint-disable-next-line no-await-in-loop -- Keep the fixture features fixed for this call.
       await expect(guarded.recall(scope(), 'do not send', 3)).rejects.toMatchObject({
         kind: 'contract',
       })
@@ -335,9 +339,10 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
       () => ({ ...FEATURES, observations: false }),
     )
     const client = new HindsightClient({ url: fixture.url, bank: 'test-bank' })
-    for (const query of [undefined, 'facts only']) {
-      expect((await client.recall(scope(), query, 2)).map(({ id }) => id)).toEqual([sourceFact.id])
-    }
+    const recent = await client.recall(scope(), undefined, 2)
+    expect(recent.map(({ id }) => id)).toEqual([sourceFact.id])
+    const ranked = await client.recall(scope(), 'facts only', 2)
+    expect(ranked.map(({ id }) => id)).toEqual([sourceFact.id])
     expect(fixture.requests.find(({ method }) => method === 'POST')?.body).toMatchObject({
       types: ['world', 'experience'],
       tags: [TAG],
@@ -345,14 +350,12 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
     })
   })
 
-  it('does not turn an empty or wildcard scope into a remote query', async () => {
+  it.each(['', '   ', '*'])('does not turn scope %j into a remote query', async (tag) => {
     const fixture = await listen(unavailableRoute)
     const client = fixture.client()
-    for (const tag of ['', '   ', '*']) {
-      await expect(client.recall(scope(tag), 'forbidden query', 5)).rejects.toMatchObject({
-        kind: 'rejected',
-      })
-    }
+    await expect(client.recall(scope(tag), 'forbidden query', 5)).rejects.toMatchObject({
+      kind: 'rejected',
+    })
     expect(fixture.requests).toEqual([])
   })
 
@@ -413,8 +416,8 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
             type: row.fact_type,
             text: row.text,
             tags: row.tags,
-            ...('document_id' in row ? { document_id: row.document_id } : {}),
-            ...('metadata' in row ? { metadata: row.metadata } : {}),
+            document_id: 'document_id' in row ? row.document_id : undefined,
+            metadata: 'metadata' in row ? row.metadata : undefined,
           })),
           source_facts: { [foreign.id]: foreign },
           chunks: { foreign: { text: 'must not be projected' } },
@@ -511,9 +514,10 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
     })
     const client = fixture.client()
     const accept = ({ id }: RemoteReference) => id !== suppressed.id
-    for (const query of [undefined, 'one eligible result']) {
-      expect(await client.recall(scope(), query, 1, accept)).toMatchObject([{ id: eligible.id }])
-    }
+    expect(await client.recall(scope(), undefined, 1, accept)).toMatchObject([{ id: eligible.id }])
+    expect(await client.recall(scope(), 'one eligible result', 1, accept)).toMatchObject([
+      { id: eligible.id },
+    ])
     const listed = fixture.requests.filter(({ url }) => url.pathname === `${API}/memories/list`)
     expect(
       listed.map(({ url }) => [url.searchParams.get('offset'), url.searchParams.get('limit')]),
@@ -620,6 +624,7 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
     expect(await client.status(scope(), SOURCE, OP)).toBe('unknown')
     for (const status of ['failed', 'cancelled', 'not_found']) {
       state = status
+      // oxlint-disable-next-line no-await-in-loop -- Read this operation state before changing it.
       expect(await client.status(scope(), SOURCE, OP)).toBe(
         status === 'failed' ? 'failed' : 'unknown',
       )
@@ -633,10 +638,9 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
 
   it('proves a document from the exact-tag list when a capped search omits it', async () => {
     const OP = uuid(110)
-    const mentions = [1, 2].map((n) => ({
-      ...document({ id: `mention-${n}`, revision: 'other' }, 0),
-      matched_fields: ['original_text'],
-    }))
+    const mentions = [1, 2].map((n) =>
+      document({ id: `mention-${n}`, revision: 'other' }, 0, ['original_text']),
+    )
     const decoys = [
       { ...document(SOURCE, 0), bank_id: 'other-bank' },
       { ...document(SOURCE, 0), tags: [OTHER] },
@@ -693,11 +697,24 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
       } else if (req.url.pathname === `${API}/memories/list` && req.method === 'GET') {
         list(req, res, [obsolete, first, sibling])
       } else if (req.url.pathname === `${API}/memories/${first.id}` && req.method === 'PATCH') {
-        const correction = req.body as { text?: string; state?: string }
+        const { body } = req
+        if (body === null || typeof body !== 'object') {
+          reply(res, { detail: 'Expected a JSON patch object' }, 400)
+          return
+        }
+        const text = 'text' in body ? body.text : undefined
+        const state = 'state' in body ? body.state : undefined
+        if (
+          (text !== undefined && text !== null && typeof text !== 'string') ||
+          (state !== undefined && state !== null && typeof state !== 'string')
+        ) {
+          reply(res, { detail: 'Expected string patch fields' }, 400)
+          return
+        }
         first = {
           ...first,
-          text: correction.text ?? first.text,
-          state: correction.state ?? first.state,
+          text: text ?? first.text,
+          state: state ?? first.state,
           updated_at: AFTER,
         }
         reply(res, {
@@ -776,6 +793,7 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
       { ...archived, state: 'valid' },
     ]) {
       archive = [other]
+      // oxlint-disable-next-line no-await-in-loop -- Read this archive before replacing it.
       expect(await client.isForgotten(scope(), item)).toBe(false)
     }
     expect(fixture.requests.filter(({ method }) => method === 'PATCH')).toHaveLength(1)
@@ -830,9 +848,10 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
     }
     await expect(client.edit(revoked, item, 'do not send')).rejects.toBe(bindingLost)
     const before = fixture.requests.length
+    const message: unknown = expect.stringContaining('remote fact remains')
     await expect(client.deleteRecord(scope(), item)).rejects.toMatchObject({
       kind: 'rejected',
-      message: expect.stringContaining('remote fact remains'),
+      message,
     })
     expect(fixture.requests).toHaveLength(before)
     expect(
@@ -956,7 +975,9 @@ describe('Hindsight provider faults', () => {
     expect(fixture.requests.filter(({ url }) => url.pathname === `${API}/memories`)).toHaveLength(1)
     for (const [index, next] of ['bad-json', 'truncated', 'bad-shape'].entries()) {
       mode = next
+      // oxlint-disable-next-line no-await-in-loop -- Read first against this malformed reply.
       await expect(client.recall(scope(), 'test', 3)).rejects.toMatchObject({ kind: 'contract' })
+      // oxlint-disable-next-line no-await-in-loop -- Keep the malformed reply fixed for the write.
       await expect(client.retain(scope(), SOURCE, 'test', uuid(41 + index))).rejects.toMatchObject({
         kind: 'unknown',
       })
@@ -1107,16 +1128,19 @@ describe('Hindsight provider faults', () => {
     }
   })
 
-  it('does not follow read redirects with query text or credentials', async () => {
-    const redirect = await listen(unavailableRoute)
-    for (const status of [303, 307]) {
+  it.each([303, 307])(
+    'does not forward query text or credentials on HTTP %i redirects',
+    async (status) => {
+      const redirect = await listen(unavailableRoute)
       const fixture = await listen((_req, res) => {
         res.writeHead(status, { location: `${redirect.url}/collect` }).end()
       })
       await expect(
         fixture.client().recall(scope(), 'do not forward this', 3),
-      ).rejects.toMatchObject({ kind: 'rejected' })
+      ).rejects.toMatchObject({
+        kind: 'rejected',
+      })
       expect(redirect.requests).toEqual([])
-    }
-  })
+    },
+  )
 })

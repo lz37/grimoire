@@ -168,12 +168,10 @@ export class HindsightClient implements RemoteMemory {
       },
     })
     if (
-      !
-      receipt?.success ||
+      !receipt?.success ||
       receipt.bank_id !== this.#path.bank_id ||
       receipt.items_count !== 1 ||
-      !
-      receipt.async ||
+      !receipt.async ||
       receipt.operation_id !== operationId
     ) {
       throw new ProviderError(
@@ -339,8 +337,7 @@ export class HindsightClient implements RemoteMemory {
       path: { ...this.#path, document_id: source.id },
     })
     if (
-      !
-      receipt?.success ||
+      !receipt?.success ||
       receipt.document_id !== source.id ||
       !count(receipt.memory_units_deleted)
     ) {
@@ -408,6 +405,7 @@ export class HindsightClient implements RemoteMemory {
   ): AsyncGenerator<ListMemoryUnitsResponse['items']> {
     for (let offset = 0; ;) {
       const size = typeof limit === 'function' ? limit(offset) : limit
+      // oxlint-disable-next-line no-await-in-loop -- The returned page length determines the next offset and budget.
       const { data } = await sdk.listMemories({
         ...call.read,
         path: this.#path,
@@ -452,6 +450,7 @@ export class HindsightClient implements RemoteMemory {
     // The by-id document route returns its original text and cannot be tag-filtered.
     let estimated = false
     for (let offset = 0; ;) {
+      // oxlint-disable-next-line no-await-in-loop -- Stop on a match; advance by the number of documents returned.
       const { data } = await sdk.listDocuments({
         ...call.read,
         path: this.#path,
@@ -467,6 +466,7 @@ export class HindsightClient implements RemoteMemory {
     if (!estimated) return undefined
     // `q` also searches text and is capped, so an estimated search cannot prove absence.
     for (let offset = 0; ;) {
+      // oxlint-disable-next-line no-await-in-loop -- The uncapped scan also advances by the actual page length.
       const { data } = await sdk.listDocuments({
         ...call.read,
         path: this.#path,

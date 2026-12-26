@@ -11,7 +11,12 @@ import { compose, createMemoryService } from '#legendlore/factory'
 import { FactProvider } from '#legendlore/facts/provider'
 import { Ledger } from '#legendlore/ledger/ledger'
 
-import type { MemoryItem, MemoryRequest, MemoryService } from '#legendlore/common/memory'
+import type {
+  MemoryItem,
+  MemoryRequest,
+  MemoryResult,
+  MemoryService,
+} from '#legendlore/common/memory'
 import type {
   RemoteRecord,
   RemoteReference,
@@ -22,16 +27,6 @@ import type { LegendContext, RemoteMemory } from '#legendlore/common/types'
 
 const OPTIONS = { name: 'fixture', namespace: 'fixture-store', fallback: true }
 
-type RemoteMethod =
-  | 'recall'
-  | 'retain'
-  | 'status'
-  | 'edit'
-  | 'forget'
-  | 'isForgotten'
-  | 'deleteRecord'
-  | 'deleteSource'
-
 interface RetainCall {
   source: SourceVersion
   text: string
@@ -39,8 +34,17 @@ interface RetainCall {
   tag: string
 }
 
+type RemoteCall =
+  | { method: 'recall'; detail: { tag: string; query: string | undefined; limit: number } }
+  | { method: 'retain'; detail: Omit<RetainCall, 'text'> }
+  | { method: 'status' | 'deleteSource'; detail: SourceVersion }
+  | { method: 'edit'; detail: { item: RemoteReference; text: string } }
+  | { method: 'forget' | 'isForgotten' | 'deleteRecord'; detail: RemoteReference }
+
+type RemoteMethod = RemoteCall['method']
+
 class FakeRemote implements RemoteMemory {
-  readonly calls: { method: RemoteMethod; detail?: unknown }[] = []
+  readonly calls: RemoteCall[] = []
   readonly retains: RetainCall[] = []
   readonly statuses: { source: SourceVersion; operationId?: string }[] = []
   records: RemoteRecord[] = []
@@ -228,13 +232,36 @@ function observation(
   }
 }
 
+function assertCredential(result: MemoryResult): asserts result is MemoryResult & SourceVersion {
+  assert(result.id && result.revision, 'expected a memory credential')
+}
+
+function recalledItem({ items }: MemoryResult, id?: string): MemoryItem {
+  const item = id === undefined ? items?.[0] : items?.find((entry) => entry.id === id)
+  assert.isDefined(item, 'expected a recalled memory item')
+  return item
+}
+
+function sortedItemKeys(
+  items: readonly MemoryItem[] | undefined,
+  key: (item: MemoryItem) => string = (item) => item.id,
+): string[] | undefined {
+  const keys = items?.map(key)
+  // oxlint-disable-next-line unicorn/no-array-sort -- The projected keys are a fresh array.
+  return keys?.sort()
+}
+
 async function settleMicrotasks(): Promise<void> {
-  for (let index = 0; index < 30; index += 1) await Promise.resolve()
+  for (let index = 0; index < 30; index += 1) {
+    // oxlint-disable-next-line no-await-in-loop -- Each turn lets scheduled memory work advance.
+    await Promise.resolve()
+  }
 }
 
 async function until(predicate: () => boolean): Promise<void> {
   for (let index = 0; index < 100; index += 1) {
     if (predicate()) return
+    // oxlint-disable-next-line no-await-in-loop -- Recheck only after pending microtasks can run.
     await Promise.resolve()
   }
   throw new Error('condition was not reached')
@@ -249,6 +276,12 @@ async function expectCode(promise: Promise<unknown>, code: string): Promise<void
     return
   }
   throw new Error(`expected MemoryError ${code}`)
+}
+
+function databaseFile(directory: string): string {
+  const file = readdirSync(directory).find((name) => name.endsWith('.sqlite'))
+  assert.isDefined(file, 'expected a LegendLore database')
+  return join(directory, file)
 }
 
 function allFileText(directory: string): string {
@@ -334,8 +367,8 @@ describe('local LegendLore', () => {
     const ctx = context()
     const other = context({ space: 'project:other' })
     const saved = await store.execute(ctx, { action: 'retain', text: 'v1' })
-    const id = saved.id as string
-    const revision = saved.revision as string
+    assertCredential(saved)
+    const { id, revision } = saved
 
     const edited = await store.execute(ctx, {
       action: 'memory_edit',
@@ -348,8 +381,9 @@ describe('local LegendLore', () => {
       store.execute(ctx, { action: 'memory_edit', id, revision, text: 'stale' }),
       'precondition_failed',
     )
+    assert.isDefined(edited.revision, 'expected an edited revision')
     await expectCode(
-      store.execute(other, { action: 'forget', id, revision: edited.revision as string }),
+      store.execute(other, { action: 'forget', id, revision: edited.revision }),
       'gone',
     )
     await expectCode(store.execute(other, { action: 'retain', text: '' }), 'scope_invalid')
@@ -368,17 +402,16 @@ describe('local LegendLore', () => {
     const ctx = context()
     const one = await store.execute(ctx, { action: 'retain', text: 'forget me' })
     const two = await store.execute(ctx, { action: 'retain', text: 'delete me' })
-    const items = (await store.execute(ctx, { action: 'recall' })).items as MemoryItem[]
-    expect(items.every((item) => store.current(ctx.space, item))).toBe(true)
-    const oneItem = items.find((item) => item.id === one.id) as MemoryItem
-    const twoItem = items.find((item) => item.id === two.id) as MemoryItem
+    assertCredential(one)
+    assertCredential(two)
+    const recalled = await store.execute(ctx, { action: 'recall' })
+    assert.isDefined(recalled.items)
+    expect(recalled.items.every((item) => store.current(ctx.space, item))).toBe(true)
+    const oneItem = recalledItem(recalled, one.id)
+    const twoItem = recalledItem(recalled, two.id)
 
     const generation = store.generation
-    await store.execute(ctx, {
-      action: 'forget',
-      id: one.id as string,
-      revision: one.revision as string,
-    })
+    await store.execute(ctx, { action: 'forget', id: one.id, revision: one.revision })
     expect(store.generation).toBeGreaterThan(generation)
     expect(store.current(ctx.space, oneItem)).toBe(false)
     expect(store.current(ctx.space, twoItem)).toBe(true)
@@ -386,25 +419,17 @@ describe('local LegendLore', () => {
       two.id,
     ])
 
-    await store.execute(ctx, {
+    const request: MemoryRequest = {
       action: 'memory_delete',
-      id: two.id as string,
-      revision: two.revision as string,
+      id: two.id,
+      revision: two.revision,
       scope: 'record',
-    })
+    }
+    await store.execute(ctx, request)
     expect((await store.execute(ctx, { action: 'recall' })).items).toEqual([])
-    await expectCode(
-      store.execute(ctx, {
-        action: 'memory_delete',
-        id: two.id as string,
-        revision: two.revision as string,
-        scope: 'record',
-      }),
-      'gone',
-    )
+    await expectCode(store.execute(ctx, request), 'gone')
     const db = new DatabaseSync(join(directory, 'legend-local.sqlite'))
     try {
-      assert(two.id)
       expect(db.prepare('SELECT text FROM records WHERE id = ?').get(two.id)?.text).toBe('')
     } finally {
       db.close()
@@ -416,26 +441,20 @@ describe('local LegendLore', () => {
     const store = open(directory)
     const root = context()
     const saved = await store.execute(root, { action: 'retain', text: 'root content' })
+    assertCredential(saved)
+    const { id, revision } = saved
     const readOnly = context({ canWrite: false })
     expect((await store.execute(readOnly, { action: 'recall', query: 'root' })).items?.length).toBe(
       1,
     )
-    for (const request of [
+    const requests: MemoryRequest[] = [
       { action: 'retain', text: 'child write' },
-      {
-        action: 'memory_edit',
-        id: saved.id as string,
-        revision: saved.revision as string,
-        text: 'x',
-      },
-      { action: 'forget', id: saved.id as string, revision: saved.revision as string },
-      {
-        action: 'memory_delete',
-        id: saved.id as string,
-        revision: saved.revision as string,
-        scope: 'record',
-      },
-    ] as MemoryRequest[]) {
+      { action: 'memory_edit', id, revision, text: 'x' },
+      { action: 'forget', id, revision },
+      { action: 'memory_delete', id, revision, scope: 'record' },
+    ]
+    for (const request of requests) {
+      // oxlint-disable-next-line no-await-in-loop -- Settle each denial before the next mutation.
       await expectCode(store.execute(readOnly, request), 'target_denied')
     }
     expect((await store.execute(root, { action: 'recall' })).items?.length).toBe(1)
@@ -456,8 +475,7 @@ describe('local LegendLore', () => {
     expect((await two.execute(b, { action: 'recall' })).items?.length).toBe(1)
     expect((await two.execute(a, { action: 'recall', query: 'beta' })).items).toEqual([])
 
-    const saved = (await one.execute(a, { action: 'recall', query: 'alpha one' }))
-      .items?.[0] as MemoryItem
+    const saved = recalledItem(await one.execute(a, { action: 'recall', query: 'alpha one' }))
     const results = await Promise.allSettled([
       one.execute(a, {
         action: 'memory_edit',
@@ -537,6 +555,7 @@ describe('dual LegendLore with fact extraction', () => {
     // Contract, rejected and cancellation errors never fall back.
     for (const kind of ['contract', 'rejected', 'not_found', 'conflict'] as const) {
       remote.errors.recall = new ProviderError(kind, kind)
+      // oxlint-disable-next-line no-await-in-loop -- Finish each recall before changing its fault.
       await expectCode(
         store.execute(ctx, { action: 'recall' }),
         kind === 'not_found'
@@ -628,8 +647,9 @@ describe('dual LegendLore with fact extraction', () => {
     const saved = await store.execute(ctx, { action: 'retain', text: 'old raw fact' })
     const source = remote.retains[0]?.source
     remote.errors.recall = new ProviderError('unavailable', 'offline')
-    const localBefore = (await store.execute(ctx, { action: 'recall', query: 'old raw' }))
-      .items?.[0] as MemoryItem
+    const localBefore = recalledItem(
+      await store.execute(ctx, { action: 'recall', query: 'old raw' }),
+    )
     remote.errors.recall = undefined
     remote.records = [
       fact('fact-1', 'f1', source, 'fact content'),
@@ -642,9 +662,9 @@ describe('dual LegendLore with fact extraction', () => {
       ]),
     ]
     const recalled = await store.execute(ctx, { action: 'recall' })
-    const factItem = recalled.items?.find((item) => item.id === 'fact-1') as MemoryItem
-    const obsItem = recalled.items?.find((item) => item.id === 'obs-1') as MemoryItem
-    const siblingItem = recalled.items?.find((item) => item.id === 'obs-sibling') as MemoryItem
+    const factItem = recalledItem(recalled, 'fact-1')
+    const obsItem = recalledItem(recalled, 'obs-1')
+    const siblingItem = recalledItem(recalled, 'obs-sibling')
     expect(factItem.sourceId).toBe(source.id)
     expect(factItem.sourceRevision).toBe(source.revision)
     expect(obsItem.actions).not.toContain('memory_edit')
@@ -670,10 +690,8 @@ describe('dual LegendLore with fact extraction', () => {
       text: 'corrected fact',
     })
     expect(remote.calls.filter((call) => call.method === 'edit')).toHaveLength(1)
-    const editCall = remote.calls.find((call) => call.method === 'edit')?.detail as {
-      item: RemoteReference
-      text: string
-    }
+    const editCall = remote.calls.find((call) => call.method === 'edit')?.detail
+    assert.isDefined(editCall)
     expect(editCall.item.id).toBe('fact-1')
     expect(editCall.item.kind).toBe('fact')
     expect('text' in editCall.item).toBe(false)
@@ -697,7 +715,7 @@ describe('dual LegendLore with fact extraction', () => {
       ]),
     ]
     const after = await store.execute(ctx, { action: 'recall' })
-    expect(after.items?.map((item) => `${item.id}@${item.revision}`).sort()).toEqual([
+    expect(sortedItemKeys(after.items, ({ id, revision }) => `${id}@${revision}`)).toEqual([
       'fact-1@f2',
       'fact-2@g1',
       'obs-1@o2',
@@ -743,7 +761,7 @@ describe('dual LegendLore with fact extraction', () => {
     expect(remote.calls.filter((call) => call.method === 'deleteRecord')).toHaveLength(1)
     expect(remote.calls.filter((call) => call.method === 'deleteSource')).toHaveLength(0)
     const after = await store.execute(ctx, { action: 'recall' })
-    expect(after.items?.map((item) => item.id).sort()).toEqual(['fact-2', 'obs-keep'])
+    expect(sortedItemKeys(after.items)).toEqual(['fact-2', 'obs-keep'])
   })
 
   it('serializes competing edits of the same remote fact revision', async () => {
@@ -814,11 +832,9 @@ describe('dual LegendLore with fact extraction', () => {
       })
       newGate.resolve()
       expect(await replacement).toMatchObject({ status: 'edited' })
+      const item: unknown = expect.objectContaining({ id: 'fact-1' })
       expect(remote.calls.filter((call) => call.method === 'edit')).toEqual([
-        {
-          method: 'edit',
-          detail: { item: expect.objectContaining({ id: 'fact-1' }), text: 'winner' },
-        },
+        { method: 'edit', detail: { item, text: 'winner' } },
       ])
     } finally {
       oldGate.resolve()
@@ -837,8 +853,7 @@ describe('dual LegendLore with fact extraction', () => {
     await store.execute(ctx, { action: 'retain', text: 'unrelated note' })
     const source = remote.retains[0]?.source
     remote.errors.recall = new ProviderError('unavailable', 'offline')
-    const original = (await store.execute(ctx, { action: 'recall', query: 'raw' }))
-      .items?.[0] as MemoryItem
+    const original = recalledItem(await store.execute(ctx, { action: 'recall', query: 'raw' }))
     remote.errors.recall = undefined
     remote.records = [
       fact('fact-1', 'f1', source),
@@ -850,7 +865,8 @@ describe('dual LegendLore with fact extraction', () => {
         { id: 'fact-2', revision: 'g1' },
       ]),
     ]
-    const remembered = (await store.execute(ctx, { action: 'recall' })).items as MemoryItem[]
+    const { items: remembered } = await store.execute(ctx, { action: 'recall' })
+    assert.isDefined(remembered)
     const reply = Promise.withResolvers<void>()
     remote.onEdit = () => reply.promise
     const editText = 'POST_DISPATCH_CORRECTION_NOT_STORED'
@@ -862,7 +878,7 @@ describe('dual LegendLore with fact extraction', () => {
       const reopened = open(directory, OPTIONS, remote)
       expect(reopened.current(ctx.space, original)).toBe(false)
       const current = remembered.filter((item) => reopened.current(ctx.space, item))
-      expect(current.map((item) => item.id).sort()).toEqual(['fact-2', 'obs-2'])
+      expect(sortedItemKeys(current)).toEqual(['fact-2', 'obs-2'])
       remote.errors.recall = new ProviderError('unavailable', 'offline')
       expect(await reopened.execute(ctx, { action: 'recall' })).toMatchObject({
         source: 'fallback',
@@ -876,14 +892,14 @@ describe('dual LegendLore with fact extraction', () => {
       now += 120_000
       remote.errors.recall = undefined
       const stale = await reopened.execute(ctx, { action: 'recall' })
-      expect(stale.items?.map((item) => item.id).sort()).toEqual(['fact-2', 'obs-2'])
+      expect(sortedItemKeys(stale.items)).toEqual(['fact-2', 'obs-2'])
       await expectCode(reopened.execute(ctx, request), 'gone')
       expect(remote.calls.filter((call) => call.method === 'edit')).toHaveLength(1)
       expect(allFileText(directory)).not.toContain(editText)
 
       remote.records.unshift(fact('fact-1', 'f2', source, editText))
       const corrected = await reopened.execute(ctx, { action: 'recall' })
-      expect(corrected.items?.map((item) => `${item.id}@${item.revision}`).sort()).toEqual([
+      expect(sortedItemKeys(corrected.items, ({ id, revision }) => `${id}@${revision}`)).toEqual([
         'fact-1@f2',
         'fact-2@g1',
         'obs-2@p1',
@@ -903,7 +919,7 @@ describe('dual LegendLore with fact extraction', () => {
     await store.execute(ctx, { action: 'retain', text: 'raw original' })
     const source = remote.retains[0]?.source
     remote.records = [fact('fact-1', 'f1', source, 'original')]
-    const remembered = (await store.execute(ctx, { action: 'recall' })).items?.[0] as MemoryItem
+    const remembered = recalledItem(await store.execute(ctx, { action: 'recall' }))
     const reply = Promise.withResolvers<void>()
     remote.onEdit = () => reply.promise
     const request = {
@@ -944,7 +960,7 @@ describe('dual LegendLore with fact extraction', () => {
     const source = remote.retains[0]?.source
     remote.records = [fact('fact-1', 'f1', source, 'original')]
     const recalled = await store.execute(ctx, { action: 'recall' })
-    const factItem = recalled.items?.[0] as MemoryItem
+    const factItem = recalledItem(recalled)
     const gate = Promise.withResolvers<void>()
     remote.editGate = gate.promise
     const controller = new AbortController()
@@ -975,7 +991,7 @@ describe('dual LegendLore with fact extraction', () => {
     const source = remote.retains[0]?.source
     remote.records = [fact('fact-1', 'f1', source, 'original')]
     const recalled = await store.execute(ctx, { action: 'recall' })
-    const factItem = recalled.items?.[0] as MemoryItem
+    const factItem = recalledItem(recalled)
     let verifyCalls = 0
     let failAfterEdit = false
     remote.onEdit = () => {
@@ -1012,9 +1028,10 @@ describe('dual LegendLore with fact extraction', () => {
     const store = open(directory, OPTIONS, remote)
     const ctx = context()
     const saved = await store.execute(ctx, { action: 'retain', text: 'raw original' })
+    assertCredential(saved)
     const source = remote.retains[0]?.source
     remote.errors.recall = new ProviderError('unavailable', 'offline')
-    const localItem = (await store.execute(ctx, { action: 'recall' })).items?.[0] as MemoryItem
+    const localItem = recalledItem(await store.execute(ctx, { action: 'recall' }))
     remote.errors.recall = undefined
     remote.records = [
       fact('fact-1', 'f1', source, 'fact one'),
@@ -1039,8 +1056,8 @@ describe('dual LegendLore with fact extraction', () => {
     await expectCode(
       store.execute(ctx, {
         action: 'memory_edit',
-        id: saved.id as string,
-        revision: saved.revision as string,
+        id: saved.id,
+        revision: saved.revision,
         text: 'source credential edit',
       }),
       'scope_invalid',
@@ -1056,14 +1073,12 @@ describe('dual LegendLore with fact extraction', () => {
     const store = open(directory, OPTIONS, remote)
     const ctx = context()
     const saved = await store.execute(ctx, { action: 'retain', text: 'PLAINTEXT_TO_SCRUB' })
+    assertCredential(saved)
+    const { id, revision } = saved
     remote.errors.recall = new ProviderError('unavailable', 'offline')
-    const localItem = (await store.execute(ctx, { action: 'recall' })).items?.[0] as MemoryItem
+    const localItem = recalledItem(await store.execute(ctx, { action: 'recall' }))
     remote.errors.recall = undefined
-    await store.execute(ctx, {
-      action: 'forget',
-      id: saved.id as string,
-      revision: saved.revision as string,
-    })
+    await store.execute(ctx, { action: 'forget', id, revision })
     await expectCode(
       store.execute(ctx, {
         action: 'memory_delete',
@@ -1073,14 +1088,8 @@ describe('dual LegendLore with fact extraction', () => {
       }),
       'scope_invalid',
     )
-    await store.execute(ctx, {
-      action: 'memory_delete',
-      id: saved.id as string,
-      revision: saved.revision as string,
-      scope: 'source',
-    })
-    const file = readdirSync(directory).find((name) => name.endsWith('.sqlite')) as string
-    const raw = new DatabaseSync(join(directory, file))
+    await store.execute(ctx, { action: 'memory_delete', id, revision, scope: 'source' })
+    const raw = new DatabaseSync(databaseFile(directory))
     const row = raw.prepare('SELECT state, text FROM records WHERE id = ?').get(localItem.id)
     raw.close()
     expect(row?.state).toBe('deleted')
@@ -1155,7 +1164,7 @@ describe('dual LegendLore with fact extraction', () => {
     await store.execute(ctx, { action: 'retain', text: 'pending body' })
     expect(remote.retains).toHaveLength(1)
     remote.errors.recall = new ProviderError('unavailable', 'offline')
-    const localItem = (await store.execute(ctx, { action: 'recall' })).items?.[0] as MemoryItem
+    const localItem = recalledItem(await store.execute(ctx, { action: 'recall' }))
     remote.errors.recall = undefined
     remote.errors.retain = undefined
     now += 10_000
@@ -1179,22 +1188,20 @@ describe('dual LegendLore with fact extraction', () => {
     const store = open(directory, OPTIONS, remote)
     const ctx = context()
     const saved = await store.execute(ctx, { action: 'retain', text: 'status text' })
+    assertCredential(saved)
+    const { id, revision } = saved
     remote.statusValue = 'ready'
-    const readOnly = await store.status(
-      context({ canWrite: false }),
-      saved.id as string,
-      saved.revision,
-    )
+    const readOnly = await store.status(context({ canWrite: false }), id, revision)
     expect(readOnly.status).toBe('ready')
-    const file = readdirSync(directory).find((name) => name.endsWith('.sqlite')) as string
+    const file = databaseFile(directory)
     const query = (): unknown => {
-      const raw = new DatabaseSync(join(directory, file))
+      const raw = new DatabaseSync(file)
       const row = raw.prepare('SELECT remote_status FROM records LIMIT 1').get()
       raw.close()
       return row?.remote_status
     }
     expect(query()).toBe('accepted')
-    const root = await store.status(ctx, saved.id as string, saved.revision)
+    const root = await store.status(ctx, id, revision)
     expect(root.status).toBe('ready')
     expect(query()).toBe('ready')
   })
@@ -1207,21 +1214,24 @@ describe('dual LegendLore with fact extraction', () => {
     const store = open(directory, OPTIONS, remote)
     const ctx = context()
     const saved = await store.execute(ctx, { action: 'retain', text: 'receipt status' })
+    assertCredential(saved)
     expect(saved.status).toBe('accepted')
     expect(saved.id).toBe(remote.retains[0]?.source.id)
     expect(saved.revision).toBe(remote.retains[0]?.source.revision)
 
     for (const value of ['processing', 'ready', 'no_facts', 'unknown', 'failed'] as const) {
       remote.statusValue = value
-      const receipt = await store.status(ctx, saved.id as string, saved.revision)
+      // oxlint-disable-next-line no-await-in-loop -- Keep the fixture status fixed for this call.
+      const receipt = await store.status(ctx, saved.id, saved.revision)
       expect(receipt.status).toBe(value)
       expect(receipt.id).toBe(saved.id)
     }
-    await expectCode(store.status(ctx, saved.id as string, 'stale-revision'), 'precondition_failed')
+    await expectCode(store.status(ctx, saved.id, 'stale-revision'), 'precondition_failed')
 
     const fresh = await store.execute(ctx, { action: 'retain', text: 'unavailable status' })
+    assertCredential(fresh)
     remote.errors.status = new ProviderError('unavailable', 'offline')
-    const accepted = await store.status(ctx, fresh.id as string, fresh.revision)
+    const accepted = await store.status(ctx, fresh.id, fresh.revision)
     expect(accepted.status).toBe('accepted')
 
     // A pending replay must not keep a recall waiting.
@@ -1319,18 +1329,19 @@ describe('dual LegendLore with fact extraction', () => {
     const store = open(directory, OPTIONS, remote)
     const ctx = context()
     const saved = await store.execute(ctx, { action: 'retain', text: 'dual record' })
+    assertCredential(saved)
     const source = remote.retains[0]?.source
     await expectCode(
       store.execute(ctx, {
         action: 'memory_delete',
-        id: saved.id as string,
-        revision: saved.revision as string,
+        id: saved.id,
+        revision: saved.revision,
         scope: 'record',
       }),
       'scope_invalid',
     )
     remote.errors.recall = new ProviderError('unavailable', 'offline')
-    const localItem = (await store.execute(ctx, { action: 'recall' })).items?.[0] as MemoryItem
+    const localItem = recalledItem(await store.execute(ctx, { action: 'recall' }))
     remote.errors.recall = undefined
     const recordDelete = await store.execute(ctx, {
       action: 'memory_delete',
@@ -1375,6 +1386,7 @@ describe('external-only LegendLore', () => {
     const ctx = context()
     const secret = 'EXTERNAL_ONLY_BODY_9f3c1a'
     const saved = await store.execute(ctx, { action: 'retain', text: secret })
+    assertCredential(saved)
     expect(saved.status).toBe('accepted')
     expect(saved.id).toBe(remote.retains[0]?.source.id)
     expect(saved.revision).toBe(remote.retains[0]?.source.revision)
@@ -1382,8 +1394,8 @@ describe('external-only LegendLore', () => {
     await expectCode(
       store.execute(ctx, {
         action: 'memory_delete',
-        id: saved.id as string,
-        revision: saved.revision as string,
+        id: saved.id,
+        revision: saved.revision,
         scope: 'record',
       }),
       'scope_invalid',
@@ -1397,8 +1409,8 @@ describe('external-only LegendLore', () => {
       observation('obs-many', 'o1', [source, secondSource], 'multi source observation'),
     ]
     const recalled = await store.execute(ctx, { action: 'recall' })
-    const rememberedFact = recalled.items?.find((item) => item.id === 'fact-1') as MemoryItem
-    const rememberedObs = recalled.items?.find((item) => item.id === 'obs-many') as MemoryItem
+    const rememberedFact = recalledItem(recalled, 'fact-1')
+    const rememberedObs = recalledItem(recalled, 'obs-many')
     expect(rememberedFact.sourceId).toBe(source.id)
     expect(rememberedFact.sourceRevision).toBe(source.revision)
     expect(rememberedFact.actions).toContain('memory_delete')
@@ -1443,27 +1455,24 @@ describe('external-only LegendLore', () => {
     const remoteStore = open(directory, { ...OPTIONS, fallback: false }, remote)
     const ctx = context()
     const saved = await remoteStore.execute(ctx, { action: 'retain', text: 'source to delete' })
+    assertCredential(saved)
+    const { id, revision } = saved
     remote.errors.deleteSource = new ProviderError('unavailable', 'offline')
     const first = await remoteStore.execute(ctx, {
       action: 'memory_delete',
-      id: saved.id as string,
-      revision: saved.revision as string,
+      id,
+      revision,
       scope: 'source',
     })
     expect(['pending_delete', 'pending_verify', 'partial']).toContain(first.status)
     await expectCode(
-      remoteStore.execute(ctx, {
-        action: 'memory_delete',
-        id: saved.id as string,
-        revision: saved.revision as string,
-        scope: 'record',
-      }),
+      remoteStore.execute(ctx, { action: 'memory_delete', id, revision, scope: 'record' }),
       'gone',
     )
     await expectCode(
       remoteStore.execute(ctx, {
         action: 'memory_delete',
-        id: saved.id as string,
+        id,
         revision: 'stale-revision',
         scope: 'source',
       }),
@@ -1496,15 +1505,17 @@ describe('external-only LegendLore', () => {
     const store = open(directory, { ...OPTIONS, fallback: false }, remote)
     const ctx = context()
     const saved = await store.execute(ctx, { action: 'retain', text: 'external receipt' })
+    assertCredential(saved)
+    const { id, revision } = saved
     expect(saved.status).toBe('accepted')
-    expect(saved.id).toBe(remote.retains[0]?.source.id)
+    expect(id).toBe(remote.retains[0]?.source.id)
     remote.statusValue = 'no_facts'
-    const receipt = await store.status(ctx, saved.id as string, saved.revision)
-    expect(receipt).toMatchObject({ status: 'no_facts', id: saved.id, revision: saved.revision })
+    const receipt = await store.status(ctx, id, revision)
+    expect(receipt).toMatchObject({ status: 'no_facts', id, revision })
     remote.statusValue = 'ready'
-    expect((await store.status(ctx, saved.id as string)).status).toBe('ready')
+    expect((await store.status(ctx, id)).status).toBe('ready')
     remote.statusValue = 'processing'
-    expect((await store.status(ctx, saved.id as string)).status).toBe('processing')
+    expect((await store.status(ctx, id)).status).toBe('processing')
   })
 
   it('reports definite retain failure without keeping the body', async () => {

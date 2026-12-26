@@ -38,16 +38,18 @@ export type LegendContext = {
 export type LegendMode = 'local' | 'dual' | 'external'
 
 /** Durable submission state of one local record or external source. */
-export type LegendRemoteStatus =
-  | 'local'
-  | 'pending'
-  | 'sending'
-  | 'accepted'
-  | 'processing'
-  | 'ready'
-  | 'no_facts'
-  | 'unknown'
-  | 'failed'
+export const REMOTE_STATUSES = [
+  'local',
+  'pending',
+  'sending',
+  'accepted',
+  'processing',
+  'ready',
+  'no_facts',
+  'unknown',
+  'failed',
+] as const
+export type LegendRemoteStatus = (typeof REMOTE_STATUSES)[number]
 
 /** One remote mutation outcome after availability/contract classification. */
 export interface MutationOutcome {

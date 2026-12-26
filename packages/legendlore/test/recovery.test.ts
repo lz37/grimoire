@@ -149,9 +149,16 @@ function fact(source: SourceVersion): RemoteRecord {
 async function until(predicate: () => boolean): Promise<void> {
   for (let index = 0; index < 100; index += 1) {
     if (predicate()) return
+    // oxlint-disable-next-line no-await-in-loop -- Let recovery advance before polling again.
     await Promise.resolve()
   }
   throw new Error('recovery did not make progress')
+}
+
+function openFixtureDatabase(path: string) {
+  const name = readdirSync(path).find((entry) => entry.endsWith('.sqlite'))
+  if (name === undefined) throw new Error('missing LegendLore database')
+  return openLegendDatabase(join(path, name)).db
 }
 
 afterEach(() => {
@@ -252,9 +259,7 @@ describe('LegendLore cleanup recovery', () => {
         expect(remote.deletes).toHaveLength(phase === 'preflight' ? 1 : 2)
 
         // Inject a replacement intent between the old claim and its dispatch or receipt.
-        const name = readdirSync(path).find((entry) => entry.endsWith('.sqlite'))
-        if (name === undefined) throw new Error('missing LegendLore database')
-        const { db } = openLegendDatabase(join(path, name))
+        const db = openFixtureDatabase(path)
         try {
           writeTransaction(db, (inner) => {
             inner
@@ -342,6 +347,32 @@ describe('LegendLore cleanup recovery', () => {
     expect(receipt.status).toBe('failed')
     expect(remote.statuses).toEqual([source, source])
   })
+
+  it.each(['external-only', 'dual'])(
+    'rejects unrecognized persisted %s receipt status without querying the provider',
+    async (mode) => {
+      const path = directory()
+      const remote = new RecoveryRemote()
+      const fallback = mode === 'dual'
+      const store = open(path, remote, { ...OPTIONS, fallback })
+      const ctx = context()
+      const { id, revision } = credential(
+        await store.execute(ctx, { action: 'retain', text: 'status input' }),
+      )
+      const update = fallback
+        ? 'UPDATE records SET remote_status = ? WHERE space = ? AND remote_doc_id = ?'
+        : 'UPDATE sources SET status = ? WHERE space = ? AND id = ?'
+      const db = openFixtureDatabase(path)
+      try {
+        const { changes } = db.prepare(update).run('unrecognized-status', ctx.space, id)
+        expect(Number(changes)).toBe(1)
+      } finally {
+        db.close()
+      }
+      await expect(store.status(ctx, id, revision)).rejects.toThrow()
+      expect(remote.statuses).toEqual([])
+    },
+  )
 
   it('retires an unsent replay if a fallback edit wins during preflight', async () => {
     let now = 4_500_000

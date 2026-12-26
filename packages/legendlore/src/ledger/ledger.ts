@@ -36,7 +36,7 @@ export class Ledger {
   constructor(directory: string, config?: SourceBackend) {
     if (directory.length === 0) throw new Error('legend store directory must not be empty')
     mkdirSync(directory, { recursive: true, mode: 0o700 })
-    this.mode = config === undefined ? 'local' : ! config.fallback ? 'external' : 'dual'
+    this.mode = config === undefined ? 'local' : config.fallback ? 'dual' : 'external'
     const domain =
       config === undefined
         ? 'local'

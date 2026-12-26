@@ -2,6 +2,8 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { chmodSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 
+import { REMOTE_STATUSES } from '#legendlore/common/types'
+
 import type { SQLOutputValue } from 'node:sqlite'
 
 import type { SourceVersion } from '#legendlore/common/remote'
@@ -219,6 +221,12 @@ function asNumber(row: SqlRow, key: string): number {
   throw new Error(`legend store: expected numeric column ${key}`)
 }
 
+function remoteStatus(row: SqlRow, key: string): LegendRemoteStatus {
+  const value = asString(row, key)
+  for (const status of REMOTE_STATUSES) if (status === value) return status
+  throw new Error(`legend store: unknown remote status in ${key}`)
+}
+
 function decodeRecord(row: SqlRow): RecordRow {
   return {
     id: asString(row, 'id'),
@@ -234,7 +242,7 @@ function decodeRecord(row: SqlRow): RecordRow {
     fallback: asNumber(row, 'fallback'),
     remote_doc_id: asOptionalString(row, 'remote_doc_id'),
     remote_revision: asOptionalString(row, 'remote_revision'),
-    remote_status: asString(row, 'remote_status') as LegendRemoteStatus,
+    remote_status: remoteStatus(row, 'remote_status'),
     remote_operation_id: asOptionalString(row, 'remote_operation_id'),
     remote_attempts: asNumber(row, 'remote_attempts'),
     remote_next_ms: asNumber(row, 'remote_next_ms'),
@@ -248,7 +256,7 @@ function decodeSource(row: SqlRow): SourceRow {
     revision: asString(row, 'revision'),
     binding: asString(row, 'binding'),
     node_id: asOptionalString(row, 'node_id'),
-    status: asString(row, 'status') as LegendRemoteStatus,
+    status: remoteStatus(row, 'status'),
     operation_id: asString(row, 'operation_id'),
     attempts: asNumber(row, 'attempts'),
     next_ms: asNumber(row, 'next_ms'),
@@ -272,9 +280,13 @@ function decodeRemoteItem(row: SqlRow): RemoteItemRow {
   }
 }
 
+function isRemoteOpKind(kind: string): kind is RemoteOpRow['kind'] {
+  return kind === 'delete_source' || kind === 'forget_record'
+}
+
 function decodeRemoteOp(row: SqlRow): RemoteOpRow {
   const kind = asString(row, 'kind')
-  if (kind !== 'delete_source' && kind !== 'forget_record') {
+  if (!isRemoteOpKind(kind)) {
     throw new Error('legend store: unknown remote operation kind')
   }
   const state = asString(row, 'state')
@@ -305,7 +317,8 @@ function decodeRemoteOp(row: SqlRow): RemoteOpRow {
 function sourceList(value: unknown): SourceVersion[] {
   if (!Array.isArray(value)) return []
   const sources: SourceVersion[] = []
-  for (const entry of value) {
+  const entries: readonly unknown[] = value
+  for (const entry of entries) {
     if (typeof entry !== 'object' || entry === null) continue
     if (!('id' in entry) || typeof entry.id !== 'string') continue
     if (!('revision' in entry) || typeof entry.revision !== 'string') continue
@@ -668,7 +681,15 @@ export function nextRecoveryWork(
       $canVerifyForget: Number(canVerifyForget),
     })
   for (const row of rows) {
-    const kind = asString(row, 'kind') as RecoveryWork['kind']
+    const kind = asString(row, 'kind')
+    if (
+      kind !== 'retain' &&
+      kind !== 'verify_record' &&
+      kind !== 'verify_source' &&
+      !isRemoteOpKind(kind)
+    ) {
+      throw new Error('legend store: unknown recovery operation')
+    }
     const id = asString(row, 'id')
     if (kind === 'verify_record' && activeSends.has(`record:${space}:${id}`)) continue
     if (kind === 'verify_source' && activeSends.has(`source:${space}:${id}`)) continue

@@ -63,13 +63,16 @@ export function timestamp(value: unknown): value is string {
   )
 }
 
+function submillis(value: string): string {
+  return (value.match(/\.\d{3}(\d+)/u)?.[1] ?? '').padEnd(3, '0')
+}
+
 /** Dates in the 1.3.0 list serialize PostgreSQL's sub-millisecond precision. */
 export function newer(left: string, right: string): boolean {
   if (left === right) return false
   const delta = Date.parse(left) - Date.parse(right)
   if (delta !== 0) return delta > 0
-  const tail = (value: string) => (value.match(/\.\d{3}(\d+)/u)?.[1] ?? '').padEnd(3, '0')
-  return tail(left) > tail(right)
+  return submillis(left) > submillis(right)
 }
 
 type FactType = 'world' | 'experience' | 'observation'
