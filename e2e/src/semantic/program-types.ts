@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-import type { CallContext } from '../../../packages/arcanist/lib/index.js'
+import type { CallContext } from 'arcanist'
 
 export type ProgramContext = NonNullable<CallContext['program']>
 

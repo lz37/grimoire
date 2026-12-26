@@ -1,4 +1,4 @@
-import { ProgramBudget } from '../../../packages/arcanist/lib/index.js'
+import { ProgramBudget } from 'arcanist'
 
 import { BUDGET_FRESH, PROGRAM_BYTES } from './program-fixtures.ts'
 import { diskText, observed, recordOf } from './program-types.ts'

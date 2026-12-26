@@ -4,6 +4,10 @@ Exercise actual dsh profiles, installed tools, weaved nodes and the relevant ser
 Script the model for offline coverage, not the code path under test. Keep grading and performance
 comparisons in [benchmark](../benchmark/AGENTS.md).
 
+Keep process scenarios independent of product imports. The typed checks in `src/semantic/`
+are the exception: use only the public Arcanist and Sigil entry points. Declare these build
+prerequisites as workspace dev dependencies so a clean typecheck waits for their declarations.
+
 ## Select the test that proves the claim
 
 - Use `pnpm --filter e2e typecheck` or the affected offline harness unit tests for helper changes.

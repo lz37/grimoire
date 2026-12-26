@@ -9,9 +9,12 @@
   `src/` or generated `lib/` to bypass its public surface.
 - `e2e` and `benchmark` run source directly. Use explicit `.ts` relative imports and erasable
   syntax as required by [the harness config](../../tsconfig.harness.json). Do not import product
-  internals to make a scenario pass.
+  internals to make a scenario pass. The [typed semantic probes](../../e2e/AGENTS.md) are the
+  only harness callers of the public Arcanist and Sigil entry points.
 - Keep dependency direction explicit in [Oxlint](../../oxlint.config.ts). An import between
   Arcanist and MageHand is not a shortcut: the host supplies the invocation callback.
+  Arcanist consumes the `legendlore` public service, not provider implementations. The dsh
+  adapter imports neither the service nor its SDKs; LegendLore imports no other workspace package.
 
 ## Type the boundary, not the assumption
 

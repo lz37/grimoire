@@ -1,13 +1,8 @@
 import assert from 'node:assert/strict'
 
-import { ProgramBudget } from '../../../packages/arcanist/lib/index.js'
+import { ProgramBudget } from 'arcanist'
 
-import type {
-  Produced,
-  ResultEntry,
-  ResultIndexStore,
-  RpcPort,
-} from '../../../packages/arcanist/lib/index.js'
+import type { Produced, ResultEntry, ResultIndexStore, RpcPort } from 'arcanist'
 
 import type { ProgramContext } from './program-types.ts'
 

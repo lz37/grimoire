@@ -3,8 +3,9 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 
-import { createArcanist, MemoryAgentAccessStore } from '../../../packages/arcanist/lib/index.js'
-import { parseTrustedKeys, SigilHub } from '../../../packages/sigil/lib/index.js'
+import { createArcanist, MemoryAgentAccessStore } from 'arcanist'
+import { parseTrustedKeys, SigilHub } from 'sigil'
+
 import { start } from '../harness/process.ts'
 import {
   configOf,
@@ -42,9 +43,9 @@ import type {
   NodeRegistryPort,
   RpcPort,
   WaitSource,
-} from '../../../packages/arcanist/lib/index.js'
-import type { ToolSpec } from '../../../packages/arcanist/lib/index.js'
-import type { NodeMeta, SigilLogger, TrustedKey } from '../../../packages/sigil/lib/index.js'
+} from 'arcanist'
+import type { ToolSpec } from 'arcanist'
+import type { NodeMeta, SigilLogger, TrustedKey } from 'sigil'
 
 import type { Variant } from './program-fixtures.ts'
 import type { BindingObservation, ProgramContext } from './program-types.ts'

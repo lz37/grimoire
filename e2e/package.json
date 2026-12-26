@@ -15,5 +15,9 @@
     "e2e:mode": "node src/bin/mode.ts",
     "e2e:net": "node src/bin/net.ts",
     "e2e:full": "node src/bin/full.ts"
+  },
+  "devDependencies": {
+    "arcanist": "workspace:*",
+    "sigil": "workspace:*"
   }
 }

@@ -265,7 +265,14 @@ importers:
         specifier: 2.4.0
         version: 2.4.0
 
-  e2e: {}
+  e2e:
+    devDependencies:
+      arcanist:
+        specifier: workspace:*
+        version: link:../packages/arcanist
+      sigil:
+        specifier: workspace:*
+        version: link:../packages/sigil
 
   packages/arcanist:
     dependencies:

@@ -43,8 +43,19 @@ const noModeInternals: Pattern = {
     'host is the process plane; it must not import the preset plane. Publish through #dsh-grimoire/contract instead.',
 }
 
+const noMemoryInternals: Pattern = {
+  regex: '^#legendlore(?:/|$)|^legendlore/|^@vectorize-io/|^\\.{1,2}/(?:\\.\\./)*legendlore/',
+  message:
+    'Memory providers are private to LegendLore. Consume the public service through Arcanist.',
+}
+
 /** Every file of the dsh plugin, planes and entries alike. */
-const noPackageWide: readonly Pattern[] = [noRelativeJsSuffix, noOwnSocket]
+const noPackageWide: readonly Pattern[] = [
+  noRelativeJsSuffix,
+  noOwnSocket,
+  noMemoryInternals,
+  { regex: '^legendlore$', message: 'dsh adapts host events; Arcanist owns the memory service.' },
+]
 
 /**
  * Keep the protocol, domain core and command catalog independent of dsh.
@@ -101,7 +112,22 @@ export default defineConfig({
             regex: '^magehand(?:/|$)',
             message: 'Command syntax belongs to MageHand, not Arcanist.',
           },
+          noMemoryInternals,
           ...noDshDependency('arcanist'),
+        ),
+      },
+    },
+    {
+      files: ['packages/legendlore/**/*.ts'],
+      rules: {
+        'no-restricted-imports': restrict(
+          {
+            regex:
+              '^(?:#?|\\.{1,2}/(?:\\.\\./)*)(?:arcanist|sigil|magehand|schema-ts|dsh-grimoire|benchmark|e2e)(?:/|$)',
+            message:
+              'LegendLore is standalone. The caller supplies memory context, not its own runtime.',
+          },
+          ...noDshDependency('legendlore'),
         ),
       },
     },
@@ -110,7 +136,7 @@ export default defineConfig({
       rules: {
         'no-restricted-imports': restrict(
           {
-            regex: '^(?:arcanist|sigil)(?:/|$)',
+            regex: '^(?:arcanist|sigil|legendlore)(?:/|$)',
             message: 'MageHand takes a catalog and an invocation callback from the host.',
           },
           ...noDshDependency('magehand'),
@@ -123,7 +149,7 @@ export default defineConfig({
       rules: {
         'no-restricted-imports': restrict(
           {
-            regex: '^(?:arcanist|magehand)(?:/|$)',
+            regex: '^(?:arcanist|magehand|legendlore)(?:/|$)',
             message:
               'sigil is the protocol SDK; arcanist and magehand sit above it. Keep shared types in sigil/protocol.gen.ts.',
           },
@@ -162,13 +188,24 @@ export default defineConfig({
       },
     },
     {
-      // The harness proves the product through processes and sockets, so it may
-      // import nothing from it: no domain core, no protocol SDK, no plugin. A
-      // library import would make a passing scenario prove less than it claims.
-      files: ['e2e/**/*.ts', 'benchmark/**/*.ts'],
+      // The semantic probe inspects typed tool output before rendering it for the model.
+      files: ['e2e/src/semantic/**/*.ts'],
       rules: {
         'no-restricted-imports': restrict({
-          regex: '^(?:arcanist|magehand|sigil|dsh-grimoire)(?:/|$)|^@deepseek-ai/|^cordis$',
+          regex:
+            '^(?:arcanist|sigil)/|^(?:magehand|dsh-grimoire|legendlore)(?:/|$)|^@deepseek-ai/|^cordis$|^\\..*/packages/',
+          message: 'Typed semantic probes use the public arcanist and sigil entry points only.',
+        }),
+      },
+    },
+    {
+      // The other harnesses prove the product through processes and sockets.
+      files: ['e2e/**/*.ts', 'benchmark/**/*.ts'],
+      excludeFiles: ['e2e/src/semantic/**'],
+      rules: {
+        'no-restricted-imports': restrict({
+          regex:
+            '^(?:arcanist|magehand|sigil|dsh-grimoire|legendlore)(?:/|$)|^@deepseek-ai/|^cordis$|^\\..*/packages/',
           message:
             'Harnesses drive dsh and weaved as processes; reach the product through the wire, not an import.',
         }),
