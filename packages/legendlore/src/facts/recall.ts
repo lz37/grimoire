@@ -1,0 +1,218 @@
+import { saveObservationProof } from '#legendlore/ledger/fact-claims'
+import {
+  bumpGeneration,
+  countPendingRecords,
+  findRecordByRemoteDoc,
+  findSource,
+  isItemInvalid,
+  rememberRemoteItems,
+} from '#legendlore/ledger/sqlite'
+
+import type { MemoryItem, MemoryResult } from '#legendlore/common/memory'
+import type { RemoteRecord, SourceVersion } from '#legendlore/common/remote'
+import type { LegendContext } from '#legendlore/common/types'
+import type { Ledger } from '#legendlore/ledger/ledger'
+import type { RemoteItemRow } from '#legendlore/ledger/sqlite'
+
+function recordSources(record: RemoteRecord): SourceVersion[] {
+  const sources: SourceVersion[] = []
+  for (const source of record.sources) {
+    if (typeof source.id === 'string' && typeof source.revision === 'string') {
+      sources.push({ id: source.id, revision: source.revision })
+    }
+  }
+  return sources
+}
+
+function recordProofs(record: RemoteRecord): SourceVersion[] {
+  if (record.kind !== 'observation' || record.proof === undefined) return []
+  const proofs: SourceVersion[] = []
+  for (const proof of record.proof) {
+    if (typeof proof.id === 'string' && typeof proof.revision === 'string') {
+      proofs.push({ id: proof.id, revision: proof.revision })
+    }
+  }
+  return proofs
+}
+
+export async function recall(
+  ledger: Ledger,
+  ctx: LegendContext,
+  query: string | undefined,
+  limit: number,
+): Promise<MemoryResult> {
+  const records = await ledger
+    .remote()
+    .recall(ledger.remoteScope(ctx), query, limit, (record) =>
+      remoteRecordEligible(ledger, ctx.space, record),
+    )
+  await ctx.verify()
+  ctx.check()
+  const items = acceptRemoteRecall(ledger, ctx, records, query, limit)
+  const result: MemoryResult = { source: ledger.remoteName, items }
+  if (ledger.mode === 'dual') {
+    const pending = countPendingRecords(ledger.db, ctx.space)
+    if (pending > 0) result.note = `${pending} 条本机记录待同步`
+  }
+  return result
+}
+
+function acceptRemoteRecall(
+  ledger: Ledger,
+  ctx: LegendContext,
+  records: readonly RemoteRecord[],
+  query: string | undefined,
+  limit: number,
+): MemoryItem[] {
+  const accepted: {
+    row: RemoteItemRow
+    sources: SourceVersion[]
+    proof: SourceVersion[]
+    text: string
+  }[] = []
+  const seen = new Set<string>()
+  for (const record of records) {
+    if (record.kind !== 'fact' && record.kind !== 'observation') continue
+    if (seen.has(record.id)) continue
+    if (!remoteRecordEligible(ledger, ctx.space, record)) continue
+    const sources = recordSources(record)
+    seen.add(record.id)
+    accepted.push({
+      row: {
+        space: ctx.space,
+        id: record.id,
+        revision: record.revision,
+        kind: record.kind,
+        time: record.time,
+        sources: JSON.stringify(sources),
+      },
+      sources,
+      proof: recordProofs(record),
+      text: record.text,
+    })
+  }
+  if (query === undefined) {
+    accepted.sort((left, right) => {
+      const leftMs = Date.parse(left.row.time)
+      const rightMs = Date.parse(right.row.time)
+      const leftTime = Number.isFinite(leftMs) ? leftMs : 0
+      const rightTime = Number.isFinite(rightMs) ? rightMs : 0
+      if (leftTime !== rightTime) return rightTime - leftTime
+      return left.row.id < right.row.id ? -1 : left.row.id > right.row.id ? 1 : 0
+    })
+  }
+  const limited = accepted.slice(0, limit)
+  rememberResults(ledger, ctx.space, limited)
+
+  return limited.map(({ row, sources, text }) => {
+    const single = sources.length === 1 ? sources[0] : undefined
+    const item: MemoryItem = {
+      id: row.id,
+      revision: row.revision,
+      kind: row.kind,
+      text,
+      time: row.time,
+      actions:
+        row.kind === 'observation'
+          ? single === undefined
+            ? ['forget']
+            : ['forget', 'memory_delete']
+          : single === undefined
+            ? ['memory_edit', 'forget']
+            : ['memory_edit', 'forget', 'memory_delete'],
+    }
+    if (single !== undefined) {
+      item.sourceId = single.id
+      item.sourceRevision = single.revision
+    }
+    if (ctx.nodeId !== undefined && sources.length > 0) {
+      for (const source of sources) {
+        const record = findRecordByRemoteDoc(ledger.db, ctx.space, source.id, false)
+        const sourceRow =
+          record === undefined ? findSource(ledger.db, ctx.space, source.id) : undefined
+        const nodeId = record?.node_id ?? sourceRow?.node_id ?? null
+        if (nodeId !== null && nodeId !== ctx.nodeId) {
+          item.differentEnvironment = true
+          break
+        }
+      }
+    }
+    return item
+  })
+}
+
+/**
+ * One locally eligible remote record. The same synchronous predicate is passed
+ * to the provider before it limits/pages results, so tombstoned or unowned
+ * candidates do not consume the caller's limit, and it is rechecked after the
+ * provider returns before metadata or results are accepted.
+ */
+function remoteRecordEligible(ledger: Ledger, space: string, record: RemoteRecord): boolean {
+  if (record.kind !== 'fact' && record.kind !== 'observation') return false
+  const sources = recordSources(record)
+  if (sources.length === 0) return false
+  if (isItemInvalid(ledger.db, space, record.id, record.revision, sources)) return false
+  if (
+    recordProofs(record).some((proof) =>
+      isItemInvalid(ledger.db, space, proof.id, proof.revision, []),
+    )
+  ) {
+    return false
+  }
+  return remoteSourcesAllowed(ledger, space, sources)
+}
+
+/**
+ * Require exact source ownership and revision from the local ledger. A provider
+ * tag and metadata revision are only a wire assertion; every source a recalled
+ * fact or observation cites must match an accepted local record or external
+ * source row in this space.
+ */
+function remoteSourcesAllowed(
+  ledger: Ledger,
+  space: string,
+  sources: readonly SourceVersion[],
+): boolean {
+  for (const source of sources) {
+    const record = findRecordByRemoteDoc(ledger.db, space, source.id, false)
+    if (record !== undefined) {
+      if (record.remote_revision !== source.revision) return false
+      if (record.state === 'forgotten') return false
+      if (
+        record.remote_status === 'pending' ||
+        record.remote_status === 'local' ||
+        record.remote_status === 'failed'
+      ) {
+        return false
+      }
+      continue
+    }
+    const row = findSource(ledger.db, space, source.id)
+    if (row === undefined) return false
+    if (row.revision !== source.revision) return false
+    if (row.status === 'pending' || row.status === 'failed') return false
+  }
+  return true
+}
+
+function rememberResults(
+  ledger: Ledger,
+  space: string,
+  items: readonly {
+    row: RemoteItemRow
+    sources: SourceVersion[]
+    proof: SourceVersion[]
+    text: string
+  }[],
+): void {
+  if (items.length === 0) return
+  ledger.write((db) => {
+    const changed = rememberRemoteItems(db, space, items)
+    for (const item of items) {
+      if (item.row.kind === 'observation') {
+        saveObservationProof(db, space, item.row.id, item.row.revision, item.proof)
+      }
+    }
+    if (changed) bumpGeneration(db)
+  })
+}
