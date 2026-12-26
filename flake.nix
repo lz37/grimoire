@@ -62,6 +62,59 @@
         cargoManifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
         wasmBindgenVersion = pkgs.lib.removePrefix "=" cargoManifest.workspace.dependencies.wasm-bindgen;
       in {
+        devenv.shells.${
+          if system == "x86_64-linux"
+          then "memory"
+          else null
+        } = let
+          cudaPkgs = import inputs.nixpkgs {
+            inherit system;
+            config = {
+              allowUnfree = true;
+              cudaSupport = true;
+            };
+          };
+          postgres = pkgs.postgresql_17.withPackages (extensions: [extensions.pgvector]);
+          tools = with pkgs; [
+            bash
+            bubblewrap
+            coreutils
+            curl
+            findutils
+            git
+            glibc.bin
+            gnugrep
+            gnused
+            jq
+            nix
+            python313
+            stdenv.cc.cc.lib
+            uv
+            zlib
+            postgres
+            cudaPkgs.llama-cpp
+            inputs.deepseek-harness.packages.${system}.dsh
+            (inputs.nixpkgs-multiverse.multiverse.${system}.version "nodejs-slim" nodeVersion)
+          ];
+          closure = pkgs.closureInfo {rootPaths = tools;};
+        in {
+          name = "grimoire-memory";
+          packages = tools;
+          scripts.memory-lab.exec = ''
+            exec ${pkgs.coreutils}/bin/env -i \
+              PATH=${pkgs.lib.makeBinPath tools} \
+              LAB_CA=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
+              LAB_PY_LIBS=${
+              pkgs.lib.makeLibraryPath [
+                pkgs.stdenv.cc.cc.lib
+                pkgs.zlib
+              ]
+            } \
+              LAB_STORE_PATHS=${closure}/store-paths \
+              ${pkgs.python313}/bin/python3.13 -E -s -B ./scripts/memory-lab/lab.py "$@"
+          '';
+        };
+
         devenv.shells.default = {
           config,
           lib,

@@ -1,0 +1,32 @@
+# Public model repository revisions and artifact IDs (HF LFS SHA-256 or Git blob ID).
+[[model]]
+name = "qwen"
+repo = "Qwen/Qwen3-8B-GGUF"
+revision = "7c41481f57cb95916b40956ab2f0b139b296d974"
+files = [
+  { path = "Qwen3-8B-Q4_K_M.gguf", size = 5027783488, sha256 = "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785" },
+]
+
+[[model]]
+name = "e5"
+repo = "intfloat/multilingual-e5-small"
+revision = "614241f622f53c4eeff9890bdc4f31cfecc418b3"
+files = [
+  { path = "onnx/model.onnx", size = 470268510, sha256 = "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665" },
+  { path = "config.json", size = 655, blob = "60a2a84020f1d74cc53ea9e8c4e91cf4af6c2b68" },
+  { path = "tokenizer.json", size = 17082730, sha256 = "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39" },
+  { path = "tokenizer_config.json", size = 443, blob = "059214673d9d6d2ee319411e2ffec8c024b816d5" },
+  { path = "sentencepiece.bpe.model", size = 5069051, sha256 = "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865" },
+  { path = "special_tokens_map.json", size = 167, blob = "e0b1d18ecd0ae4ff1d47bd297d910c0cf83e504b" },
+]
+
+[[model]]
+name = "rerank"
+repo = "hindsight-ai/hs-rerank-1"
+revision = "6bc7caf42bfcd5873ed76309cd0785cb1f550f51"
+files = [
+  { path = "onnx/model.onnx", size = 160582339, sha256 = "c866580692c6bf274b11ca622db4329f4cbfd6f08f96af964badc31d748ef243" },
+  { path = "config.json", size = 1748, blob = "5604d22f7ccf3da9738a18dab11be8ee8418b507" },
+  { path = "tokenizer.json", size = 34363188, sha256 = "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f" },
+  { path = "tokenizer_config.json", size = 524, blob = "8b7a20c656c11a316932f41e0c46207665c3a31a" },
+]

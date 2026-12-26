@@ -9,7 +9,9 @@ Start with the [development rules](AGENTS.md) and the
 Review [.envrc](.envrc) and [flake.nix](flake.nix) before enabling the project's direnv environment.
 It prepares the Pkl cache, installs the project hooks and points `DSH_HOME` at `.dsh-dev` rather
 than a personal profile. Use a Linux host for Code Mode and shell bridge integration work; see
-[host requirements](docs/code-mode.md#host-configuration-and-requirements).
+[host requirements](docs/code-mode.md#host-configuration-and-requirements). For Hindsight acceptance,
+use the separate [local memory lab](docs/development/memory-lab.md); ordinary development needs no
+model files or memory services.
 
 Use the versions in [package.json](package.json), [rust-toolchain.toml](rust-toolchain.toml) and
 [Cargo.toml](Cargo.toml). From a fresh checkout:
