@@ -150,6 +150,7 @@ async function preflightWorkspaces(
   const worker = async (): Promise<void> => {
     while (!signal.aborted && next < workspaces.length) {
       const binding = workspaces[next++]
+      // oxlint-disable-next-line no-await-in-loop -- A worker must finish its probe before claiming another workspace.
       if ((await workspaceReady(core, memory, binding, agentId, signal)) && !signal.aborted) {
         ready.set(formatTarget(binding.target), binding)
       }
@@ -309,7 +310,7 @@ export class ProgramSession {
         const activeClaim = claim
         claimGeneration = activeClaim.generation
         claimCheck = activeClaim.check
-        writable =  memory.canWrite(agentId)
+        writable = memory.canWrite(agentId)
         const workspaces: MemoryBinding[] = []
         for (const binding of this.#core.memoryTargets(agentId)) {
           if (!memoryBindingValid(this.#core, agentId, binding)) continue
@@ -431,7 +432,7 @@ export class ProgramSession {
       const memory = this.#core.contextFor(call).memory
       if (memory !== undefined) {
         try {
-          writable =  memory.canWrite(call.agentId)
+          writable = memory.canWrite(call.agentId)
         } catch {
           writable = false
         }
@@ -693,11 +694,10 @@ export class ProgramSession {
             description,
           })),
           mcp: catalog.servers,
-        } as unknown as Json
+        }
         return { value, program: programOf(value, maxBytes) }
       }
-      const value = catalog as unknown as Json
-      return { value, program: programOf(value, maxBytes) }
+      return { value: catalog, program: programOf(catalog, maxBytes) }
     }
     if (method === 'describe') {
       const { name } = validateArguments(descriptor.parameters, args)
@@ -730,8 +730,9 @@ export class ProgramSession {
           const value = {
             name,
             description: found.description,
-            parameters: found.parameters,
-          } as unknown as Json
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The Pkl schema is JSON with readonly arrays, unlike Json.
+            parameters: found.parameters as unknown as Json,
+          }
           return { value, program: programOf(value, maxBytes) }
         },
         { target, name },

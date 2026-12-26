@@ -20,6 +20,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { MemoryAgentAccessStore } from '#arcanist/domain/access'
 import { CoreError } from '#arcanist/domain/errors'
+import { isRecord } from '#arcanist/domain/json'
 import { formatTarget } from '#arcanist/domain/target'
 import {
   MEMORY_PREFLIGHT_CONCURRENCY,
@@ -30,11 +31,13 @@ import {
 import { ProgramBudget } from '#arcanist/runtime/budget'
 import { createArcanist } from '#arcanist/runtime/compose'
 
+import { rpcFixture } from '../support/rpc.js'
+
 import type { MemoryRequest, MemoryResult } from 'legendlore'
 import type { RequestBinding } from 'sigil'
 
 import type { MemoryBinding, MemoryPort } from '#arcanist/ports/memory'
-import type { GlobalStorePort, NodeRegistryPort, RpcPort } from '#arcanist/ports/types'
+import type { GlobalStorePort, NodeRegistryPort } from '#arcanist/ports/types'
 import type { ProgramBudgetOptions } from '#arcanist/runtime/budget'
 import type { Arcanist, RuntimePorts } from '#arcanist/runtime/types'
 import type { ProgramData } from '#arcanist/tools/produced'
@@ -65,10 +68,17 @@ interface CallOptions {
   readonly signal?: AbortSignal
 }
 
-function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+function recordOf(value: unknown): Readonly<Record<string, unknown>> | undefined {
+  return isRecord(value) ? value : undefined
+}
+
+function sortedKeys(record: Readonly<Record<string, unknown>>): string[] {
+  // oxlint-disable-next-line unicorn/no-array-sort -- sorts the fresh Object.keys array
+  return Object.keys(record).sort()
+}
+
+function isUnknownArray(value: unknown): value is readonly unknown[] {
+  return Array.isArray(value)
 }
 
 function makeBudget(overrides: Partial<ProgramBudgetOptions> = {}): ProgramBudget {
@@ -141,7 +151,10 @@ function createHarness(global?: GlobalStorePort, memory?: MemoryPort) {
     return undefined
   }
 
-  const resolvedPathOf = (node: string, input: Record<string, unknown> | undefined): string => {
+  const resolvedPathOf = (
+    node: string,
+    input: Readonly<Record<string, unknown>> | undefined,
+  ): string => {
     const path = typeof input?.path === 'string' ? input.path : ''
     const workspace = typeof input?.workspace === 'string' ? input.workspace : undefined
     if (workspace === undefined || path.startsWith('/')) return path
@@ -149,206 +162,191 @@ function createHarness(global?: GlobalStorePort, memory?: MemoryPort) {
     return root === '' ? path : `${root}/${path}`
   }
 
-  const rpc: RpcPort = {
-    async request<T>(
-      node: string,
-      method: string,
-      params: unknown,
-      options?: {
-        readonly agent?: string
-        readonly binding?: RequestBinding
-        readonly beforeSend?: () => void
-        readonly deadlineMs?: number
-        readonly signal?: AbortSignal
-        readonly mirror?: boolean
-        readonly onEvent?: (event: unknown) => void
-      },
-    ): Promise<T> {
-      options?.beforeSend?.()
-      requests.push({
-        node,
-        method,
-        params,
-        agent: options?.agent,
-        binding: options?.binding,
-      })
-      const input = recordOf(params)
-      if (method === METHOD_FS_STAT) return { kind: 'file' } as T
-      if (method === METHOD_FS_LIST) {
-        const listing = { path: '.', entries: [{ name: 'a.txt', kind: 'file', size: 4 }], total: 1 }
-        return {
-          ...listing,
-          page: {
-            text: 'directory display',
-            first_line: 1,
-            last_line: 1,
-            total_lines: 1,
-            truncated: false,
-          },
-          program: { status: 'complete', value: listing },
-        } as T
-      }
-      if (method === METHOD_FS_READ) {
-        const path = typeof input?.path === 'string' ? input.path : ''
-        if (held !== undefined && held.path === path) {
-          held.markEntered()
-          await held.released
-        }
-        return {
-          path: resolvedPathOf(node, input),
-          text: '1:hello',
+  const rpc = rpcFixture(async (node, method, params, options) => {
+    options?.beforeSend?.()
+    requests.push({
+      node,
+      method,
+      params,
+      agent: options?.agent,
+      binding: options?.binding,
+    })
+    const input = recordOf(params)
+    if (method === METHOD_FS_STAT) return { kind: 'file' }
+    if (method === METHOD_FS_LIST) {
+      const listing = { path: '.', entries: [{ name: 'a.txt', kind: 'file', size: 4 }], total: 1 }
+      return {
+        ...listing,
+        page: {
+          text: 'directory display',
           first_line: 1,
           last_line: 1,
           total_lines: 1,
           truncated: false,
-          version: 'v1',
-          resolved_as: 'literal',
-          ...(input?.program_bytes !== undefined && readProgram !== undefined
-            ? { program: readProgram }
-            : {}),
-        } as T
+        },
+        program: { status: 'complete', value: listing },
       }
-      if (method === METHOD_FS_WRITE) {
-        return { path: resolvedPathOf(node, input), version: 'v-written' } as T
+    }
+    if (method === METHOD_FS_READ) {
+      const path = typeof input?.path === 'string' ? input.path : ''
+      if (held !== undefined && held.path === path) {
+        held.markEntered()
+        await held.released
       }
-      if (method === METHOD_WORKSPACE_LIST) {
-        return {
-          workspaces: (workspaces.get(node) ?? []).map((row) => infoOf(node, row)),
-        } as T
+      return {
+        path: resolvedPathOf(node, input),
+        text: '1:hello',
+        first_line: 1,
+        last_line: 1,
+        total_lines: 1,
+        truncated: false,
+        version: 'v1',
+        resolved_as: 'literal',
+        ...(input?.program_bytes !== undefined && readProgram !== undefined
+          ? { program: readProgram }
+          : {}),
       }
-      if (method === METHOD_WORKSPACE_OPEN) {
-        const name = typeof input?.name === 'string' ? input.name : undefined
-        const path = typeof input?.path === 'string' ? input.path : undefined
-        const row = findRow(node, name, path)
-        if (row === undefined) throw new Error(`workspace open missing ${node}/${name ?? path}`)
-        return infoOf(node, row) as T
+    }
+    if (method === METHOD_FS_WRITE) {
+      return { path: resolvedPathOf(node, input), version: 'v-written' }
+    }
+    if (method === METHOD_WORKSPACE_LIST) {
+      return {
+        workspaces: (workspaces.get(node) ?? []).map((row) => infoOf(node, row)),
       }
-      if (method === METHOD_WORKSPACE_STATUS) {
-        const name = typeof input?.name === 'string' ? input.name : undefined
-        const row = findRow(node, name)
-        if (row === undefined) throw new Error(`workspace status missing ${node}/${name}`)
-        return {
-          ...infoOf(node, row),
-          page: {
-            text: '1:repo',
-            first_line: 1,
-            last_line: 1,
-            total_lines: 1,
-            truncated: false,
-          },
-        } as T
+    }
+    if (method === METHOD_WORKSPACE_OPEN) {
+      const name = typeof input?.name === 'string' ? input.name : undefined
+      const path = typeof input?.path === 'string' ? input.path : undefined
+      const row = findRow(node, name, path)
+      if (row === undefined) throw new Error(`workspace open missing ${node}/${name ?? path}`)
+      return infoOf(node, row)
+    }
+    if (method === METHOD_WORKSPACE_STATUS) {
+      const name = typeof input?.name === 'string' ? input.name : undefined
+      const row = findRow(node, name)
+      if (row === undefined) throw new Error(`workspace status missing ${node}/${name}`)
+      return {
+        ...infoOf(node, row),
+        page: {
+          text: '1:repo',
+          first_line: 1,
+          last_line: 1,
+          total_lines: 1,
+          truncated: false,
+        },
       }
-      if (method === METHOD_MCP_START) return { servers: [] } as T
-      if (method === METHOD_MCP_LIST) {
-        if (heldMcp !== undefined) {
-          heldMcp.markEntered()
-          await heldMcp.released
-        }
-        const last = input?.selector !== undefined
-        return {
-          servers: [
-            { server: 'demo-svc', total: 2, tools: [{ name: last ? 'code_mode' : 'first' }] },
-          ],
-          page: last
-            ? { text: '', first_line: 2, last_line: 2, total_lines: 2, truncated: false }
-            : {
-                text: '',
-                first_line: 1,
-                last_line: 1,
-                total_lines: 2,
-                truncated: true,
-                next_selector: ['2-2'],
-              },
-        } as T
+    }
+    if (method === METHOD_MCP_START) return { servers: [] }
+    if (method === METHOD_MCP_LIST) {
+      if (heldMcp !== undefined) {
+        heldMcp.markEntered()
+        await heldMcp.released
       }
-      if (method === METHOD_MCP_DESCRIBE) {
-        return {
-          tool: {
-            name: 'code_mode',
-            inputSchema: { type: 'object', properties: { target: { type: 'string' } } },
-          },
-          page: { text: '', first_line: 1, last_line: 1, total_lines: 100, truncated: true },
-        } as T
+      const last = input?.selector !== undefined
+      return {
+        servers: [
+          { server: 'demo-svc', total: 2, tools: [{ name: last ? 'code_mode' : 'first' }] },
+        ],
+        page: last
+          ? { text: '', first_line: 2, last_line: 2, total_lines: 2, truncated: false }
+          : {
+              text: '',
+              first_line: 1,
+              last_line: 1,
+              total_lines: 2,
+              truncated: true,
+              next_selector: ['2-2'],
+            },
       }
-      if (method === METHOD_MCP_CALL) {
-        if (input?.tool === 'missing') {
-          throw new SigilError('mcp_unavailable', 'the MCP tool is unavailable')
-        }
-        const value = {
-          isError: true,
-          content: [{ type: 'text', text: 'business rejection' }],
-          structuredContent: input?.arguments,
-        }
-        return {
-          value,
-          facts: {
-            bytes_seen: 18,
-            bytes_kept: 18,
-            total_lines: 1,
-            head_dropped: false,
-            partial_first_line: false,
-            source_complete: true,
-          },
-          program: { status: 'complete', value },
-        } as T
+    }
+    if (method === METHOD_MCP_DESCRIBE) {
+      return {
+        tool: {
+          name: 'code_mode',
+          inputSchema: { type: 'object', properties: { target: { type: 'string' } } },
+        },
+        page: { text: '', first_line: 1, last_line: 1, total_lines: 100, truncated: true },
       }
-      if (method === METHOD_MCP_RESOURCE) {
-        const raw = {
-          contents: [
-            { uri: 'memo://text', mimeType: 'text/plain', text: 'all lines' },
-            { uri: 'memo://blob', mimeType: 'image/png', blob: 'AAAABBBB' },
-          ],
-        }
-        const value = {
-          server: 'demo-svc',
-          contents: [
-            { uri: 'memo://text', mimeType: 'text/plain' },
-            { uri: 'memo://blob', mimeType: 'image/png' },
-          ],
-          page: {
-            text: '1:partial',
-            first_line: 1,
-            last_line: 1,
-            total_lines: 2101,
-            truncated: true,
-            next_selector: ['folded:2-2101'],
-          },
-        }
-        const size = Buffer.byteLength(JSON.stringify(raw))
-        const programBytes =
-          typeof input?.program_bytes === 'number' ? input?.program_bytes : undefined
-        return {
-          value,
-          facts: {
-            bytes_seen: 9,
-            bytes_kept: 9,
-            total_lines: 2101,
-            head_dropped: false,
-            partial_first_line: false,
-            source_complete: false,
-          },
-          ...(programBytes === undefined
-            ? {}
-            : {
-                program:
-                  programBytes >= size
-                    ? { status: 'complete', value: raw }
-                    : { status: 'limit', reason: 'program_bytes' },
-              }),
-        } as T
+    }
+    if (method === METHOD_MCP_CALL) {
+      if (input?.tool === 'missing') {
+        throw new SigilError('mcp_unavailable', 'the MCP tool is unavailable')
       }
-      if (method === METHOD_SHELL_RUN) {
-        const value = { stdout: 'before exit\r\n', stderr: '', exit_code: 7, signal: null }
-        return {
-          resolved_as: 'bash',
-          tail: { stdout: value.stdout, stderr: '' },
-          facts: { exit_code: 7, source_complete: true },
-          program: { status: 'complete', value },
-        } as T
+      const value = {
+        isError: true,
+        content: [{ type: 'text', text: 'business rejection' }],
+        structuredContent: input?.arguments,
       }
-      throw new Error(`unexpected rpc ${node} ${method}`)
-    },
-  }
+      return {
+        value,
+        facts: {
+          bytes_seen: 18,
+          bytes_kept: 18,
+          total_lines: 1,
+          head_dropped: false,
+          partial_first_line: false,
+          source_complete: true,
+        },
+        program: { status: 'complete', value },
+      }
+    }
+    if (method === METHOD_MCP_RESOURCE) {
+      const raw = {
+        contents: [
+          { uri: 'memo://text', mimeType: 'text/plain', text: 'all lines' },
+          { uri: 'memo://blob', mimeType: 'image/png', blob: 'AAAABBBB' },
+        ],
+      }
+      const value = {
+        server: 'demo-svc',
+        contents: [
+          { uri: 'memo://text', mimeType: 'text/plain' },
+          { uri: 'memo://blob', mimeType: 'image/png' },
+        ],
+        page: {
+          text: '1:partial',
+          first_line: 1,
+          last_line: 1,
+          total_lines: 2101,
+          truncated: true,
+          next_selector: ['folded:2-2101'],
+        },
+      }
+      const size = Buffer.byteLength(JSON.stringify(raw))
+      const programBytes =
+        typeof input?.program_bytes === 'number' ? input?.program_bytes : undefined
+      return {
+        value,
+        facts: {
+          bytes_seen: 9,
+          bytes_kept: 9,
+          total_lines: 2101,
+          head_dropped: false,
+          partial_first_line: false,
+          source_complete: false,
+        },
+        ...(programBytes === undefined
+          ? {}
+          : {
+              program:
+                programBytes >= size
+                  ? { status: 'complete', value: raw }
+                  : { status: 'limit', reason: 'program_bytes' },
+            }),
+      }
+    }
+    if (method === METHOD_SHELL_RUN) {
+      const value = { stdout: 'before exit\r\n', stderr: '', exit_code: 7, signal: null }
+      return {
+        resolved_as: 'bash',
+        tail: { stdout: value.stdout, stderr: '' },
+        facts: { exit_code: 7, source_complete: true },
+        program: { status: 'complete', value },
+      }
+    }
+    throw new Error(`unexpected rpc ${node} ${method}`)
+  })
 
   const registry: NodeRegistryPort = {
     async list() {
@@ -511,10 +509,16 @@ describe('target program SDK', () => {
     try {
       await h.seed()
       const run = programRunner(h.arcanist, budget)
-      await expect(run('tools')).resolves.toMatchObject({
-        builtin: expect.arrayContaining([{ name: 'fs.readFile', description: expect.any(String) }]),
+      const tools = await run('tools')
+      expect(tools).toMatchObject({
         mcp: [{ server: 'demo-svc', total: 2, tools: [{ name: 'first' }, { name: 'code_mode' }] }],
       })
+      const builtin = recordOf(tools)?.builtin
+      expect(isUnknownArray(builtin)).toBe(true)
+      if (!isUnknownArray(builtin)) throw new Error('tools result has no builtin list')
+      const readFile = builtin.map(recordOf).find((entry) => entry?.name === 'fs.readFile')
+      expect(readFile).toBeDefined()
+      expect(typeof readFile?.description).toBe('string')
       await expect(run('mcp_ls', {}, { maxBytes: 16 })).rejects.toMatchObject({
         code: 'result_too_large',
         data: { reason: 'program_bytes' },
@@ -1031,16 +1035,14 @@ function memoryHarness() {
     readonly request: MemoryRequest
   }> = []
   const prepared: Array<{ readonly agentId: string; readonly binding: MemoryBinding }> = []
-  let writable: (agentId: string) => boolean = (agentId) => agentId === 'parent'
-  let available: (binding: MemoryBinding, agentId: string) => boolean = () => true
+  let writable: ((agentId: string) => boolean) | undefined
+  let available: ((binding: MemoryBinding, agentId: string) => boolean) | undefined
   let generation = 0
-  let prepare: (
-    binding: MemoryBinding,
-    agentId: string,
-    signal: AbortSignal,
-  ) => Promise<boolean> = async () => true
+  let prepare:
+    | ((binding: MemoryBinding, agentId: string, signal: AbortSignal) => Promise<boolean>)
+    | undefined
   const port: MemoryPort = {
-    canWrite: (agentId) => writable(agentId),
+    canWrite: (agentId) => (writable === undefined ? agentId === 'parent' : writable(agentId)),
     capture() {
       const current = generation
       return () => {
@@ -1051,10 +1053,10 @@ function memoryHarness() {
         }
       }
     },
-    available: (binding, agentId) => available(binding, agentId),
+    available: (binding, agentId) => available === undefined || available(binding, agentId),
     async prepare(binding, agentId, signal) {
       prepared.push({ agentId, binding })
-      return await prepare(binding, agentId, signal)
+      return prepare === undefined || (await prepare(binding, agentId, signal))
     },
     async execute(call, request): Promise<MemoryResult> {
       executed.push({ agentId: call.agentId, binding: call, request })
@@ -1149,7 +1151,7 @@ describe('program memory surface', () => {
     const child = memoryRunner(mem.h.arcanist, 'child')
 
     const rootTable = await root.table()
-    expect(Object.keys(rootTable.targets ?? {}).sort()).toEqual([
+    expect(sortedKeys(rootTable.targets ?? {})).toEqual([
       'global',
       'node:alpha',
       'node:beta',
@@ -1188,7 +1190,7 @@ describe('program memory surface', () => {
       data: { field: 'name' },
     })
     const recalled = recordOf(await child.run('describe', { name: 'recall' }))
-    expect(Object.keys(recordOf(recordOf(recalled?.parameters)?.properties) ?? {}).sort()).toEqual([
+    expect(sortedKeys(recordOf(recordOf(recalled?.parameters)?.properties) ?? {})).toEqual([
       'limit',
       'query',
       'receipt',

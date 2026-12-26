@@ -140,11 +140,7 @@ export class ProjectBindings {
     check()
     checkIdentity()
     if (typeof observed?.directory !== 'string' || !observed.directory.trim()) return unavailable()
-    if (
-      (observed.ambiguous !== undefined &&  observed.ambiguous) ||
-      observed.remote !== entry.remote
-    )
-      return veto(mapping)
+    if (observed.ambiguous || observed.remote !== entry.remote) return veto(mapping)
     const approval = JSON.stringify([
       entry.node,
       root,

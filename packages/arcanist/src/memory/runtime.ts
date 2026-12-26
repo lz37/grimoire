@@ -80,7 +80,7 @@ export function createMemoryRuntime(
   directory: string,
   config: MemoryConfig,
 ): MemoryRuntime | undefined {
-  if (config.enabled !== false) return new MemoryRuntime(host, directory, config)
+  return config.enabled === false ? undefined : new MemoryRuntime(host, directory, config)
 }
 
 /** One lifetime per plugin. Only host-confirmed live claims can start or finish work. */
@@ -270,14 +270,14 @@ export class MemoryRuntime implements MemoryPort {
     parent: AbortSignal,
   ): Promise<string | undefined> {
     const context = this.#sessions.get(agentId)
-    if (!context || !this.#autoRecall || parent.aborted) return
+    if (!context || !this.#autoRecall || parent.aborted) return undefined
     const plan = context.select(messages, !this.canWrite(agentId), () =>
       this.#host.arcanist().memoryTargets(agentId),
     )
-    if (!plan) return
+    if (!plan) return undefined
     if (!plan.routes.length) {
       plan.admit()
-      return
+      return undefined
     }
     const active = this.capture(agentId)
     const budget = new AbortController()
@@ -294,6 +294,7 @@ export class MemoryRuntime implements MemoryPort {
         const route = plan.routes[index++]
         if (!this.#bindings.candidate(route)) continue
         try {
+          // oxlint-disable-next-line no-await-in-loop -- Each of the four workers owns one in-flight recall.
           const value = await this.#run(
             { ...route, agentId, signal, check: active },
             {
@@ -311,7 +312,7 @@ export class MemoryRuntime implements MemoryPort {
     }
     try {
       await Promise.all(Array.from({ length: Math.min(4, plan.routes.length) }, worker))
-      if (signal.aborted || this.#sessions.get(agentId) !== context) return
+      if (signal.aborted || this.#sessions.get(agentId) !== context) return undefined
       // Re-observe workspace evidence *after* the slowest search. A registration
       // alone cannot tell whether a root or its upstream was replaced in place.
       await Promise.all(
@@ -324,7 +325,7 @@ export class MemoryRuntime implements MemoryPort {
           }
         }),
       )
-      if (signal.aborted || this.#sessions.get(agentId) !== context) return
+      if (signal.aborted || this.#sessions.get(agentId) !== context) return undefined
       for (const selection of selections) this.#filterCurrent(selection)
       return context.render(selections, plan.limit, plan.bytes)
     } finally {

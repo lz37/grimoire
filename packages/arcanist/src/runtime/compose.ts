@@ -2,6 +2,7 @@ import { describeError } from 'sigil'
 
 import { CONTRACTS } from '#arcanist/contracts/catalog'
 import { CoreError } from '#arcanist/domain/errors'
+import { isRecord } from '#arcanist/domain/json'
 import { isAbsolutePath } from '#arcanist/domain/path'
 import { evaluateTarget } from '#arcanist/domain/permissions'
 import { OPERATIONS } from '#arcanist/operations/index'
@@ -35,9 +36,7 @@ import type { CallContext } from '#arcanist/tools/spec'
 
 /** A record view of a JSON value, for the fields a projection reads. */
 function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+  return isRecord(value) ? value : undefined
 }
 
 /** The result path a successful mutation reported, when it named one. */

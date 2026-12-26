@@ -51,8 +51,10 @@ function line({ item, selection }: Candidate, bytes: number): string | undefined
   const render = (text: string) =>
     `${prefix}${JSON.stringify(text).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')}\n`
   const text = item.text.slice(0, bytes)
-  if (text.length === item.text.length && Buffer.byteLength(render(text)) <= bytes)
-    return render(text)
+  if (text.length === item.text.length) {
+    const full = render(text)
+    if (Buffer.byteLength(full) <= bytes) return full
+  }
   let low = 0
   let high = text.length
   while (low < high) {
@@ -60,7 +62,7 @@ function line({ item, selection }: Candidate, bytes: number): string | undefined
     if (Buffer.byteLength(render(`${text.slice(0, mid)}...`)) <= bytes) low = mid
     else high = mid - 1
   }
-  if (low < 8) return
+  if (low < 8) return undefined
   if (/[\uD800-\uDBFF]/u.test(text.charAt(low - 1))) low--
   return render(`${text.slice(0, low)}...`)
 }
@@ -175,6 +177,6 @@ export class MemoryContext {
       remaining -= Buffer.byteLength(row)
       count++
     }
-    if (body) return INTRO + body + END
+    return body ? INTRO + body + END : undefined
   }
 }

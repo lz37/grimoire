@@ -8,11 +8,12 @@ import { describe, expect, it } from 'vitest'
 import { MemoryAgentAccessStore } from '#arcanist/domain/access'
 import { MemoryRuntime } from '#arcanist/memory/runtime'
 
+import { rpcFixture } from '../support/rpc.js'
+
 import type { MemoryRequest } from 'legendlore'
 import type { WorkspaceIdentityResult } from 'sigil'
 
 import type { MemoryBinding } from '#arcanist/ports/memory'
-import type { RpcPort } from '#arcanist/ports/types'
 
 const remote = 'forge.example/Team/Repo'
 
@@ -45,18 +46,11 @@ async function setup(
       isRoot: (id) => id === agentId,
       isNodeOnline: (id) => id === 'builder-id',
       arcanist: () => ({ checkMemory: () => {}, memoryTargets: () => routes }),
-      rpc: {
-        async request<T>(
-          _node: string,
-          _method: string,
-          _params: unknown,
-          options?: Parameters<RpcPort['request']>[3],
-        ): Promise<T> {
-          const name = options?.binding?.workspace
-          if (!name) throw new Error('expected a workspace identity probe')
-          return (await probe(name)) as T
-        },
-      },
+      rpc: rpcFixture((_node, _method, _params, options) => {
+        const name = options?.binding?.workspace
+        if (!name) throw new Error('expected a workspace identity probe')
+        return probe(name)
+      }),
     },
     directory,
     {

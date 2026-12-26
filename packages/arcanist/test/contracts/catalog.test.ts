@@ -56,7 +56,7 @@ function expectRecord(value: unknown, owner: string): Record<string, unknown> {
 function expectRawSchema(
   raw: Record<string, unknown>,
   schema: ContractSchema,
-  path: readonly string[],
+  schemaPath: readonly string[],
   metadata: ExpectedMetadata,
 ): void {
   expect(schema.type).toBe(raw.type)
@@ -65,7 +65,7 @@ function expectRawSchema(
     case 'string':
       expect(schema.enum).toEqual(raw.enum ?? undefined)
       expect(schema).not.toHaveProperty('kinds')
-      if (raw.kinds != null) metadata.targetKinds.push({ path, kinds: raw.kinds })
+      if (raw.kinds != null) metadata.targetKinds.push({ path: schemaPath, kinds: raw.kinds })
       return
     case 'integer':
       expect(schema.minimum).toBe(raw.minimum ?? undefined)
@@ -84,7 +84,7 @@ function expectRawSchema(
         expectRawSchema(
           expectRecord(child, `raw property ${String(name)}`),
           schema.properties[String(name)],
-          [...path, String(name)],
+          [...schemaPath, String(name)],
           metadata,
         )
       }
@@ -92,11 +92,13 @@ function expectRawSchema(
     }
     case 'array':
       expect(schema).not.toHaveProperty('profile')
-      if (raw.profile != null) metadata.selectorProfiles.push({ path, profile: raw.profile })
+      if (raw.profile != null) {
+        metadata.selectorProfiles.push({ path: schemaPath, profile: raw.profile })
+      }
       expectRawSchema(
         expectRecord(raw.items, 'raw array items'),
         schema.items,
-        [...path, '[]'],
+        [...schemaPath, '[]'],
         metadata,
       )
   }

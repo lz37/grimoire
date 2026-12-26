@@ -270,6 +270,7 @@ describe('memory dispatch authority', () => {
       ['child', 'ws:private', 'target_denied'],
       ['root', 'ws:unbound', 'precondition_failed'],
     ] as const) {
+      // oxlint-disable-next-line no-await-in-loop -- each denial settles before the next call
       await expect(call('recall', { target }, agent)).resolves.toMatchObject({
         isError: true,
         value: { code },
