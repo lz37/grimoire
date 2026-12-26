@@ -55,6 +55,7 @@ async function waitForAuthentication(logs: readonly NodeLog[]) {
             if (tail.subarray(0, read).includes('weaved: authenticated;')) return
             scanned = offset + read
           }
+          // oxlint-disable-next-line no-await-in-loop -- Poll this node's authentication log until it confirms handshake
           await sleep(100)
         }
         throw new Error(`Isolated weaved ${node} did not authenticate for this SDK process`)

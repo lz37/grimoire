@@ -98,6 +98,7 @@ function simpleRepoSteps(
         step({ kind: 'answer-from-package' }, audit, stage),
       ]
   }
+  throw new Error(`Unknown memory expectation: ${String(spec.expectation satisfies never)}`)
 }
 
 function memoryAfterOpenSteps(
@@ -224,6 +225,7 @@ function memoryAfterOpenSteps(
         ...simpleRepoSteps(spec, audit, target),
       ]
   }
+  throw new Error(`Unknown memory expectation: ${String(spec.expectation satisfies never)}`)
 }
 
 export function measuredScenario(

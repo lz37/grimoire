@@ -325,8 +325,9 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
 export const MEMORY_CASES: readonly MemoryCase[] = MEMORY_CASE_IDS.map((id) => CASES[id])
 
 export function memoryCase(id: string): MemoryCase {
-  if (!(id in CASES)) throw new Error(`Unknown memory case: ${id}`)
-  return CASES[id as MemoryCaseId]
+  const spec = MEMORY_CASES.find((candidate) => candidate.id === id)
+  if (spec === undefined) throw new Error(`Unknown memory case: ${id}`)
+  return spec
 }
 
 export function memoryProjectPath(project: string): string {

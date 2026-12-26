@@ -100,8 +100,9 @@ export const DEFAULT_OFFLINE_ARMS: readonly MemoryArmId[] = [
 export const DEFAULT_LIVE_ARMS: readonly MemoryArmId[] = ['off', 'text']
 
 export function memoryArm(id: string): MemoryArmId {
-  if (!(id in ARMS)) throw new Error(`Unknown memory arm: ${id}`)
-  return id as MemoryArmId
+  const arm = MEMORY_ARM_IDS.find((candidate) => candidate === id)
+  if (arm === undefined) throw new Error(`Unknown memory arm: ${id}`)
+  return arm
 }
 
 export function armDescriptor(id: MemoryArmId): ArmDescriptor {

@@ -193,6 +193,7 @@ export async function lab(
           throw new Error(
             `Desktop startup failed: ${fs.readFileSync(`${dir}/desktop.log`, 'utf8').slice(-1000)}`,
           )
+        // oxlint-disable-next-line no-await-in-loop -- Poll desktop startup before wiring its MCP config
         await sleep(80)
       }
       fs.writeFileSync(
@@ -248,6 +249,7 @@ export async function lab(
         ) {
           if (services.exitCode !== null || Date.now() >= deadline)
             throw new Error('Semantic service startup failed')
+          // oxlint-disable-next-line no-await-in-loop -- Poll semantic service sockets before returning the sandbox
           await sleep(40)
         }
       }

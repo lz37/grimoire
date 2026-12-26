@@ -181,5 +181,8 @@ export function readAudit(file: string): MemoryAuditEntry[] {
     .readFileSync(file, 'utf8')
     .split('\n')
     .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as MemoryAuditEntry)
+    .map((line) => {
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Only appendAudit writes this private run log.
+      return JSON.parse(line) as MemoryAuditEntry
+    })
 }

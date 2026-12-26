@@ -38,22 +38,28 @@ export async function waitForHindsight(
   let last = 'not probed'
   for (;;) {
     const remaining = deadline - Date.now()
+    // oxlint-disable-next-line no-await-in-loop -- Probe health before deciding whether to fetch version
     const health = await probe(config.url, '/health/ready', remaining, config.apiKey)
     if (health === undefined) {
       last = 'health endpoint unreachable'
     } else if (!health.ok) {
       last = `health HTTP ${health.status}`
+      // oxlint-disable-next-line no-await-in-loop -- Release failed health body before the next poll
       await health.body?.cancel().catch(() => undefined)
     } else {
+      // oxlint-disable-next-line no-await-in-loop -- Release healthy body before requesting version
       await health.body?.cancel().catch(() => undefined)
+      // oxlint-disable-next-line no-await-in-loop -- Fetch version only after health readiness succeeds
       const version = await probe(config.url, '/version', remaining, config.apiKey)
       if (version === undefined) {
         last = 'version endpoint unreachable'
       } else if (!version.ok) {
         last = `version HTTP ${version.status}`
+        // oxlint-disable-next-line no-await-in-loop -- Release failed version body before backoff
         await version.body?.cancel().catch(() => undefined)
       } else {
         try {
+          // oxlint-disable-next-line no-await-in-loop -- Parse version body before deciding readiness
           const parsed: unknown = await version.json()
           const api =
             typeof parsed === 'object' && parsed !== null && 'api_version' in parsed
@@ -81,6 +87,7 @@ export async function waitForHindsight(
       }
     }
     if (Date.now() >= deadline) return { ready: false, detail: last }
+    // oxlint-disable-next-line no-await-in-loop -- Backoff between bounded readiness polls
     await sleep(Math.min(500, Math.max(50, deadline - Date.now())))
   }
 }

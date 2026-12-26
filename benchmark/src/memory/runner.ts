@@ -221,10 +221,12 @@ async function runProbe(
   let attempts = 0
   for (;;) {
     attempts += 1
+    // oxlint-disable-next-line no-await-in-loop -- Each probe attempt must finish before deciding to retry
     const outcome = await runProbeAttempt(input, spec, env, dir, memory, arm, attempts, seedSources)
     if (!outcome.attempted) return { ok: true, attempts: 0 }
     if (outcome.ok) return { ok: true, attempts }
     if (arm !== 'hindsight-real' || Date.now() >= deadline) return { ok: false, attempts }
+    // oxlint-disable-next-line no-await-in-loop -- Backoff between bounded readiness probe attempts
     await sleep(Math.min(500, Math.max(50, deadline - Date.now())))
   }
 }
@@ -292,6 +294,7 @@ async function runReadback(
   let last: { ok: boolean; rows: readonly ToolRow[] } | undefined
   for (;;) {
     attempts += 1
+    // oxlint-disable-next-line no-await-in-loop -- Each readback attempt must finish before checking the marker
     last = await runReadbackAttempt(input, arm, env, dir, memory, plan, name, attempts)
     const matched =
       expectMarker === undefined ||
@@ -303,6 +306,7 @@ async function runReadback(
       )
     if (last.ok && matched) return { ...last, attempts }
     if (arm !== 'hindsight-real' || Date.now() >= deadline) return { ...last, attempts }
+    // oxlint-disable-next-line no-await-in-loop -- Backoff between bounded readback attempts
     await sleep(Math.min(500, Math.max(50, deadline - Date.now())))
   }
 }
@@ -735,6 +739,7 @@ export async function runMemoryBenchmark(input: MemoryRunInput): Promise<MemoryS
     const spec = memoryCase(caseId)
     for (const arm of input.options.arms) {
       const before = buildFacts(input.base)
+      // oxlint-disable-next-line no-await-in-loop -- Samples share lab infrastructure and record per-sample snapshots in order
       const sample = await runMemorySample(input, spec, arm)
       const after = buildFacts(input.base)
       armSnapshots[`${spec.id}/${arm}`] = { start: before, end: after }

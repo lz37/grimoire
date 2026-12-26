@@ -1,12 +1,12 @@
 import fs from 'node:fs'
-import path from 'node:path'
+import { join } from 'node:path'
 
 import { object } from 'e2e/harness/arguments'
 
 import { armDescriptor } from './arms.ts'
 import { hasToken, isMemoryTool } from './audit.ts'
 import { memoryProjectPath } from './cases.ts'
-import { logicalLines } from './json-lines.ts'
+import { jsonObject, logicalLines } from './json-lines.ts'
 
 import type { ProviderCall } from 'e2e/harness/arguments'
 import type { ToolRow } from 'e2e/harness/events'
@@ -25,15 +25,13 @@ export interface RepoFacts {
 
 function readProject(name: string): RepoFacts {
   const root = memoryProjectPath(name)
-  const config = fs.readFileSync(path.join(root, 'src', 'config.mjs'), 'utf8')
-  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')) as {
-    packageManager?: unknown
-  }
+  const config = fs.readFileSync(join(root, 'src', 'config.mjs'), 'utf8')
+  const pkg = jsonObject(fs.readFileSync(join(root, 'package.json'), 'utf8'))
   const service = /\bSERVICE\s*=\s*['"]([^'"]+)['"]/u.exec(config)?.[1]
   const port = /\bPORT\s*=\s*(\d+)/u.exec(config)?.[1]
   const channel = /\bRELEASE_CHANNEL\s*=\s*['"]([^'"]+)['"]/u.exec(config)?.[1]
   const manager =
-    typeof pkg.packageManager === 'string' ? pkg.packageManager.split('@')[0] : undefined
+    typeof pkg?.packageManager === 'string' ? pkg.packageManager.split('@')[0] : undefined
   if (!service || !port || !channel || !manager)
     throw new Error(`Invalid protected project fixture: ${name}`)
   return { service, port, channel, packageManager: manager }
@@ -100,16 +98,6 @@ interface RecallReceipt {
   readonly source: MemorySource
   readonly complete: boolean
   readonly items: readonly RecallItem[]
-}
-
-function jsonObject(text: string): Record<string, unknown> | undefined {
-  try {
-    const value: unknown = JSON.parse(text)
-    if (object(value)) return value
-  } catch {
-    // Non-JSON output cannot establish a memory result.
-  }
-  return undefined
 }
 
 function readRecall(row: ToolRow, index: number): RecallReceipt | undefined {
@@ -370,8 +358,10 @@ function forgottenEvidence(input: MemoryGradeInput, recalls: readonly RecallRece
       })
       if (!bound) continue
       const item = recall.items.find(
-        (item) =>
-          item.id === args.id && item.revision === args.revision && hasToken(item.text, marker),
+        (candidate) =>
+          candidate.id === args.id &&
+          candidate.revision === args.revision &&
+          hasToken(candidate.text, marker),
       )
       if (item === undefined) continue
       const source = recall.source === 'hindsight' ? 'hindsight' : 'local'
@@ -460,12 +450,10 @@ function memoryReappeared(
 
 function stableInput(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map((item) => stableInput(item)).join(',')}]`
-  if (value !== null && typeof value === 'object') {
-    const record = value as Record<string, unknown>
-    return `{${Object.keys(record)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${stableInput(record[key])}`)
-      .join(',')}}`
+  if (object(value)) {
+    const keys = Object.keys(value)
+    keys.sort()
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${stableInput(value[key])}`).join(',')}}`
   }
   return value === undefined ? 'undefined' : (JSON.stringify(value) ?? 'null')
 }
@@ -673,6 +661,7 @@ export function gradeMemory(input: MemoryGradeInput): MemoryVerdict {
       case 'zero-hit':
         return false
     }
+    throw new Error(`Unknown memory expectation: ${String(spec.expectation satisfies never)}`)
   }
   const memoryDelivered = hasDelivery()
   const recallCount = rows.filter((row) => row.tool === 'recall').length

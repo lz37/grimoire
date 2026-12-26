@@ -1,3 +1,5 @@
+import { object } from 'e2e/harness/arguments'
+
 /**
  * Rebuild logical JSON lines from the shared rendered line format: numbered
  * lines (`1:{...}`), folded continuations behind `↳`, and an optional page
@@ -26,35 +28,27 @@ export function logicalLines(content: string): string[] {
   return lines
 }
 
+export function jsonObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text)
+    return object(value) ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export function jsonLines(content: string): Record<string, unknown>[] {
-  const values: Record<string, unknown>[] = []
   const trimmed = content.trim()
   if (trimmed.startsWith('{')) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed)
-      if (typeof parsed === 'object' && parsed !== null) {
-        const record = parsed as Record<string, unknown>
-        if (Array.isArray(record.items)) {
-          for (const item of record.items)
-            if (typeof item === 'object' && item !== null)
-              values.push(item as Record<string, unknown>)
-          return values
-        }
-      }
-    } catch {
-      // Fall through to the rendered line format.
-    }
+    const page = jsonObject(trimmed)
+    if (Array.isArray(page?.items)) return page.items.filter(object)
   }
+  const values: Record<string, unknown>[] = []
   for (const line of logicalLines(content)) {
     const text = line.trim()
     if (!text.startsWith('{')) continue
-    try {
-      const parsed: unknown = JSON.parse(text)
-      if (typeof parsed === 'object' && parsed !== null)
-        values.push(parsed as Record<string, unknown>)
-    } catch {
-      // Ignore a footer or non-record line.
-    }
+    const value = jsonObject(text)
+    if (value !== undefined) values.push(value)
   }
   return values
 }

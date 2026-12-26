@@ -143,7 +143,8 @@ async function main() {
   }
   if (entry === 'paired' && config.live)
     throw new Error('--entry=paired is for offline calibration only')
-  if (entry === 'baseline' && !before)
+  const baseline = entry === 'baseline' ? before : undefined
+  if (entry === 'baseline' && !baseline)
     throw new Error('Start with pnpm benchmark or pnpm benchmark:live')
   if (entry === 'paired') {
     const paired = ['drift', 'impact', 'cli']
@@ -181,9 +182,9 @@ async function main() {
     if (await isListening(n)) throw new Error(`Port in use: ${n}`)
   const armSnapshots: Record<string, ArmSnapshot> = {}
   let provenance =
-    entry === 'paired'
+    baseline === undefined
       ? sameBuildProvenance(REPO_ROOT, armSnapshots)
-      : buildProvenance(before as string)
+      : buildProvenance(baseline)
   const results: AttemptSample[] = []
   const incomplete: IncompleteSample[] = []
   const runSeed = selected.includes('drift') ? seed : null
@@ -202,13 +203,13 @@ async function main() {
       callMode?: CallMode
       path?: PairedArm
     }[] = []
-    if (entry === 'paired') {
+    if (baseline === undefined) {
       const paths = pairedArms(task)
       if (paths === undefined) continue
       for (const path of paths) arms.push({ variant: path, base: REPO_ROOT, path })
     } else {
       const baseArms: [string, string][] = [
-        ['before', before as string],
+        ['before', baseline],
         ['after', REPO_ROOT],
       ]
       if (task === 'cli') baseArms.reverse()
@@ -235,6 +236,7 @@ async function main() {
       let row: AttemptSample | undefined
       let fatal: unknown
       try {
+        // oxlint-disable-next-line no-await-in-loop -- Attempts share the benchmark's loopback ports.
         row = await attempt(
           variant,
           base,

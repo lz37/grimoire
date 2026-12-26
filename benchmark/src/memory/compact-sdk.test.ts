@@ -115,6 +115,7 @@ await test(
   { timeout: 5000 },
   async (t) => {
     for (const eventsBeforeAck of [true, false]) {
+      // oxlint-disable-next-line no-await-in-loop -- Run ordered protocol variants one at a time
       await t.test(
         eventsBeforeAck ? 'events before acknowledgement' : 'events after acknowledgement',
         async (subtest) => {
@@ -165,6 +166,7 @@ await test(
   { timeout: 5000 },
   async (t) => {
     for (const { name, fixture, message } of rejections) {
+      // oxlint-disable-next-line no-await-in-loop -- Run ordered rejection fixtures one at a time
       await t.test(name, async (subtest) => {
         const sdk = compactSession(subtest, fixture)
         await sdk.prompt('Before compaction')

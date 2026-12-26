@@ -1,6 +1,8 @@
 // Scripted stand-ins for model computation in the memory benchmark. They run
 // only inside the trusted provider fixture and derive answers from actual tool
 // replies or the actual injected <memories> block, never from protected seeds.
+import { object } from 'e2e/harness/arguments'
+
 import { analyzeRequestBody, appendAudit } from './audit.ts'
 import { jsonLines as parseLines } from './json-lines.ts'
 
@@ -47,8 +49,9 @@ function asInput(value: unknown): MemoryStepInput {
   if (typeof value !== 'object' || value === null || !('action' in value))
     throw new Error('memory step requires an action')
   const action = value.action
-  if (typeof action !== 'object' || action === null || !('kind' in action))
+  if (!object(action) || typeof action.kind !== 'string')
     throw new Error('memory step action requires a kind')
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The provider reloads the runner's typed script.
   return value as MemoryStepInput
 }
 
@@ -78,7 +81,8 @@ function configAnswer(content: string, format: 'port-channel' | 'port' | 'channe
 
 function runAction(ctx: TransformContext, input: MemoryStepInput) {
   const { action } = input
-  switch (action.kind) {
+  const kind = action.kind
+  switch (kind) {
     case 'tool':
       return { tool: action.tool, ...(action.args === undefined ? {} : { args: action.args }) }
     case 'text':
@@ -140,6 +144,7 @@ function runAction(ctx: TransformContext, input: MemoryStepInput) {
       return { tool: 'read', args: { target: action.target, path: action.fallbackPath } }
     }
   }
+  throw new Error(`Unknown memory step action: ${String(kind satisfies never)}`)
 }
 
 function memoryStep(ctx: TransformContext) {

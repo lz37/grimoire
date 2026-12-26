@@ -18,21 +18,13 @@ interface Receipt {
 }
 
 function receiptOf(row: ToolRow): Receipt | undefined {
-  const values = jsonLines(row.result)
-  const receipt = values.find(
-    (value) =>
+  return jsonLines(row.result).find(
+    (value): value is Record<string, unknown> & Receipt =>
       typeof value.source === 'string' &&
       typeof value.status === 'string' &&
       typeof value.id === 'string' &&
       typeof value.revision === 'string',
   )
-  if (receipt === undefined) return undefined
-  return {
-    source: receipt.source as string,
-    status: receipt.status as string,
-    id: receipt.id as string,
-    revision: receipt.revision as string,
-  }
 }
 
 /**

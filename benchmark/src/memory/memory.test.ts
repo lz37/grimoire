@@ -10,6 +10,7 @@ import { resolveMemoryOptions } from './options.ts'
 import type { ToolRow } from 'e2e/harness/events'
 
 import type { MemoryAuditEntry } from './audit.ts'
+import type { MemoryGradeInput } from './grade.ts'
 
 function auditEntry(
   text: string | undefined,
@@ -353,14 +354,20 @@ await test('zero-hit recall returns an empty successful result and still answers
     { target: 'ws:lab', query: 'service name' },
     '{"source":"local"}',
   )
-  const verdict = gradeMemory({
+  const input: MemoryGradeInput = {
     spec,
     arm: 'text',
     rows: [openRow, empty, readConfigRow],
     final: 'atlas-api',
     audit: [auditEntry(undefined, spec.probes)],
-  })
+  }
+  const verdict = gradeMemory(input)
   assert.equal(verdict.zeroHit, true)
   assert.equal(verdict.taskCorrect, true)
   assert.equal(verdict.pass, true)
+
+  const malformed = { ...empty, result: '{"source":"local","items":[[],null]}' }
+  const rejected = gradeMemory({ ...input, rows: [openRow, malformed, readConfigRow] })
+  assert.equal(rejected.zeroHit, false)
+  assert.equal(rejected.pass, false)
 })

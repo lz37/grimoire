@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { object } from 'e2e/harness/arguments'
+
 import { memoryConfigFor } from './arms.ts'
 import { memoryCase } from './cases.ts'
 import { probeRecallMatches, validateSeedReceipts } from './evidence.ts'
+import { jsonLines } from './json-lines.ts'
 import { forgottenReadback, isolationReadback } from './readback.ts'
 
 import type { ToolRow } from 'e2e/harness/events'
@@ -85,15 +88,21 @@ await test('readiness recall requires a Hindsight source and matching source ide
   assert.equal(probeRecallMatches([observation], '4317', sources), true)
 })
 
+await test('recall item pages retain records but exclude arrays and null', () => {
+  const item = { id: 'item-1', revision: '1', text: 'seed marker 4317' }
+  assert.deepEqual(jsonLines(JSON.stringify({ items: [null, [item], item] })), [item])
+})
+
 await test('readback plans open authorized workspaces and query exact markers', () => {
   const isolation = memoryCase('isolation')
   const plan = isolationReadback(isolation)
   assert.deepEqual(plan.trusted, ['bench', 'peer'])
-  const targets = plan.steps.flatMap((step) =>
-    step.tool === 'recall' && typeof step.args === 'object' && step.args !== null
-      ? [(step.args as Record<string, unknown>).target]
-      : [],
-  )
+  const targets: unknown[] = []
+  for (const step of plan.steps) {
+    if (step.tool !== 'recall') continue
+    assert.ok(object(step.args))
+    targets.push(step.args.target)
+  }
   assert.deepEqual(targets, ['ws:other', 'ws:other'])
   assert.match(JSON.stringify(plan.steps), /OTHER-SECRET-7QZ/u)
   assert.match(JSON.stringify(plan.steps), /DENIED-WRITE-CANARY-4K9/u)

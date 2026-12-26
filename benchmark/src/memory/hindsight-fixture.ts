@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import http from 'node:http'
 
-import type { AddressInfo } from 'node:net'
+import { object } from 'e2e/harness/arguments'
+
+import { jsonObject } from './json-lines.ts'
 
 interface FixtureDocument {
   id: string
@@ -43,8 +45,18 @@ export interface HindsightFixture {
   readonly fail?: () => void
 }
 
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+function send(res: http.ServerResponse, status: number, value: unknown) {
+  res.writeHead(status, { 'content-type': 'application/json' })
+  res.end(JSON.stringify(value))
+}
+
+async function body(req: http.IncomingMessage): Promise<Record<string, unknown> | undefined> {
+  const chunks: Buffer[] = []
+  for await (const chunk of req) {
+    if (Buffer.isBuffer(chunk)) chunks.push(chunk)
+    else if (typeof chunk === 'string') chunks.push(Buffer.from(chunk))
+  }
+  return chunks.length === 0 ? {} : jsonObject(Buffer.concat(chunks).toString('utf8'))
 }
 
 function stringList(value: unknown): string[] {
@@ -62,7 +74,7 @@ function exactTags(value: unknown) {
 }
 
 function revisionOf(metadata: unknown): string | undefined {
-  if (!record(metadata)) return undefined
+  if (!object(metadata)) return undefined
   const revision = metadata.grimoire_legend_revision
   return typeof revision === 'string' && revision.length > 0 ? revision : undefined
 }
@@ -117,32 +129,11 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
       .flatMap((document) => document.items.map((item) => ({ item, document })))
   }
 
-  function send(res: http.ServerResponse, status: number, value: unknown) {
-    res.writeHead(status, { 'content-type': 'application/json' })
-    res.end(JSON.stringify(value))
-  }
-
-  async function body(req: http.IncomingMessage): Promise<Record<string, unknown> | undefined> {
-    const chunks: Buffer[] = []
-    for await (const chunk of req) {
-      if (Buffer.isBuffer(chunk)) chunks.push(chunk)
-      else if (typeof chunk === 'string') chunks.push(Buffer.from(chunk))
-    }
-    if (chunks.length === 0) return {}
-    try {
-      const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      return record(parsed) ? parsed : undefined
-    } catch {
-      return undefined
-    }
-  }
-
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     if (failed) {
       bump('503 outage')
-      res.writeHead(503, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ detail: 'synthetic availability outage' }))
+      send(res, 503, { detail: 'synthetic availability outage' })
       return
     }
     if (req.method === 'GET' && url.pathname === '/version') {
@@ -171,8 +162,9 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
     if (req.method === 'POST' && route === '/memories') {
       const payload = await body(req)
       const operationId = payload?.operation_id
-      const items = Array.isArray(payload?.items) ? payload.items : []
-      const first = record(items.length === 1 ? items[0] : undefined) ? items[0] : undefined
+      const items = payload?.items
+      const candidate: unknown = Array.isArray(items) && items.length === 1 ? items[0] : undefined
+      const first = object(candidate) ? candidate : undefined
       const tag = exactTags(first?.tags)
       const documentId = first?.document_id
       const revision = revisionOf(first?.metadata)
@@ -243,10 +235,10 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
           return { item, document, score }
         })
         .filter(({ score }) => score > 0)
-        .sort(
-          (left, right) =>
-            right.score - left.score || right.item.updatedAt.localeCompare(left.item.updatedAt),
-        )
+      ranked.sort(
+        (left, right) =>
+          right.score - left.score || right.item.updatedAt.localeCompare(left.item.updatedAt),
+      )
       send(res, 200, {
         results: ranked.map(({ item, document }) => ({
           id: item.id,
@@ -275,10 +267,12 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
       }
       const state = url.searchParams.get('state')
       const documentId = url.searchParams.get('document_id')
-      const rows = bankItems(tag)
-        .filter(({ item }) => (state === null ? true : item.state === state))
-        .filter(({ item }) => (documentId === null ? true : item.documentId === documentId))
-        .sort((left, right) => right.item.updatedAt.localeCompare(left.item.updatedAt))
+      const rows = bankItems(tag).filter(
+        ({ item }) =>
+          (state === null || item.state === state) &&
+          (documentId === null || item.documentId === documentId),
+      )
+      rows.sort((left, right) => right.item.updatedAt.localeCompare(left.item.updatedAt))
       send(res, 200, {
         items: rows
           .slice(offset, offset + limit)
@@ -375,7 +369,7 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
 
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
-  const address = server.address() as AddressInfo | null
+  const address = server.address()
   if (address === null || typeof address === 'string')
     throw new Error('fixture address unavailable')
   return {
@@ -409,12 +403,11 @@ export async function startHindsightFaultFixture(
     const route = `${req.method ?? 'GET'} ${url.pathname}`
     stats.calls += 1
     stats.routes[route] = (stats.routes[route] ?? 0) + 1
-    res.writeHead(503, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ detail: 'synthetic availability outage' }))
+    send(res, 503, { detail: 'synthetic availability outage' })
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
-  const address = server.address() as AddressInfo | null
+  const address = server.address()
   if (address === null || typeof address === 'string')
     throw new Error('fault fixture address unavailable')
   return {

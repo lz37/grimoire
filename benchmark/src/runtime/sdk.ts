@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 
+import { object as record } from 'e2e/harness/arguments'
 import { toolOutcomes } from 'e2e/harness/events'
 import { start } from 'e2e/harness/process'
 
@@ -21,10 +22,6 @@ interface CompactionEvent {
   readonly id: string
   readonly commandId: string
   readonly failed: boolean
-}
-
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function text(content: unknown): string {
@@ -378,15 +375,15 @@ export function session(
       await request('session/wait', { sessionId })
       if (!record(settlement) || settlement.kind !== 'success')
         throw new Error('SDK /compact command failed')
-      const [start, end] = lifecycle
+      const [begin, end] = lifecycle
       if (
         lifecycle.length !== 2 ||
-        start?.type !== 'compaction/start' ||
+        begin?.type !== 'compaction/start' ||
         end?.type !== 'compaction/end' ||
-        start.id !== end.id ||
-        start.commandId !== commandId ||
+        begin.id !== end.id ||
+        begin.commandId !== commandId ||
         end.commandId !== commandId ||
-        start.failed ||
+        begin.failed ||
         end.failed
       )
         throw new Error('SDK /compact did not complete a matching compaction successfully')

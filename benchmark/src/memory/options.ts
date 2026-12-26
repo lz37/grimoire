@@ -98,11 +98,7 @@ export function resolveMemoryOptions(input: MemorySelectionInput): ResolvedMemor
       ? input.live
         ? LIVE_DEFAULT_CASES
         : MEMORY_CASE_IDS
-      : (() => {
-          const values = list(input.casesArg, '--cases')
-          for (const value of values) memoryCase(value)
-          return values as MemoryCaseId[]
-        })()
+      : list(input.casesArg, '--cases').map((id) => memoryCase(id).id)
 
   const arms: readonly MemoryArmId[] =
     input.armsArg === undefined
