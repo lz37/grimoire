@@ -152,10 +152,10 @@ export type FrameParse =
   | { readonly ok: true; readonly message: WireMessage }
   | { readonly ok: false; readonly reason: string }
 
-function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+type FrameObject = Readonly<Record<string, Json | undefined>>
+
+function recordOf(value: Json | undefined): FrameObject | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value : undefined
 }
 
 function nonNegativeInteger(value: unknown): number | undefined {
@@ -166,7 +166,7 @@ function positiveInteger(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined
 }
 
-function parseCall(raw: Record<string, unknown>): WireCall | string {
+function parseCall(raw: FrameObject): WireCall | string {
   const run = positiveInteger(raw.run)
   const id = positiveInteger(raw.id)
   const handle = positiveInteger(raw.handle)
@@ -195,7 +195,10 @@ function parseCall(raw: Record<string, unknown>): WireCall | string {
   }
 }
 
-function parsePending(value: unknown, concurrency: number): readonly number[] | string | undefined {
+function parsePending(
+  value: Json | undefined,
+  concurrency: number,
+): readonly number[] | string | undefined {
   if (value === undefined) return undefined
   if (!Array.isArray(value)) return 'done.pending must be an array'
   if (value.length > concurrency)
@@ -212,7 +215,7 @@ function parsePending(value: unknown, concurrency: number): readonly number[] | 
   return ids
 }
 
-function parseDone(raw: Record<string, unknown>, concurrency: number): WireDone | string {
+function parseDone(raw: FrameObject, concurrency: number): WireDone | string {
   const run = positiveInteger(raw.run)
   if (run === undefined) return 'done run must be a positive integer'
   const fatal = raw.fatal
@@ -235,13 +238,13 @@ function parseDone(raw: Record<string, unknown>, concurrency: number): WireDone 
     error = {
       code,
       message,
-      ...(envelope.data === undefined ? {} : { data: envelope.data as Json }),
+      ...(envelope.data === undefined ? {} : { data: envelope.data }),
     }
   }
   return {
     kind: 'done',
     run,
-    ...(raw.value === undefined ? {} : { value: raw.value as Json }),
+    ...(raw.value === undefined ? {} : { value: raw.value }),
     ...(error === undefined ? {} : { error }),
     ...(fatal === undefined ? {} : { fatal }),
     ...(withdrawn === undefined ? {} : { withdrawn }),
@@ -250,7 +253,7 @@ function parseDone(raw: Record<string, unknown>, concurrency: number): WireDone 
   }
 }
 
-function parseChunk(raw: Record<string, unknown>): WireChunk | string {
+function parseChunk(raw: FrameObject): WireChunk | string {
   const run = positiveInteger(raw.run)
   if (run === undefined) return 'chunk run must be a positive integer'
   const text = raw.text
@@ -260,7 +263,7 @@ function parseChunk(raw: Record<string, unknown>): WireChunk | string {
   return { kind: 'chunk', run, text }
 }
 
-function parseRelease(raw: Record<string, unknown>): WireRelease | string {
+function parseRelease(raw: FrameObject): WireRelease | string {
   if (!Array.isArray(raw.handles)) return 'release handles must be an array'
   const handles: number[] = []
   for (const value of raw.handles) {
@@ -273,8 +276,9 @@ function parseRelease(raw: Record<string, unknown>): WireRelease | string {
 
 /** Parse one bounded NDJSON frame without recursively copying its payload. */
 export function parseFrame(line: string | Buffer, concurrency: number): FrameParse {
-  let raw: unknown
+  let raw: Json
   try {
+    // oxlint-disable-next-line typescript/no-unsafe-assignment -- JSON.parse without a reviver only returns JSON values.
     raw = JSON.parse(typeof line === 'string' ? line : line.toString('utf8'))
   } catch {
     return { ok: false, reason: 'Incoming worker message is not valid JSON' }

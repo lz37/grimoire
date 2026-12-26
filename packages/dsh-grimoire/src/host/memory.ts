@@ -11,7 +11,12 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
-function strictObject<Fields extends Record<string, unknown>>(fields: Fields, section: string) {
+type ObjectSchema<Fields extends Record<string, unknown>> = ReturnType<typeof z.object<Fields>>
+
+function strictObject<Fields extends Record<string, unknown>>(
+  fields: Fields,
+  section: string,
+): z<Parameters<ObjectSchema<Fields>>[0], ReturnType<ObjectSchema<Fields>>> {
   const shape = z.object(fields)
   // Inspect raw keys before Schemastery has a chance to discard them.
   return z.transform(

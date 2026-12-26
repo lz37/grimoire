@@ -23,7 +23,10 @@ import type { PluginHost } from './support/plugin.js'
 const hosts: PluginHost[] = []
 
 afterEach(async () => {
-  for (const host of hosts.splice(0)) await host.close()
+  for (const host of hosts.splice(0)) {
+    // oxlint-disable-next-line no-await-in-loop -- hosts share the process-global plugin surface and close in order
+    await host.close()
+  }
 })
 
 async function serve(): Promise<{ host: PluginHost; grimoire: GrimoireHost }> {

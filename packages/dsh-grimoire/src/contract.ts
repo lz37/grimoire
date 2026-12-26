@@ -26,11 +26,12 @@ interface HostGlobal {
   [READY_SLOT]?: Set<(host: GrimoireHost) => void>
 }
 
+const processState: typeof globalThis & HostGlobal = globalThis
+
 /** Publish the host surface for every copy of the preset-scoped module. */
 export function setGrimoireHost(host: GrimoireHost): void {
-  const global = globalThis as HostGlobal
-  global[HOST_SLOT] = host
-  const ready = global[READY_SLOT]
+  processState[HOST_SLOT] = host
+  const ready = processState[READY_SLOT]
   if (ready === undefined) return
   for (const listener of ready) listener(host)
   ready.clear()
@@ -38,7 +39,7 @@ export function setGrimoireHost(host: GrimoireHost): void {
 
 /** The host surface, when the host row has already applied. */
 export function getGrimoireHost(): GrimoireHost | undefined {
-  return (globalThis as HostGlobal)[HOST_SLOT]
+  return processState[HOST_SLOT]
 }
 
 /** Run once the host surface exists; runs immediately when it already does. */
@@ -48,12 +49,7 @@ export function onGrimoireHost(listener: (host: GrimoireHost) => void): () => vo
     listener(current)
     return () => {}
   }
-  const global = globalThis as HostGlobal
-  let ready = global[READY_SLOT]
-  if (ready === undefined) {
-    ready = new Set()
-    global[READY_SLOT] = ready
-  }
+  const ready = (processState[READY_SLOT] ??= new Set())
   ready.add(listener)
   return () => ready.delete(listener)
 }

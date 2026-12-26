@@ -2,21 +2,12 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { connectFakeNode, keypair, waitFor } from 'sigil/testing'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { startPlugin } from '../support/plugin.js'
+import { asHostAgent, executeTool, startPlugin, toolExecution } from '../support/plugin.js'
 
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { Execution, Json } from 'arcanist'
+import type { Json } from 'arcanist'
 import type { FakeNode } from 'sigil/testing'
 
-import type { PluginHost, PluginHostOptions } from '../support/plugin.js'
-
-interface Answer {
-  readonly isError: boolean
-  readonly execution?: Execution
-  readonly value: Json
-  readonly content: { text: string }[]
-}
+import type { PluginHost, PluginHostOptions, ToolResult } from '../support/plugin.js'
 
 let host: PluginHost
 let node: FakeNode | undefined
@@ -42,13 +33,9 @@ async function invoke(
   name: string,
   args: object,
   signal = new AbortController().signal,
-): Promise<Answer> {
+): Promise<ToolResult<Json>> {
   const tool = host.tool(agent, name)!
-  return (await tool.execute(args, {
-    signal,
-    agent: host.agent(agent),
-    token: Symbol('call'),
-  } as unknown as ToolRunContext)) as Answer
+  return executeTool<Json>(tool, args, toolExecution(host.agent(agent), signal))
 }
 
 function run(
@@ -61,7 +48,7 @@ function run(
 }
 
 async function step(owner: string) {
-  const agent = host.agent(owner) as unknown as Agent
+  const agent = asHostAgent(host.agent(owner)!)
   const prompt = createUserMessage({
     source: { kind: 'user' },
     content: [{ type: 'text', text: 'continue' }],
@@ -150,6 +137,7 @@ describe('Code Mode through the installed agent tool', () => {
       ).value,
     ).toBe(257)
     for (let i = 0; i < 257; ++i) {
+      // oxlint-disable-next-line no-await-in-loop -- each cell observes the state advanced by the previous one
       const result = await run(`n += 1; return [n,(await ${shell}).stdout]`)
       expect(result.value).toEqual([i + 258, String(i + 258)])
     }
@@ -292,6 +280,9 @@ describe('Code Mode through the installed agent tool', () => {
         store_id: '0123456789abcdef'.repeat(2),
       },
       answer(request) {
+        const { params } = request
+        const id =
+          typeof params === 'object' && params !== null && 'id' in params ? params.id : undefined
         const result =
           request.method === 'shell.start'
             ? { id: '1234-1', resolved_as: 'bash', workdir: '/home/test' }
@@ -307,7 +298,7 @@ describe('Code Mode through the installed agent tool', () => {
                   },
                 }
               : {
-                  text: `stored ${(request.params as { id: string }).id}`,
+                  text: `stored ${String(id)}`,
                   closed: true,
                   first_line: 1,
                   last_line: 1,
@@ -331,6 +322,7 @@ describe('Code Mode through the installed agent tool', () => {
     expect(paths).toHaveLength(2)
     await run('return 0', 'a', { reset: true })
     for (const [i, path] of paths.entries()) {
+      // oxlint-disable-next-line no-await-in-loop -- result reads follow their stored receipt order
       const output = await invoke('a', 'read', { target: 'result', path })
       expect(output.content[0].text).toContain(`stored 1234-${i + 1}`)
     }
@@ -428,6 +420,7 @@ describe('Code Mode through the installed agent tool', () => {
     })
     const waiting = run('return old')
     expect((await busy).value).toMatchObject({
+      // oxlint-disable-next-line typescript/no-unsafe-assignment -- Vitest asymmetric matchers are untyped
       code: expect.stringMatching(/^code_mode_(memory|crash)$/u),
     })
     expect((await waiting).value).toMatchObject({ code: 'code_mode_state_lost', dispatched: false })

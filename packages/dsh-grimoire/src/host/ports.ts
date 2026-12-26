@@ -73,19 +73,11 @@ export interface HostPortOptions {
   readonly wait: WaitSource
 }
 
-/** A record view of a JSON value, for the fields a projection reads. */
-function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
-}
-
 /** The params as the wire should carry them, adding format-on-write only. */
 function wireParams(method: string, params: unknown, formatOnWrite: boolean): unknown {
-  if (!formatOnWrite) return params
-  if (method !== METHOD_FS_WRITE && method !== METHOD_FS_EDIT) return params
-  const body = recordOf(params)
-  return body === undefined ? params : { ...body, format: true }
+  if (!formatOnWrite || (method !== METHOD_FS_WRITE && method !== METHOD_FS_EDIT)) return params
+  if (typeof params !== 'object' || params === null || Array.isArray(params)) return params
+  return { ...params, format: true }
 }
 
 /** Project one admitted node into the core's listing shape. */
@@ -177,7 +169,10 @@ function globalPort(ctx: Context): GlobalStorePort {
           { data: { reason: 'too_many_entries' } },
         )
       }
-      for (const key of keys) await global.remove(key.path)
+      for (const key of keys) {
+        // oxlint-disable-next-line no-await-in-loop -- A failed removal must not start later removals.
+        await global.remove(key.path)
+      }
     },
   }
 }

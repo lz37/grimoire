@@ -5,12 +5,14 @@
   const { defineProperty, freeze } = Object
   const hasOwn = Object.hasOwn
   const isArray = Array.isArray
+  // oxlint-disable-next-line unicorn/consistent-function-scoping -- QuickJS evaluates the bootstrap as a single private expression.
   const stringMethod = (name) => Function.prototype.call.bind(String.prototype[name])
   const startsWith = stringMethod('startsWith')
   const slice = stringMethod('slice')
   const ProxyConstructor = Proxy
   const InvalidInput = TypeError
 
+  /** @param {unknown} args */
   function input(args) {
     if (args === undefined) return { __proto__: null }
     if (args === null || typeof args !== 'object' || isArray(args)) {
@@ -19,13 +21,22 @@
     return args
   }
 
-  return function installSdk(bind, call, methods) {
+  /** @typedef {'global' | 'result' | 'ws' | 'node'} Kind */
+  /** @typedef {Record<Kind, string[]> & {targets: Record<string, string[]>, tokens: Record<string, string>}} Methods */
+  /**
+   * @param {(address: string, generation: string) => object} bind
+   * @param {(binding: object, method: string, args: object) => Promise<unknown>} call
+   * @param {Methods} methods
+   */
+  function installSdk(bind, call, methods) {
     let active = methods
+    /** @param {Kind} kind @param {string} address */
     function methodsFor(kind, address) {
       const targets = active.targets
       if (targets && hasOwn(targets, address)) return targets[address]
       return active[kind] || []
     }
+    /** @param {unknown} address */
     function target(address) {
       if (typeof address !== 'string') throw new InvalidInput('Target must be a string')
       const kind =
@@ -86,8 +97,11 @@
     }
 
     defineProperty(globalThis, 'target', { __proto__: null, value: target })
-    return function setMethods(next) {
+    /** @param {Methods} next */
+    function setMethods(next) {
       active = next
     }
+    return setMethods
   }
+  return installSdk
 })()

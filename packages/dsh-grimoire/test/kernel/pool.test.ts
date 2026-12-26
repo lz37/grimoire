@@ -28,7 +28,7 @@ describe('KernelPool memory submission fence', () => {
         return { source: 'local' }
       },
     }
-    const core = {
+    const fixture: object = {
       toolSpecs: [],
       contextFor: () => ({ memory: port }),
       memoryTargets: () => {
@@ -38,7 +38,9 @@ describe('KernelPool memory submission fence', () => {
       },
       checkMemory: () => {},
       registerProgramResult: () => undefined,
-    } as unknown as Arcanist
+    }
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the test exercises only the memory submission fence on a partial core
+    const core = fixture as Arcanist
     const pool = new KernelPool(core, {
       memoryMiB: 64,
       totalMiB: 128,

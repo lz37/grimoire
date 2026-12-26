@@ -1,22 +1,14 @@
 import { connectFakeNode, keypair } from 'sigil/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { startPlugin } from '../support/plugin.js'
+import { executeTool, startPlugin, toolExecution } from '../support/plugin.js'
 
-import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { FakeNode, KeyMaterial } from 'sigil/testing'
 
 import type { PluginHost } from '../support/plugin.js'
 
 const hosts: PluginHost[] = []
 const nodes: FakeNode[] = []
-
-/** The canonical outcome every adapter tool returns. */
-interface Canonical<Value> {
-  readonly value: Value
-  readonly content: readonly { readonly type: 'text'; readonly text: string }[]
-  readonly isError: boolean
-}
 
 function connect(host: PluginHost, keys: KeyMaterial, nodeId: string): FakeNode {
   const node = connectFakeNode({
@@ -33,14 +25,13 @@ function connect(host: PluginHost, keys: KeyMaterial, nodeId: string): FakeNode 
 async function waitOffline(host: PluginHost, agentId: string): Promise<void> {
   const tool = host.tool(agentId, 'node_info')
   expect(tool).toBeDefined()
-  const exec = {
-    signal: new AbortController().signal,
-    agent: { id: agentId },
-  } as unknown as ToolRunContext
+  const exec = toolExecution({ id: agentId })
   await vi.waitFor(async () => {
-    const outcome = (await tool!.execute({ target: 'node:workstation' }, exec)) as Canonical<{
-      readonly online: boolean
-    }>
+    const outcome = await executeTool<{ readonly online: boolean }>(
+      tool!,
+      { target: 'node:workstation' },
+      exec,
+    )
     expect(outcome.isError).toBe(false)
     expect(outcome.value.online).toBe(false)
   })

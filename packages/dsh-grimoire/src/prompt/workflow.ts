@@ -58,23 +58,25 @@ type AdapterKey = keyof typeof ADAPTERS
  * contract rename into a startup refusal instead of a prompt that silently
  * teaches an argument the tool no longer accepts.
  */
-const REQUIRED_ARGUMENTS: Partial<Record<AdapterKey, readonly string[]>> = {
-  codeMode: ['code', 'timeout', 'reset'],
-  open: ['target', 'path'],
-  subagent: ['permissions', 'default_target'],
-  close: ['target', 'timeout'],
-  defaultTarget: ['target'],
-  read: ['target', 'path', 'selector'],
-  write: ['target', 'path'],
-  edit: ['target', 'path'],
-  delete: ['target', 'path'],
-  glob: ['target', 'path', 'pattern'],
-  grep: ['target', 'path', 'pattern'],
-  mcpCall: ['target', 'server', 'tool', 'timeout'],
-  mcpReload: ['timeout'],
-  lspReload: ['timeout'],
-  shell: ['target', 'workdir', 'command', 'timeout'],
-} as const
+const REQUIRED_ARGUMENTS = [
+  [ADAPTERS.codeMode, ['code', 'timeout', 'reset']],
+  [ADAPTERS.open, ['target', 'path']],
+  [ADAPTERS.subagent, ['permissions', 'default_target']],
+  [ADAPTERS.close, ['target', 'timeout']],
+  [ADAPTERS.defaultTarget, ['target']],
+  [ADAPTERS.read, ['target', 'path', 'selector']],
+  [ADAPTERS.write, ['target', 'path']],
+  [ADAPTERS.edit, ['target', 'path']],
+  [ADAPTERS.delete, ['target', 'path']],
+  [ADAPTERS.glob, ['target', 'path', 'pattern']],
+  [ADAPTERS.grep, ['target', 'path', 'pattern']],
+  [ADAPTERS.mcpCall, ['target', 'server', 'tool', 'timeout']],
+  [ADAPTERS.mcpReload, ['timeout']],
+  [ADAPTERS.lspReload, ['timeout']],
+  [ADAPTERS.shell, ['target', 'workdir', 'command', 'timeout']],
+] as const
+
+const code = (value: string): string => `\`${value}\``
 
 /** Resolve every public name from the one composed surface; never hardcode it. */
 function toolNames(contracts: readonly ToolContract[]): Readonly<Record<AdapterKey, string>> {
@@ -84,21 +86,24 @@ function toolNames(contracts: readonly ToolContract[]): Readonly<Record<AdapterK
       throw new Error(`the workflow surface must not expose the retired result tool ${retired}`)
     }
   }
-  const missing = Object.values(ADAPTERS).filter((adapter) => !byAdapter.has(adapter))
+  const missing: string[] = []
+  const names: [string, string][] = []
+  for (const [key, adapter] of Object.entries(ADAPTERS)) {
+    const contract = byAdapter.get(adapter)
+    if (contract === undefined) missing.push(adapter)
+    else names.push([key, contract.name])
+  }
   if (missing.length > 0) {
     throw new Error(
       `the workflow prompt needs tools missing from this surface: ${missing.join(', ')}`,
     )
   }
-  for (const [key, arguments_] of Object.entries(REQUIRED_ARGUMENTS) as [
-    AdapterKey,
-    readonly string[],
-  ][]) {
-    const properties = byAdapter.get(ADAPTERS[key])?.parameters.properties
+  for (const [adapter, arguments_] of REQUIRED_ARGUMENTS) {
+    const properties = byAdapter.get(adapter)?.parameters.properties
     for (const argument of arguments_) {
       if (properties === undefined || !Object.hasOwn(properties, argument)) {
         throw new Error(
-          `the workflow prompt teaches ${argument} for ${ADAPTERS[key]}, but that contract no longer declares it`,
+          `the workflow prompt teaches ${argument} for ${adapter}, but that contract no longer declares it`,
         )
       }
     }
@@ -169,9 +174,8 @@ function toolNames(contracts: readonly ToolContract[]): Readonly<Record<AdapterK
       'the workflow requires subagent permissions with optional allow and default_target',
     )
   }
-  return Object.fromEntries(
-    Object.entries(ADAPTERS).map(([key, adapter]) => [key, byAdapter.get(adapter)?.name]),
-  ) as Record<AdapterKey, string>
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- fromEntries erases the complete set of ADAPTERS keys collected above.
+  return Object.fromEntries(names) as Record<AdapterKey, string>
 }
 
 /** Validate the complete surface once, including tools executed by the host. */
@@ -187,7 +191,6 @@ export function buildWorkflowSection(
   }
   if (missing.size !== 0) throw new Error(`missing Grimoire tools: ${[...missing].join(', ')}`)
   const name = toolNames(contracts)
-  const code = (value: string): string => `\`${value}\``
   const mcpCommand = code(`${TOOLCALL} mcp <layer> <server> <tool>`)
   const memory = contracts.filter(({ adapter }) => adapter.startsWith('memory.'))
   const recall = memory.find(({ adapter }) => adapter === 'memory.recall')
@@ -227,40 +230,13 @@ Reuse known signatures and persistent Kernel state. Do not repeat successful ste
 The global layer uses ${code(name.read)}/${code(name.write)}/${code(name.edit)}/${code(name.delete)} with ${code('target: "global"')}; it is text-only host state, never executables, and ${code(name.shell)}/${code('job')}/${code('LSP')}/${code(name.glob)}/${code(name.grep)} are not global. ${code(name.wait)} waits for jobs and subagents; ${code(name.subagent)} starts a managed child whose completion arrives as a message.`
 }
 
-/** The slice of the prompt service this plugin uses. */
-interface PromptSectionService {
-  /** Append one section and return whatever the service uses to remove it. */
-  section(section: {
-    readonly name: string
-    readonly order: number
-    readonly text: string
-  }): unknown
-}
-
-/**
- * Narrow the mounted service to the one method used here.
- *
- * A service is whatever the deployment mounted under that name, so the check is
- * structural: no `section` method means this deployment's system prompt does not
- * take sections, and the plugin serves its tools without one.
- */
-function sectionService(scope: Context): PromptSectionService | undefined {
-  const candidate: unknown = scope.get('systemPrompt')
-  if (typeof candidate !== 'object' || candidate === null) return undefined
-  return typeof Reflect.get(candidate, 'section') === 'function'
-    ? (candidate as PromptSectionService)
-    : undefined
-}
-
 /**
  * Register the workflow section once the deployment's prompt service is live.
  *
  * It is registered through `ctx.inject` because the service belongs to the
  * deployment, not to this plugin: a composition without a system prompt keeps
- * serving every tool, and a composition that mounts one gets the section
- * whenever it appears — before or after this plugin loads. The service is
- * reached structurally, so this module needs no dependency on the package that
- * provides it.
+ * serving every tool, and a composition that supports sections gets this one
+ * whenever its prompt service appears.
  *
  * @param ctx - the plugin context; the child fiber waits for `systemPrompt` and
  *   is disposed with this plugin.
@@ -275,8 +251,8 @@ export function registerWorkflowSection(
   text: string,
 ): () => void {
   const fiber = ctx.inject(['systemPrompt'], (scope) => {
-    const prompt = sectionService(scope)
-    if (prompt === undefined) {
+    const prompt = scope.get('systemPrompt')
+    if (typeof prompt !== 'object' || prompt === null || typeof prompt.section !== 'function') {
       log(
         'sigil: the system prompt service has no section method; the grimoire-workflow notes are not registered',
       )
@@ -288,7 +264,7 @@ export function registerWorkflowSection(
         order: WORKFLOW_SECTION_ORDER,
         text,
       })
-      scope.effect(() => (typeof dispose === 'function' ? (dispose as () => void) : () => {}))
+      if (typeof dispose === 'function') scope.effect(() => dispose)
     } catch (error) {
       log(
         `sigil: cannot register the ${WORKFLOW_SECTION_NAME} system section: ${error instanceof Error ? error.message : String(error)}`,

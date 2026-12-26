@@ -8,10 +8,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { getGrimoireHost } from '#dsh-grimoire/contract'
 
-import { startPlugin } from '../support/plugin.js'
+import { asHostAgent, executeTool, startPlugin, toolExecution } from '../support/plugin.js'
 
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { MemoryResult } from 'arcanist'
 import type { WorkspaceIdentityResult } from 'sigil'
 import type { FakeNode } from 'sigil/testing'
@@ -27,11 +25,7 @@ afterEach(async () => {
 async function call(agent: FakeAgent, name: string, args: object, installedBy = agent.id) {
   const tool = host.tool(installedBy, name)
   if (!tool) throw new Error(`missing ${name}`)
-  return (await tool.execute(args, {
-    agent,
-    signal: new AbortController().signal,
-    token: Symbol('call'),
-  } as unknown as ToolRunContext)) as { isError: boolean; value: MemoryResult & { code?: string } }
+  return executeTool<MemoryResult & { code?: string }>(tool, args, toolExecution(agent))
 }
 
 async function step(
@@ -46,7 +40,7 @@ async function step(
   const decision = await host.events.waterfall(
     'agent/pre-step',
     {
-      agent: agent as unknown as Agent,
+      agent: asHostAgent(agent),
       messages,
       turn: 1,
       step: text ? 1 : 2,
@@ -80,6 +74,7 @@ describe('host memory', () => {
       expect(host.tool(standard.id, action)).toBeUndefined()
     }
     for (const agent of [resumed, standard]) {
+      // oxlint-disable-next-line no-await-in-loop -- each denial and pre-step observe the same host state
       const failure = await call(
         agent,
         'retain',
@@ -87,6 +82,7 @@ describe('host memory', () => {
         root.id,
       )
       expect(failure).toMatchObject({ isError: true, value: { code: 'target_denied' } })
+      // oxlint-disable-next-line no-await-in-loop -- pre-step delivery is serial per agent
       expect(await step(agent, 'orchard')).toBe('')
     }
     expect(
@@ -214,8 +210,10 @@ describe('host memory', () => {
       )
       const refresh = async () => {
         sequence++
-        for (const name of names)
+        for (const name of names) {
+          // oxlint-disable-next-line no-await-in-loop -- node registrations must refresh in list order
           expect((await call(agent, 'ws_ls', { target: `node:${name}` })).isError).toBe(false)
+        }
       }
       await refresh()
       expect(
@@ -235,6 +233,7 @@ describe('host memory', () => {
         { directory: 'replacement', remote },
       ]) {
         identities[1] = changed
+        // oxlint-disable-next-line no-await-in-loop -- each read observes the identity changed before it
         expect(await read()).toMatchObject({ isError: true, value: { code: 'target_denied' } })
       }
       expect((await call(agent, 'recall', { target: 'ws:alpha' })).value.items?.[0].text).toBe(

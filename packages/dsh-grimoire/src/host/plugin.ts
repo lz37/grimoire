@@ -239,6 +239,8 @@ export const Config: z<any, Config> = z.object({
     .default({}),
 })
 
+const unknownWorkspace = (): WorkspaceLocation => ({ kind: 'unknown' })
+
 /**
  * Register the `/sigil` upgrade, build the one arcanist runtime, and install
  * its tool surface into every Agent scope.
@@ -296,7 +298,7 @@ export function apply(ctx: Context, config?: Config): void {
    * definition and cannot be rebuilt, so it reads this one late-bound locator.
    * No call reaches the wrapper before `installArcanist` has filled it in.
    */
-  let locateWorkspace: (name: string) => WorkspaceLocation = () => ({ kind: 'unknown' })
+  let locateWorkspace: (workspace: string) => WorkspaceLocation = unknownWorkspace
   const subagentTool = createSubagentTool({
     service: () => ctx.get('subagents'),
     agents: { get: (id) => ctx.agents.get(SessionId(id)) },
@@ -304,7 +306,7 @@ export function apply(ctx: Context, config?: Config): void {
     ledger,
     activations,
     broker,
-    locateWorkspace: (name) => locateWorkspace(name),
+    locateWorkspace: (workspace) => locateWorkspace(workspace),
     log: (message) => {
       log.warn(message)
     },
@@ -368,7 +370,7 @@ export function apply(ctx: Context, config?: Config): void {
   )
   const { arcanist } = parts
   const deliverNotice = createNotices(host, arcanist, config)
-  locateWorkspace = (name) => arcanist.locateWorkspace(name)
+  locateWorkspace = (workspace) => arcanist.locateWorkspace(workspace)
   // Publishing the surface can synchronously mount a waiting mode and scan live Agents.
   installAgentPlane(host, arcanist)
   installHostSurface(host, parts)
@@ -631,17 +633,17 @@ function openStorageDomains({ ctx, log, access, releases }: Host): void {
           'managed agent target policies stay closed',
       )
     })
+    const closeJournal = async (): Promise<void> => {
+      try {
+        await releases.detachStorage()
+      } finally {
+        await releaseStorage?.close()
+      }
+    }
     scope.effect(() => () => {
       disposed = true
       return (async () => {
         await Promise.allSettled([files, agents, restoring])
-        const closeJournal = async (): Promise<void> => {
-          try {
-            await releases.detachStorage()
-          } finally {
-            await releaseStorage?.close()
-          }
-        }
         // Closing forgets every managed policy before its domain goes, and each
         // closer is idempotent, so a chain that closed its own result above is
         // not closed again.
@@ -1029,8 +1031,8 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
       )
     return extra.length ? { ...decision, messages: [...decision.messages, ...extra] } : decision
   })
-  const releaseMirror = (nodeId: string, name: string, registration: string): void => {
-    arcanist.forgetWorkspace(nodeId, name, registration)
+  const releaseMirror = (nodeId: string, workspace: string, registration: string): void => {
+    arcanist.forgetWorkspace(nodeId, workspace, registration)
   }
   releases.onReleased(releaseMirror)
   return { arcanist, lspAdvice, contextPush, memory }
@@ -1213,7 +1215,7 @@ function isRootSession(session: Session): boolean {
   // cannot be resumed by this version of dsh.
   const end = session.seq
   for (let seq: number = session.inheritedEventCount; seq < end; seq++) {
-    // oxlint-disable-next-line typescript/no-deprecated -- The pinned dsh exposes no other unconditional synchronous read of owned log-only events.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The synchronous scan only visits existing session sequence numbers.
     if (session.eventAt(seq as SessionSeq)?.type === 'subagent/descriptor') return false
   }
   return true

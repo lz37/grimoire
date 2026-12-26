@@ -136,6 +136,7 @@ export class KernelPool {
       slot.queue.delete(item)
       slot.active = item
       try {
+        // oxlint-disable-next-line no-await-in-loop -- Cells finish in queue order before the worker can be reused.
         item.complete(await this.#execute(slot, item))
       } catch (error) {
         this.#lose(slot, 'kernel failure')
@@ -179,6 +180,7 @@ export class KernelPool {
       const stopped = Promise.withResolvers<void>()
       const stop = () => stopped.resolve()
       item.cancel.signal.addEventListener('abort', stop, { once: true })
+      // oxlint-disable-next-line no-await-in-loop -- Recheck capacity and cancellation before charging the next reservation.
       await Promise.race([...this.#retiring, stopped.promise])
       item.cancel.signal.removeEventListener('abort', stop)
     }
@@ -195,6 +197,7 @@ export class KernelPool {
     )
     slot.worker = worker
     slot.sdk = sdk
+    return undefined
   }
 
   async #execute(slot: Kernel, item: Submission): Promise<Produced> {

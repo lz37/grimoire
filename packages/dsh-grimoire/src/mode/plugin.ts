@@ -17,8 +17,9 @@ export const name = 'dsh-grimoire-mode'
 
 // Standalone Agents own their native selection beyond a mode module reload.
 const NATIVE_AGENTS = Symbol.for('dsh-grimoire.standalone-native-agents')
-const processState = globalThis as { [NATIVE_AGENTS]?: WeakSet<Agent> }
+const processState: typeof globalThis & { [NATIVE_AGENTS]?: WeakSet<Agent> } = globalThis
 const nativeAgents = (processState[NATIVE_AGENTS] ??= new WeakSet<Agent>())
+const noop = (): void => {}
 
 export interface ModeConfig {
   /**
@@ -43,7 +44,7 @@ export function apply(ctx: Context, config: ModeConfig = {}): void {
     return
   }
   let disposed = false
-  let off = (): void => {}
+  let off = noop
   off = onGrimoireHost((ready) => {
     off()
     if (!disposed) applyWithHost(ctx, config, ready)
@@ -52,6 +53,18 @@ export function apply(ctx: Context, config: ModeConfig = {}): void {
     disposed = true
     off()
   })
+}
+
+function agentToolTarget(agent: Agent): AgentToolTarget {
+  return {
+    id: String(agent.id),
+    tools: {
+      get: (toolName) => agent.ctx.tools.get(toolName, agent),
+      register: (definition) => agent.ctx.tools.register(definition),
+      restrict: (filter) => agent.ctx.tools.restrict(filter),
+    },
+    inject: agent.inject.bind(agent),
+  }
 }
 
 function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): void {
@@ -71,7 +84,7 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
   ]
 
   const memoryNames = CONTRACTS.filter(({ adapter }) => adapter.startsWith('memory.')).map(
-    ({ name }) => name,
+    (contract) => contract.name,
   )
   function surface(role: ReturnType<GrimoireHost['memoryRole']>) {
     const contracts = CONTRACTS.filter(
@@ -80,8 +93,8 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
         role === 'writer' ||
         (role === 'reader' && adapter === 'memory.recall'),
     )
-    const names = new Set(contracts.map(({ name }) => name))
-    const visible = definitions.filter(({ name }) => names.has(name))
+    const names = new Set(contracts.map((contract) => contract.name))
+    const visible = definitions.filter((definition) => names.has(definition.name))
     const workflow = buildWorkflowSection(visible, contracts)
     const installer = new RemoteToolInstaller({
       log,
@@ -111,16 +124,6 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
     (agent.ctx.get('agentPresets')?.composedPreset(agent.ctx) ??
       agent.session.header.agentPreset) === config.preset
 
-  const target = (agent: Agent): AgentToolTarget => ({
-    id: String(agent.id),
-    tools: {
-      get: (toolName) => agent.ctx.tools.get(toolName, agent),
-      register: (definition) => agent.ctx.tools.register(definition),
-      restrict: (filter) => agent.ctx.tools.restrict(filter),
-    },
-    inject: agent.inject.bind(agent),
-  })
-
   const install = (agent: Agent): void => {
     const id = String(agent.id)
     if (!belongs(agent) || host.isModeAgent(id)) return
@@ -133,7 +136,7 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
     }
     try {
       const { installer, workflow } = surfaces[host.memoryRole(id)]
-      installer.install(target(agent))
+      installer.install(agentToolTarget(agent))
       claim(
         agent,
         registerWorkflowSection(agent.ctx, (message) => log.warn(message), workflow),

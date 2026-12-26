@@ -182,6 +182,7 @@ describe('workflow prompt', () => {
     expect(() => buildWorkflowSection(requiredReset, requiredReset)).toThrow(
       'code_mode to require code with optional timeout and reset',
     )
+    // oxlint-disable-next-line oxc/no-map-spread -- catalog overrides stay immutable without mutating shared contracts
     const requiredTarget = CONTRACTS.map((contract) =>
       contract.adapter === 'fs.read'
         ? {

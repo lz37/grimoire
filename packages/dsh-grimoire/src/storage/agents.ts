@@ -693,10 +693,12 @@ export async function leaseStorageDomain<Row>(
     for (;;) {
       const closing = slot.closing
       if (closing !== undefined) {
+        // oxlint-disable-next-line no-await-in-loop -- The domain name cannot be reopened until the old close settles.
         await closing
         continue
       }
       const opening = slot.opening ?? startOpen(facility, spec, slot)
+      // oxlint-disable-next-line no-await-in-loop -- Join this incarnation's open before claiming its lease.
       const domain = await opening
       // Even a settled promise yields here. If the last lease started closing
       // that incarnation meanwhile, this caller must join the close wait rather
@@ -719,7 +721,7 @@ export async function leaseStorageDomain<Row>(
           },
         }
       } catch (error) {
-        // A table this store cannot use must not keep the domain leased.
+        // oxlint-disable-next-line no-await-in-loop -- Return the unusable lease before the outer finally can forget its slot.
         await releaseLease(slot, domain)
         throw error
       }

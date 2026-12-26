@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { Context } from '@deepseek-ai/cordis'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
 import { SIGIL_WS_PATH } from 'sigil'
 import { recordingLogger } from 'sigil/testing'
@@ -11,14 +12,60 @@ import { recordingLogger } from 'sigil/testing'
 import { Config, apply } from '#dsh-grimoire/index'
 import { apply as applyMode } from '#dsh-grimoire/mode'
 
-import type { AddressInfo } from 'node:net'
-
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import type { ToolDefinition, ToolExecutor } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolExecutor, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { ToolOutcome } from 'arcanist'
 import type { LogLine } from 'sigil/testing'
 
 import type { AgentToolScope } from '#dsh-grimoire/tools/install'
+
+/** The canonical outcome one adapter tool returns. */
+export interface ToolResult<Value> {
+  readonly isError: boolean
+  readonly value: Value
+  readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+  readonly execution?: ToolOutcome['execution']
+}
+
+/** Build the execution context one adapter call reads from a fake Agent. */
+export function toolExecution(
+  agent?: { readonly id: string },
+  signal: AbortSignal = new AbortController().signal,
+): ToolRunContext {
+  const callId = ToolCallId('call')
+  const argumentsValue: unknown = {}
+  const fixture: object = {
+    callId,
+    rootCallId: callId,
+    name: 'call',
+    arguments: argumentsValue,
+    signal,
+    token: Symbol('call'),
+    ...(agent === undefined ? {} : { agent }),
+    deferContext: () => {},
+    concludeTurn: () => {},
+  }
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- fixture supplies only fields the adapter reads; Cordis owns the branded token
+  return fixture as ToolRunContext
+}
+
+/** Run one adapter tool and read its canonical outcome. */
+export async function executeTool<Value>(
+  definition: ToolDefinition,
+  args: object,
+  exec: ToolRunContext,
+): Promise<ToolResult<Value>> {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- adapter tool results use the documented canonical shape
+  return (await definition.execute(args, exec)) as ToolResult<Value>
+}
+
+/** Narrow the fake Agent to the host Agent face a pre-step event carries. */
+export function asHostAgent(agent: object): Agent {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- fake Agent implements only the host-observed surface
+  return agent as Agent
+}
 
 /** What one agent scope may mask and register. */
 interface Layer {
@@ -87,15 +134,13 @@ export class FakeToolRegistry {
   /** The face the plugin sees as the process-global `ctx.tools`. */
   get face(): {
     register(definition: ToolDefinition): () => void
-    get(name: string, scope?: object): ToolDefinition | undefined
+    get(name: string, scope?: { readonly id: string }): ToolDefinition | undefined
     restrict(filter: { readonly deny: readonly string[] }): () => void
   } {
     return {
       register: (definition) => this.#register(this.global, definition),
       get: (name, scope) =>
-        scope === undefined
-          ? this.global.get(name)
-          : this.visible((scope as FakeAgent).id).get(name),
+        scope === undefined ? this.global.get(name) : this.visible(scope.id).get(name),
       restrict: () => {
         throw new Error('restrict() needs an agent scope')
       },
@@ -319,11 +364,16 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
   }
 
   const services = new Map<string, unknown>(Object.entries(options.services ?? {}))
-  const ctx = {
+  const fixture: object = {
     logger: () => recordingLogger(logs),
     provide: (name: string, value: unknown) => {
       services.set(name, value)
-      ;(ctx as unknown as Record<string, unknown>)[name] = value
+      Object.defineProperty(ctx, name, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      })
       return () => {
         services.delete(name)
       }
@@ -344,8 +394,16 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
       callback(Object.assign(Object.create(ctx), resolved))
       return undefined
     },
-    on: (event: string, handler: (...args: unknown[]) => unknown) =>
-      events.on(event as never, handler as never) as unknown as () => void,
+    on: (event: string, handler: (...args: unknown[]) => unknown) => {
+      const dispose: unknown = events.events.on(event, handler)
+      if (typeof dispose !== 'function') {
+        throw new Error(`Cordis did not return a disposer for ${event}`)
+      }
+      const remove = dispose
+      return () => {
+        Reflect.apply(remove, undefined, [])
+      }
+    },
     emit: (event: string, ...args: unknown[]) => {
       ;(events.emit as (...all: unknown[]) => void)(event, ...args)
     },
@@ -366,7 +424,9 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
         }
       },
     },
-  } as unknown as Context
+  }
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the double implements only the Cordis surface the plugin reads
+  const ctx: Context = fixture as Context
 
   const mountMode = () => applyMode(ctx, { preset: options.modePreset ?? '*' })
   if (options.modeBeforeHost) mountMode()
@@ -408,7 +468,10 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
   const listening = Promise.withResolvers<void>()
   server.listen(0, '127.0.0.1', listening.resolve)
   await listening.promise
-  const address = server.address() as AddressInfo
+  const address = server.address()
+  if (address === null || typeof address === 'string') {
+    throw new Error('test server did not bind a TCP address')
+  }
   return {
     registry,
     url: `ws://127.0.0.1:${address.port}${SIGIL_WS_PATH}`,
@@ -435,7 +498,10 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
       agents.delete(id)
     },
     async close() {
-      for (const dispose of disposers.splice(0)) await dispose()
+      for (const dispose of disposers.splice(0)) {
+        // oxlint-disable-next-line no-await-in-loop -- effect disposers share server state and must settle in order
+        await dispose()
+      }
       const closed = Promise.withResolvers<void>()
       server.close(() => {
         closed.resolve()

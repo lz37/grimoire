@@ -4,15 +4,14 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { toDshParameters } from '#dsh-grimoire/adapter/schema'
 
-import { startPlugin } from '../support/plugin.js'
+import { executeTool, startPlugin, toolExecution } from '../support/plugin.js'
 
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import type { ToolOutcome } from 'arcanist'
 import type { Request, WeavedToSigil } from 'sigil'
 import type { FakeNode } from 'sigil/testing'
 
-import type { FakeAgent, PluginHost } from '../support/plugin.js'
+import type { FakeAgent, PluginHost, ToolResult } from '../support/plugin.js'
 
 const hosts: PluginHost[] = []
 const nodes: FakeNode[] = []
@@ -87,11 +86,7 @@ const SPECS = createContractTools(
 )
 
 function execFor(agent: FakeAgent): ToolRunContext {
-  return {
-    signal: new AbortController().signal,
-    agent,
-    token: Symbol('call'),
-  } as unknown as ToolRunContext
+  return toolExecution(agent)
 }
 
 function tool(host: PluginHost, agent: FakeAgent, name: string): ToolDefinition {
@@ -100,26 +95,12 @@ function tool(host: PluginHost, agent: FakeAgent, name: string): ToolDefinition 
   return found
 }
 
-/**
- * What every adapter tool returns: the canonical outcome `toCanonical` builds.
- *
- * dsh's `execute` is typed as its own union of canonical values, so this named
- * view is the one cast in the file, and it is the adapter's documented output
- * shape rather than a guess about an unknown payload.
- */
-interface Canonical<Value> {
-  readonly execution?: ToolOutcome['execution']
-  readonly value: Value
-  readonly content: readonly { readonly type: 'text'; readonly text: string }[]
-  readonly isError: boolean
-}
-
 async function call<Value>(
   definition: ToolDefinition,
   args: object,
   exec: ToolRunContext,
-): Promise<Canonical<Value>> {
-  return (await definition.execute(args, exec)) as Canonical<Value>
+): Promise<ToolResult<Value>> {
+  return executeTool<Value>(definition, args, exec)
 }
 
 /** What every failed contract call carries in `value`. */
@@ -181,6 +162,102 @@ function ok(request: Request, result: unknown): WeavedToSigil {
   return { type: 'response', id: request.id, ok: true, result }
 }
 
+/** Render input from a canonical outcome; adapter outputs are lossless JSON by contract. */
+function jsonValue(value: unknown): JsonValue {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- canonical tool outcomes are JSON values by contract
+  return value as JsonValue
+}
+
+/** One workspace descriptor as the node reports it. */
+function workspace(name: string): Record<string, unknown> {
+  return { name, path: `/home/zero/${name}`, status: 'running', lsp: [], mcp: [] }
+}
+
+function failed(request: Request, message: string): WeavedToSigil {
+  return {
+    type: 'response',
+    id: request.id,
+    ok: false,
+    error: { code: 'upstream_error', message },
+  }
+}
+
+/** List the aliases first: a `ws:` target is authorized from the host mirror. */
+async function mirror(host: PluginHost, agent: FakeAgent): Promise<void> {
+  await call(tool(host, agent, 'ws_ls'), { target: 'node:alpha' }, execFor(agent))
+}
+
+/** The image policy and save record one deployment store owes. */
+function imageStore() {
+  const saved: Array<{ data: Uint8Array; mediaType: string; name?: string }> = []
+  return {
+    saved,
+    store: {
+      imageLimits: {
+        maxImageBytes: 8 * 1024 * 1024,
+        maxMessageImageBytes: 8 * 1024 * 1024,
+        maxImageDimension: 8192,
+        maxImagePixels: 16_777_216,
+        mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
+      },
+      async saveImage(input: { data: Uint8Array; mediaType: string; name?: string }) {
+        saved.push(input)
+        return {
+          attachmentId: 'att-9',
+          mediaType: input.mediaType,
+          bytes: input.data.length,
+          width: 2,
+          height: 2,
+        }
+      },
+    },
+  }
+}
+
+/** Start a plugin that mounts an attachment store, plus one Agent. */
+async function serveWithStore(): Promise<{
+  host: PluginHost
+  agent: FakeAgent
+  saved: Array<{ data: Uint8Array; mediaType: string; name?: string }>
+}> {
+  const { store, saved } = imageStore()
+  const host = await startPlugin({
+    trusted: [{ name: 'alpha', key: keys.publicKey }],
+    services: { attachments: store },
+  })
+  hosts.push(host)
+  return { host, agent: host.createAgent('agent-1'), saved }
+}
+
+/** A node that streams one image, then answers with its metadata. */
+function serveImageNode(host: PluginHost, data: Uint8Array): FakeNode {
+  const node = connectFakeNode({
+    url: host.url,
+    keys,
+    answer: (request) => {
+      if (request.method !== 'fs.image') return
+      node.send({
+        type: 'event',
+        id: request.id,
+        stream: 'image',
+        seq: 0,
+        data: Buffer.from(data).toString('base64'),
+      })
+      node.send(
+        ok(request, {
+          path: '/home/zero/pic.png',
+          media_type: 'image/png',
+          bytes: data.length,
+          chunks: 1,
+          version: 'v1',
+        }),
+      )
+    },
+  })
+  nodes.push(node)
+  return node
+}
+
 /**
  * The field-based surface as this plugin actually registers it.
  *
@@ -201,6 +278,7 @@ describe('parameter conversion', () => {
     // dsh's value-schema DSL has no `minimum`; the bound must survive as prose.
     expect(parameters.timeout).toMatchObject({
       type: 'integer',
+      // oxlint-disable-next-line typescript/no-unsafe-assignment -- Vitest asymmetric matchers are untyped
       description: expect.stringContaining('between 5 and 300'),
     })
     expect(parameters.timeout).not.toHaveProperty('required')
@@ -235,7 +313,9 @@ describe('parameter conversion', () => {
 describe('surface registration', () => {
   it('registers exactly the flat contract tools, per Agent and never globally', async () => {
     const { host, agent } = await serve()
-    expect(CONTRACTS.map(({ name }) => name).sort()).toEqual([...SURFACE].sort())
+    const contractNames = CONTRACTS.map(({ name }) => name)
+    contractNames.sort()
+    expect(contractNames).toEqual([...SURFACE].sort())
     expect(SPECS.map((spec) => spec.name)).toEqual(SURFACE.filter((name) => name !== 'subagent'))
     expect([...host.registry.global.keys()]).toEqual([])
     expect(host.registry.own(agent.id)).toEqual([...SURFACE].sort())
@@ -251,6 +331,10 @@ describe('surface registration', () => {
   })
 })
 
+function textOf(outcome: ToolResult<unknown>): string {
+  return outcome.content.map((part) => part.text).join('\n')
+}
+
 describe('default target lifetime', () => {
   const ABS = '/home/zero/proj/file.txt'
 
@@ -258,13 +342,11 @@ describe('default target lifetime', () => {
     const { host, agent } = await serve()
     const setDefault = tool(host, agent, 'set_default_target')
     const readDefault = tool(host, agent, 'get_default_target')
-    const textOf = (outcome: Canonical<unknown>): string =>
-      outcome.content.map((part) => part.text).join('\n')
 
     const initial = await call<{ target: string | null }>(readDefault, {}, execFor(agent))
     expect(initial.isError).toBe(false)
     expect(initial.value).toEqual({ target: null })
-    expect(textOf(initial as Canonical<unknown>)).toBe('default target not set')
+    expect(textOf(initial)).toBe('default target not set')
 
     // No default and no explicit target: the call never reaches the registry.
     expect(await failure(tool(host, agent, 'read'), { path: ABS }, execFor(agent))).toMatchObject({
@@ -275,11 +357,12 @@ describe('default target lifetime', () => {
     await setDefault.execute({ target: 'node:alpha' }, execFor(agent))
     const alpha = await call<{ target: string | null }>(readDefault, {}, execFor(agent))
     expect(alpha.value).toEqual({ target: 'node:alpha' })
-    expect(textOf(alpha as Canonical<unknown>)).toBe('default target: node:alpha')
+    expect(textOf(alpha)).toBe('default target: node:alpha')
     // The stored target is what an omitted one resolves to, and the registry's
     // own answer names the alias, which proves the call was routed there.
     expect(await failure(tool(host, agent, 'read'), { path: ABS }, execFor(agent))).toMatchObject({
       code: 'node_unknown',
+      // oxlint-disable-next-line typescript/no-unsafe-assignment -- Vitest asymmetric matchers are untyped
       message: expect.stringContaining('alpha'),
     })
 
@@ -315,6 +398,7 @@ describe('default target lifetime', () => {
     // default afterwards still reports the stored value.
     expect(
       await failure(tool(host, agent, 'read'), { target: 'node:gamma', path: ABS }, execFor(agent)),
+      // oxlint-disable-next-line typescript/no-unsafe-assignment -- Vitest asymmetric matchers are untyped
     ).toMatchObject({ code: 'node_unknown', message: expect.stringContaining('gamma') })
     expect((await call<{ target: string | null }>(readDefault, {}, execFor(agent))).value).toEqual({
       target: 'node:beta',
@@ -324,7 +408,7 @@ describe('default target lifetime', () => {
     await setDefault.execute({}, execFor(agent))
     const cleared = await call<{ target: string | null }>(readDefault, {}, execFor(agent))
     expect(cleared.value).toEqual({ target: null })
-    expect(textOf(cleared as Canonical<unknown>)).toBe('default target not set')
+    expect(textOf(cleared)).toBe('default target not set')
     expect(await failure(tool(host, agent, 'read'), { path: ABS }, execFor(agent))).toMatchObject({
       code: 'target_invalid',
       data: { reason: 'target_missing' },
@@ -496,25 +580,6 @@ describe('cross-deployment discovery', () => {
     truncated: false,
   }
 
-  /** One workspace descriptor as the node reports it. */
-  function workspace(name: string): Record<string, unknown> {
-    return { name, path: `/home/zero/${name}`, status: 'running', lsp: [], mcp: [] }
-  }
-
-  function failed(request: Request, message: string): WeavedToSigil {
-    return {
-      type: 'response',
-      id: request.id,
-      ok: false,
-      error: { code: 'upstream_error', message },
-    }
-  }
-
-  function paramsOf(request: Request): Record<string, unknown> {
-    const params = request.params
-    return typeof params === 'object' && params !== null ? (params as Record<string, unknown>) : {}
-  }
-
   /**
    * One node with two workspaces: `proj` answers, `other` fails.
    *
@@ -523,11 +588,16 @@ describe('cross-deployment discovery', () => {
    */
   function serveTwo(host: PluginHost): FakeNode {
     return serveNode(host, (request) => {
-      const params = paramsOf(request)
+      const { params } = request
       if (request.method === 'workspace.list') {
         return ok(request, { workspaces: [workspace('proj'), workspace('other')] })
       }
-      if (params['workspace'] === 'other' || params['name'] === 'other') {
+      if (
+        typeof params === 'object' &&
+        params !== null &&
+        (('workspace' in params && params.workspace === 'other') ||
+          ('name' in params && params.name === 'other'))
+      ) {
         return failed(request, 'the node cannot read this workspace')
       }
       if (request.method === 'mcp.list') {
@@ -557,11 +627,6 @@ describe('cross-deployment discovery', () => {
     })
   }
 
-  /** List the aliases first: a `ws:` target is authorized from the host mirror. */
-  async function mirror(host: PluginHost, agent: FakeAgent): Promise<void> {
-    await call(tool(host, agent, 'ws_ls'), { target: 'node:alpha' }, execFor(agent))
-  }
-
   it('lists the MCP catalog of one workspace and leaves the broken one alone', async () => {
     const { host, agent } = await serve()
     serveTwo(host)
@@ -584,6 +649,7 @@ describe('cross-deployment discovery', () => {
     // The healthy call did not touch the broken workspace.
     expect(
       await failure(tool(host, agent, 'mcp_ls'), { target: 'ws:other' }, execFor(agent)),
+      // oxlint-disable-next-line typescript/no-unsafe-assignment -- Vitest asymmetric matchers are untyped
     ).toMatchObject({ code: 'upstream_error', message: expect.stringContaining('cannot read') })
   })
 
@@ -649,77 +715,6 @@ describe('one image read over a real link', () => {
     'base64',
   )
 
-  /** The image policy and save record one deployment store owes. */
-  function imageStore() {
-    const saved: Array<{ data: Uint8Array; mediaType: string; name?: string }> = []
-    return {
-      saved,
-      store: {
-        imageLimits: {
-          maxImageBytes: 8 * 1024 * 1024,
-          maxMessageImageBytes: 8 * 1024 * 1024,
-          maxImageDimension: 8192,
-          maxImagePixels: 16_777_216,
-          mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
-        },
-        async saveImage(input: { data: Uint8Array; mediaType: string; name?: string }) {
-          saved.push(input)
-          return {
-            attachmentId: 'att-9',
-            mediaType: input.mediaType,
-            bytes: input.data.length,
-            width: 2,
-            height: 2,
-          }
-        },
-      },
-    }
-  }
-
-  /** Start a plugin that mounts an attachment store, plus one Agent. */
-  async function serveWithStore(): Promise<{
-    host: PluginHost
-    agent: FakeAgent
-    saved: Array<{ data: Uint8Array; mediaType: string; name?: string }>
-  }> {
-    const { store, saved } = imageStore()
-    const host = await startPlugin({
-      trusted: [{ name: 'alpha', key: keys.publicKey }],
-      services: { attachments: store },
-    })
-    hosts.push(host)
-    return { host, agent: host.createAgent('agent-1'), saved }
-  }
-
-  /** A node that streams one image, then answers with its metadata. */
-  function serveImageNode(host: PluginHost, data: Uint8Array): FakeNode {
-    const node = connectFakeNode({
-      url: host.url,
-      keys,
-      answer: (request) => {
-        if (request.method !== 'fs.image') return
-        node.send({
-          type: 'event',
-          id: request.id,
-          stream: 'image',
-          seq: 0,
-          data: Buffer.from(data).toString('base64'),
-        })
-        node.send(
-          ok(request, {
-            path: '/home/zero/pic.png',
-            media_type: 'image/png',
-            bytes: data.length,
-            chunks: 1,
-            version: 'v1',
-          }),
-        )
-      },
-    })
-    nodes.push(node)
-    return node
-  }
-
   it('returns a text envelope and a real image block for bytes the store saved', async () => {
     const { host, agent, saved } = await serveWithStore()
     serveImageNode(host, PNG)
@@ -749,9 +744,13 @@ describe('one image read over a real link', () => {
 
     // The projection is what the model reads: an envelope plus an image block,
     // never a text placeholder standing in for the picture.
-    const blocks = tool(host, agent, 'read').output?.render(args, read as unknown as JsonValue)
+    const blocks = tool(host, agent, 'read').output?.render(args, jsonValue(read))
     expect(blocks).toEqual([
-      { type: 'text', text: expect.stringContaining('<path>/home/zero/pic.png</path>') },
+      {
+        type: 'text',
+        // oxlint-disable-next-line typescript/no-unsafe-assignment -- Vitest asymmetric matchers are untyped
+        text: expect.stringContaining('<path>/home/zero/pic.png</path>'),
+      },
       {
         type: 'image',
         attachment: {
@@ -815,6 +814,7 @@ describe('MCP result provenance over the plugin link', () => {
     }
     const names = ['a-b', 'a_b', 'a.b', '1name', '方法', 'shell']
     for (const name of names) {
+      // oxlint-disable-next-line no-await-in-loop -- wire requests must arrive in this order
       const outcome = await call(
         definition,
         { ...route, tool: name, arguments: business },
@@ -828,17 +828,19 @@ describe('MCP result provenance over the plugin link', () => {
         tool: name,
         facts,
       })
-      expect(definition.output?.render({}, outcome as unknown as JsonValue)).toEqual([
+      expect(definition.output?.render({}, jsonValue(outcome))).toEqual([
         { type: 'text', text: '' },
       ])
     }
     for (const optional of [{}, { arguments: {} }]) {
+      // oxlint-disable-next-line no-await-in-loop -- each call must settle before the next request
       await call(definition, { ...route, tool: 'empty', ...optional }, execFor(agent))
     }
     expect(
       await failure(definition, { ...route, tool: 'stop', selector: ['raw'] }, execFor(agent)),
     ).toMatchObject({ code: 'bad_frame', data: { reason: 'invalid_arguments' } })
     for (const args of [null, []]) {
+      // oxlint-disable-next-line no-await-in-loop -- each invalid call is asserted separately
       await expect(
         call(definition, { ...route, tool: 'stop', arguments: args }, execFor(agent)),
       ).rejects.toMatchObject({ name: 'ToolArgsError' })
@@ -907,6 +909,7 @@ describe('MCP result provenance over the plugin link', () => {
       facts: retained,
       stored: {
         target: 'result',
+        // oxlint-disable-next-line typescript/no-unsafe-assignment -- Vitest asymmetric matchers are untyped
         path: expect.stringMatching(/^[0-9a-f]{32}$/u),
         selector: ['-200'],
       },
@@ -917,6 +920,7 @@ describe('MCP result provenance over the plugin link', () => {
     expect(outcome.content).toHaveLength(1)
     expect(JSON.parse(outcome.content[0].text)).toEqual({
       isError: true,
+      // oxlint-disable-next-line typescript/no-unsafe-assignment -- Vitest asymmetric matchers are untyped
       content: expect.stringContaining(
         `read with read { target: "result", path: "${stored!.path}", selector: ["-200"] }`,
       ),

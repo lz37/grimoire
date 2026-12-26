@@ -63,6 +63,7 @@ async function waitFor<T>(probe: () => T | undefined, timeout = 3000): Promise<T
     const value = probe()
     if (value !== undefined) return value
     if (Date.now() >= deadline) throw new Error('timed out waiting for worker condition')
+    // oxlint-disable-next-line no-await-in-loop -- polling requires a real delay between probes
     await delay(20)
   }
 }
