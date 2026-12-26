@@ -23,17 +23,19 @@ steps {
     fix = "statix fix ."
   }
 
-  ["oxfmt"] = new Step {
-    glob = jsGlobs
-    exclude = List("**/lib/**", "**/node_modules/**")
-    check = "pnpm exec oxfmt -c oxfmt.config.ts --check {{files}}"
-    fix = "pnpm exec oxfmt -c oxfmt.config.ts --write {{files}}"
-  }
-
   ["oxlint"] = new Step {
     glob = List("**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.mts", "**/*.cts")
     check = "pnpm exec oxlint {{files}}"
     fix = "pnpm exec oxlint --fix {{files}}"
+  }
+
+  ["oxfmt"] = new Step {
+    // Type-aware fixes can leave whitespace behind.
+    depends = "oxlint"
+    glob = jsGlobs
+    exclude = List("**/lib/**", "**/node_modules/**")
+    check = "pnpm exec oxfmt -c oxfmt.config.ts --check {{files}}"
+    fix = "pnpm exec oxfmt -c oxfmt.config.ts --write {{files}}"
   }
 
   ["cargo-fmt"] = new Step {

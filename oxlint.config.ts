@@ -91,6 +91,7 @@ export default defineConfig({
   options: {
     typeAware: true,
     typeCheck: true,
+    reportUnusedDisableDirectives: 'warn',
   },
   ignorePatterns: ['**/lib/**', '**/node_modules/**'],
   jsPlugins: [{ name: 'deps', specifier: '@omnicajs/eslint-plugin-dependencies' }],
@@ -99,6 +100,8 @@ export default defineConfig({
     'typescript/no-floating-promises': 'error',
     'typescript/no-unsafe-assignment': 'warn',
     'typescript/consistent-type-imports': 'warn',
+    // A spread already owns its array. Keep warning on in-place sorts of shared inputs.
+    'unicorn/no-array-sort': ['warn', { allowAfterSpread: true }],
   },
   overrides: [
     {
