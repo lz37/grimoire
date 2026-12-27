@@ -55,7 +55,10 @@ export interface AdviceInput extends AdviceOffer {
   readonly agentId: string
   /** The call's cancellation; a provider must stop its work when this aborts. */
   readonly signal: AbortSignal
-  /** Budget for this collection; omitted uses the provider's own. */
+  /**
+   * Budget for this collection; omitted uses the provider's own. A provider
+   * stops at its deadline and returns any advice already accepted.
+   */
   readonly deadlineMs?: number
 }
 
@@ -63,7 +66,8 @@ export interface AdviceInput extends AdviceOffer {
  * Turns the facts of successful calls into advisories.
  *
  * `collect` is called at the result exit and never decides the tool's outcome:
- * a provider that fails, times out, or finds nothing returns an empty list.
+ * a provider that fails, times out, or finds nothing contributes only what it
+ * already accepted — possibly an empty list — and never an error.
  */
 export interface AdviceProvider {
   collect(input: AdviceInput): Promise<readonly Advisory[]>

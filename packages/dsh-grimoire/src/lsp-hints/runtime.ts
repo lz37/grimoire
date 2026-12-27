@@ -1,4 +1,5 @@
-import { LspDiagnosticsAdvice } from '#dsh-grimoire/lsp-hints/diagnostics'
+import { ADVICE_DEADLINE_MS, LspDiagnosticsAdvice } from 'arcanist'
+
 import { LspConfigAdvice } from '#dsh-grimoire/lsp-hints/lsp-hints'
 
 import type { Logger } from '@deepseek-ai/cordis'
@@ -38,6 +39,29 @@ export interface LspAdvice {
   readonly provider: AdviceProvider
   /** A node identity was replaced: nothing filed under the old one may answer. */
   forgetNode(nodeId: string): void
+}
+
+/**
+ * Bound one configuration probe by the collection's own deadline so it cannot
+ * hold diagnostics that already succeeded past the caller's advice backstop.
+ * @param work - the configuration probe.
+ * @param input - the collection's deadline and cancellation.
+ * @returns the probe's advice, or an empty list when its budget is spent.
+ */
+function configWithinBudget(
+  work: Promise<readonly Advisory[]>,
+  input: AdviceInput,
+): Promise<readonly Advisory[]> {
+  const budget = input.deadlineMs ?? ADVICE_DEADLINE_MS
+  const cutoff = Promise.withResolvers<readonly Advisory[]>()
+  const stop = (): void => cutoff.resolve([])
+  const timer = setTimeout(stop, Math.max(0, budget))
+  if (input.signal.aborted) stop()
+  else input.signal.addEventListener('abort', stop, { once: true })
+  return Promise.race([work, cutoff.promise]).finally(() => {
+    clearTimeout(timer)
+    input.signal.removeEventListener('abort', stop)
+  })
 }
 
 /**
@@ -82,16 +106,17 @@ export function createLspAdvice(options: LspAdviceOptions): LspAdvice {
      * Both families answer every offer, in parallel; one may return nothing.
      *
      * Each provider already answers an empty list for a failure of its own, so
-     * this join adds no policy — it only fixes the order the two lists reach the
-     * result, which is the order the advisory `order` values then sort.
+     * this join adds no policy beyond keeping a slow configuration probe from
+     * holding diagnostics past the collection's deadline; it fixes the order the
+     * two lists reach the result, which is the order the advisory `order` values
+     * then sort.
      */
     provider: {
       async collect(input: AdviceInput): Promise<readonly Advisory[]> {
-        const [diagnosed, hinted] = await Promise.all([
-          diagnostics.collect(input),
-          config.collect(input),
-        ])
-        return [...diagnosed, ...hinted]
+        const diagnosed = diagnostics.collect(input)
+        const configured = configWithinBudget(config.collect(input), input)
+        const [diagnosedAdvice, hintedAdvice] = await Promise.all([diagnosed, configured])
+        return [...diagnosedAdvice, ...hintedAdvice]
       },
     },
     forgetNode: (nodeId) => {

@@ -3,13 +3,13 @@ import {
   CONTRACTS,
   LspConfig,
   LspDiagnostics,
+  LspDiagnosticsAdvice,
   OPERATIONS,
   createContractTools,
 } from 'arcanist'
 import { describe, expect, it, vi } from 'vitest'
 
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
-import { LspDiagnosticsAdvice } from '#dsh-grimoire/lsp-hints/diagnostics'
 
 import type { Logger } from '@deepseek-ai/cordis'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -366,6 +366,72 @@ describe('advice at the result exit', () => {
       expect.stringContaining('LSP DIAGNOSTICS'),
       '\n\nLSP CONFIG EXAMPLE',
     ])
+  })
+
+  it('keeps answered diagnostics when another server spends the advice budget', async () => {
+    vi.useFakeTimers()
+    try {
+      const link: RemoteLink = {
+        async request<Result = unknown>(method: string, params: unknown): Promise<Result> {
+          if (method !== 'lsp.diagnostics') throw new Error(`unexpected ${method}`)
+          const server =
+            typeof params === 'object' && params !== null && 'server' in params
+              ? params.server
+              : undefined
+          if (server !== 'ts') return Promise.withResolvers<never>().promise
+          return {
+            workspace: 'proj',
+            path: RESULT_PATH,
+            version: 7,
+            servers: [
+              {
+                server: 'ts',
+                diagnostics: [
+                  {
+                    range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+                    severity: 1,
+                    message: 'answered',
+                  },
+                ],
+              },
+            ],
+          } as Result
+        },
+      }
+      const provider = new LspDiagnosticsAdvice({ link: () => link, log })
+      const value = { path: RESULT_PATH, version: 'v1', workspace: 'proj' }
+      const offer: AdviceSeam['offers'][number] = {
+        ...mutationOffer(),
+        lsp: [
+          { server: 'ts', version: 7 },
+          { server: 'slow', version: 7 },
+        ],
+      }
+      const contextFor: ContextFor = () =>
+        writeContext({ value, text: `wrote ${RESULT_PATH}` }, { provider, offers: [offer] })
+      const tool = toDshTool(spec('write'), contextFor, () => {})
+      const pending = tool.execute(writeArgs, exec)
+      await vi.advanceTimersByTimeAsync(0)
+      await vi.advanceTimersByTimeAsync(ADVICE_DEADLINE_MS)
+
+      const outcome = (await pending) as {
+        value: unknown
+        advisories: readonly { readonly kind: string; readonly fields: unknown }[]
+        isError: boolean
+      }
+
+      expect(outcome.value).toEqual(value)
+      expect(outcome.isError).toBe(false)
+      expect(outcome.advisories).toHaveLength(1)
+      expect(outcome.advisories[0]?.kind).toBe('lsp-diagnostics')
+      expect(outcome.advisories[0]?.fields).toMatchObject({
+        path: RESULT_PATH,
+        version: 7,
+        server: 'ts',
+      })
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('keeps the write successful when the diagnostics advice cannot reach the node', async () => {

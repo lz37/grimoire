@@ -47,6 +47,7 @@ export type {
   LspDiagnosticsData,
 } from '#arcanist/tools/advisory'
 export { ADVICE_DEADLINE_MS } from '#arcanist/runtime/advice'
+export { LspDiagnosticsAdvice } from '#arcanist/runtime/lsp-diagnostics'
 export type {
   AdviceDocumentSync,
   AdviceInput,
