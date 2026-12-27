@@ -1,13 +1,15 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { MemoryAgentAccessStore } from '#arcanist/domain/access'
 import { jobList } from '#arcanist/operations/job'
 import { settleWait, waitRequestOf } from '#arcanist/operations/wait'
+import { ActivationLedger } from '#arcanist/runtime/activation'
 import { WorkspaceCatalog } from '#arcanist/runtime/bindings'
 import { ProgramBudget } from '#arcanist/runtime/budget'
 import { Dispatch } from '#arcanist/runtime/dispatch'
 
 import { makeContext } from '../support/context.js'
+import { unusedWait, waitSnapshot } from '../support/wait.js'
 
 import type { RequestBinding } from 'sigil'
 
@@ -15,7 +17,7 @@ import type { AgentAccess } from '#arcanist/domain/access'
 import type { BindingPort } from '#arcanist/ports/types'
 import type { ProgramBudgetOptions } from '#arcanist/runtime/budget'
 import type { RuntimePorts } from '#arcanist/runtime/types'
-import type { JobSource, WaitResult, WaitSource } from '#arcanist/sources/types'
+import type { JobSource, WaitSource } from '#arcanist/sources/types'
 import type { OperationContext } from '#arcanist/tools/pipeline'
 import type { CallContext, ToolContext } from '#arcanist/tools/spec'
 
@@ -28,10 +30,6 @@ function budgetOf(overrides: Partial<ProgramBudgetOptions> = {}): ProgramBudget 
     perService: 2,
     ...overrides,
   })
-}
-
-function emptyWait(): WaitResult {
-  return { jobs: [], subagents: [], pendingJobs: [], pendingSubagents: [], outcome: 'ready' }
 }
 
 interface WorkspaceSeed {
@@ -104,11 +102,7 @@ async function setup(options: SetupOptions) {
         throw new Error('unused image')
       },
     },
-    wait: {
-      async settle() {
-        return emptyWait()
-      },
-    },
+    wait: unusedWait,
     clock: { now: () => 0 },
     metrics: { observe: () => {} },
   }
@@ -299,6 +293,13 @@ describe('job_ls destination slots', () => {
 })
 
 describe('wait destination slots', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   it('captures the implicit default target before queueing and denies after revocation', async () => {
     const budget = budgetOf({ perAgent: 1, perNode: 1, perService: 1 })
     const harness = await setup({
@@ -310,23 +311,11 @@ describe('wait destination slots', () => {
       budget,
     })
     const held = await budget.acquire({ agent: 'child', node: 'other', service: 'hold' })
-    const bindings: Array<RequestBinding | undefined> = []
-    const wait: WaitSource = {
-      async settle(input) {
-        const job = input.jobs[0]
-        const run = input.run
-        if (job === undefined || run === undefined) throw new Error('wait slot was not wired')
-        await run(job.node, input.signal, async (binding) => {
-          bindings.push(binding)
-          return true
-        })
-        return { ...emptyWait(), jobs: [{ ...job, status: 'completed' }] }
-      },
-    }
-    const ctx = harness.context({ wait })
+    const requestNode = vi.fn(unusedWait.requestNode)
+    const ctx = harness.context({ wait: { ...unusedWait, requestNode } })
 
     const pending = settleWait(waitRequestOf({ jobs: [{ id: 'j1' }] }), ctx)
-    await Promise.resolve()
+    const denied = expect(pending).rejects.toMatchObject({ code: 'target_denied' })
     expect(budget.snapshot().queued).toBe(1)
 
     await harness.store.registerManaged('child', {
@@ -335,12 +324,66 @@ describe('wait destination slots', () => {
     })
     held.complete(0)
 
-    await expect(pending).rejects.toMatchObject({ code: 'target_denied' })
-    expect(bindings).toEqual([])
+    await denied
+    expect(requestNode).not.toHaveBeenCalled()
   })
 
-  it('fails a queued implicit workspace wait closed when its registration changes', async () => {
-    const budget = budgetOf({ perAgent: 1, perNode: 1, perService: 1 })
+  it.each(['primary', 'other'] as const)(
+    'refuses all IDs if the %s binding on the node changes while queued',
+    async (changed) => {
+      const budget = budgetOf({ perAgent: 1, perNode: 1, perService: 1 })
+      const workspaces: WorkspaceSeed[] = [
+        {
+          node: 'alpha',
+          nodeId: 'alpha-id',
+          name: 'primary',
+          path: '/roots/primary',
+          registration: 'reg-1',
+        },
+        {
+          node: 'alpha',
+          nodeId: 'alpha-id',
+          name: 'other',
+          path: '/roots/other',
+          registration: 'reg-2',
+        },
+      ]
+      const harness = await setup({
+        access: {
+          permissions: { allow: [{ kind: 'node', node: 'alpha' }] },
+          defaultTarget: { kind: 'workspace', workspace: 'primary' },
+        },
+        identities: [['alpha', 'alpha-id']],
+        workspaces,
+        budget,
+      })
+      const held = await budget.acquire({ agent: 'child', node: 'hold', service: 'hold' })
+      const requestNode = vi.fn(unusedWait.requestNode)
+      const ctx = harness.context({ wait: { ...unusedWait, requestNode } })
+
+      const pending = settleWait(
+        waitRequestOf({ jobs: [{ id: 'j1' }, { target: 'ws:other', id: 'j2' }] }),
+        ctx,
+      )
+      const denied = expect(pending).rejects.toMatchObject({
+        code: 'precondition_failed',
+        data: { reason: 'stale_registration' },
+      })
+      expect(budget.snapshot().queued).toBe(1)
+      harness.catalog.upsert('alpha', 'alpha-id', {
+        name: changed,
+        path: `/roots/${changed}`,
+        registration: 'replacement',
+      })
+      held.complete(0)
+
+      await denied
+      expect(requestNode).not.toHaveBeenCalled()
+    },
+  )
+
+  it('sends a mixed wait after admission with only its remaining budget and captured workspace binding', async () => {
+    const budget = budgetOf({ perAgent: 1 })
     const harness = await setup({
       access: {
         permissions: { allow: [{ kind: 'workspace', workspace: 'repo' }] },
@@ -352,129 +395,77 @@ describe('wait destination slots', () => {
           node: 'alpha',
           nodeId: 'alpha-id',
           name: 'repo',
-          path: '/roots/alpha/repo',
+          path: '/roots/repo',
           registration: 'reg-1',
         },
       ],
       budget,
     })
-    const held = await budget.acquire({ agent: 'child', node: 'other', service: 'hold' })
-    const bindings: Array<RequestBinding | undefined> = []
-    const wait: WaitSource = {
-      async settle(input) {
-        const job = input.jobs[0]
-        const run = input.run
-        if (job === undefined || run === undefined) throw new Error('wait slot was not wired')
-        await run(job.node, input.signal, async (binding) => {
-          bindings.push(binding)
-          return true
-        })
-        return { ...emptyWait(), jobs: [{ ...job, status: 'completed' }] }
-      },
-    }
-    const ctx = harness.context({ wait })
-
-    const pending = settleWait(waitRequestOf({ jobs: [{ id: 'j1' }] }), ctx)
-    await Promise.resolve()
-    harness.catalog.upsert('alpha', 'alpha-id', {
-      name: 'repo',
-      path: '/roots/alpha/repo',
-      registration: 'reg-2',
+    const held = await budget.acquire({ agent: 'child', node: 'hold', service: 'hold' })
+    const ledger = new ActivationLedger()
+    ledger.begin('a1', 'child')
+    const requestNode = vi.fn<WaitSource['requestNode']>(async () =>
+      waitSnapshot([['j1', 'running']], true),
+    )
+    const ctx = harness.context({ wait: { ...unusedWait, requestNode, ledger } })
+    let answered = false
+    const pending = settleWait(
+      waitRequestOf({ jobs: [{ id: 'j1' }], subagents: ['a1'], timeout: 200 }),
+      ctx,
+    ).then((answer) => {
+      answered = true
+      return answer
     })
+
+    await vi.advanceTimersByTimeAsync(150)
+    expect(requestNode).not.toHaveBeenCalled()
     held.complete(0)
-
-    await expect(pending).rejects.toMatchObject({
-      code: 'precondition_failed',
-      data: { reason: 'stale_registration' },
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(49)
+    expect(answered).toBe(false)
+    expect(requestNode).toHaveBeenCalledTimes(1)
+    expect(requestNode).toHaveBeenCalledWith(
+      'alpha',
+      { ids: ['j1'], mode: 'all', timeout_ms: 50 },
+      expect.objectContaining({
+        agent: 'child',
+        binding: { node_id: 'alpha-id', workspace: 'repo', registration: 'reg-1' },
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(1)
+    expect((await pending).value).toMatchObject({
+      outcome: 'timeout',
+      pendingJobs: [{ target: 'ws:repo', id: 'j1' }],
+      pendingSubagents: ['a1'],
     })
-    expect(bindings).toEqual([])
+    expect(budget.snapshot()).toMatchObject({ running: 0, queued: 0 })
   })
 
-  it('accounts a subagent-only wait under one local perAgent slot and releases it on settlement', async () => {
-    const budget = budgetOf({ perAgent: 1, perNode: 1, perService: 1 })
+  it('cancels a queued node slot without sending when the caller aborts', async () => {
+    const budget = budgetOf({ perAgent: 1 })
     const harness = await setup({
-      access: { permissions: { allow: [] } },
+      access: { permissions: {} },
+      identities: [['alpha', 'alpha-id']],
       budget,
     })
-    const entered = Promise.withResolvers<void>()
-    const release = Promise.withResolvers<void>()
-    let marks = 0
-    let slotSignal: AbortSignal | undefined
-    const wait: WaitSource = {
-      async settle(input) {
-        const runLocal = input.runLocal
-        if (runLocal === undefined) throw new Error('local wait slot was not wired')
-        await runLocal(input.signal, async (markDispatched) => {
-          slotSignal = input.signal
-          if (markDispatched === undefined) throw new Error('markDispatched was not wired')
-          markDispatched()
-          marks += 1
-          entered.resolve()
-          await release.promise
-        })
-        return {
-          ...emptyWait(),
-          subagents: [{ id: 'a1', status: 'completed' }],
-        }
-      },
-    }
-    const ctx = harness.context({ wait })
-
-    const pending = settleWait(waitRequestOf({ subagents: ['a1'], timeout: 1000 }), ctx)
-    await entered.promise
-    const running = budget.snapshot()
-    expect(marks).toBe(1)
-    expect(slotSignal?.aborted).toBe(false)
-    expect(running.agents['child']).toMatchObject({ running: 1, calls: 1, dispatched: 1 })
-    expect(running.nodes).toEqual({})
-    expect(Object.values(running.services).some((row) => row.running === 1)).toBe(true)
-
-    release.resolve()
-    const produced = await pending
-    expect(produced.value).toMatchObject({ outcome: 'ready' })
-    expect(budget.snapshot()).toMatchObject({ running: 0, queued: 0, completed: 1 })
-  })
-
-  it('cancels a queued subagent-only local slot when the caller aborts', async () => {
-    const budget = budgetOf({ perAgent: 1, perNode: 1, perService: 1 })
-    const harness = await setup({
-      access: { permissions: { allow: [] } },
-      budget,
-    })
-    const held = await budget.acquire({ agent: 'child', node: 'other', service: 'hold' })
-    const wait: WaitSource = {
-      async settle(input) {
-        const runLocal = input.runLocal
-        if (runLocal === undefined) throw new Error('local wait slot was not wired')
-        await runLocal(input.signal, async () => {
-          throw new Error('cancelled local wait must not dispatch')
-        })
-        return emptyWait()
-      },
-    }
-    const ctx = harness.context({ wait })
-
-    const pending = settleWait(waitRequestOf({ subagents: ['a1'] }), ctx)
-    await Promise.resolve()
+    const held = await budget.acquire({ agent: 'child', node: 'hold', service: 'hold' })
+    const requestNode = vi.fn(unusedWait.requestNode)
+    const pending = settleWait(
+      waitRequestOf({ jobs: [{ target: 'node:alpha', id: 'j1' }] }),
+      harness.context({ wait: { ...unusedWait, requestNode } }),
+    )
     expect(budget.snapshot().queued).toBe(1)
     harness.controller.abort()
-
-    await expect(pending).rejects.toMatchObject({ code: 'cancelled' })
-    expect(budget.snapshot()).toMatchObject({ running: 1, queued: 0 })
+    expect((await pending).value).toMatchObject({ outcome: 'cancelled' })
     held.complete(0)
+    expect(requestNode).not.toHaveBeenCalled()
+    expect(budget.snapshot()).toMatchObject({ running: 0, queued: 0, cancelledQueued: 1 })
   })
 
-  it('accounts one wait per destination node and passes the captured binding for each', async () => {
+  it('holds one slot per destination and forwards its captured binding', async () => {
     const budget = budgetOf({ perAgent: 2, perNode: 1, perService: 2 })
     const harness = await setup({
-      access: {
-        permissions: {
-          allow: [
-            { kind: 'node', node: 'alpha' },
-            { kind: 'node', node: 'beta' },
-          ],
-        },
-      },
+      access: { permissions: {} },
       identities: [
         ['alpha', 'alpha-id'],
         ['beta', 'beta-id'],
@@ -484,34 +475,13 @@ describe('wait destination slots', () => {
     const both = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     const seen: Array<{ readonly node: string; readonly binding?: RequestBinding }> = []
-    const wait: WaitSource = {
-      async settle(input) {
-        const run = input.run
-        if (run === undefined) throw new Error('wait slot was not wired')
-        const byNode = new Map<string, string[]>()
-        for (const job of input.jobs) {
-          const ids = byNode.get(job.node)
-          if (ids === undefined) byNode.set(job.node, [job.id])
-          else ids.push(job.id)
-        }
-        await Promise.all(
-          [...byNode].map(async ([node, ids]) => {
-            await run(node, input.signal, async (binding) => {
-              seen.push({ node, ...(binding === undefined ? {} : { binding }) })
-              if (seen.length === 2) both.resolve()
-              await release.promise
-              return ids
-            })
-          }),
-        )
-        return {
-          ...emptyWait(),
-          jobs: input.jobs.map((job) => ({ ...job, status: 'completed' })),
-        }
-      },
+    const requestNode: WaitSource['requestNode'] = async (node, { ids }, { binding }) => {
+      seen.push({ node, ...(binding === undefined ? {} : { binding }) })
+      if (seen.length === 2) both.resolve()
+      await release.promise
+      return waitSnapshot(ids.map((id) => [id, 'completed'] as const))
     }
-    const ctx = harness.context({ wait })
-
+    const ctx = harness.context({ wait: { ...unusedWait, requestNode } })
     const pending = settleWait(
       waitRequestOf({
         jobs: [
@@ -522,21 +492,128 @@ describe('wait destination slots', () => {
       ctx,
     )
     await both.promise
-
-    const running = budget.snapshot()
-    expect(running.agents['child']).toMatchObject({ running: 2, peak: 2 })
-    expect(running.nodes['alpha']).toMatchObject({ running: 1, peak: 1, calls: 1 })
-    expect(running.nodes['beta']).toMatchObject({ running: 1, peak: 1, calls: 1 })
-    expect(Object.values(running.services)).toHaveLength(2)
-    expect(Object.values(running.services).every((row) => row.running === 1)).toBe(true)
-
-    release.resolve()
-    const produced = await pending
-    expect(seen.toSorted((left, right) => left.node.localeCompare(right.node))).toEqual([
+    expect(budget.snapshot().agents['child']).toMatchObject({ running: 2, peak: 2 })
+    expect(seen).toEqual([
       { node: 'alpha', binding: { node_id: 'alpha-id' } },
       { node: 'beta', binding: { node_id: 'beta-id' } },
     ])
-    expect(produced.value).toMatchObject({ outcome: 'ready' })
+    release.resolve()
+    expect((await pending).value).toMatchObject({ outcome: 'ready' })
     expect(budget.snapshot()).toMatchObject({ running: 0, queued: 0, completed: 2 })
   })
+})
+
+describe('local subagent wait slots', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('accounts one host-local slot while the child runs and releases it on settlement', async () => {
+    const budget = budgetOf({ perAgent: 1, perNode: 1, perService: 1 })
+    const harness = await setup({ access: { permissions: { allow: [] } }, budget })
+    const ledger = new ActivationLedger()
+    const child = ledger.begin('a1', 'child')
+    const ctx = harness.context({ wait: { ...unusedWait, ledger } })
+    const pending = settleWait(waitRequestOf({ subagents: ['a1'] }), ctx)
+
+    await vi.advanceTimersByTimeAsync(0)
+    const running = budget.snapshot()
+    expect(running.agents['child']).toMatchObject({ running: 1, calls: 1, dispatched: 1 })
+    expect(running.nodes).toEqual({})
+    ledger.settle(child, { stopReason: 'completed' })
+
+    expect((await pending).value).toMatchObject({ outcome: 'ready', pendingSubagents: [] })
+    expect(budget.snapshot()).toMatchObject({ running: 0, queued: 0, completed: 1 })
+  })
+
+  it.each(['running', 'completed'] as const)(
+    'uses one deadline while queued with a %s child',
+    async (status) => {
+      const budget = budgetOf({ perAgent: 1 })
+      const harness = await setup({ access: { permissions: { allow: [] } }, budget })
+      const held = await budget.acquire({ agent: 'child', node: 'hold', service: 'hold' })
+      const ledger = new ActivationLedger()
+      const child = ledger.begin('a1', 'child')
+      if (status === 'completed') ledger.settle(child, { stopReason: 'completed' })
+      const ctx = harness.context({ wait: { ...unusedWait, ledger } })
+      const pending = settleWait(waitRequestOf({ subagents: ['a1'], timeout: 25 }), ctx)
+      expect(budget.snapshot().queued).toBe(1)
+      await vi.advanceTimersByTimeAsync(25)
+
+      expect((await pending).value).toMatchObject({
+        outcome: 'timeout',
+        subagents: [{ id: 'a1', status }],
+        pendingSubagents: status === 'running' ? ['a1'] : [],
+      })
+      expect(budget.snapshot()).toMatchObject({ running: 1, queued: 0, cancelledQueued: 1 })
+      held.complete(0)
+    },
+  )
+
+  it('waits for local admission even if the child has already finished', async () => {
+    const budget = budgetOf({ perAgent: 1 })
+    const harness = await setup({ access: { permissions: { allow: [] } }, budget })
+    const held = await budget.acquire({ agent: 'child', node: 'hold', service: 'hold' })
+    const ledger = new ActivationLedger()
+    const child = ledger.begin('a1', 'child')
+    ledger.settle(child, { stopReason: 'completed' })
+    const ctx = harness.context({ wait: { ...unusedWait, ledger } })
+    let answered = false
+    const pending = settleWait(waitRequestOf({ subagents: ['a1'] }), ctx).then((answer) => {
+      answered = true
+      return answer
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(answered).toBe(false)
+    held.complete(0)
+
+    expect((await pending).value).toMatchObject({ outcome: 'ready', pendingSubagents: [] })
+    expect(budget.snapshot()).toMatchObject({ running: 0, queued: 0, completed: 2 })
+  })
+
+  it('does not bypass a local admission refusal for an already terminal child', async () => {
+    const budget = budgetOf({ maxCalls: 0 })
+    const harness = await setup({ access: { permissions: { allow: [] } }, budget })
+    const ledger = new ActivationLedger()
+    const child = ledger.begin('a1', 'child')
+    ledger.settle(child, { stopReason: 'completed' })
+    const ctx = harness.context({ wait: { ...unusedWait, ledger } })
+    await expect(settleWait(waitRequestOf({ subagents: ['a1'] }), ctx)).rejects.toMatchObject({
+      code: 'overloaded',
+    })
+  })
+
+  it.each(['queued', 'running'] as const)(
+    'cancels a %s local wait without consuming the next admission',
+    async (state) => {
+      const budget = budgetOf({ perAgent: 1, maxCalls: 2 })
+      const harness = await setup({ access: { permissions: { allow: [] } }, budget })
+      const held =
+        state === 'queued'
+          ? await budget.acquire({ agent: 'child', node: 'hold', service: 'hold' })
+          : undefined
+      const ledger = new ActivationLedger()
+      const child = ledger.begin('a1', 'child')
+      if (state === 'queued') ledger.settle(child, { stopReason: 'completed' })
+      const ctx = harness.context({ wait: { ...unusedWait, ledger } })
+      const pending = settleWait(waitRequestOf({ subagents: ['a1'] }), ctx)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(budget.snapshot()).toMatchObject({ running: 1, queued: state === 'queued' ? 1 : 0 })
+      harness.controller.abort()
+      held?.complete(0)
+
+      expect((await pending).value).toMatchObject({ outcome: 'cancelled' })
+      const next = await budget.acquire({ agent: 'child', service: 'next' })
+      next.complete(0)
+      expect(budget.snapshot()).toMatchObject({
+        running: 0,
+        queued: 0,
+        cancelledQueued: state === 'queued' ? 1 : 0,
+        cancelledDispatched: state === 'running' ? 1 : 0,
+      })
+    },
+  )
 })

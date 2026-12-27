@@ -57,12 +57,7 @@ export interface HostPortOptions {
    * behind the pending release so the two cannot cross in either order.
    */
   readonly releases: AgentWorkspaceReleaser
-  /**
-   * Waiting for background jobs and subagents.
-   *
-   * The host owns the per-node `job.wait` fan-out and the subagent ledger, so
-   * the core never learns a node method or a dsh type.
-   */
+  /** Transport and wakeups for Arcanist's wait coordinator. */
   readonly wait: WaitSource
 }
 

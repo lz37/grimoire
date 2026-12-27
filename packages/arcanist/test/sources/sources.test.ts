@@ -7,6 +7,8 @@ import { lspSource } from '#arcanist/sources/lsp'
 import { nodeSource } from '#arcanist/sources/node'
 import { workspaceSource } from '#arcanist/sources/workspace'
 
+import { unusedWait } from '../support/wait.js'
+
 import type {
   BindingPort,
   GlobalStorePort,
@@ -779,15 +781,7 @@ describe('result target through the runtime', () => {
           throw new Error('image reads are not part of this test')
         },
       },
-      wait: {
-        settle: async () => ({
-          jobs: [],
-          subagents: [],
-          pendingJobs: [],
-          pendingSubagents: [],
-          outcome: 'ready',
-        }),
-      },
+      wait: unusedWait,
       clock: { now: () => 1_000 },
       metrics: { observe: () => {} },
     })

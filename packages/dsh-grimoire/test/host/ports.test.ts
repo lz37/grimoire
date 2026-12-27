@@ -5,6 +5,8 @@ import { buildPorts } from '#dsh-grimoire/host/ports'
 import { createAgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
 import { GLOBAL_FILES_DOMAIN, GLOBAL_FILES_TABLE } from '#dsh-grimoire/storage/global'
 
+import { unusedWait } from './wait-fixture.js'
+
 import type { Context } from '@deepseek-ai/cordis'
 import type { AgentAccessStore } from 'arcanist'
 import type { SigilHub, WorkspaceReleaseResult } from 'sigil'
@@ -46,18 +48,7 @@ function portsOf(hub: SigilHub, releases: AgentWorkspaceReleaser, ctx: Context =
     access: {} as AgentAccessStore,
     formatOnWrite: false,
     releases,
-    // The lease gate never asks this test to wait for anything.
-    wait: {
-      async settle() {
-        return {
-          jobs: [],
-          subagents: [],
-          pendingJobs: [],
-          pendingSubagents: [],
-          outcome: 'ready' as const,
-        }
-      },
-    },
+    wait: unusedWait,
   })
 }
 

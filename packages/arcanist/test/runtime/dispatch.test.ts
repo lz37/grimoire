@@ -32,6 +32,7 @@ import { ProgramBudget } from '#arcanist/runtime/budget'
 import { createArcanist } from '#arcanist/runtime/compose'
 
 import { rpcFixture } from '../support/rpc.js'
+import { unusedWait } from '../support/wait.js'
 
 import type { MemoryRequest, MemoryResult } from 'legendlore'
 import type { RequestBinding } from 'sigil'
@@ -382,17 +383,7 @@ function createHarness(global?: GlobalStorePort, memory?: MemoryPort) {
         throw new Error('image reads are not part of dispatch tests')
       },
     },
-    wait: {
-      async settle() {
-        return {
-          jobs: [],
-          subagents: [],
-          pendingJobs: [],
-          pendingSubagents: [],
-          outcome: 'ready',
-        }
-      },
-    },
+    wait: unusedWait,
     clock: { now: () => 0 },
     metrics: { observe: () => {} },
   }

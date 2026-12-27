@@ -3,6 +3,8 @@ import { expect, vi } from 'vitest'
 import { MemoryAgentAccessStore } from '#arcanist/domain/access'
 import { createArcanist } from '#arcanist/runtime/compose'
 
+import { unusedWait } from '../support/wait.js'
+
 import type { Facts, McpResult, ResultReadResult } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
@@ -267,17 +269,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         throw new Error('image reads are not part of this harness')
       },
     },
-    wait: {
-      async settle() {
-        return {
-          jobs: [],
-          subagents: [],
-          pendingJobs: [],
-          pendingSubagents: [],
-          outcome: 'ready',
-        }
-      },
-    },
+    wait: unusedWait,
     clock: { now: () => clock.now() },
     metrics: { observe: () => {} },
   }

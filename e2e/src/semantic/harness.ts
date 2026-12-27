@@ -3,8 +3,8 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 
-import { createArcanist, MemoryAgentAccessStore } from 'arcanist'
-import { parseTrustedKeys, SigilHub } from 'sigil'
+import { ActivationLedger, createArcanist, MemoryAgentAccessStore } from 'arcanist'
+import { METHOD_JOB_WAIT, parseTrustedKeys, SigilHub } from 'sigil'
 
 import { object } from '../harness/arguments.ts'
 import { start } from '../harness/process.ts'
@@ -412,7 +412,12 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
     const image: ImagePort = { read: outside }
     const clock: Clock = { now: Date.now }
     const metrics: Metrics = { observe: () => {} }
-    const wait: WaitSource = { settle: outside }
+    const wait: WaitSource = {
+      requestNode: (node, params, options) => rpc.request(node, METHOD_JOB_WAIT, params, options),
+      ledger: new ActivationLedger(),
+      // The typed node harness has no host message delivery channel.
+      onMessage: () => () => {},
+    }
     const access = new MemoryAgentAccessStore()
     access.registerRoot('setup')
     await access.registerManaged('semantic', {

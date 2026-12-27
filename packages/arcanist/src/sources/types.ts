@@ -1,4 +1,11 @@
-import type { JobInfo, ReadPage, RequestBinding } from 'sigil'
+import type {
+  JobInfo,
+  JobWaitParams,
+  JobWaitResult,
+  ReadPage,
+  RequestBinding,
+  SigilRequestOptions,
+} from 'sigil'
 
 import type { Scope } from '#arcanist/domain/scope'
 import type { Window } from '#arcanist/domain/window'
@@ -9,6 +16,7 @@ import type {
   WorkspaceCloseOptions,
   WorkspaceOpenOptions,
 } from '#arcanist/ports/types'
+import type { ActivationLedgerView } from '#arcanist/runtime/activation'
 import type { Produced } from '#arcanist/tools/produced'
 
 /** One literal edit. */
@@ -364,51 +372,13 @@ export interface WaitResult {
   readonly outcome: 'ready' | 'timeout' | 'cancelled' | 'message'
 }
 
-/** One wait request after its references were resolved and authorized. */
-export interface WaitInput {
-  /** Agent whose message stream an interruption is observed on. */
-  readonly agentId: string
-  readonly jobs: readonly WaitJobRef[]
-  readonly subagents: readonly string[]
-  readonly mode: WaitMode
-  readonly timeoutMs: number
-  readonly signal: AbortSignal
-  /**
-   * Host-only destination slot for one node's `job.wait`.
-   *
-   * The core captures each planned destination's authority before any budget
-   * is awaited, then the host sends through this callback so the slot rechecks
-   * live access and binding at the actual send. `markDispatched` marks the
-   * held slot as actually dispatching immediately before the node request.
-   * Absent contexts without a dispatch call the host transport directly.
-   */
-  readonly run?: <T>(
-    node: string,
-    signal: AbortSignal,
-    send: (binding: RequestBinding | undefined, markDispatched?: () => void) => Promise<T>,
-  ) => Promise<T>
-  /**
-   * Host-only destination slot for a subagent-only wait with no node target.
-   *
-   * The host starts its absolute deadline before invoking this, so slot queueing
-   * is bounded by the caller's budget, cancelled on abort, and accounted as one
-   * local call under a real per-agent slot. Absent contexts without a dispatch
-   * wait directly on the ledger.
-   */
-  readonly runLocal?: <T>(
-    signal: AbortSignal,
-    send: (markDispatched?: () => void) => Promise<T>,
-  ) => Promise<T>
-}
-
-/**
- * Waiting for jobs and subagents.
- *
- * The deployment's host adapter owns the wait: it groups the references by
- * node, merges the node answers with its subagent ledger, and reports what was
- * pending when the wait ended. The core only resolves and authorizes the
- * references, so no node RPC or dsh type appears here.
- */
+/** Transport and live events; Arcanist decides what a wait answers. */
 export interface WaitSource {
-  settle(input: WaitInput): Promise<WaitResult>
+  requestNode(
+    node: string,
+    params: JobWaitParams,
+    options: Pick<SigilRequestOptions, 'agent' | 'binding' | 'deadlineMs' | 'signal'>,
+  ): Promise<JobWaitResult>
+  readonly ledger: ActivationLedgerView
+  onMessage(agentId: string, listener: () => void): () => void
 }

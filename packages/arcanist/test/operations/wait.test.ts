@@ -8,10 +8,12 @@ import {
   settleWait,
   waitRequestOf,
 } from '#arcanist/operations/wait'
+import { ActivationLedger } from '#arcanist/runtime/activation'
 import { renderWait, waitProduced } from '#arcanist/sources/wait'
 import { createContractTools } from '#arcanist/tools/registry'
 
 import { makeContext } from '../support/context.js'
+import { unusedWait, waitSnapshot } from '../support/wait.js'
 
 import type { WorkspaceLocation } from '#arcanist/domain/target'
 import type { BindingPort } from '#arcanist/ports/types'
@@ -127,146 +129,115 @@ describe('wait validation', () => {
   })
 })
 
-describe('wait target resolution', () => {
-  it('resolves a workspace target to its node, keeps the first spelling, and dedupes by node and id', async () => {
-    const settle = vi.fn<WaitSource['settle']>(async () => result())
-    const ctx = makeContext({ wait: { settle }, bindings })
+function completingNode() {
+  return vi.fn<WaitSource['requestNode']>(async (_node, { ids }) =>
+    waitSnapshot(ids.map((id) => [id, 'completed'] as const)),
+  )
+}
 
-    await settleWait(
+describe('wait target resolution', () => {
+  it('resolves workspace aliases, dedupes node-and-id once and keeps the first authorized spelling', async () => {
+    const requestNode = completingNode()
+    const ledger = new ActivationLedger()
+    const child = ledger.begin('a1', 'agent')
+    ledger.settle(child, { stopReason: 'completed' })
+    const ctx = makeContext({ wait: { ...unusedWait, requestNode, ledger }, bindings })
+
+    const produced = await settleWait(
       waitRequestOf({
         jobs: [
           { target: 'ws:proj', id: 'j1' },
           { target: 'node:dev', id: 'j1' },
           { target: 'node:dev', id: 'j2' },
-        ],
-        subagents: ['a1', 'a1'],
-        timeout: 1000,
-      }),
-      ctx,
-    )
-
-    const input = settle.mock.calls[0]?.[0]
-    expect(input?.jobs).toEqual([
-      { target: 'ws:proj', node: 'dev', id: 'j1' },
-      { target: 'node:dev', node: 'dev', id: 'j2' },
-    ])
-    expect(input?.subagents).toEqual(['a1'])
-    expect(input?.mode).toBe('all')
-    expect(input?.timeoutMs).toBe(1000)
-    expect(input?.signal).toBe(ctx.signal)
-  })
-
-  it('keeps the same id on two different nodes as two references', async () => {
-    const settle = vi.fn<WaitSource['settle']>(async () => result())
-    const ctx = makeContext({ wait: { settle } })
-
-    await settleWait(
-      waitRequestOf({
-        jobs: [
-          { target: 'node:alpha', id: 'j1' },
           { target: 'node:beta', id: 'j1' },
         ],
+        subagents: ['a1', 'a1'],
       }),
       ctx,
     )
 
-    expect(settle.mock.calls[0]?.[0].jobs).toEqual([
-      { target: 'node:alpha', node: 'alpha', id: 'j1' },
-      { target: 'node:beta', node: 'beta', id: 'j1' },
+    expect(requestNode.mock.calls.map(([node, { ids }]) => ({ node, ids }))).toEqual([
+      { node: 'dev', ids: ['j1', 'j2'] },
+      { node: 'beta', ids: ['j1'] },
+    ])
+    expect(produced.value).toMatchObject({
+      outcome: 'ready',
+      jobs: [
+        { target: 'ws:proj', node: 'dev', id: 'j1', status: 'completed' },
+        { target: 'node:dev', node: 'dev', id: 'j2', status: 'completed' },
+        { target: 'node:beta', node: 'beta', id: 'j1', status: 'completed' },
+      ],
+      subagents: [{ id: 'a1', status: 'completed' }],
+    })
+  })
+
+  it.each([
+    { kind: 'node', node: 'dev', spelling: 'node:dev' },
+    { kind: 'workspace', workspace: 'proj', spelling: 'ws:proj' },
+  ] as const)('uses the authorized default $kind when a job names none', async (row) => {
+    const { spelling, ...defaultTarget } = row
+    const requestNode = completingNode()
+    const ctx = makeContext({
+      wait: { ...unusedWait, requestNode },
+      bindings,
+      access: { permissions: { allow: [defaultTarget] }, defaultTarget },
+    })
+
+    const produced = await settleWait(
+      waitRequestOf({ jobs: [{ id: 'j1' }, { target: spelling, id: 'j1' }] }),
+      ctx,
+    )
+    expect(produced.value).toMatchObject({ jobs: [{ target: spelling, node: 'dev', id: 'j1' }] })
+    expect(requestNode.mock.calls.map(([node, { ids }]) => ({ node, ids }))).toEqual([
+      { node: 'dev', ids: ['j1'] },
     ])
   })
 
-  it('falls back to the caller default target for a job that names none', async () => {
-    const settle = vi.fn<WaitSource['settle']>(async () => result())
-    const ctx = makeContext({
-      wait: { settle },
-      access: { permissions: { deny: [] }, defaultTarget: { kind: 'node', node: 'dev' } },
-    })
+  it.each([
+    { jobs: [{ id: 'j1' }] },
+    {
+      jobs: [
+        { target: 'ws:proj', id: 'j1' },
+        { target: 'node:dev', id: 'j1' },
+      ],
+    },
+    { jobs: [{ target: 'node:prod', id: 'unknown' }] },
+  ])(
+    'denies unauthorized explicit and default targets before touching the node (%j)',
+    async ({ jobs }) => {
+      const requestNode = completingNode()
+      const ctx = makeContext({
+        wait: { ...unusedWait, requestNode },
+        bindings,
+        access: {
+          permissions: { allow: [{ kind: 'workspace', workspace: 'proj' }] },
+          defaultTarget: { kind: 'node', node: 'prod' },
+        },
+      })
 
-    await settleWait(waitRequestOf({ jobs: [{ id: 'j1' }] }), ctx)
-
-    expect(settle.mock.calls[0]?.[0].jobs).toEqual([{ target: 'node:dev', node: 'dev', id: 'j1' }])
-  })
-
-  it('authorizes a default workspace target and keeps its spelling when a later alias dedupes', async () => {
-    const settle = vi.fn<WaitSource['settle']>(async () => result())
-    const ctx = makeContext({
-      wait: { settle },
-      bindings,
-      access: {
-        permissions: { deny: [], allow: [{ kind: 'workspace', workspace: 'proj' }] },
-        defaultTarget: { kind: 'workspace', workspace: 'proj' },
-      },
-    })
-
-    await settleWait(waitRequestOf({ jobs: [{ id: 'j1' }, { target: 'ws:proj', id: 'j1' }] }), ctx)
-
-    expect(settle.mock.calls[0]?.[0].jobs).toEqual([{ target: 'ws:proj', node: 'dev', id: 'j1' }])
-  })
-
-  it('authorizes a reference that uses the default target before waiting', async () => {
-    const settle = vi.fn<WaitSource['settle']>(async () => result())
-    const ctx = makeContext({
-      wait: { settle },
-      access: {
-        permissions: { deny: [], allow: [{ kind: 'workspace', workspace: 'proj' }] },
-        defaultTarget: { kind: 'node', node: 'prod' },
-      },
-    })
-
-    await expect(settleWait(waitRequestOf({ jobs: [{ id: 'j1' }] }), ctx)).rejects.toMatchObject({
-      code: 'target_denied',
-    })
-    expect(settle).not.toHaveBeenCalled()
-  })
-
-  it('authorizes every reference before a duplicate is dropped', async () => {
-    const settle = vi.fn<WaitSource['settle']>(async () => result())
-    const ctx = makeContext({
-      wait: { settle },
-      bindings,
-      access: { permissions: { deny: [], allow: [{ kind: 'workspace', workspace: 'proj' }] } },
-    })
-
-    await expect(
-      settleWait(
-        waitRequestOf({
-          jobs: [
-            { target: 'ws:proj', id: 'j1' },
-            { target: 'node:dev', id: 'j1' },
-          ],
-        }),
-        ctx,
-      ),
-    ).rejects.toMatchObject({ code: 'target_denied' })
-    expect(settle).not.toHaveBeenCalled()
-  })
-
-  it('authorizes before the port can report existence', async () => {
-    const settle = vi.fn<WaitSource['settle']>(async () => result())
-    const ctx = makeContext({
-      wait: { settle },
-      access: { permissions: { deny: [], allow: [{ kind: 'node', node: 'dev' }] } },
-    })
-
-    await expect(
-      settleWait(waitRequestOf({ jobs: [{ target: 'node:prod', id: 'unknown' }] }), ctx),
-    ).rejects.toMatchObject({ code: 'target_denied' })
-    expect(settle).not.toHaveBeenCalled()
-  })
+      await expect(settleWait(waitRequestOf({ jobs }), ctx)).rejects.toMatchObject({
+        code: 'target_denied',
+      })
+      expect(requestNode).not.toHaveBeenCalled()
+    },
+  )
 
   it('omits both workspace and node hints when a mixed wait outlives the original node', async () => {
     let identity = 'first'
-    const settle: WaitSource['settle'] = async ({ jobs }) => {
+    const ledger = new ActivationLedger()
+    ledger.begin('slow', 'agent')
+    const requestNode: WaitSource['requestNode'] = async () => {
       identity = 'replacement'
-      return result({
-        outcome: 'message',
-        jobs: jobs.map((job, index) => ({ ...job, status: index === 0 ? 'completed' : 'unknown' })),
-        pendingJobs: jobs.slice(1),
-        pendingSubagents: ['slow'],
-      })
+      return waitSnapshot([
+        ['j1', 'completed'],
+        ['j2', 'running'],
+      ])
     }
-    const ctx = makeContext({ wait: { settle }, bindings, nodeId: () => identity })
+    const ctx = makeContext({
+      wait: { ...unusedWait, requestNode, ledger },
+      bindings,
+      nodeId: () => identity,
+    })
     const produced = await settleWait(
       waitRequestOf({
         jobs: [
@@ -274,30 +245,35 @@ describe('wait target resolution', () => {
           { target: 'node:dev', id: 'j2' },
         ],
         subagents: ['slow'],
+        mode: 'any',
       }),
       ctx,
     )
-    expect(produced.text).toContain('completed')
-    expect(produced.text).toContain('j2')
+    expect(produced.value).toMatchObject({
+      outcome: 'ready',
+      jobs: [
+        { id: 'j1', status: 'completed' },
+        { id: 'j2', status: 'running' },
+      ],
+      pendingJobs: [{ node: 'dev', id: 'j2' }],
+      pendingSubagents: ['slow'],
+    })
     expect(produced.text).not.toMatch(/ws:proj|node:dev/u)
     expect(JSON.stringify(produced.value)).not.toContain('"target"')
   })
 
-  it('keeps the workspace spelling at settlement when it still uniquely names the original node', async () => {
+  it('keeps a workspace still uniquely attached to the original node', async () => {
     const movable = movableBindings({ kind: 'unique', node: 'dev', path: '/real/dev/proj' })
-    const settle = vi.fn<WaitSource['settle']>(async () => {
+    const requestNode: WaitSource['requestNode'] = async () => {
       movable.move({ kind: 'unique', node: 'dev', path: '/moved/dev/proj' })
-      return result({
-        jobs: [{ target: 'ws:proj', node: 'dev', id: 'j1', status: 'completed' }],
-      })
-    })
-    const ctx = makeContext({ wait: { settle }, bindings: movable.bindings })
+      return waitSnapshot([['j1', 'completed']])
+    }
+    const ctx = makeContext({ wait: { ...unusedWait, requestNode }, bindings: movable.bindings })
 
     const produced = await settleWait(
       waitRequestOf({ jobs: [{ target: 'ws:proj', id: 'j1' }] }),
       ctx,
     )
-
     expect(produced.value).toMatchObject({
       outcome: 'ready',
       jobs: [{ target: 'ws:proj', node: 'dev', id: 'j1', status: 'completed' }],
@@ -305,33 +281,36 @@ describe('wait target resolution', () => {
     expect(produced.text).toContain('job {"target":"ws:proj","id":"j1"} (completed)')
   })
 
-  it('falls back to the original authorized node when a workspace closes or rebinds', async () => {
-    for (const moved of [
-      { kind: 'unknown' as const },
-      { kind: 'unique' as const, node: 'beta', path: '/real/beta/proj' },
-    ]) {
+  it.each([
+    { moved: { kind: 'unknown' }, nodeAllowed: true },
+    { moved: { kind: 'unique', node: 'beta', path: '/real/beta/proj' }, nodeAllowed: true },
+    { moved: { kind: 'unique', node: 'beta', path: '/real/beta/proj' }, nodeAllowed: false },
+  ] as const)(
+    'never returns a rebound workspace as a reusable job address (%j)',
+    async ({ moved, nodeAllowed }) => {
       const movable = movableBindings({ kind: 'unique', node: 'dev', path: '/real/dev/proj' })
-      const settle = vi.fn<WaitSource['settle']>(async () => {
+      const requestNode: WaitSource['requestNode'] = async () => {
         movable.move(moved)
-        return result({
-          jobs: [
-            { target: 'ws:proj', node: 'dev', id: 'j1', status: 'completed' },
-            { target: 'ws:proj', node: 'dev', id: 'j2', status: 'running' },
-          ],
-          pendingJobs: [{ target: 'ws:proj', node: 'dev', id: 'j2' }],
-        })
-      })
+        return waitSnapshot([
+          ['j1', 'completed'],
+          ['j2', 'running'],
+        ])
+      }
       const ctx = makeContext({
-        wait: { settle },
+        wait: { ...unusedWait, requestNode },
         bindings: movable.bindings,
         access: {
-          permissions: { deny: [], allow: [{ kind: 'node', node: 'dev' }] },
-          defaultTarget: { kind: 'node', node: 'dev' },
+          permissions: {
+            allow: nodeAllowed
+              ? [{ kind: 'node', node: 'dev' }]
+              : [{ kind: 'workspace', workspace: 'proj' }],
+          },
         },
       })
 
       const produced = await settleWait(
         waitRequestOf({
+          mode: 'any',
           jobs: [
             { target: 'ws:proj', id: 'j1' },
             { target: 'ws:proj', id: 'j2' },
@@ -339,104 +318,71 @@ describe('wait target resolution', () => {
         }),
         ctx,
       )
-
+      const address = nodeAllowed ? { target: 'node:dev' } : {}
       expect(produced.value).toEqual({
         outcome: 'ready',
         jobs: [
-          { target: 'node:dev', node: 'dev', id: 'j1', status: 'completed' },
-          { target: 'node:dev', node: 'dev', id: 'j2', status: 'running' },
+          { ...address, node: 'dev', id: 'j1', status: 'completed' },
+          { ...address, node: 'dev', id: 'j2', status: 'running' },
         ],
         subagents: [],
-        pendingJobs: [{ target: 'node:dev', node: 'dev', id: 'j2' }],
+        pendingJobs: [{ ...address, node: 'dev', id: 'j2' }],
         pendingSubagents: [],
+        ...(nodeAllowed
+          ? {}
+          : { rediscover: 'target unavailable; rediscover with ws_ls then job_ls' }),
       })
-      expect(produced.text).toContain('job {"target":"node:dev","id":"j1"} (completed)')
-      expect(produced.text).toContain('pending jobs: {"target":"node:dev","id":"j2"}')
-    }
-  })
+      expect(produced.text).not.toContain('"target":"ws:proj"')
+      if (nodeAllowed) {
+        expect(produced.text).toContain('pending jobs: {"target":"node:dev","id":"j2"}')
+      } else {
+        expect(produced.text).toContain(
+          'job j1 (completed); target unavailable; rediscover with ws_ls then job_ls',
+        )
+        expect(produced.text).toContain(
+          'pending jobs: j2 (target unavailable; rediscover with ws_ls then job_ls)',
+        )
+      }
+    },
+  )
 
-  it('omits a stale workspace target for a workspace-only child and explains rediscovery', async () => {
-    const movable = movableBindings({ kind: 'unique', node: 'dev', path: '/real/dev/proj' })
-    const settle = vi.fn<WaitSource['settle']>(async () => {
-      movable.move({ kind: 'unique', node: 'beta', path: '/real/beta/proj' })
-      return result({
-        jobs: [
-          { target: 'ws:proj', node: 'dev', id: 'j1', status: 'completed' },
-          { target: 'ws:proj', node: 'dev', id: 'j2', status: 'running' },
-        ],
-        pendingJobs: [{ target: 'ws:proj', node: 'dev', id: 'j2' }],
-      })
-    })
-    const ctx = makeContext({
-      wait: { settle },
-      bindings: movable.bindings,
-      access: {
-        permissions: { deny: [], allow: [{ kind: 'workspace', workspace: 'proj' }] },
-        defaultTarget: { kind: 'workspace', workspace: 'proj' },
-      },
-    })
-
-    const produced = await settleWait(
-      waitRequestOf({
-        jobs: [
-          { target: 'ws:proj', id: 'j1' },
-          { target: 'ws:proj', id: 'j2' },
-        ],
-      }),
-      ctx,
-    )
-
-    expect(produced.value).toEqual({
-      outcome: 'ready',
-      jobs: [
-        { node: 'dev', id: 'j1', status: 'completed' },
-        { node: 'dev', id: 'j2', status: 'running' },
-      ],
-      subagents: [],
-      pendingJobs: [{ node: 'dev', id: 'j2' }],
-      pendingSubagents: [],
-      rediscover: 'target unavailable; rediscover with ws_ls then job_ls',
-    })
-    expect(produced.text).toContain(
-      'job j1 (completed); target unavailable; rediscover with ws_ls then job_ls',
-    )
-    expect(produced.text).toContain(
-      'pending jobs: j2 (target unavailable; rediscover with ws_ls then job_ls)',
-    )
-    expect(produced.text).not.toContain('"target":"ws:proj"')
-    expect(produced.text).not.toContain('"target":"node:')
-  })
-
-  it('keeps cancellation and message outcomes and status when a stale target is omitted', async () => {
-    for (const outcome of ['cancelled', 'message'] as const) {
+  it.each(['cancelled', 'message'] as const)(
+    'keeps %s and its pending row when a stale target is omitted',
+    async (outcome) => {
       const movable = movableBindings({ kind: 'unique', node: 'dev', path: '/real/dev/proj' })
-      const settle = vi.fn<WaitSource['settle']>(async () => {
-        movable.move({ kind: 'unknown' })
-        return result({
-          outcome,
-          jobs: [{ target: 'ws:proj', node: 'dev', id: 'j1', status: 'running' }],
-          pendingJobs: [{ target: 'ws:proj', node: 'dev', id: 'j1' }],
-        })
-      })
-      const ctx = makeContext({
-        wait: { settle },
-        bindings: movable.bindings,
-        access: {
-          permissions: { deny: [], allow: [{ kind: 'workspace', workspace: 'proj' }] },
-          defaultTarget: { kind: 'workspace', workspace: 'proj' },
+      const caller = new AbortController()
+      let announce: (() => void) | undefined
+      const wait: WaitSource = {
+        ...unusedWait,
+        onMessage(_agent, listener) {
+          announce = listener
+          return () => {
+            announce = undefined
+          }
         },
+        async requestNode() {
+          movable.move({ kind: 'unknown' })
+          if (outcome === 'cancelled') caller.abort()
+          else announce?.()
+          return waitSnapshot([['j1', 'running']])
+        },
+      }
+      const ctx = makeContext({
+        wait,
+        signal: caller.signal,
+        bindings: movable.bindings,
+        access: { permissions: { allow: [{ kind: 'workspace', workspace: 'proj' }] } },
       })
 
       const produced = await settleWait(
         waitRequestOf({ jobs: [{ target: 'ws:proj', id: 'j1' }] }),
         ctx,
       )
-
       expect(produced.value).toEqual({
         outcome,
         jobs: [{ node: 'dev', id: 'j1', status: 'running' }],
-        subagents: [],
         pendingJobs: [{ node: 'dev', id: 'j1' }],
+        subagents: [],
         pendingSubagents: [],
         rediscover: 'target unavailable; rediscover with ws_ls then job_ls',
       })
@@ -444,17 +390,17 @@ describe('wait target resolution', () => {
       expect(produced.text).toContain(
         'job j1 (running); target unavailable; rediscover with ws_ls then job_ls',
       )
-    }
-  })
+    },
+  )
 
   it('refuses a target that is not a node or workspace', async () => {
-    const settle = vi.fn<WaitSource['settle']>(async () => result())
-    const ctx = makeContext({ wait: { settle } })
+    const requestNode = completingNode()
+    const ctx = makeContext({ wait: { ...unusedWait, requestNode } })
 
     await expect(
       settleWait(waitRequestOf({ jobs: [{ target: 'global', id: 'j1' }] }), ctx),
     ).rejects.toMatchObject({ code: 'target_invalid' })
-    expect(settle).not.toHaveBeenCalled()
+    expect(requestNode).not.toHaveBeenCalled()
   })
 })
 
@@ -571,10 +517,8 @@ describe('wait tool surface', () => {
     const tool = createContractTools([waitContract], stages, {
       'wait.settle': OPERATIONS['wait.settle'],
     })[0]
-    const settle = vi.fn<WaitSource['settle']>(async () =>
-      result({ jobs: [{ target: 'ws:proj', node: 'dev', id: 'j1', status: 'completed' }] }),
-    )
-    const ctx = makeContext({ wait: { settle }, bindings })
+    const requestNode = completingNode()
+    const ctx = makeContext({ wait: { ...unusedWait, requestNode }, bindings })
 
     const outcome = await tool.execute(
       { jobs: [{ target: 'ws:proj', id: 'j1' }], mode: 'any', timeout: 1000 },
@@ -585,7 +529,7 @@ describe('wait tool surface', () => {
       outcome: 'ready',
       jobs: [{ target: 'ws:proj', node: 'dev', id: 'j1', status: 'completed' }],
     })
-    expect(settle.mock.calls[0]?.[0]).toMatchObject({ mode: 'any', timeoutMs: 1000 })
+    expect(requestNode.mock.calls[0]?.[1]).toMatchObject({ mode: 'any', ids: ['j1'] })
   })
 
   it('fails an empty reference list and an over-cap budget at the contract boundary', async () => {
@@ -598,8 +542,8 @@ describe('wait tool surface', () => {
     const tool = createContractTools([waitContract], stages, {
       'wait.settle': OPERATIONS['wait.settle'],
     })[0]
-    const settle = vi.fn<WaitSource['settle']>(async () => result())
-    const ctx = makeContext({ wait: { settle } })
+    const requestNode = completingNode()
+    const ctx = makeContext({ wait: { ...unusedWait, requestNode } })
 
     const empty = await tool.execute({ jobs: [], subagents: [] }, ctx)
     expect(empty.isError).toBe(true)
@@ -619,27 +563,6 @@ describe('wait tool surface', () => {
         maximum: MAX_WAIT_TIMEOUT_MS,
       },
     })
-    expect(settle).not.toHaveBeenCalled()
-  })
-
-  it('executes through the same settle path as the flat operation', async () => {
-    const waitContract = CONTRACTS.find((contract) => contract.adapter === 'wait.settle')
-    if (waitContract === undefined) throw new Error('missing wait contract')
-    const stages: ContractStages = {
-      resolveTarget: () => undefined,
-      authorizeTarget: () => undefined,
-    }
-    const tool = createContractTools([waitContract], stages, {
-      'wait.settle': OPERATIONS['wait.settle'],
-    })[0]
-    const settle = vi.fn<WaitSource['settle']>(async () =>
-      result({ jobs: [{ target: 'node:dev', node: 'dev', id: 'j1', status: 'completed' }] }),
-    )
-    const ctx = makeContext({ wait: { settle } })
-
-    const produced = await tool.execute({ jobs: [{ target: 'node:dev', id: 'j1' }] }, ctx)
-
-    expect(settle.mock.calls).toHaveLength(1)
-    expect(produced.text).toContain('job {"target":"node:dev","id":"j1"} (completed)')
+    expect(requestNode).not.toHaveBeenCalled()
   })
 })

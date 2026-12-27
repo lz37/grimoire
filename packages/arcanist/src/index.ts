@@ -210,7 +210,6 @@ export type {
   ResultSource,
   ShellInput,
   ShellSource,
-  WaitInput,
   WaitJobRef,
   WaitJobRow,
   WaitMode,

@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest'
 import { MemoryAgentAccessStore } from '#arcanist/domain/access'
 import { createArcanist } from '#arcanist/runtime/compose'
 
+import { unusedWait } from '../support/wait.js'
+
 import type {
   Clock,
   GlobalStorePort,
@@ -48,15 +50,6 @@ const image: ImagePort = {
 
 const clock: Clock = { now: () => 0 }
 const metrics: Metrics = { observe: () => {} }
-const wait: RuntimePorts['wait'] = {
-  settle: async () => ({
-    jobs: [],
-    subagents: [],
-    pendingJobs: [],
-    pendingSubagents: [],
-    outcome: 'ready',
-  }),
-}
 
 function rootAccess() {
   const access = new MemoryAgentAccessStore()
@@ -90,7 +83,7 @@ function arcanistAnswering(
     clock,
     metrics,
     advice,
-    wait,
+    wait: unusedWait,
   }
   const arcanist = createArcanist(ports)
   return {
@@ -331,7 +324,7 @@ describe('mutation advice offers', () => {
       image,
       clock,
       metrics,
-      wait,
+      wait: unusedWait,
     }
     const ctx = createArcanist(ports).contextFor({
       agentId: 'agent-1',

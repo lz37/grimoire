@@ -65,14 +65,7 @@ export interface RuntimePorts {
   readonly hostMcp?: HostMcpPort
   /** Image bytes plus the deployment's attachment store. */
   readonly image: ImagePort
-  /**
-   * Waiting for jobs and subagents.
-   *
-   * The host adapter implements this port: it resolves nothing itself — the
-   * core already authorized every reference — but groups the references per
-   * node, merges node waits with its subagent ledger, and reports what was
-   * pending when a budget or interruption ended the wait.
-   */
+  /** Node requests, child status and incoming messages for the core wait coordinator. */
   readonly wait: WaitSource
   /** Time source for deterministic tests. */
   readonly clock: Clock

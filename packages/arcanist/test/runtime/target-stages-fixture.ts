@@ -4,6 +4,7 @@ import { createArcanist } from '#arcanist/runtime/compose'
 
 import { makeContext } from '../support/context.js'
 import { rpcFixture } from '../support/rpc.js'
+import { unusedWait } from '../support/wait.js'
 
 import type { ToolContract } from '#arcanist/contracts/types'
 import type { MemoryAgentAccessStore } from '#arcanist/domain/access'
@@ -242,15 +243,10 @@ export function composedRuntime(
   }
   const hostResults = options.hostResults ?? defaultHostResults
   const wait: WaitSource = {
-    async settle() {
+    ...unusedWait,
+    async requestNode() {
       calls.wait += 1
-      return {
-        jobs: [],
-        subagents: [],
-        pendingJobs: [],
-        pendingSubagents: [],
-        outcome: 'ready',
-      }
+      throw new Error('wait must not reach the node')
     },
   }
   const ports: RuntimePorts = {

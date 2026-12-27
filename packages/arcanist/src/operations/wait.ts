@@ -2,15 +2,13 @@ import { CoreError } from '#arcanist/domain/errors'
 import { authorizeTarget, evaluateTarget } from '#arcanist/domain/permissions'
 import { formatTarget, selectTarget } from '#arcanist/domain/target'
 import { operationAccess } from '#arcanist/operations/access'
-import { destinationService, runInSlot } from '#arcanist/operations/job'
+import { coordinateWait } from '#arcanist/operations/wait-coordinator'
 import { waitProduced } from '#arcanist/sources/wait'
-
-import type { RequestBinding } from 'sigil'
 
 import type { AgentAccess } from '#arcanist/domain/access'
 import type { ResolvedTarget, WorkspaceLocator } from '#arcanist/domain/target'
-import type { Dispatch } from '#arcanist/runtime/dispatch'
-import type { WaitInput, WaitJobRef, WaitMode } from '#arcanist/sources/types'
+import type { PlannedWaitJob, WaitDestination } from '#arcanist/operations/wait-coordinator'
+import type { WaitJobRef, WaitMode } from '#arcanist/sources/types'
 import type { Operation, ValidatedArgs } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
 import type { OperationTable } from '#arcanist/tools/registry'
@@ -21,9 +19,6 @@ export const DEFAULT_WAIT_TIMEOUT_MS = 30_000
 
 /** The largest wait budget a call may name. */
 export const MAX_WAIT_TIMEOUT_MS = 600_000
-
-/** Stable budget service key for a local subagent-only wait with no node target. */
-const LOCAL_WAIT_SERVICE = JSON.stringify([undefined, undefined, 'wait', undefined])
 
 /** One job reference as the caller wrote it: a target is optional. */
 export interface WaitJobRequest {
@@ -111,12 +106,6 @@ export function waitRequestOf(args: WaitArgumentValues): WaitRequest {
   return { jobs, subagents, mode: modeOf(args.mode), timeoutMs: timeoutOf(args.timeout) }
 }
 
-/** One planned wait destination: its returned spelling and captured dispatch fork. */
-interface WaitRoute {
-  readonly target: string
-  readonly fork: Dispatch
-}
-
 /** The node one authorized job target runs on; `global` is not a job target. */
 function nodeOf(resolved: ResolvedTarget): string {
   if (resolved.kind === 'global') {
@@ -163,108 +152,52 @@ function settledTarget(
 }
 
 /**
- * Authorize every reference before the wait reaches the port.
- *
- * Each job target is the caller's explicit `node:`/`ws:` spelling or their
- * default target, resolved and authorized through the same bindings the rest
- * of the core uses; authorization covers every reference, including a later
- * duplicate. Deduplication happens after resolution, by node and id, so two
- * spellings of one job wait once and keep the first authorized target spelling.
- * Subagents have no target and are deduplicated by id. The port performs
- * existence checks only after this.
+ * Resolve and authorize every reference, including later duplicates. Group jobs
+ * by node and id, keeping their first authorized spelling and request order.
  */
 export async function settleWait(request: WaitRequest, ctx: ToolContext): Promise<Produced> {
   const access = operationAccess(ctx)
-  const jobs: WaitJobRef[] = []
-  const seenJobs = new Set<string>()
-  const identities = new Map<string, string | undefined>()
-  const routes = new Map<string, WaitRoute[]>()
+  const jobs: PlannedWaitJob[] = []
+  const nodes = new Map<string, WaitDestination>()
   for (const job of request.jobs) {
     const target = selectTarget(job.target, access.defaultTarget, ['node', 'workspace'])
     const resolved = authorizeTarget(access.permissions, target, ctx.bindings)
     const node = nodeOf(resolved)
-    const key = `${node}\u0000${job.id}`
-    if (seenJobs.has(key)) continue
-    seenJobs.add(key)
+    let destination = nodes.get(node)
+    if (destination?.jobs.has(job.id)) continue
     const spelling = formatTarget(target)
-    if (!identities.has(node)) identities.set(node, ctx.nodeId(node))
-    const fork = ctx.dispatch?.fork(resolved)
-    if (fork !== undefined) {
-      const route = { target: spelling, fork }
-      const planned = routes.get(node)
-      if (planned === undefined) routes.set(node, [route])
-      else planned.push(route)
+    if (destination === undefined) {
+      destination = {
+        target: spelling,
+        nodeId: ctx.nodeId(node),
+        routes: [],
+        jobs: new Map(),
+      }
+      nodes.set(node, destination)
     }
-    jobs.push({ target: spelling, node, id: job.id })
+    const fork = ctx.dispatch?.fork(resolved)
+    if (fork !== undefined) destination.routes.push(fork)
+    const planned: PlannedWaitJob = { target: spelling, node, id: job.id, status: 'unknown' }
+    destination.jobs.set(job.id, planned)
+    jobs.push(planned)
   }
 
-  const subagents: string[] = []
-  const seenSubagents = new Set<string>()
-  for (const id of request.subagents) {
-    if (seenSubagents.has(id)) continue
-    seenSubagents.add(id)
-    subagents.push(id)
-  }
-
-  const dispatch = ctx.dispatch
-  const run =
-    dispatch === undefined || jobs.length === 0
-      ? undefined
-      : <T>(
-          node: string,
-          signal: AbortSignal,
-          send: (binding: RequestBinding | undefined, markDispatched?: () => void) => Promise<T>,
-        ): Promise<T> => {
-          const planned = routes.get(node)
-          const primary = planned?.[0]
-          if (planned === undefined || primary === undefined) {
-            return Promise.reject(
-              new CoreError('target_invalid', `wait has no authorized destination ${node}`, {
-                reason: 'target_unavailable',
-              }),
-            )
-          }
-          return runInSlot(
-            primary.fork,
-            destinationService(node, primary.target, 'wait'),
-            signal,
-            async (binding, markDispatched?: () => void) => {
-              // One job.wait carries every id on the node; every planned
-              // reference for that node must still be live before it is sent.
-              for (const [index, route] of planned.entries()) {
-                if (index > 0) route.fork.check()
-              }
-              return send(binding, markDispatched)
-            },
-          )
-        }
-  const runLocal =
-    dispatch === undefined || jobs.length > 0
-      ? undefined
-      : <T>(signal: AbortSignal, send: (markDispatched?: () => void) => Promise<T>): Promise<T> =>
-          runInSlot(
-            dispatch,
-            LOCAL_WAIT_SERVICE,
-            signal,
-            async (_binding, markDispatched?: () => void) => await send(markDispatched),
-          )
-  const input: WaitInput = {
-    agentId: ctx.agentId,
-    jobs,
-    subagents,
-    mode: request.mode,
-    timeoutMs: request.timeoutMs,
-    signal: ctx.signal,
-    ...(run === undefined ? {} : { run }),
-    ...(runLocal === undefined ? {} : { runLocal }),
-  }
-  const settled = await ctx.wait.settle(input)
+  const settled = await coordinateWait(
+    {
+      nodes,
+      jobs,
+      subagents: new Set(request.subagents),
+      mode: request.mode,
+      timeoutMs: request.timeoutMs,
+    },
+    ctx,
+  )
   if (jobs.length === 0) return waitProduced(settled)
-  for (const [alias, original] of identities) {
-    if (original === undefined || original !== ctx.nodeId(alias)) identities.delete(alias)
+  for (const [alias, { nodeId }] of nodes) {
+    if (nodeId === undefined || nodeId !== ctx.nodeId(alias)) nodes.delete(alias)
   }
   const project = <T extends WaitJobRef>(job: T) => {
-    const address = identities.has(job.node) ? settledTarget(access, ctx.bindings, job) : undefined
+    const address = nodes.has(job.node) ? settledTarget(access, ctx.bindings, job) : undefined
     if (address === job.target) return job
     const { target: _original, ...facts } = job
     return address === undefined ? facts : { ...facts, target: address }

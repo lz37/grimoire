@@ -13,6 +13,8 @@ import { describe, expect, it } from 'vitest'
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
 import { ContextPush } from '#dsh-grimoire/push/context-push'
 
+import { unusedWait } from '../host/wait-fixture.js'
+
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type {
@@ -551,17 +553,7 @@ describe('open', () => {
     access.registerRoot(AGENT)
     const arcanist = createArcanist({
       access,
-      wait: {
-        async settle() {
-          return {
-            jobs: [],
-            subagents: [],
-            pendingJobs: [],
-            pendingSubagents: [],
-            outcome: 'ready' as const,
-          }
-        },
-      },
+      wait: unusedWait,
       rpc: {
         request: (nodeName, method, params, requestOptions) =>
           node.link.request(method, params, {

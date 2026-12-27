@@ -1,3 +1,5 @@
+import { unusedWait } from './wait.js'
+
 import type { Produced } from '#arcanist/tools/produced'
 import type { ToolContext } from '#arcanist/tools/spec'
 
@@ -93,15 +95,7 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
       }),
       kill: unused,
     },
-    wait: {
-      settle: async () => ({
-        jobs: [],
-        subagents: [],
-        pendingJobs: [],
-        pendingSubagents: [],
-        outcome: 'ready',
-      }),
-    },
+    wait: unusedWait,
     metrics: { observe: () => {} },
     ...overrides,
   }

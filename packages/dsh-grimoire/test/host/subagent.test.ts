@@ -5,6 +5,8 @@ import { ActivationLedger, ActivationTable } from '#dsh-grimoire/host/activation
 import { createSubagentTool } from '#dsh-grimoire/host/subagent'
 import { createWaitPort, HostBroker } from '#dsh-grimoire/host/wait'
 
+import { runWaitTool } from './wait-fixture.js'
+
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SubagentActivationSpec, SubagentResult } from '@deepseek-ai/dsh-subagent'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -308,18 +310,15 @@ describe('subagent wrapper: completion', () => {
       ledger: h.ledger,
       broker: h.broker,
     })
-    const waited = await port.settle({
-      agentId: 'parent',
-      jobs: [],
+    const waited = await runWaitTool(port, 'parent', {
       subagents: [started.subagentId],
       mode: 'any',
-      timeoutMs: 1000,
-      signal: new AbortController().signal,
+      timeout: 1000,
     })
-    expect(waited.outcome).toBe('ready')
-    expect(waited.subagents).toEqual([
-      { id: started.subagentId, status: 'completed', stopReason: 'completed' },
-    ])
+    expect(waited.value).toMatchObject({
+      outcome: 'ready',
+      subagents: [{ id: started.subagentId, status: 'completed', stopReason: 'completed' }],
+    })
     expect(parent.wakes).toHaveLength(1)
     expect(parent.injected).toHaveLength(0)
   })
