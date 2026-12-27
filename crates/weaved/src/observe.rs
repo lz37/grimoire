@@ -230,34 +230,32 @@ impl Watch {
     let observed = match (&slot.ordinary, &slot.program) {
       (Some(ordinary), Some(program)) => {
         if program.at >= ordinary.at {
-          Some(program.version.clone())
+          Some(program.version.as_str())
         } else {
-          Some(ordinary.version.clone())
+          Some(ordinary.version.as_str())
         }
       }
-      (Some(ordinary), None) => Some(ordinary.version.clone()),
-      (None, Some(program)) => Some(program.version.clone()),
+      (Some(ordinary), None) => Some(ordinary.version.as_str()),
+      (None, Some(program)) => Some(program.version.as_str()),
       (None, None) => None,
     };
     let empty = slot.is_empty();
-    let observed = match observed {
-      Some(observed) => observed,
-      None => {
-        if empty {
-          entries.remove(path);
-        }
-        return if had_reading {
-          Err(watch_expired(path))
+    let (result, remove) = match observed {
+      Some(observed) if observed == version => (Ok(()), false),
+      Some(observed) => (Err(not_observed_version(path, version, observed)), false),
+      None => (
+        Err(if had_reading {
+          watch_expired(path)
         } else {
-          Err(not_observed(path))
-        };
-      }
+          not_observed(path)
+        }),
+        empty,
+      ),
     };
-    if observed == version {
-      Ok(())
-    } else {
-      Err(not_observed_version(path, version, &observed))
+    if remove {
+      entries.remove(path);
     }
+    result
   }
 
   fn insert(&self, path: &Path, version: &str, at: Instant, program: bool) {

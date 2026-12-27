@@ -30,6 +30,7 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::lsp::{LspFileEdits, LspFileOperation, LspFileOperationKind, LspTextEdit};
@@ -275,7 +276,7 @@ fn flag(options: Option<&Value>, name: &str) -> bool {
 
 /// One file's edit list, refusing snippet templates.
 fn text_edits(server: &str, uri: &str, value: &Value) -> Result<Vec<TextEdit>, ProtocolError> {
-  let edits: Vec<TextEdit> = serde_json::from_value(value.clone()).map_err(|error| {
+  let edits: Vec<TextEdit> = Deserialize::deserialize(value).map_err(|error| {
     invalid(
       server,
       format!("the edits for {uri} are not a list of text edits: {error}"),

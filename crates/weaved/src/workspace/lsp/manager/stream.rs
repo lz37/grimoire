@@ -375,7 +375,7 @@ pub fn reload(
     // still belongs to the workspace.
     let accepting = tokio::task::spawn({
       let params = params.clone();
-      async move { accept(&params, Arc::clone(&registry), Arc::clone(&services)).await }
+      async move { accept(params, Arc::clone(&registry), Arc::clone(&services)).await }
     });
     tokio::pin!(accepting);
     let jobs = tokio::select! {
@@ -390,28 +390,27 @@ pub fn reload(
             return Terminal::Err(reload_in_progress(&params, budget));
         }
     };
-    let waiting = tokio::task::spawn_blocking(move || {
+    let waiting = async move {
       let mut rows = Vec::with_capacity(jobs.len());
       for job in jobs {
         let left = budget.saturating_sub(started.elapsed());
-        match job.wait(left) {
+        match job.wait(left).await {
           Some(row) => rows.push(row),
           None => return None,
         }
       }
       Some(rows)
-    });
+    };
     tokio::pin!(waiting);
     tokio::select! {
         biased;
         () = stop.stopped() => Terminal::Err(cancelled("cancelled")),
         outcome = &mut waiting => match outcome {
-            Ok(Some(servers)) => encode(Ok::<_, ProtocolError>(LspReloadResult {
+            Some(servers) => encode(Ok::<_, ProtocolError>(LspReloadResult {
                 workspace: params.workspace.clone(),
                 servers,
             })),
-            Ok(None) => Terminal::Err(reload_in_progress(&params, budget)),
-            Err(error) => Terminal::Err(task_failed(error)),
+            None => Terminal::Err(reload_in_progress(&params, budget)),
         },
     }
   })
@@ -425,12 +424,15 @@ pub fn reload(
 /// read belongs to is captured first and carried too, so a close that lands while
 /// the accept runs leaves the job with an identity the workspace no longer has.
 async fn accept(
-  params: &LspReloadParams,
+  params: LspReloadParams,
   registry: Arc<Registry>,
   services: Arc<LspRuntime>,
 ) -> Result<Vec<Arc<ReloadJob>>, ProtocolError> {
-  let workspace = params.workspace.clone();
-  let requested = params.server.clone();
+  let LspReloadParams {
+    workspace,
+    server: requested,
+    ..
+  } = params;
   let identity = registry.identity(&workspace);
   tokio::task::spawn_blocking(move || {
     let root = registry.root(&workspace)?;

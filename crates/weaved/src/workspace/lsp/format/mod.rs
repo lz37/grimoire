@@ -586,7 +586,7 @@ pub(crate) fn parse_edits(server: &str, result: &Value) -> Result<Vec<TextEdit>,
   if result.is_null() {
     return Ok(Vec::new());
   }
-  let edits: Vec<TextEdit> = serde_json::from_value(result.clone()).map_err(|error| {
+  let edits: Vec<TextEdit> = Deserialize::deserialize(result).map_err(|error| {
     failed(
       server,
       format!("the formatting answer is not a list of edits: {error}"),

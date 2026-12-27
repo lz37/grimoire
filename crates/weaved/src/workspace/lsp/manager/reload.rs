@@ -19,13 +19,14 @@
 //!   closed workspace is never started again by work it accepted before it closed.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::lsp::LspReloadServer;
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
+use tokio::sync::watch;
 
 use super::{Lease, LspRuntime, REASON_LSP_UNCONFIGURED};
 use crate::workspace::lsp::LspServer;
@@ -81,8 +82,7 @@ impl Accepted {
 pub(crate) struct ReloadJob {
   accepted: Accepted,
   next: Mutex<Option<Arc<Self>>>,
-  outcome: Mutex<Option<LspReloadServer>>,
-  finished: Condvar,
+  outcome: watch::Sender<Option<LspReloadServer>>,
 }
 
 impl ReloadJob {
@@ -90,20 +90,13 @@ impl ReloadJob {
     Self {
       accepted,
       next: Mutex::new(None),
-      outcome: Mutex::new(None),
-      finished: Condvar::new(),
+      outcome: watch::channel(None).0,
     }
   }
 
   /// Publish the outcome and wake every waiter.
   fn finish(&self, outcome: LspReloadServer) {
-    let mut slot = self
-      .outcome
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *slot = Some(outcome);
-    drop(slot);
-    self.finished.notify_all();
+    self.outcome.send_replace(Some(outcome));
   }
 
   /// Wait for the accepted reload, at most `budget`.
@@ -111,26 +104,19 @@ impl ReloadJob {
   /// `None` means the reload is still running: the caller is answered `timeout`
   /// while the work continues, which is exactly what the contract says a caller's
   /// budget bounds.
-  pub(crate) fn wait(&self, budget: Duration) -> Option<LspReloadServer> {
-    let deadline = Instant::now() + budget;
-    let mut slot = self
-      .outcome
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner());
-    loop {
-      if let Some(outcome) = slot.as_ref() {
-        return Some(outcome.clone());
+  pub(crate) async fn wait(&self, budget: Duration) -> Option<LspReloadServer> {
+    let mut outcome = self.outcome.subscribe();
+    let settled = async {
+      loop {
+        if let Some(outcome) = outcome.borrow_and_update().clone() {
+          return Some(outcome);
+        }
+        if outcome.changed().await.is_err() {
+          return None;
+        }
       }
-      let left = deadline.saturating_duration_since(Instant::now());
-      if left.is_zero() {
-        return None;
-      }
-      slot = self
-        .finished
-        .wait_timeout(slot, left)
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .0;
-    }
+    };
+    tokio::time::timeout(budget, settled).await.ok().flatten()
   }
 }
 

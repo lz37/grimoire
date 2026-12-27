@@ -737,10 +737,15 @@ impl Job {
   /// SIGTERM.
   fn escalate(self: &Arc<Self>) {
     let job = Arc::clone(self);
+    let mut settled = self.settled.subscribe();
     tokio::spawn(async move {
-      tokio::time::sleep(KILL_GRACE).await;
-      let mut state = lock(&job.state);
-      state.tree.kill();
+      tokio::select! {
+        () = tokio::time::sleep(KILL_GRACE) => {
+          let mut state = lock(&job.state);
+          state.tree.kill();
+        }
+        _ = settled.wait_for(|done| *done) => {}
+      }
     });
   }
 

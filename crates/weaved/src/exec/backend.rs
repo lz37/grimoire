@@ -379,25 +379,29 @@ impl NodeBackend {
       settled.format = outcome.format;
       return settled;
     }
-    let params = FsWriteParams {
-      path: display.to_string(),
-      content: outcome.text.clone(),
-      precondition: None,
-      workspace: None,
-      format: None,
+    let format = outcome.format;
+    let written = {
+      let params = FsWriteParams {
+        path: display.to_string(),
+        content: outcome.text,
+        precondition: None,
+        workspace: None,
+        format: None,
+      };
+      fs::mutate::write_ordered(&params, watch, ordered)
     };
-    match fs::mutate::write_ordered(&params, watch, ordered) {
+    match written {
       Ok(rewritten) => {
         // The formatter's result is the document's final revision, so the
         // receipts are re-queued against it rather than carried over from the
         // version that only ever existed mid-pass.
-        settled.receipts = self.synced(Some(workspace), display, &outcome.text, ordered);
-        settled.text = outcome.text;
+        settled.receipts = self.synced(Some(workspace), display, &rewritten.after, ordered);
+        settled.text = rewritten.after;
         settled.version = Some(rewritten.version);
-        settled.format = outcome.format;
+        settled.format = format;
       }
       Err(error) => {
-        settled.format = outcome.format.map(|report| LspFormat {
+        settled.format = format.map(|report| LspFormat {
           status: FormatStatus::Failed,
           error: Some(error),
           ..report
@@ -776,7 +780,7 @@ pub(crate) fn encode<T: serde::Serialize>(result: Result<T, ProtocolError>) -> T
 /// Decode `params` into the frozen shape. A wire-shape mismatch is a broken
 /// request, not an operation outcome.
 pub(crate) fn decode<T: DeserializeOwned>(request: &Request) -> Result<T, ProtocolError> {
-  serde_json::from_value(request.params.clone()).map_err(|error| {
+  T::deserialize(&request.params).map_err(|error| {
     ProtocolError::new(
       ErrorCode::BadFrame,
       format!("invalid params for {}: {error}", request.method),

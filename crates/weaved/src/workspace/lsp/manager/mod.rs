@@ -595,12 +595,11 @@ impl LspRuntime {
     let deadline = Instant::now() + budget;
     let waits: Vec<_> = tracked
       .into_iter()
-      .map(|(config, server)| {
+      .map(|(name, server)| {
         let uri = uri.to_string();
         let position = position.clone();
         let extra = extra.clone();
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let name = config.name;
         async move {
           let outcome = tokio::task::spawn_blocking(move || {
             server.navigate(navigation, &uri, position, extra, remaining)
@@ -898,7 +897,7 @@ impl WorkspaceLsp {
   /// A navigation never starts a process, so this is the whole selection: an
   /// entry with no live session, or one that was never handed the document, is
   /// simply not asked.
-  fn tracked(&self, configs: &[LspServer], uri: &str) -> Vec<(LspServer, Arc<Server>)> {
+  fn tracked(&self, configs: &[LspServer], uri: &str) -> Vec<(String, Arc<Server>)> {
     let servers = self.lock();
     configs
       .iter()
@@ -906,7 +905,7 @@ impl WorkspaceLsp {
         let server = servers.get(&config.name)?.server.as_ref()?;
         server
           .tracks(uri)
-          .then(|| (config.clone(), Arc::clone(server)))
+          .then(|| (config.name.clone(), Arc::clone(server)))
       })
       .collect()
   }

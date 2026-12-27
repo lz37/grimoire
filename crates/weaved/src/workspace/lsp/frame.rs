@@ -131,13 +131,13 @@ impl<R: AsyncBufRead + Unpin> Guarded<R> {
 
   /// Check the header line that just completed. `true` means the header block ended.
   fn accept_line(&mut self) -> io::Result<bool> {
-    let line = &self.header[self.line_start..];
+    let line_start = self.line_start;
+    self.line_start = self.header.len();
+    let line = &self.header[line_start..];
     let line = line
       .strip_suffix(b"\r\n")
       .or_else(|| line.strip_suffix(b"\n"))
       .unwrap_or(line);
-    let line = line.to_vec();
-    self.line_start = self.header.len();
     if line.is_empty() {
       return Ok(true);
     }

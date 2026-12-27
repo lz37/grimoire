@@ -176,15 +176,14 @@ impl LspRuntime {
   ) -> Result<LspSymbolsResult, ProtocolError> {
     let deadline = Instant::now() + budget;
     let service = self.workspace(workspace, root, access);
-    let configs: Vec<LspServer> = match params.server.as_deref() {
+    let configs: Vec<&LspServer> = match params.server.as_deref() {
       Some(name) => vec![choose(servers, Some(name), document)?],
       None => {
-        let chosen: Vec<LspServer> = servers
+        let chosen: Vec<&LspServer> = servers
           .iter()
           .filter(|config| {
             config.is_startable() && document.is_none_or(|path| config.handles(path))
           })
-          .cloned()
           .collect();
         if chosen.is_empty() {
           return Err(unavailable_for(
@@ -203,7 +202,7 @@ impl LspRuntime {
         Some(path) => {
           let display = path::display(path);
           let uri = file_uri(path)?;
-          match service.open(&config, path, &display, &uri)? {
+          match service.open(config, path, &display, &uri)? {
             Some((server, _version)) => {
               let params = json!({ "textDocument": { "uri": uri } });
               (
@@ -218,7 +217,7 @@ impl LspRuntime {
           }
         }
         None => {
-          let server = match service.ensure(&config) {
+          let server = match service.ensure(config) {
             Ok(server) => server,
             Err(error) => {
               answers.push(failed_symbols(&config.name, error));
@@ -253,7 +252,7 @@ impl LspRuntime {
         None => symbols_of(&mut files, root, None, &value, None, &mut all),
       }
       answers.push(SymbolsAnswer {
-        server: config.name,
+        server: config.name.clone(),
         symbols: all,
         error: None,
       });
@@ -361,7 +360,7 @@ impl LspRuntime {
         },
         "context": { "diagnostics": [] },
     });
-    let Some((server, version)) = service.open(&config, document, &display, &uri)? else {
+    let Some((server, version)) = service.open(config, document, &display, &uri)? else {
       return Err(not_tracking(&config.name, &display));
     };
     let name = config.name.clone();
@@ -536,7 +535,7 @@ impl LspRuntime {
         "position": position::to_utf16(document, params.line, column)?,
         "newName": params.new_name,
     });
-    let Some((server, version)) = service.open(&config, document, &display, &uri)? else {
+    let Some((server, version)) = service.open(config, document, &display, &uri)? else {
       return Err(not_tracking(&config.name, &display));
     };
     let name = config.name.clone();
@@ -629,10 +628,9 @@ impl LspRuntime {
     // answers `null` must not hide another's edit. Steps from several servers are
     // attributed to the first one in a failure, because the edit is applied as one
     // merged description and no step remembers which server named it.
-    let answering: Vec<LspServer> = servers
+    let answering: Vec<&LspServer> = servers
       .iter()
       .filter(|config| config.is_startable() && config.handles(from))
-      .cloned()
       .collect();
     let Some(primary) = answering.first().map(|config| config.name.clone()) else {
       return Err(unavailable_for(workspace, servers, from, None));
@@ -646,7 +644,7 @@ impl LspRuntime {
     });
     let deadline = Instant::now() + budget;
     let mut parts = Vec::with_capacity(answering.len());
-    for config in &answering {
+    for &config in &answering {
       let server = service.ensure(config)?;
       let name = config.name.clone();
       let value = match ask(
@@ -748,12 +746,12 @@ impl LspRuntime {
     let (server, _version) = match (document, uri.as_deref()) {
       (Some(path), Some(uri)) => {
         let display = path::display(path);
-        match service.open(&config, path, &display, uri)? {
+        match service.open(config, path, &display, uri)? {
           Some((server, version)) => (server, Some(version)),
           None => return Err(not_tracking(&config.name, &display)),
         }
       }
-      _ => (service.ensure(&config)?, None),
+      _ => (service.ensure(config)?, None),
     };
     let params_value = match &params.payload {
       Some(payload) => payload.clone(),
@@ -776,7 +774,7 @@ impl LspRuntime {
     .await?;
     Ok(RawReply {
       workspace: workspace.to_string(),
-      server: config.name,
+      server: config.name.clone(),
       method: params.method.clone(),
       result: answer,
     })
@@ -801,11 +799,11 @@ pub(crate) struct RawReply {
 /// the first declared entry that can serve the path. Taking the first is what makes
 /// the answer deterministic — the configuration's order is the workspace's own
 /// preference.
-fn choose(
-  servers: &[LspServer],
+fn choose<'a>(
+  servers: &'a [LspServer],
   requested: Option<&str>,
   document: Option<&Path>,
-) -> Result<LspServer, ProtocolError> {
+) -> Result<&'a LspServer, ProtocolError> {
   if let Some(name) = requested {
     let config = servers
       .iter()
@@ -851,14 +849,13 @@ fn choose(
         })),
       );
     }
-    return Ok(config.clone());
+    return Ok(config);
   }
   servers
     .iter()
     .find(|server| {
       server.is_startable() && document.is_none_or(|document| server.handles(document))
     })
-    .cloned()
     .ok_or_else(|| {
       ProtocolError::new(
         ErrorCode::LspUnavailable,
