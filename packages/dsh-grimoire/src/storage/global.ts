@@ -1,18 +1,11 @@
+import { GLOBAL_BODY_MAX_BYTES, GLOBAL_ROOT, globalBodyRefusal, globalFilePath } from 'arcanist'
 import { SigilError } from 'sigil'
 import { z } from 'zod'
 
 import { fail } from '#dsh-grimoire/errors'
 
+import type { GlobalStorePort } from 'arcanist'
 import type { ZodType } from 'zod'
-
-/**
- * The human label stored error payloads use for the global layer.
- *
- * The model addresses this layer by field (`global {file}`), so this string is
- * never parsed, routed, or shown as an address; it only names the layer in
- * diagnostics.
- */
-export const GLOBAL_ROOT = 'grimoire:global'
 
 /**
  * The unit-name rule every storage medium enforces.
@@ -46,89 +39,14 @@ export const GLOBAL_FILES_DOMAIN = domainName('grimoire_files')
 /** The one table the domain declares, keyed by relative path. */
 export const GLOBAL_FILES_TABLE = 'files'
 
-/** Key of the global rules file. */
-export const GLOBAL_AGENTS_PATH = 'AGENTS.md'
-
-/** Key prefix of one global skill directory. */
-export const GLOBAL_SKILLS_PREFIX = 'skills/'
-
-/** File name one skill directory must carry. */
-export const GLOBAL_SKILL_FILE = 'SKILL.md'
-
 /** `data.reason` for a deployment whose `grimoire_files` domain is not open. */
 export const GLOBAL_REASON_STORAGE_UNAVAILABLE = 'storage_unavailable'
 
-/** Longest body one global file may carry, as the contract states it. */
-export const GLOBAL_BODY_MAX_BYTES = 64 * 1024
-
-/** `data.reason` of a refusal whose body exceeds {@link GLOBAL_BODY_MAX_BYTES}. */
+/** `data.reason` of a refusal whose body exceeds the global write cap. */
 export const GLOBAL_REASON_BODY_TOO_LARGE = 'body_too_large'
-
-/** How many keys one skill removal may cover. */
-export const GLOBAL_REMOVE_MAX_KEYS = 32
 
 /** Cordis service name the domain facility is mounted as. */
 const STORAGE_DOMAIN_SERVICE = 'storageDomain'
-
-/** Skill names: the shared resource alphabet, minus the two directory names. */
-const SKILL_NAME = /^[a-z0-9._-]+$/u
-
-/**
- * Whether one skill directory name is legal.
- *
- * Same alphabet as every other resource name, and `.`/`..` are excluded by name
- * because they are directory traversal spellings rather than skill names — the
- * key is flat, but an address that reads like traversal is still not one.
- *
- * @param name - the candidate directory name.
- * @returns whether it may name a skill.
- */
-export function isGlobalSkillName(name: string): boolean {
-  return SKILL_NAME.test(name) && name !== '.' && name !== '..'
-}
-
-/**
- * The stored key one relative path names.
- *
- * The whitelist is exactly two shapes: the rules file, and one skill's
- * `SKILL.md`. Anything else — an unknown file, a deeper path, a skill directory
- * whose name is outside the alphabet, a bare `skills/<name>` — names nothing
- * this layer stores.
- *
- * @param path - a path inside the global layer, without a leading slash.
- * @returns the key to store or look up, or undefined when the path is not one.
- */
-export function globalFilePath(path: string): string | undefined {
-  if (path === GLOBAL_AGENTS_PATH) return path
-  if (!path.startsWith(GLOBAL_SKILLS_PREFIX)) return undefined
-  const rest = path.slice(GLOBAL_SKILLS_PREFIX.length)
-  if (!rest.endsWith(`/${GLOBAL_SKILL_FILE}`)) return undefined
-  const name = rest.slice(0, -(GLOBAL_SKILL_FILE.length + 1))
-  return isGlobalSkillName(name) ? path : undefined
-}
-
-/** What one removal address names: exactly one key, or a whole skill. */
-export type GlobalRemovalTarget =
-  | { readonly kind: 'file'; readonly key: string }
-  | { readonly kind: 'skill'; readonly name: string; readonly prefix: string }
-
-/**
- * What one removal of a global address covers.
- *
- * `delete` names a unit, not a file: the rules file is one key, and a skill is
- * its whole directory — the unit a human approved. A `SKILL.md` address is not a
- * removal target because the skill, not its manifest, is what disappears.
- *
- * @param path - a path inside the global layer.
- * @returns the target, or undefined when the path is not removable.
- */
-export function globalRemovalTarget(path: string): GlobalRemovalTarget | undefined {
-  if (path === GLOBAL_AGENTS_PATH) return { kind: 'file', key: path }
-  if (!path.startsWith(GLOBAL_SKILLS_PREFIX)) return undefined
-  const name = path.slice(GLOBAL_SKILLS_PREFIX.length)
-  if (!isGlobalSkillName(name)) return undefined
-  return { kind: 'skill', name, prefix: `${GLOBAL_SKILLS_PREFIX}${name}/` }
-}
 
 /** One entry of the flat global directory. */
 export interface GlobalEntry {
@@ -294,6 +212,50 @@ export function storageGlobalStore(ctx: unknown): GlobalStore | undefined {
 }
 
 /**
+ * The global layer as the core port sees it, resolved per call so a late-mounted
+ * domain is reachable.
+ *
+ * It maps the host's key-value table and versions only. Virtual paths, removal
+ * units and operation limits are decided in Arcanist.
+ *
+ * @param ctx - the plugin context, of unknown shape by design.
+ * @returns the core port over the open domain.
+ */
+export function storageGlobalPort(ctx: unknown): GlobalStorePort {
+  const store = () => {
+    const opened = storageGlobalStore(ctx)
+    if (opened === undefined) throw globalStorageUnavailable('the global layer')
+    return opened
+  }
+  return {
+    async list() {
+      const rows = await store().list('')
+      return rows.map((row) => ({
+        file: row.path,
+        bytes: row.bytes,
+        updatedAt: Number(row.version),
+      }))
+    },
+    async read(file) {
+      const found = await store().read(file)
+      if (found === undefined) {
+        throw new SigilError('path_invalid', `global file ${file} is not stored`, {
+          data: { reason: 'not_found' },
+        })
+      }
+      return { body: found.body, updatedAt: Number(found.version) }
+    },
+    async write(file, body, expected) {
+      const written = await store().write(file, body, expected)
+      return { updatedAt: Number(written.version) }
+    },
+    async delete(file, proofFor) {
+      await store().remove(file, proofFor?.(file))
+    },
+  }
+}
+
+/**
  * The failure a deployment with no global domain raises.
  *
  * The address is well formed and the feature exists; what is missing is the
@@ -329,32 +291,6 @@ function globalRecord(value: unknown): GlobalRecord | undefined {
 export type Result<TValue, TRefusal> =
   | { readonly ok: true; readonly value: TValue }
   | { readonly ok: false; readonly error: TRefusal }
-
-/** How far one body overshoots the write cap: the data a body refusal is made of. */
-interface OversizeBody {
-  /** Path inside the global layer, for the refusal message. */
-  readonly path: string
-  /** UTF-8 byte length the body would occupy. */
-  readonly bytes: number
-}
-
-/**
- * Measure a body against the write cap.
- *
- * The cap is a write-side constraint: a reader never refuses state that is
- * already stored, because a deployment that once stored more must still be
- * readable. Returning the measurement rather than raising it keeps the whole
- * write rule in one decision; only {@link refuseWrite} turns a refusal into a
- * failure.
- *
- * @param path - the global path being written, for the refusal message.
- * @param body - the exact text a write would send.
- * @returns the size a refusal reports, or undefined when the body fits.
- */
-export function globalBodyRefusal(path: string, body: string): OversizeBody | undefined {
-  const bytes = Buffer.byteLength(body, 'utf8')
-  return bytes <= GLOBAL_BODY_MAX_BYTES ? undefined : { path, bytes }
-}
 
 /** Why one write or removal was refused, before any of it reaches a caller. */
 export type WriteRefusal =

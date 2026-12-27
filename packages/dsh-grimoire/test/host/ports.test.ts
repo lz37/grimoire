@@ -137,8 +137,21 @@ describe('global deletion', () => {
     const { hub } = hubOf(async () => ({ agent: 'agent-1', workspaces: [] }))
     const releases = createAgentWorkspaceReleaser({ hub, log: () => {} })
     const ports = portsOf(hub, releases, contextWithGlobal(records))
+    const access = new MemoryAgentAccessStore()
+    access.registerRoot('agent-1')
+    const arcanist = createArcanist({ ...ports, access })
+    const remove = arcanist.toolSpecs.find((spec) => spec.name === 'delete')
+    if (remove === undefined) throw new Error('missing delete tool')
+    const outcome = await remove.execute(
+      { target: 'global', path: 'skills/report' },
+      arcanist.contextFor({
+        agentId: 'agent-1',
+        signal: new AbortController().signal,
+        log: () => {},
+      }),
+    )
 
-    await ports.global.delete('skills/report')
+    expect(outcome.isError).toBeUndefined()
     expect(records.has('skills/report/SKILL.md')).toBe(false)
     expect(records.has('skills/other/SKILL.md')).toBe(true)
 

@@ -1,17 +1,14 @@
+import { GLOBAL_AGENTS_PATH, GLOBAL_BODY_MAX_BYTES } from 'arcanist'
 import { SigilError } from 'sigil'
 import { describe, expect, it, vi } from 'vitest'
 
 import {
   DomainGlobalStore,
-  GLOBAL_AGENTS_PATH,
-  GLOBAL_BODY_MAX_BYTES,
   GLOBAL_FILES_DOMAIN,
   GLOBAL_FILES_TABLE,
   MemoryGlobalStore,
   ensureStorageDomains,
-  globalFilePath,
-  globalRemovalTarget,
-  isGlobalSkillName,
+  storageGlobalPort,
   storageGlobalStore,
 } from '#dsh-grimoire/storage/global'
 
@@ -70,8 +67,8 @@ async function failureOf(write: Promise<unknown>): Promise<unknown> {
 }
 
 /**
- * The global store: the path whitelist, both implementations, the domain opener,
- * and the structural seam that finds an open `grimoire_files` domain.
+ * The global store: both implementations, the domain opener, the core port, and
+ * the structural seam that finds an open `grimoire_files` domain.
  *
  * The seam is the part worth pinning down: this package resolves dsh's
  * storage-domain facility through `ctx.get` and never imports it, so the tests
@@ -81,43 +78,6 @@ async function failureOf(write: Promise<unknown>): Promise<unknown> {
  * view turns into `storage_unavailable`; nothing here ever answers from a local
  * file or an in-memory shadow.
  */
-describe('global path whitelist', () => {
-  it('accepts exactly the rules file and one skill manifest', () => {
-    for (const path of [GLOBAL_AGENTS_PATH, 'skills/report/SKILL.md', 'skills/a.b-c_1/SKILL.md']) {
-      expect(globalFilePath(path)).toBe(path)
-    }
-  })
-
-  it('rejects every other path shape', () => {
-    for (const path of [
-      '',
-      '/AGENTS.md',
-      'agents.md',
-      'AGENTS.MD',
-      'notes.md',
-      'AGENTS.md/x',
-      'skills/report',
-      'skills/report/README.md',
-      'skills/report/SKILL.md.bak',
-      'skills/SKILL.md',
-      'skills//SKILL.md',
-      'skills/Bad/SKILL.md',
-      'skills/a b/SKILL.md',
-      'skills/a/b/SKILL.md',
-      'skills/./SKILL.md',
-      'skills/../SKILL.md',
-    ]) {
-      expect(globalFilePath(path)).toBeUndefined()
-    }
-  })
-
-  it('keeps skill names inside the resource alphabet', () => {
-    for (const name of ['report', 'a.b-c_1', '-']) expect(isGlobalSkillName(name)).toBe(true)
-    for (const name of ['', 'Report', 'a b', '.', '..', 'a/b'])
-      expect(isGlobalSkillName(name)).toBe(false)
-  })
-})
-
 describe('memory global store', () => {
   it('lists and reads the seeded files by byte length and version', async () => {
     const store = new MemoryGlobalStore([
@@ -538,19 +498,59 @@ describe('ensureStorageDomains', () => {
   })
 })
 
-describe('global removal targets', () => {
-  it('names the rules file or a whole skill, and nothing else', () => {
-    expect(globalRemovalTarget(GLOBAL_AGENTS_PATH)).toEqual({
-      kind: 'file',
-      key: GLOBAL_AGENTS_PATH,
+describe('global port', () => {
+  it('reports storage unavailable when no domain is open', async () => {
+    const port = storageGlobalPort({})
+    await expect(port.list()).rejects.toMatchObject({
+      code: 'path_invalid',
+      data: { reason: 'storage_unavailable' },
     })
-    expect(globalRemovalTarget('skills/report')).toEqual({
-      kind: 'skill',
-      name: 'report',
-      prefix: 'skills/report/',
+  })
+
+  it('maps files, versions, guarded writes and removals through the core port', async () => {
+    const records = new Map<string, unknown>([
+      [GLOBAL_AGENTS_PATH, { body: '# rules\n', updatedAt: 5 }],
+    ])
+    const port = storageGlobalPort(contextWith(tableOf(records)))
+
+    expect(await port.list()).toEqual([{ file: GLOBAL_AGENTS_PATH, bytes: 8, updatedAt: 5 }])
+    await expect(port.read(GLOBAL_AGENTS_PATH)).resolves.toEqual({
+      body: '# rules\n',
+      updatedAt: 5,
     })
-    for (const path of ['', 'skills/report/SKILL.md', 'skills/Bad', 'notes.md', 'skills/a/b']) {
-      expect(globalRemovalTarget(path)).toBeUndefined()
-    }
+    await expect(port.read('notes.md')).rejects.toMatchObject({
+      code: 'path_invalid',
+      data: { reason: 'not_found' },
+    })
+
+    const written = await port.write(GLOBAL_AGENTS_PATH, 'new\n', '5')
+    expect(written.updatedAt).toBeGreaterThan(5)
+    await expect(port.write(GLOBAL_AGENTS_PATH, 'stale\n', '5')).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version' },
+    })
+
+    let seen: string | undefined
+    await port.delete(GLOBAL_AGENTS_PATH, (file) => {
+      seen = file
+      return String(written.updatedAt)
+    })
+    expect(seen).toBe(GLOBAL_AGENTS_PATH)
+    await expect(port.read(GLOBAL_AGENTS_PATH)).rejects.toMatchObject({
+      code: 'path_invalid',
+      data: { reason: 'not_found' },
+    })
+  })
+
+  it('removes a stored skill manifest through the core port', async () => {
+    const records = new Map<string, unknown>([
+      ['skills/report/SKILL.md', { body: 'old report', updatedAt: 5 }],
+      ['skills/other/SKILL.md', { body: 'other', updatedAt: 7 }],
+    ])
+    const port = storageGlobalPort(contextWith(tableOf(records)))
+
+    await port.delete('skills/report/SKILL.md')
+    expect(records.has('skills/report/SKILL.md')).toBe(false)
+    expect(records.get('skills/other/SKILL.md')).toEqual({ body: 'other', updatedAt: 7 })
   })
 })

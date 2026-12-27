@@ -253,13 +253,17 @@ export interface LspSource {
   query(scope: Scope, op: LspOp, input: LspInput): Promise<Produced>
 }
 
-/** The dsh-side global layer. */
+/** The global virtual layer, addressed by its own file and removal rules. */
 export interface GlobalSource {
   /** List one virtual directory; `.` or an absent prefix lists the root. */
   list(prefix?: string, selector?: readonly string[]): Promise<Produced>
+  /** Read one stored file (`AGENTS.md` or a skill manifest). */
   read(file: string, selector?: readonly string[]): Promise<Produced>
+  /** Write one stored file (`AGENTS.md` or a skill manifest). */
   write(file: string, body: string): Promise<Produced>
+  /** Edit one stored file (`AGENTS.md` or a skill manifest). */
   edit(file: string, op: EditOp): Promise<Produced>
+  /** Delete one removal unit: the rules file or a whole skill directory. */
   delete(file: string): Promise<Produced>
 }
 

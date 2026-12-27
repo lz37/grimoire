@@ -733,11 +733,12 @@ describe('target program SDK', () => {
 
       await store.write(path.path, 'fresh incarnation')
       await expect(run('fs.readFile', path, target)).resolves.toBe('fresh incarnation')
-      const directory = `skills/evidence/${'segment/'.repeat(500)}`
-      const distinct = Math.ceil(MAX_PROGRAM_BYTES / (2 * directory.length))
+      const skill = `evidence-${'s'.repeat(4000)}`
+      const firstEvidence = `skills/${skill}-0/SKILL.md`
+      const distinct = Math.ceil(MAX_PROGRAM_BYTES / (2 * firstEvidence.length))
       await Promise.all(
-        Array.from({ length: distinct }, (_, i) =>
-          run('fs.readFile', { path: `${directory}${i}.md` }, target),
+        Array.from({ length: distinct }, (_, index) =>
+          run('fs.readFile', { path: `skills/${skill}-${String(index)}/SKILL.md` }, target),
         ),
       )
       await expect(run('fs.rm', path, target)).rejects.toMatchObject({

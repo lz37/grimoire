@@ -582,7 +582,7 @@ describe('global source', () => {
 
   it('continues after the default directory window and keeps authored text', async () => {
     const files = Array.from({ length: 2001 }, (_, index) => ({
-      file: `f${String(index + 1).padStart(4, '0')}.md`,
+      file: `skills/f${String(index + 1).padStart(4, '0')}/SKILL.md`,
       bytes: 1,
       updatedAt: 1,
     }))
@@ -601,7 +601,7 @@ describe('global source', () => {
       next_selector: ['folded:2001-2003'],
     })
 
-    const page = await source.read('f0001.md', ['2-3', 'raw'])
+    const page = await source.read('skills/f0001/SKILL.md', ['2-3', 'raw'])
     expect(page.text).toBe('b\nc')
     expect(page.value).toMatchObject({
       total_lines: 3,
@@ -616,24 +616,24 @@ describe('global source', () => {
       ...store(),
       read,
       list: async () => [
-        { file: 'skills/z.md', bytes: 7, updatedAt: 1 },
+        { file: 'skills/z/SKILL.md', bytes: 7, updatedAt: 1 },
         { file: 'AGENTS.md', bytes: 5, updatedAt: 1 },
-        { file: 'skills/a.md', bytes: 7, updatedAt: 1 },
+        { file: 'skills/a/SKILL.md', bytes: 7, updatedAt: 1 },
       ],
     })
     const first = await source.list('skills/', ['3'])
     expect(first.value).toMatchObject({
-      files: [{ file: 'skills/a.md' }],
+      files: [{ file: 'skills/a/SKILL.md' }],
       total: 2,
       next_selector: ['4-4'],
     })
     expect(first.text).toBe(
-      '3:| skills/a.md | file | 7 B |\nnext: read { target: "global", path: "skills/", selector: ["4-4"] }',
+      '3:| skills/a/SKILL.md | file | 7 B |\nnext: read { target: "global", path: "skills/", selector: ["4-4"] }',
     )
     const next = await source.list('skills/', ['4-4'])
-    expect(next.value).toMatchObject({ files: [{ file: 'skills/z.md' }], truncated: false })
+    expect(next.value).toMatchObject({ files: [{ file: 'skills/z/SKILL.md' }], truncated: false })
     const copied = await source.read(textOf(next).split('|')[1].trim(), ['raw'])
-    expect(read).toHaveBeenCalledWith('skills/z.md')
+    expect(read).toHaveBeenCalledWith('skills/z/SKILL.md')
     expect(copied.text).toBe('# Body')
   })
 
@@ -645,7 +645,7 @@ describe('global source', () => {
       write: async () => ({ updatedAt: 1 }),
       delete: async () => {},
     })
-    const page = await source.read('README.md')
+    const page = await source.read('AGENTS.md')
     expect(page.value).toMatchObject({ total_lines: 1, truncated: false })
     const text = textOf(page)
     expect(text.startsWith('1:')).toBe(true)

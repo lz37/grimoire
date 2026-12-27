@@ -1,20 +1,13 @@
 import { imagePort } from 'arcanist'
-import { METHOD_FS_EDIT, METHOD_FS_WRITE, METHOD_WORKSPACE_OPEN, SigilError } from 'sigil'
+import { METHOD_FS_EDIT, METHOD_FS_WRITE, METHOD_WORKSPACE_OPEN } from 'sigil'
 
 import { dshImageStore } from '#dsh-grimoire/host/attachments'
-import {
-  GLOBAL_REMOVE_MAX_KEYS,
-  GLOBAL_SKILL_FILE,
-  globalRemovalTarget,
-  globalStorageUnavailable,
-  storageGlobalStore,
-} from '#dsh-grimoire/storage/global'
+import { storageGlobalPort } from '#dsh-grimoire/storage/global'
 
 import type { Context } from '@deepseek-ai/cordis'
 import type {
   AdviceProvider,
   AgentAccessStore,
-  GlobalStorePort,
   HostMcpPort,
   HostResultPort,
   ResultIndexStore,
@@ -114,69 +107,6 @@ function registryPort(hub: SigilHub): NodeRegistryPort {
   }
 }
 
-/** The global layer, resolved per call so a late-mounted domain is reachable. */
-function globalPort(ctx: Context): GlobalStorePort {
-  const store = () => {
-    const opened = storageGlobalStore(ctx)
-    if (opened === undefined) throw globalStorageUnavailable('the global layer')
-    return opened
-  }
-  return {
-    async list() {
-      const rows = await store().list('')
-      return rows.map((row) => ({
-        file: row.path,
-        bytes: row.bytes,
-        updatedAt: Number(row.version),
-      }))
-    },
-    async read(file) {
-      const found = await store().read(file)
-      if (found === undefined) {
-        throw new SigilError('path_invalid', `global file ${file} is not stored`, {
-          data: { reason: 'not_found' },
-        })
-      }
-      return { body: found.body, updatedAt: Number(found.version) }
-    },
-    async write(file, body, expected) {
-      const written = await store().write(file, body, expected)
-      return { updatedAt: Number(written.version) }
-    },
-    async delete(file, proofFor) {
-      const global = store()
-      const target = globalRemovalTarget(file)
-      if (target === undefined) {
-        throw new SigilError('path_invalid', `global file ${file} is not a removable path`, {
-          data: { reason: 'not_found' },
-        })
-      }
-      if (proofFor !== undefined) {
-        // The manifest is the only file key the global skill namespace supports.
-        const key = target.kind === 'file' ? target.key : `${target.prefix}${GLOBAL_SKILL_FILE}`
-        await global.remove(key, proofFor(key))
-        return
-      }
-      if (target.kind === 'file') {
-        await global.remove(target.key)
-        return
-      }
-      const keys = await global.list(target.prefix)
-      if (keys.length > GLOBAL_REMOVE_MAX_KEYS) {
-        throw new SigilError(
-          'path_invalid',
-          `skill ${target.name} has ${keys.length} files, above the ${GLOBAL_REMOVE_MAX_KEYS}-file removal budget`,
-          { data: { reason: 'too_many_entries' } },
-        )
-      }
-      for (const key of keys) {
-        // oxlint-disable-next-line no-await-in-loop -- A failed removal must not start later removals.
-        await global.remove(key.path)
-      }
-    },
-  }
-}
-
 /**
  * Build the one runtime-port set the host hands to arcanist.
  *
@@ -211,7 +141,7 @@ export function buildPorts(ctx: Context, hub: SigilHub, options: HostPortOptions
     access: options.access,
     rpc,
     registry: registryPort(hub),
-    global: globalPort(ctx),
+    global: storageGlobalPort(ctx),
     image: {
       read: (scope, path, readOptions) => {
         const store = dshImageStore(ctx)

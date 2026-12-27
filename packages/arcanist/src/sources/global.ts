@@ -1,4 +1,13 @@
 import { CoreError } from '#arcanist/domain/errors'
+import {
+  GLOBAL_BODY_MAX_BYTES,
+  GLOBAL_REMOVE_MAX_KEYS,
+  GLOBAL_ROOT,
+  globalBodyRefusal,
+  globalFilePath,
+  globalRemovalFile,
+  globalRemovalTarget,
+} from '#arcanist/domain/global'
 import { MemoryObservationStore } from '#arcanist/ports/types'
 import { programFs } from '#arcanist/program/context'
 import { continuation, pageFields, pageText, textProduced } from '#arcanist/render/text'
@@ -11,6 +20,7 @@ import { programOf, withProgram } from '#arcanist/tools/produced'
 import type { FsListEntry } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
+import type { GlobalRemovalTarget } from '#arcanist/domain/global'
 import type { Scope } from '#arcanist/domain/scope'
 import type { GlobalStorePort, ObservationStore } from '#arcanist/ports/types'
 import type { GlobalSource } from '#arcanist/sources/types'
@@ -24,6 +34,46 @@ function globalVersion(updatedAt: number): string {
   return String(updatedAt)
 }
 
+/** Refuse a file address the global layer does not store. */
+function requireGlobalFile(file: string): void {
+  if (globalFilePath(file) !== undefined) return
+  throw new CoreError('path_invalid', `global file ${file} is not stored`, {
+    reason: 'not_found',
+  })
+}
+
+/** Refuse a write address the global layer does not store. */
+function requireGlobalWritePath(file: string): void {
+  if (globalFilePath(file) !== undefined) return
+  throw new CoreError(
+    'path_invalid',
+    `${JSON.stringify(file)} is not a writable path in ${GLOBAL_ROOT}`,
+  )
+}
+
+/** Refuse a body above the layer's write cap before it reaches storage. */
+function requireGlobalBodyFits(file: string, body: string): void {
+  const oversize = globalBodyRefusal(file, body)
+  if (oversize === undefined) return
+  const path = `${GLOBAL_ROOT}/${file}`
+  throw new CoreError(
+    'path_invalid',
+    `${path} would hold ${oversize.bytes} bytes; a global file is at most ${GLOBAL_BODY_MAX_BYTES} bytes`,
+    { reason: 'body_too_large', path, bytes: oversize.bytes },
+  )
+}
+
+/** Refuse a removal address that names no removal unit. */
+function requireGlobalRemovalTarget(file: string): GlobalRemovalTarget {
+  const target = globalRemovalTarget(file)
+  if (target === undefined) {
+    throw new CoreError('path_invalid', `global file ${file} is not a removable path`, {
+      reason: 'not_found',
+    })
+  }
+  return target
+}
+
 function occurrences(haystack: string, needle: string): number {
   if (needle.length === 0) return 0
   let count = 0
@@ -35,7 +85,7 @@ function occurrences(haystack: string, needle: string): number {
   return count
 }
 
-/** The dsh-side global layer over a key/value store port. */
+/** The global layer over a key/value store port. */
 export function globalSource(
   store: GlobalStorePort,
   call?: CallContext,
@@ -93,6 +143,7 @@ export function globalSource(
       )
     },
     async read(file, selector) {
+      requireGlobalFile(file)
       const row = await store.read(file)
       const program = programOf(row.body, call?.program?.maxBytes)
       if (sdk?.read === 'file') {
@@ -126,6 +177,8 @@ export function globalSource(
     },
     async write(file, body) {
       const expected = programVersion(observations, GLOBAL_SCOPE, file, call)
+      requireGlobalWritePath(file)
+      requireGlobalBodyFits(file, body)
       const row =
         expected === undefined
           ? await store.write(file, body)
@@ -135,6 +188,7 @@ export function globalSource(
     },
     async edit(file, op) {
       const expected = programVersion(observations, GLOBAL_SCOPE, file, call)
+      requireGlobalFile(file)
       const row = await store.read(file)
       if (expected !== undefined) {
         const current = globalVersion(row.updatedAt)
@@ -156,6 +210,7 @@ export function globalSource(
       const next = op.replaceAll
         ? row.body.split(op.oldString).join(op.newString)
         : row.body.replace(op.oldString, op.newString)
+      requireGlobalBodyFits(file, next)
       const written =
         expected === undefined
           ? await store.write(file, next)
@@ -167,32 +222,48 @@ export function globalSource(
       )
     },
     async delete(file) {
+      const target = requireGlobalRemovalTarget(file)
       const removal = sdk?.removal
       if (removal !== undefined) {
+        const key = globalRemovalFile(target)
         let removed: string | undefined
-        await store.delete(file, (key) => {
-          const expected = removal.versionFor(key)
+        await store.delete(key, (storageKey) => {
+          const expected = removal.versionFor(storageKey)
           if (expected === undefined) {
-            throw new CoreError('precondition_failed', `read ${key} before removing it`, {
+            throw new CoreError('precondition_failed', `read ${storageKey} before removing it`, {
               reason: 'not_observed',
-              path: key,
+              path: storageKey,
             })
           }
-          removed = key
+          removed = storageKey
           return expected
         })
         if (removed !== undefined) observations.record(GLOBAL_SCOPE, removed, null)
         return textProduced({ file, deleted: true }, `deleted ${file}`)
       }
-      // A delete may remove a unit (one file, or a skill directory's real
-      // SKILL.md key). Remember every stored key that disappears before the
-      // port drops it, so a later same-Agent guarded create sees absence for
-      // the key it names rather than a stale pre-delete version.
-      const prefix = file.endsWith('/') ? file : `${file}/`
-      const removed = (await store.list()).filter(
-        (row) => row.file === file || row.file.startsWith(prefix),
+      // A delete may remove a unit (one file, or a whole skill directory).
+      // Remember every stored key that disappears before the port drops it, so
+      // a later same-Agent guarded create sees absence for the key it names
+      // rather than a stale pre-delete version.
+      const all = await store.list()
+      const removed = all.filter((row) =>
+        target.kind === 'file' ? row.file === target.path : row.file.startsWith(target.prefix),
       )
-      await store.delete(file)
+      if (target.kind === 'file') {
+        await store.delete(target.path)
+      } else {
+        if (removed.length > GLOBAL_REMOVE_MAX_KEYS) {
+          throw new CoreError(
+            'path_invalid',
+            `skill ${target.name} has ${removed.length} files, above the ${GLOBAL_REMOVE_MAX_KEYS}-file removal budget`,
+            { reason: 'too_many_entries' },
+          )
+        }
+        for (const row of removed) {
+          // oxlint-disable-next-line no-await-in-loop -- A failed removal must not start later removals.
+          await store.delete(row.file)
+        }
+      }
       observations.record(GLOBAL_SCOPE, file, null)
       for (const row of removed) observations.record(GLOBAL_SCOPE, row.file, null)
       return textProduced({ file, deleted: true }, `deleted ${file}`)
