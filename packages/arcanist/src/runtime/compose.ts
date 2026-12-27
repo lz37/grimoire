@@ -356,6 +356,7 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
     checkMemory: (agentId, binding) => checkMemory(ports, catalog, agentId, binding),
     registerProgramResult: (agent, id, facts) =>
       results.register(agent, { target: 'global' }, id, facts),
+    canReuseProgramResult: (agent, path) => results.canReuse(agent, path),
     finishJob: (agent, node, nodeId, job, workspace) =>
       results.finishJob(agent, node, nodeId, job, workspace),
     forgetNodeId: (nodeId) => catalog.clearNodeId(nodeId),

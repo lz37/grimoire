@@ -17,7 +17,12 @@ import { CoreError } from '#arcanist/domain/errors'
 import { formatTarget } from '#arcanist/domain/target'
 import { withPendingConfig } from '#arcanist/render/config-changes'
 import { continuation, pageText, textProduced } from '#arcanist/render/text'
-import { placeTarget, storedHint, storedReceipt } from '#arcanist/sources/result'
+import {
+  completeStoredBody,
+  placeTarget,
+  storedHint,
+  storedReceipt,
+} from '#arcanist/sources/result'
 import { withProgram } from '#arcanist/tools/produced'
 
 import type {
@@ -39,7 +44,7 @@ import type { HostMcpPort, RpcPort } from '#arcanist/ports/types'
 import type { RegisterResult } from '#arcanist/sources/result'
 import type { McpSource, ResultPlace } from '#arcanist/sources/types'
 import type { Execution } from '#arcanist/tools/outcome'
-import type { Produced } from '#arcanist/tools/produced'
+import type { Produced, ProgramData } from '#arcanist/tools/produced'
 
 function recordOf(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -183,9 +188,23 @@ function boundedMcpText(tail: string, notes: readonly string[], isError: boolean
   return composeText(previewOf(start), notes)
 }
 
+/** Only a single stored text block can represent the entire MCP body. */
+function singleStoredText(
+  program: ProgramData | undefined,
+  parts: readonly FactPart[],
+): string | undefined {
+  if (program?.status !== 'complete' || parts.length !== 1) return
+  const [fact] = parts
+  if (fact.kind !== 'text' || !fact.stored) return
+  const content = recordOf(program.value)?.['content']
+  const block = Array.isArray(content) && content.length === 1 ? recordOf(content[0]) : undefined
+  return block?.['type'] === 'text' && typeof block['text'] === 'string' ? block['text'] : undefined
+}
+
 /** One bounded dynamic answer: the upstream value when it fit, the summary when it did not. */
 function bounded(
   result: McpResult,
+  program: ProgramData | undefined,
   place: ResultPlace,
   server: string,
   tool: string,
@@ -235,13 +254,18 @@ function bounded(
   if (skipped !== undefined) notes.push(skipped)
   notes.push(...factsNotes(facts, receipt))
   const tail = summary.result.endsWith('\n') ? summary.result.slice(0, -1) : summary.result
-  return callAnswer(summary, boundedMcpText(tail, notes, summary.isError === true), {
+  const answer = callAnswer(summary, boundedMcpText(tail, notes, summary.isError === true), {
     target,
     server,
     tool,
     facts,
     ...receipt,
   })
+  const body =
+    receipt.stored !== undefined && completeStoredBody(facts)
+      ? singleStoredText(program, summary.parts)
+      : undefined
+  return body === undefined ? answer : { ...answer, programReceipt: { body } }
 }
 
 /**
@@ -486,7 +510,9 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterR
         options === undefined
           ? await rpc.request<McpResult>(current.node, METHOD_MCP_CALL, params)
           : await rpc.request<McpResult>(current.node, METHOD_MCP_CALL, params, options)
-      return withProgram(result, (display) => bounded(display, current, server, tool, register))
+      return withProgram(result, (display, program) =>
+        bounded(display, program, current, server, tool, register),
+      )
     },
 
     async resource(scope, server, uri, selector) {
@@ -613,8 +639,8 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterR
       const result = await hostOf(host).call(server, tool, args, options)
       // A host overflow is the same envelope: the tail, its block facts and a
       // result continuation owned by the host provider.
-      return withProgram(result, (display) =>
-        bounded(display, { kind: 'global' }, server, tool, register),
+      return withProgram(result, (display, program) =>
+        bounded(display, program, { kind: 'global' }, server, tool, register),
       )
     },
   }

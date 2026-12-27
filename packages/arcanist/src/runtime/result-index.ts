@@ -346,6 +346,23 @@ export class ResultIndex {
     return { entry, place }
   }
 
+  /** Reuse needs a currently readable sealed result, not just an offline listing. */
+  canReuse(agent: string, path: string): boolean {
+    if (this.#ports.access.get(agent) === undefined) return false
+    try {
+      const { entry, place } = this.resolve(agent, path)
+      if (!entry.closed) return false
+      if ('kind' in place) return this.#ports.hostResults !== undefined
+      // Without an admission view, resolve itself required the live store proof.
+      return (
+        this.#ports.registry.onlineGeneration === undefined || this.#generation(entry) !== undefined
+      )
+    } catch (error) {
+      if (error instanceof CoreError && error.code === 'gone') return false
+      throw error
+    }
+  }
+
   /** Re-read the latest metadata after I/O: another completion may have won. */
   observe(agent: string, entry: ResultEntry, facts: ResultFacts | undefined): void {
     const rows = this.#load(agent)

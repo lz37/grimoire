@@ -268,6 +268,7 @@ function projectOutcome(contract: ToolContract, produced: Produced): Produced {
   return {
     value: produced.value,
     ...(produced.program === undefined ? {} : { program: produced.program }),
+    ...(produced.programReceipt === undefined ? {} : { programReceipt: produced.programReceipt }),
     ...(produced.execution === undefined ? {} : { execution: produced.execution }),
     ...(produced.text === undefined ? {} : { text: produced.text }),
     ...(produced.parts === undefined ? {} : { parts: produced.parts }),
@@ -311,13 +312,13 @@ function recoveryFor(adapter: string, error: unknown, failure: CoreError): Execu
   if (isSigilError(error) && error.delivery === 'unsent') return 'not_dispatched'
   if (isSigilError(error) && error.delivery === 'sent') return 'unknown'
   const data = isRecord(failure.data) ? failure.data : undefined
-  if (
-    failure.code === 'gone' &&
-    adapter === 'mcp.tool_call' &&
-    data?.reason === 'result_unavailable'
-  ) {
-    if (data.execution_completed === true) return 'read_only'
-    if (error instanceof CoreError) return 'not_dispatched'
+  if (failure.code === 'gone' && data?.reason === 'result_unavailable') {
+    if (
+      (adapter === 'mcp.tool_call' || adapter === 'shell.run') &&
+      data.execution_completed === true
+    )
+      return 'read_only'
+    if (adapter === 'mcp.tool_call' && error instanceof CoreError) return 'not_dispatched'
   }
   if (
     failure.code === 'timeout' &&

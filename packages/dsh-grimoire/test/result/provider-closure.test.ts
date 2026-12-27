@@ -10,8 +10,10 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { ProgramRunReceipts } from 'arcanist'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { RunOutput } from '#dsh-grimoire/kernel/receipts'
 import {
   PROGRAM_INLINE_BYTES,
   createHostResultProvider,
@@ -96,6 +98,44 @@ describe('foreground stream closure', () => {
       provider.close()
     }
   })
+
+  it.each(['spill', 'append', 'seal'])(
+    'never publishes a usable Code Mode address when %s fails',
+    async (phase) => {
+      const provider = createHostResultProvider({ path: freshRoot(), log: { warn: () => {} } })
+      const registerProgramResult = vi.fn(() => 'c'.repeat(32))
+      const call = { agentId: 'agent-a', signal: new AbortController().signal, log: () => {} }
+      const output = new RunOutput({ registerProgramResult }, call, provider)
+      const receipts = new ProgramRunReceipts(PROGRAM_INLINE_BYTES, () => false)
+      try {
+        fsControl.failOpens = phase === 'spill'
+        output.append('first line\n' + 'y'.repeat(PROGRAM_INLINE_BYTES + 1) + '\n')
+        fsControl.failOpens = false
+        fsControl.failWrites = phase !== 'spill'
+        if (phase === 'append') {
+          output.append('another complete line\n')
+          fsControl.failWrites = false
+        }
+
+        const result = receipts.finish({ streamed: true }, output.received, (text, complete) =>
+          output.publish(text, complete),
+        )
+        expect(result.value).toEqual({ stored: false })
+        expect(result.execution).toEqual({
+          target: 'code_mode',
+          storageError: 'result_unavailable',
+          recovery: 'read_only',
+        })
+        expect(result.text).toContain('Do not repeat the operation.')
+        expect(result.text).not.toContain('read { target: "result"')
+        expect(registerProgramResult).not.toHaveBeenCalled()
+        fsControl.failWrites = false
+        expect((await provider.list('agent-a')).results.some((row) => row.closed)).toBe(false)
+      } finally {
+        provider.close()
+      }
+    },
+  )
 
   it('throws from storeProgramOutput when the spill cannot be created', async () => {
     const warnings: string[] = []

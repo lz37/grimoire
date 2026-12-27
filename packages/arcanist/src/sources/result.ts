@@ -41,6 +41,52 @@ export function storedReceipt(
     : { stored: { target: 'result', path, selector } }
 }
 
+type BodyCompleteness = Pick<
+  NonNullable<Execution['facts']>,
+  'source_complete' | 'head_dropped' | 'partial_first_line' | 'incomplete_reason'
+>
+
+/** A registered body can be offered for reuse only if nothing was lost. */
+export function completeStoredBody(facts: BodyCompleteness): boolean {
+  return (
+    facts.source_complete &&
+    !facts.head_dropped &&
+    !facts.partial_first_line &&
+    facts.incomplete_reason === undefined
+  )
+}
+
+/** The registered path and retention facts a host provides for a sealed program body. */
+export interface ProgramResultPublication {
+  readonly path: string
+  readonly body: Pick<ResultFacts, 'bytes' | 'lines'> & BodyCompleteness
+}
+
+export function programOutputReceipt(
+  bytes: number,
+  publication: ProgramResultPublication | undefined,
+): Execution {
+  const target = 'code_mode'
+  if (publication === undefined)
+    return { target, storageError: 'result_unavailable', recovery: 'read_only' }
+  const { path, body } = publication
+  return {
+    target,
+    stored: { target: 'result', path, selector: [body.head_dropped ? '-200' : '1-200'] },
+    facts: {
+      bytes_seen: bytes,
+      bytes_kept: body.bytes,
+      total_lines: body.lines,
+      source_complete: body.source_complete,
+      head_dropped: body.head_dropped,
+      partial_first_line: body.partial_first_line,
+      ...(body.incomplete_reason === undefined
+        ? {}
+        : { incomplete_reason: body.incomplete_reason }),
+    },
+  }
+}
+
 export function storedHint(
   receipt: Pick<Execution, 'stored' | 'storageError'>,
   prefix = 'read with ',

@@ -5,6 +5,7 @@ export {
   programValue,
 } from '#arcanist/program/session'
 export type { ProgramRequest } from '#arcanist/program/session'
+export { ProgramRunReceipts } from '#arcanist/program/receipts'
 export type { CodeModeInput } from '#arcanist/operations/code-mode'
 export type { ShellChannel } from '#arcanist/sources/shell'
 export { CoreError } from '#arcanist/domain/errors'
@@ -163,7 +164,8 @@ export type {
   WorkspaceSummary,
 } from '#arcanist/ports/types'
 export { createArcanist } from '#arcanist/runtime/compose'
-export { resultReadContinuation, storedHint, storedPreview } from '#arcanist/sources/result'
+export { resultReadContinuation } from '#arcanist/sources/result'
+export type { ProgramResultPublication } from '#arcanist/sources/result'
 export type {
   Arcanist,
   ArcanistOptions,

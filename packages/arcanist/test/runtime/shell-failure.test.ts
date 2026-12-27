@@ -173,6 +173,20 @@ describe('foreground shell failure recovery', () => {
     expect(produced.text).not.toMatch(/rerun/i)
   })
 
+  it('reports failed storage after execution without publishing a result or implying replay', async () => {
+    const { produced, upstream } = await callShell(
+      new SigilError('gone', 'the shell command ran but its result could not be stored', {
+        delivery: 'answered',
+        data: { reason: 'result_unavailable', execution_completed: true },
+      }),
+    )
+    expect(upstream()).toBe(1)
+    expect(produced.isError).toBe(true)
+    expect(produced.execution).toEqual({ target: 'node:dev', recovery: 'read_only' })
+    expect(produced.text).toContain('do not repeat the operation')
+    expect(produced.text).not.toContain('read { target: "result"')
+  })
+
   it('keeps an inline answered wait failure without inventing a result receipt', async () => {
     const registrations: string[] = []
     const register: RegisterResult = (_place, id) => {

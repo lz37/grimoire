@@ -25,8 +25,9 @@ Keep host services independent of which tools an Agent sees.
   semantics in [the Rust core](../../crates/result-core/AGENTS.md).
 - Own Code Mode process launch, bounded framing, queues, state-loss notices and
   result publication in the host [worker](src/kernel/worker.ts) and
-  [pool](src/kernel/pool.ts). Keep guest execution in Familiar and tool dispatch
-  in Arcanist. Do not tie a Kernel's lifetime to a mode mount or a single tool
+  [pool](src/kernel/pool.ts). Keep guest execution in Familiar. Arcanist owns tool
+  dispatch and decides whether an existing [receipt](../arcanist/src/program/receipts.ts)
+  can be reused. Do not tie a Kernel's lifetime to a mode mount or a single tool
   turn. See [Code Mode isolation](../../docs/development/decisions/0005-code-mode-isolation.md).
 
 Check preset and standard Agent behavior in [mode tests](test/mode.test.ts)

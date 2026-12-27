@@ -109,6 +109,8 @@ export interface Arcanist {
   checkMemory(agentId: string, binding: MemoryBinding): void
   /** Register only bodies produced by the trusted host for this Agent. */
   registerProgramResult(agent: string, id: string, facts: ResultFacts): string | undefined
+  /** Revalidate the owner's stored address without reading or touching the body. */
+  canReuseProgramResult(agent: string, path: string): boolean
   /** A completion updates a previously admitted job; it cannot mint a new address. */
   finishJob(
     agent: string,

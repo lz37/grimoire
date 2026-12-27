@@ -1,11 +1,12 @@
-import { ProgramSession, programValue } from 'arcanist'
+import { ProgramRunReceipts, ProgramSession, programValue } from 'arcanist'
 import { describeError, MAX_PROGRAM_BYTES } from 'sigil'
 
 import { dispatchEvent } from '#dsh-grimoire/host/dispatch-events'
 import { programBudget } from '#dsh-grimoire/kernel/budget'
-import { RunReceipts } from '#dsh-grimoire/kernel/receipts'
+import { RunOutput } from '#dsh-grimoire/kernel/receipts'
 import { KernelWorker } from '#dsh-grimoire/kernel/worker'
 import { renderSchema } from '#dsh-grimoire/mcp/schema'
+import { PROGRAM_INLINE_BYTES } from '#dsh-grimoire/result/index'
 
 import type { Arcanist, CallContext, CodeModeInput, Produced } from 'arcanist'
 
@@ -211,7 +212,10 @@ export class KernelPool {
     }
     const worker = slot.worker
     const sdk = slot.sdk!
-    const receipts = new RunReceipts(this.#core, call, this.#provider)
+    const receipts = new ProgramRunReceipts(PROGRAM_INLINE_BYTES, (path) =>
+      this.#core.canReuseProgramResult(call.agentId, path),
+    )
+    const outputBody = new RunOutput(this.#core, call, this.#provider)
     const { signal } = item.cancel
     const budget = programBudget(signal, this.#limits.concurrency)
     const inner = { ...call, signal, program: { budget, maxBytes: MAX_PROGRAM_BYTES } }
@@ -233,11 +237,11 @@ export class KernelPool {
             throw error
           }
           dispatchEvent('code-mode', req.method, req.target, req.args, output)
-          receipts.observe(req, output)
+          receipts.observe(req.method, output)
           return programValue(output)
         },
         () => budget.sealAdmission(),
-        (chunk) => receipts.append(chunk),
+        (chunk) => outputBody.append(chunk),
         methods,
       )
     } catch (error) {
@@ -272,7 +276,9 @@ export class KernelPool {
         }
       }
     }
-    return receipts.finish(result)
+    return receipts.finish(result, outputBody.received, (text, complete) =>
+      outputBody.publish(text, complete),
+    )
   }
 
   #stop(slot: Kernel): void {

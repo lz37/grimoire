@@ -2,7 +2,13 @@ import { DEFAULT_RESULT_BYTES, isSigilError, METHOD_SHELL_RUN, METHOD_SHELL_STAR
 
 import { CoreError } from '#arcanist/domain/errors'
 import { isJson, isRecord } from '#arcanist/domain/json'
-import { placeTarget, storedHint, storedPreview, storedReceipt } from '#arcanist/sources/result'
+import {
+  completeStoredBody,
+  placeTarget,
+  storedHint,
+  storedPreview,
+  storedReceipt,
+} from '#arcanist/sources/result'
 import { withProgram } from '#arcanist/tools/produced'
 
 import type { Facts, ShellRunResult, ShellStartResult, SigilError } from 'sigil'
@@ -141,6 +147,7 @@ function failedRun(
   return {
     value: { code: error.code, message: error.message, data: output.data },
     execution,
+    programReceipt: { facts: output.facts },
     isError: true,
     text: renderFailure(error, output, execution),
   }
@@ -192,6 +199,7 @@ export function shellSource(
         return {
           value: started,
           execution: { target, ...receipt },
+          programReceipt: { job: started.id },
           text: `started ${started.id} (${started.resolved_as})\n${storedHint(receipt)}`,
         }
       }
@@ -211,7 +219,7 @@ export function shellSource(
       } finally {
         channel?.close()
       }
-      return withProgram(result, (display) => {
+      return withProgram(result, (display, program) => {
         const { id, ...value } = display
         const execution: Execution =
           id === undefined
@@ -226,7 +234,22 @@ export function shellSource(
                   closed: true,
                 }),
               }
-        return { value: value as Json, text: render(display, execution), execution }
+        // Shell's capture and storage read the same bytes from both pipes. A
+        // stdout-only return cannot represent a body that also has stderr.
+        const raw =
+          execution.stored !== undefined &&
+          completeStoredBody(value.facts) &&
+          program?.status === 'complete' &&
+          isRecord(program.value)
+            ? program.value
+            : undefined
+        const body = raw?.stderr === '' && typeof raw.stdout === 'string' ? raw.stdout : undefined
+        return {
+          value: value as Json,
+          text: render(display, execution),
+          execution,
+          programReceipt: { facts: value.facts, ...(body === undefined ? {} : { body }) },
+        }
       })
     },
   }

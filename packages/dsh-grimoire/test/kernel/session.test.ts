@@ -290,7 +290,7 @@ describe('Code Mode through the installed agent tool', () => {
               ? {
                   id: '1234-2',
                   resolved_as: 'bash',
-                  facts: { ...facts, bytes_seen: 60_000, bytes_kept: 60_000 },
+                  facts: { ...facts, bytes_seen: 60_000, bytes_kept: 64_000 },
                   tail: { stdout: 'tail', stderr: '' },
                   program: {
                     status: 'complete',
