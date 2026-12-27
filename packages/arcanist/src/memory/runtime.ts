@@ -5,6 +5,7 @@ import { isRecord } from '#arcanist/domain/json'
 import { formatTarget } from '#arcanist/domain/target'
 import { ProjectBindings, unavailable } from '#arcanist/memory/binding'
 import { MemoryContext } from '#arcanist/memory/context'
+import { memoryRequestAccess } from '#arcanist/memory/visibility'
 
 import type {
   LegendContext,
@@ -17,6 +18,7 @@ import type {
 import type { AgentAccessStore } from '#arcanist/domain/access'
 import type { BindingPorts, ProjectBinding } from '#arcanist/memory/binding'
 import type { MemoryMessage, Selection } from '#arcanist/memory/context'
+import type { MemoryRole } from '#arcanist/memory/visibility'
 import type { MemoryBinding, MemoryCall, MemoryPort } from '#arcanist/ports/memory'
 import type { Arcanist } from '#arcanist/runtime/types'
 
@@ -125,7 +127,7 @@ export class MemoryRuntime implements MemoryPort {
     }
   }
 
-  role(agentId: string): 'reader' | 'writer' {
+  role(agentId: string): Exclude<MemoryRole, 'off'> {
     return this.#host.isRoot(agentId) ? 'writer' : 'reader'
   }
 
@@ -182,7 +184,10 @@ export class MemoryRuntime implements MemoryPort {
     const authorize = () => {
       validate()
       call.check()
-      if ((canWrite || request.action !== 'recall') && !this.canWrite(agentId)) {
+      if (
+        (canWrite || memoryRequestAccess(request.action) === 'write') &&
+        !this.canWrite(agentId)
+      ) {
         throw new CoreError('target_denied', 'Only the root can change memory.')
       }
     }

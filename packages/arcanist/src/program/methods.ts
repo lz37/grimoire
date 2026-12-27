@@ -1,6 +1,8 @@
 import { CONTRACTS } from '#arcanist/contracts/catalog'
+import { memoryVisible } from '#arcanist/memory/visibility'
 
 import type { ContractParameters, TargetKind, ToolContract } from '#arcanist/contracts/types'
+import type { MemoryRole } from '#arcanist/memory/visibility'
 import type { MemoryBinding } from '#arcanist/ports/memory'
 
 export type Receiver = 'ws' | 'node' | 'global' | 'result'
@@ -20,16 +22,6 @@ export interface ProgramMethods {
   readonly targets?: Readonly<Record<string, readonly string[]>>
   /** Opaque per-target generation tokens captured by receivers at creation. */
   readonly tokens?: Readonly<Record<string, string>>
-}
-
-/** Memory contracts share the live Agent and target binding policy with direct tools. */
-export function isMemoryAdapter(adapter: string): boolean {
-  return adapter.startsWith('memory.')
-}
-
-/** Recall is the only memory action available to every role; the rest mutate memory. */
-export function isMemoryWriteAdapter(adapter: string): boolean {
-  return isMemoryAdapter(adapter) && adapter !== 'memory.recall'
 }
 
 const FS_METHODS: Record<string, readonly string[]> = {
@@ -148,42 +140,37 @@ export const RECEIVER_METHODS: Readonly<Record<Receiver, ReadonlyMap<string, Pro
   ]),
 }
 
+function visibleNames(receiver: Receiver, role: MemoryRole): string[] {
+  const result: string[] = []
+  for (const [name, { contract }] of RECEIVER_METHODS[receiver]) {
+    if (memoryVisible(role, contract.adapter)) result.push(name)
+  }
+  return result
+}
+
 /**
  * Project one Agent's method surface for the current prepared memory bindings.
  *
  * Non-memory members keep their contract-derived surface. Memory methods are
- * present only on exact prepared targets; recall is readable by every role and
- * the four mutations require host-confirmed write authority.
+ * present only on exact prepared targets and follow the shared role rule.
  */
 export function projectMethods(
   bindings: ReadonlyMap<string, MemoryBinding>,
   writable: boolean,
   tokens?: Readonly<Record<string, string>>,
 ): ProgramMethods {
-  const names = (receiver: Receiver, memory: boolean): string[] => {
-    const result: string[] = []
-    for (const [name, { contract }] of RECEIVER_METHODS[receiver]) {
-      if (!isMemoryAdapter(contract.adapter)) {
-        result.push(name)
-        continue
-      }
-      if (!memory) continue
-      if (isMemoryWriteAdapter(contract.adapter) && !writable) continue
-      result.push(name)
-    }
-    return result
-  }
+  const role: MemoryRole = writable ? 'writer' : 'reader'
   const targets: Record<string, string[]> = {}
   for (const [address, binding] of bindings) {
     const receiver: Exclude<Receiver, 'result'> =
       binding.target.kind === 'workspace' ? 'ws' : binding.target.kind
-    targets[address] = names(receiver, true)
+    targets[address] = visibleNames(receiver, role)
   }
   return {
-    ws: names('ws', false),
-    node: names('node', false),
-    global: names('global', false),
-    result: names('result', false),
+    ws: visibleNames('ws', 'off'),
+    node: visibleNames('node', 'off'),
+    global: visibleNames('global', 'off'),
+    result: visibleNames('result', 'off'),
     ...(Object.keys(targets).length === 0 ? {} : { targets }),
     ...(tokens === undefined || Object.keys(tokens).length === 0 ? {} : { tokens }),
   }

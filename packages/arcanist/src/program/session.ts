@@ -3,16 +3,10 @@ import { FS_WATCH_TTL_MS, MAX_PROGRAM_BYTES, REASON_WATCH_EXPIRED } from 'sigil'
 import { CoreError } from '#arcanist/domain/errors'
 import { isRecord } from '#arcanist/domain/json'
 import { formatTarget, parseTarget } from '#arcanist/domain/target'
+import { isMemoryAdapter, memoryVisible } from '#arcanist/memory/visibility'
 import { collectCatalog, sameOrigin, staleTarget } from '#arcanist/program/catalog'
 import { PROGRAM_FS } from '#arcanist/program/context'
-import {
-  DESCRIBE,
-  MCP_DESCRIBE,
-  RECEIVER_METHODS,
-  isMemoryAdapter,
-  isMemoryWriteAdapter,
-  projectMethods,
-} from '#arcanist/program/methods'
+import { DESCRIBE, MCP_DESCRIBE, RECEIVER_METHODS, projectMethods } from '#arcanist/program/methods'
 import { executeContract, validateArguments } from '#arcanist/tools/pipeline'
 import { programBytes, programOf } from '#arcanist/tools/produced'
 
@@ -413,11 +407,10 @@ export class ProgramSession {
   ): {
     readonly methods: ReadonlyMap<string, ProgramMethod>
     readonly binding?: MemoryBinding
-    readonly writable: boolean
     readonly stale: boolean
   } {
     if (receiver === 'result') {
-      return { methods: RECEIVER_METHODS.result, writable: false, stale: false }
+      return { methods: RECEIVER_METHODS.result, stale: false }
     }
     let memoryValid = true
     try {
@@ -441,21 +434,12 @@ export class ProgramSession {
         stale = resolved.stale
       }
     }
+    const role = binding === undefined ? 'off' : writable ? 'writer' : 'reader'
     const methods = new Map<string, ProgramMethod>()
     for (const [name, descriptor] of RECEIVER_METHODS[receiver]) {
-      const adapter = descriptor.contract.adapter
-      if (isMemoryAdapter(adapter)) {
-        if (binding === undefined) continue
-        if (isMemoryWriteAdapter(adapter) && !writable) continue
-      }
-      methods.set(name, descriptor)
+      if (memoryVisible(role, descriptor.contract.adapter)) methods.set(name, descriptor)
     }
-    return {
-      methods,
-      ...(binding === undefined ? {} : { binding }),
-      writable,
-      stale,
-    }
+    return { methods, ...(binding === undefined ? {} : { binding }), stale }
   }
 
   /** IDs are worker-internal and only released once their queued work drains. */
@@ -557,7 +541,8 @@ export class ProgramSession {
     if (kind !== 'result' && Object.hasOwn(args, 'selector')) {
       invalid('selector', 'display selectors are only allowed on result.read')
     }
-    if (isMemoryAdapter(staticDescriptor.contract.adapter) && Object.hasOwn(args, 'automatic')) {
+    const memoryMethod = isMemoryAdapter(staticDescriptor.contract.adapter)
+    if (memoryMethod && Object.hasOwn(args, 'automatic')) {
       invalid('automatic', 'automatic recall is host-internal')
     }
     if (kind === 'global' && method === 'fs.rm' && Object.hasOwn(args, 'recursive')) {
@@ -582,14 +567,12 @@ export class ProgramSession {
         }
       }
     }
-    if (isMemoryAdapter(staticDescriptor.contract.adapter)) handle.memoryCheck?.()
+    if (memoryMethod) handle.memoryCheck?.()
     const surface =
-      method === 'tools' ||
-      method === 'describe' ||
-      isMemoryAdapter(staticDescriptor.contract.adapter)
+      method === 'tools' || method === 'describe' || memoryMethod
         ? this.#surface(call, target, receiver, handle.memoryCheck, generation)
         : undefined
-    if (surface?.stale === true && isMemoryAdapter(staticDescriptor.contract.adapter)) {
+    if (surface?.stale === true && memoryMethod) {
       throw staleTarget(target)
     }
     const descriptor = surface === undefined ? staticDescriptor : surface.methods.get(method)
@@ -741,15 +724,11 @@ export class ProgramSession {
       )
     }
 
-    if (isMemoryAdapter(descriptor.contract.adapter)) {
+    if (memoryMethod) {
+      // Only a currently authorized method survives projection. Check the exact
+      // binding here; Dispatch rechecks write authority after any queue wait.
       const binding = surface?.binding
-      if (binding === undefined) {
-        if (surface?.stale === true) throw staleTarget(target)
-        invalid('method', `method ${method} is not available on ${target}`)
-      }
-      if (isMemoryWriteAdapter(descriptor.contract.adapter) && surface?.writable !== true) {
-        invalid('method', `method ${method} is not available on ${target}`)
-      }
+      if (binding === undefined) invalid('method', `method ${method} is not available on ${target}`)
       this.#core.checkMemory(call.agentId, binding)
     }
     const outcome = await execute(descriptor.contract.name, { ...args, target })

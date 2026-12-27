@@ -1,15 +1,71 @@
 import { requireAgentAccess } from '#arcanist/domain/access'
 import { CoreError } from '#arcanist/domain/errors'
+import { isRecord } from '#arcanist/domain/json'
 import { assertTargetAllowed, evaluateTarget } from '#arcanist/domain/permissions'
+import { formatTarget } from '#arcanist/domain/target'
+import { isMemoryAdapter, isMemoryWriteAdapter } from '#arcanist/memory/visibility'
 
-import type { MemoryBinding } from '#arcanist/ports/memory'
+import type { ResolvedTarget } from '#arcanist/domain/target'
+import type { MemoryBinding, MemoryPort } from '#arcanist/ports/memory'
 import type { WorkspaceCatalog, WorkspaceCatalogEntry } from '#arcanist/runtime/bindings'
+import type { Origin } from '#arcanist/runtime/result-index'
 import type { RuntimePorts } from '#arcanist/runtime/types'
 
 export function memoryUnavailable(): CoreError {
   return new CoreError('precondition_failed', 'memory is unavailable on this host', {
     reason: 'memory_unavailable',
   })
+}
+
+export interface MemoryAdmission {
+  readonly binding: MemoryBinding
+  readonly port: MemoryPort
+  readonly write: boolean
+  readonly checkSession?: () => void
+  dispatched: boolean
+}
+
+/** Pin the session and registration before the call can enter a queue. */
+export function admitMemory(
+  port: MemoryPort | undefined,
+  agentId: string,
+  adapter: string,
+  target: ResolvedTarget | undefined,
+  origin: Origin | undefined,
+): MemoryAdmission | undefined {
+  if (!isMemoryAdapter(adapter)) return undefined
+  if (!port || !target || !origin) throw memoryUnavailable()
+  const { nodeId, root, registration } = origin
+  return {
+    binding: { target, nodeId, root, registration },
+    port,
+    write: isMemoryWriteAdapter(adapter),
+    checkSession: port.capture?.(agentId),
+    dispatched: false,
+  }
+}
+
+/** Only the exact node or workspace in the successful reply can trigger recall. */
+export function openedMemoryBinding(
+  adapter: string,
+  value: unknown,
+  target: ResolvedTarget | undefined,
+  nodeId: string | undefined,
+  opened: MemoryBinding | undefined,
+): MemoryBinding | undefined {
+  if (!isRecord(value)) return undefined
+  if (adapter === 'node.info' && target?.kind === 'node' && nodeId !== undefined) {
+    return value.nodeId === nodeId ? { target, nodeId } : undefined
+  }
+  if (
+    adapter === 'workspace.open' &&
+    opened &&
+    value.target === formatTarget(opened.target) &&
+    value.path === opened.root
+  ) {
+    return opened
+  }
+  return undefined
 }
 
 export function memoryTargets(

@@ -1,5 +1,5 @@
 import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
-import { CONTRACTS } from 'arcanist'
+import { CONTRACTS, isMemoryAdapter, memoryVisible } from 'arcanist'
 
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
 import { getGrimoireHost, onGrimoireHost } from '#dsh-grimoire/contract'
@@ -9,6 +9,7 @@ import { RemoteToolInstaller } from '#dsh-grimoire/tools/install'
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { MemoryRole } from 'arcanist'
 
 import type { GrimoireHost } from '#dsh-grimoire/contract'
 import type { AgentToolTarget } from '#dsh-grimoire/tools/install'
@@ -83,16 +84,11 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
     host.subagentTool,
   ]
 
-  const memoryNames = CONTRACTS.filter(({ adapter }) => adapter.startsWith('memory.')).map(
+  const memoryNames = CONTRACTS.filter(({ adapter }) => isMemoryAdapter(adapter)).map(
     (contract) => contract.name,
   )
-  function surface(role: ReturnType<GrimoireHost['memoryRole']>) {
-    const contracts = CONTRACTS.filter(
-      ({ adapter }) =>
-        !adapter.startsWith('memory.') ||
-        role === 'writer' ||
-        (role === 'reader' && adapter === 'memory.recall'),
-    )
+  function surface(role: MemoryRole) {
+    const contracts = CONTRACTS.filter(({ adapter }) => memoryVisible(role, adapter))
     const names = new Set(contracts.map((contract) => contract.name))
     const visible = definitions.filter((definition) => names.has(definition.name))
     const workflow = buildWorkflowSection(visible, contracts)

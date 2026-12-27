@@ -70,6 +70,7 @@ async function setup(
       memory.beforeStep(agentId, [{ user: true, partCount: 1, firstText }], parent),
     open: (route: Workspace) => memory.opened(agentId, route),
     compact: () => memory.compacted(agentId),
+    role: (id: string) => memory.role(id),
     async close() {
       await memory.close()
       await rm(directory, { recursive: true, force: true })
@@ -78,6 +79,16 @@ async function setup(
 }
 
 describe('automatic memory admission', () => {
+  it('reports the root as writer and every other Agent as reader', async () => {
+    const fixture = await setup([workspace('repo')], () => ({ directory: 'repo', remote }))
+    try {
+      expect(fixture.role('root')).toBe('writer')
+      expect(fixture.role('child')).toBe('reader')
+    } finally {
+      await fixture.close()
+    }
+  })
+
   it.each([
     {
       cause: 'a changed remote',

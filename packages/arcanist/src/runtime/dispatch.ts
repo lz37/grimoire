@@ -2,35 +2,32 @@ import { MAX_PROGRAM_BYTES } from 'sigil'
 
 import { requireAgentAccess } from '#arcanist/domain/access'
 import { CoreError } from '#arcanist/domain/errors'
-import { isRecord } from '#arcanist/domain/json'
 import { assertTargetAllowed } from '#arcanist/domain/permissions'
 import { formatTarget } from '#arcanist/domain/target'
 import { resultPath } from '#arcanist/operations/result'
 import { BudgetError } from '#arcanist/runtime/budget'
-import { checkMemory, memoryUnavailable } from '#arcanist/runtime/memory'
+import {
+  admitMemory,
+  checkMemory,
+  memoryUnavailable,
+  openedMemoryBinding,
+} from '#arcanist/runtime/memory'
 import { programBytes } from '#arcanist/tools/produced'
 
 import type { MemoryRequest, MemoryResult } from 'legendlore'
 import type { RequestBinding } from 'sigil'
 
 import type { ResolvedTarget } from '#arcanist/domain/target'
-import type { MemoryBinding, MemoryPort } from '#arcanist/ports/memory'
+import type { MemoryBinding } from '#arcanist/ports/memory'
 import type { ObservationStore } from '#arcanist/ports/types'
 import type { WorkspaceCatalog, WorkspaceFence } from '#arcanist/runtime/bindings'
 import type { BudgetLease } from '#arcanist/runtime/budget'
+import type { MemoryAdmission } from '#arcanist/runtime/memory'
 import type { Origin, ResultIndex } from '#arcanist/runtime/result-index'
 import type { RuntimePorts } from '#arcanist/runtime/types'
 import type { ValidatedArgs } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
 import type { CallContext } from '#arcanist/tools/spec'
-
-interface MemoryAdmission {
-  readonly binding: MemoryBinding
-  readonly port: MemoryPort
-  readonly write: boolean
-  readonly checkSession?: () => void
-  dispatched: boolean
-}
 
 /** A call's authority is settled before any queue wait, and never selected again. */
 export class Dispatch {
@@ -178,23 +175,13 @@ export class Dispatch {
     const port = this.#ports.memory
     const { agentId, signal } = this.#call
     if (port?.opened === undefined || outcome.isError || signal.aborted) return
-    if (adapter !== 'node.info' && adapter !== 'workspace.open') return
-    if (!isRecord(outcome.value)) return
-
-    const target = this.#target
-    const nodeId = this.origin?.nodeId
-    let binding: MemoryBinding | undefined
-    if (adapter === 'node.info' && target?.kind === 'node' && nodeId !== undefined) {
-      if (outcome.value.nodeId === nodeId) binding = { target, nodeId }
-    } else if (adapter === 'workspace.open' && this.#openedWorkspace !== undefined) {
-      const opened = this.#openedWorkspace
-      if (
-        outcome.value.target === formatTarget(opened.target) &&
-        outcome.value.path === opened.root
-      ) {
-        binding = opened
-      }
-    }
+    const binding = openedMemoryBinding(
+      adapter,
+      outcome.value,
+      this.#target,
+      this.origin?.nodeId,
+      this.#openedWorkspace,
+    )
     if (binding === undefined) return
     try {
       checkSession?.()
@@ -313,19 +300,7 @@ export class Dispatch {
       (adapter === 'node.info' || adapter === 'workspace.open')
         ? port.capture?.(agentId)
         : undefined
-    if (adapter.startsWith('memory.')) {
-      if (port === undefined || target === undefined || this.origin === undefined) {
-        throw memoryUnavailable()
-      }
-      const { nodeId, root, registration } = this.origin
-      this.#memory = {
-        binding: { target, nodeId, root, registration },
-        port,
-        write: adapter !== 'memory.recall',
-        checkSession: port.capture?.(agentId),
-        dispatched: false,
-      }
-    }
+    this.#memory = admitMemory(port, agentId, adapter, target, this.origin)
     const admitted =
       adapter === 'shell.run' && args.run_in_background === true && this.origin
         ? this.#results?.admitting(this.#call.agentId, this.origin)

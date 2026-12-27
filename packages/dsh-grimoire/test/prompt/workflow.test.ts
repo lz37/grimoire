@@ -1,13 +1,11 @@
-import { CONTRACTS } from 'arcanist'
+import { CONTRACTS, memoryVisible } from 'arcanist'
 import { describe, expect, it } from 'vitest'
 
 import { buildWorkflowSection } from '#dsh-grimoire/prompt/workflow'
 
 describe('workflow prompt', () => {
   it('teaches memory according to the installed authority', () => {
-    const reader = CONTRACTS.filter(
-      ({ adapter }) => !adapter.startsWith('memory.') || adapter === 'memory.recall',
-    )
+    const reader = CONTRACTS.filter(({ adapter }) => memoryVisible('reader', adapter))
     const text = buildWorkflowSection(reader, reader)
     expect(text).toContain('`recall`')
     expect(text).toContain('to your parent')
