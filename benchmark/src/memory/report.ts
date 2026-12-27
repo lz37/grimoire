@@ -174,9 +174,8 @@ export function reportMemory(summary: MemorySummary, out: string, realConfigured
     )
   }
   lines.push('')
-  if (summary.incomplete.length > 0)
-    for (const item of summary.incomplete)
-      lines.push(`INCOMPLETE ${item.caseId} / ${item.arm}: ${item.failure}`)
+  for (const item of summary.incomplete)
+    lines.push(`INCOMPLETE ${item.caseId} / ${item.arm}: ${item.failure}`)
   if (summary.incomplete.length > 0) lines.push('')
   for (const sample of summary.samples) lines.push(sampleLine(sample))
   if (summary.comparisons.length > 0) {

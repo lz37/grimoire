@@ -644,7 +644,7 @@ describe('dual LegendLore with fact extraction', () => {
     const remote = new FakeRemote()
     const store = open(directory, OPTIONS, remote)
     const ctx = context()
-    const saved = await store.execute(ctx, { action: 'retain', text: 'old raw fact' })
+    await store.execute(ctx, { action: 'retain', text: 'old raw fact' })
     const source = remote.retains[0]?.source
     remote.errors.recall = new ProviderError('unavailable', 'offline')
     const localBefore = recalledItem(
@@ -728,7 +728,6 @@ describe('dual LegendLore with fact extraction', () => {
     expect(fallback.source).toBe('fallback')
     expect(fallback.items).toEqual([])
     expect(store.current(ctx.space, localBefore)).toBe(false)
-    void saved
   })
 
   it('quarantines unsupported hard fact deletion locally and reports the provider limitation', async () => {
@@ -1292,7 +1291,7 @@ describe('dual LegendLore with fact extraction', () => {
     const remote = new FakeRemote()
     const store = open(directory, OPTIONS, remote)
     const ctx = context()
-    const saved = await store.execute(ctx, { action: 'retain', text: 'source text' })
+    await store.execute(ctx, { action: 'retain', text: 'source text' })
     const source = remote.retains[0]?.source
     remote.records = [fact('fact-1', 'f1', source, 'from source')]
     await store.execute(ctx, { action: 'recall' })
@@ -1320,7 +1319,6 @@ describe('dual LegendLore with fact extraction', () => {
     expect(remote.calls.filter((call) => call.method === 'deleteSource')).toHaveLength(1)
     const after = await store.execute(ctx, { action: 'recall' })
     expect(after.items).toEqual([])
-    void saved
   })
 
   it('keeps dual record deletion narrower than source deletion', async () => {

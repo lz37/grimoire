@@ -7,7 +7,6 @@ import { programBytes } from '#arcanist/tools/produced'
 
 import type { McpListResult, McpServerTools } from 'sigil'
 
-import type { Json } from '#arcanist/domain/errors'
 import type { Arcanist } from '#arcanist/runtime/types'
 import type { Produced } from '#arcanist/tools/produced'
 import type { CallContext } from '#arcanist/tools/spec'

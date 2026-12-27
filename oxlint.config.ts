@@ -54,6 +54,10 @@ const noPackageWide: readonly Pattern[] = [
   noRelativeJsSuffix,
   noOwnSocket,
   noMemoryInternals,
+  {
+    regex: '^#arcanist/|^arcanist/|^\\.{1,2}/(?:\\.\\./)*arcanist/',
+    message: 'Use the public Arcanist ports and policies, not its internal modules.',
+  },
   { regex: '^legendlore$', message: 'dsh adapts host events; Arcanist owns the memory service.' },
 ]
 
@@ -66,7 +70,7 @@ const noDshDependency = (owner: string): Pattern[] => [
     message: `${owner} must stay independent of dsh; put the adapter in dsh-grimoire.`,
   },
   {
-    regex: '^dsh-',
+    regex: '^(?:#?|\\.{1,2}/(?:\\.\\./)*)dsh-',
     message: `${owner} must stay independent of dsh; put the adapter in dsh-grimoire.`,
   },
   {
@@ -105,6 +109,10 @@ export default defineConfig({
   },
   overrides: [
     {
+      files: ['packages/{arcanist,dsh-grimoire,legendlore}/src/**/*.ts'],
+      rules: { 'typescript/no-explicit-any': 'error' },
+    },
+    {
       // The domain core: no dsh, no cordis, nothing from above. The whole
       // package, because a test or a config that reaches dsh is the same
       // dependency as one in `src`.
@@ -112,7 +120,7 @@ export default defineConfig({
       rules: {
         'no-restricted-imports': restrict(
           {
-            regex: '^magehand(?:/|$)',
+            regex: '^(?:#?|\\.{1,2}/(?:\\.\\./)*)magehand(?:/|$)',
             message: 'Command syntax belongs to MageHand, not Arcanist.',
           },
           noMemoryInternals,
