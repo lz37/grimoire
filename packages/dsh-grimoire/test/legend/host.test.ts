@@ -3,13 +3,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { buildSessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { connectFakeNode, keypair, waitFor } from 'sigil/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { getGrimoireHost } from '#dsh-grimoire/contract'
 
+import { managedStorage } from '../support/agent-storage.js'
 import { asHostAgent, executeTool, startPlugin, toolExecution } from '../support/plugin.js'
+import { sessionFixture } from '../support/session.js'
 
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { MemoryResult } from 'arcanist'
 import type { WorkspaceIdentityResult } from 'sigil'
 import type { FakeNode } from 'sigil/testing'
@@ -30,20 +34,28 @@ async function call(agent: FakeAgent, name: string, args: object, installedBy = 
 
 async function step(
   agent: FakeAgent,
-  text?: string,
+  input?: string | UserMessage[],
   redact = false,
   beforeEnter?: () => Promise<void>,
 ) {
-  const messages = text
-    ? [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })]
-    : []
+  const messages =
+    typeof input === 'string'
+      ? input
+        ? [
+            createUserMessage({
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: input }],
+            }),
+          ]
+        : []
+      : (input ?? [])
   const decision = await host.events.waterfall(
     'agent/pre-step',
     {
       agent: asHostAgent(agent),
       messages,
       turn: 1,
-      step: text ? 1 : 2,
+      step: messages.length ? 1 : 2,
       signal: new AbortController().signal,
       modelSelection: { provider: 'offline', model: 'scripted' },
     },
@@ -57,6 +69,16 @@ async function step(
     .filter((message) => message.source.kind === 'grimoire-memory')
     .flatMap((message) => message.content.map((block) => (block.type === 'text' ? block.text : '')))
     .join('')
+}
+
+function relay(sender: string, task: string): UserMessage {
+  return createUserMessage({
+    source: { kind: 'agent-message', form: 'relay', senderSessionId: SessionId(sender) },
+    content: [
+      { type: 'text', text: 'opaque attribution=not a recall query' },
+      { type: 'text', text: task },
+    ],
+  })
 }
 
 describe('host memory', () => {
@@ -88,6 +110,88 @@ describe('host memory', () => {
     expect(
       (await call(root, 'recall', { target: 'global' })).value.items?.map((item) => item.text),
     ).toEqual(['orchard verified'])
+  })
+
+  it('recalls from the first trusted task relay without using later or restored relays', async () => {
+    const keys = keypair()
+    const row = { permissions: { allow: ['node:alpha'] } }
+    const { storageDomain, attached } = managedStorage(
+      new Map([
+        ['child', row],
+        ['nested', row],
+        ['other', row],
+      ]),
+    )
+    host = await startPlugin({
+      trusted: [{ name: 'alpha', key: keys.publicKey }],
+      services: { storageDomain },
+    })
+    await attached
+    const root = host.createAgent('root')
+    const childHeader = buildSessionHeader(SessionId('child'), {
+      origin: 'subagent',
+      parentSession: SessionId(root.id),
+    })
+    const child = host.createAgent('child', { session: sessionFixture(childHeader) })
+    const nested = host.createAgent('nested', {
+      session: sessionFixture(
+        buildSessionHeader(SessionId('nested'), {
+          origin: 'subagent',
+          parentSession: SessionId(child.id),
+        }),
+      ),
+    })
+    const onlyWrongSender = host.createAgent('other', {
+      session: sessionFixture(
+        buildSessionHeader(SessionId('other'), {
+          origin: 'subagent',
+          parentSession: SessionId(root.id),
+        }),
+      ),
+    })
+    const node = connectFakeNode({ url: host.url, keys, name: 'alpha', nodeId: 'memory-node' })
+    try {
+      await node.welcome
+      await call(root, 'retain', { target: 'node:alpha', text: 'orchard approved workflow' })
+      await call(root, 'retain', { target: 'node:alpha', text: 'river unrelated workflow' })
+      await call(root, 'retain', { target: 'global', text: 'orchard outside the child grant' })
+
+      const task = relay(root.id, 'orchard')
+      const unrelated = relay(root.id, 'river')
+      expect(await step(child, [unrelated, task], true)).toBe('')
+      const notice = createUserMessage({
+        source: {
+          kind: 'subagent-settled',
+          form: 'notice',
+          summary: 'river',
+          senderSessionId: SessionId(root.id),
+        },
+        content: [{ type: 'text', text: 'river' }],
+      })
+      const recalled = await step(child, [unrelated, notice, task])
+      expect(recalled).toContain('orchard approved workflow')
+      expect(recalled).not.toMatch(/unrelated workflow|outside the child grant/u)
+      expect(await step(nested, [relay(child.id, 'orchard')])).toContain(
+        'orchard approved workflow',
+      )
+      expect(
+        await step(onlyWrongSender, [relay(root.id, 'orchard'), relay('unrelated', 'orchard')]),
+      ).toBe('')
+      expect(await step(onlyWrongSender, [relay(root.id, 'orchard')])).toBe('')
+
+      child.emit('compaction/end')
+      const refreshed = await step(child, [relay(root.id, 'river'), notice])
+      expect(refreshed).toContain('orchard approved workflow')
+      expect(refreshed).not.toContain('river unrelated workflow')
+      host.disposeAgent(child.id)
+      const restored = host.createAgent(child.id, {
+        session: sessionFixture(childHeader, { mode: 'restore' }),
+        source: 'resume',
+      })
+      expect(await step(restored, [relay(root.id, 'orchard')])).toBe('')
+    } finally {
+      node.close()
+    }
   })
 
   it('keeps defaults read-only and only changes the next injected revision after compaction', async () => {

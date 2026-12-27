@@ -24,7 +24,12 @@ import {
 
 import { GRIMOIRE_HOST, setGrimoireHost } from '#dsh-grimoire/contract'
 import { ShellCommands } from '#dsh-grimoire/host/commands'
-import { memoryConfig, memoryMessages, recallMessage } from '#dsh-grimoire/host/memory'
+import {
+  InitialDelegationTasks,
+  memoryConfig,
+  memoryMessages,
+  recallMessage,
+} from '#dsh-grimoire/host/memory'
 import { buildPorts } from '#dsh-grimoire/host/ports'
 import { DEFAULT_PRESET_CONFIG, grimoirePreset } from '#dsh-grimoire/host/preset'
 import { createAgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
@@ -747,9 +752,16 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
     dshHomePath('grimoire', 'memory'),
     settings,
   )
+  const initialTasks = memory === undefined ? undefined : new InitialDelegationTasks()
   if (memory) {
     compactHooks.add((id) => memory.compacted(id))
     ctx.effect(() => () => memory.close())
+  }
+  if (initialTasks !== undefined) {
+    ctx.on('agent/created', ({ agent, source }) => {
+      if (source === 'startup') initialTasks.started(agent)
+      return undefined
+    })
   }
   const arcanist: Arcanist = createArcanist({
     ...ports,
@@ -771,6 +783,7 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
   ctx.on('agent/pre-step', async ({ agent, messages, signal, step }, next) => {
     const id = String(agent.id)
     const grant = host.modeAgents.get(id)
+    const delegatedTask = initialTasks?.claim(agent, messages)
     const decision = await next()
     if (
       decision.kind !== 'enter' ||
@@ -782,7 +795,7 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
     if (!decision.messages.length && (step === 1 || messages.length > 0)) return decision
     const extra = []
     const recalled = await memory
-      ?.beforeStep(id, memoryMessages(messages, decision.messages), signal)
+      ?.beforeStep(id, memoryMessages(messages, decision.messages, delegatedTask), signal)
       .catch(() => undefined)
     if (signal.aborted || host.modeAgents.get(id) !== grant) return decision
     if (recalled !== undefined) extra.push(recallMessage(recalled))

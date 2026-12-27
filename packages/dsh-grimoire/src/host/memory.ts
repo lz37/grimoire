@@ -1,7 +1,9 @@
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { MemoryMessage } from 'arcanist'
 
 declare module '@deepseek-ai/dsh-llm/types' {
@@ -59,18 +61,51 @@ export const memoryConfig = strictObject(
   'memory',
 ).default({})
 
+/** Track only the first claimed task of a newly started child, never restored history. */
+export class InitialDelegationTasks {
+  readonly #children = new WeakMap<Agent, { readonly parent: SessionId; task?: MessageId }>()
+
+  started(agent: Agent): void {
+    const { origin, parentSession } = agent.session.header
+    if (origin === 'subagent' && parentSession !== undefined) {
+      this.#children.set(agent, { parent: parentSession })
+    }
+  }
+
+  claim(agent: Agent, messages: readonly UserMessage[]): MessageId | undefined {
+    const initial = this.#children.get(agent)
+    if (initial === undefined || initial.task !== undefined) return initial?.task
+    // dsh claims next-step messages first, then appends the single queued turn input.
+    const task = messages.at(-1)
+    if (
+      task?.source.kind !== 'agent-message' ||
+      task.source.senderSessionId !== initial.parent ||
+      task.content.length !== 2
+    ) {
+      this.#children.delete(agent)
+      return undefined
+    }
+    // Keep just the id so a returned inbox claim can retry without accepting a follow-up.
+    initial.task = task.id
+    return task.id
+  }
+}
+
 /** Only original messages still admitted by downstream hooks, newest first. */
 export function* memoryMessages(
   messages: readonly UserMessage[],
   admitted: readonly UserMessage[],
+  delegatedTask: MessageId | undefined,
 ): Iterable<MemoryMessage> {
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index]
     if (messages !== admitted && !admitted.includes(message)) continue
-    const [first] = message.content
+    // dsh places the attribution in its own block before the caller's task.
+    const offset = message.id === delegatedTask ? 1 : 0
+    const first = message.content[offset]
     yield {
-      user: message.source.kind === 'user',
-      partCount: message.content.length,
+      user: offset === 1 || message.source.kind === 'user',
+      partCount: message.content.length - offset,
       firstText: first?.type === 'text' ? first.text : undefined,
     }
   }
