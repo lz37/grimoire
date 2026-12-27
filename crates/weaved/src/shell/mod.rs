@@ -60,7 +60,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::config::ShellConfig;
-use crate::exec::{StopSignal, StreamTask, Terminal, cancelled, deadline_error, decode};
+use crate::exec::{
+  REASON_DEADLINE, REASON_RESULT_UNAVAILABLE, StopSignal, StreamTask, Terminal, cancelled,
+  deadline_error, decode,
+};
 use crate::fs;
 use crate::job::{Job, JobManager};
 use crate::notices::Notices;
@@ -775,6 +778,11 @@ async fn start(
     _ => EndReason::Disconnect,
   };
   let mut facts = stream.finish(reason);
+  if !stream.closed() {
+    // The command ran, but its result could not be stored or sealed. Keep the
+    // primary termination facts, publish no usable address, and never repeat it.
+    return Terminal::Err(result_unavailable_after_execution(&end, budget, deadline));
+  }
   facts.duration_ms = Some(started.elapsed().as_millis() as u64);
   match end {
     End::Exit(Ok(status)) => {
@@ -942,6 +950,87 @@ async fn pump<R>(
       }
     }
   }
+}
+
+/// The foreground command already ran, but its result could not be stored or
+/// sealed. Keep the primary termination facts, publish no result address, and
+/// never let the side effect repeat.
+fn result_unavailable_after_execution(
+  end: &End,
+  budget: Duration,
+  deadline: Duration,
+) -> ProtocolError {
+  let (cause, termination) = match end {
+    End::Exit(Ok(status)) => {
+      let exit_code = status.code();
+      let signal = signal_name(status);
+      let summary = match (exit_code, signal.as_deref()) {
+        (Some(code), _) => format!("the command exited with code {code}"),
+        (None, Some(signal)) => format!("the command ended on {signal}"),
+        (None, None) => "the command ended without an exit code".to_string(),
+      };
+      (
+        summary,
+        json!({
+            "reason": "exit",
+            "exit_code": exit_code,
+            "signal": signal,
+        }),
+      )
+    }
+    End::Exit(Err(error)) => (
+      format!("cannot wait for the command: {error}"),
+      json!({
+          "code": "upstream_error",
+          "reason": REASON_WAIT_FAILED,
+      }),
+    ),
+    End::CommandTimeout => {
+      let timeout_ms = budget.as_millis() as u64;
+      (
+        format!("the command exceeded its {timeout_ms} ms budget"),
+        json!({
+            "code": "timeout",
+            "reason": REASON_COMMAND_TIMEOUT,
+            "timeout_ms": timeout_ms,
+        }),
+      )
+    }
+    End::Deadline => {
+      let deadline_ms = deadline.as_millis() as u64;
+      (
+        format!("the request deadline of {deadline_ms} ms was exceeded"),
+        json!({
+            "code": "timeout",
+            "reason": REASON_DEADLINE,
+            "deadline_ms": deadline_ms,
+        }),
+      )
+    }
+    End::Ceiling => (
+      "output too large: the command was stopped".to_string(),
+      json!({
+          "code": "upstream_error",
+          "reason": REASON_OUTPUT_TOO_LARGE,
+      }),
+    ),
+    End::Stopped => (
+      "the request was cancelled".to_string(),
+      json!({
+          "code": "cancelled",
+          "reason": "cancelled",
+      }),
+    ),
+  };
+  ProtocolError::new(
+    ErrorCode::Gone,
+    format!("{cause}, and its result could not be stored; do not repeat the command"),
+  )
+  .with_data(json!({
+      "reason": REASON_RESULT_UNAVAILABLE,
+      "execution_completed": true,
+      "termination": termination,
+  }))
 }
 
 /// Merge a failed command's tails and facts into its error's `data`, so a caller

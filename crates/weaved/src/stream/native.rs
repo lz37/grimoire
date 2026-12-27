@@ -22,6 +22,8 @@ use super::Stream;
 pub struct FsStorage {
   dir: PathBuf,
   namespace: String,
+  #[cfg(test)]
+  fail_appends: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FsStorage {
@@ -30,12 +32,29 @@ impl FsStorage {
     Self {
       dir,
       namespace: "1".into(),
+      fail_appends: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     }
   }
 
   /// The path one key names inside the result directory.
   pub fn path(&self, key: &Key) -> PathBuf {
     self.dir.join(key.as_str())
+  }
+
+  /// Make subsequent appends fail, so a test can exercise an unclosed result.
+  #[cfg(test)]
+  pub fn fail_appends(&self, failing: bool) {
+    self
+      .fail_appends
+      .store(failing, std::sync::atomic::Ordering::Relaxed);
+  }
+
+  fn append_file(&self, file: File) -> AppendFile {
+    AppendFile {
+      file,
+      #[cfg(test)]
+      fail: Arc::clone(&self.fail_appends),
+    }
   }
 }
 
@@ -91,6 +110,8 @@ pub(crate) fn open_for_node(
   let storage = FsStorage {
     dir,
     namespace: format!("2{}.", encode_lower_hex(node_id.as_bytes())),
+    #[cfg(test)]
+    fail_appends: Arc::new(std::sync::atomic::AtomicBool::new(false)),
   };
   let store = Store::open(storage, Arc::new(NativeHost), limits)?;
   Ok((store, store_id))
@@ -145,21 +166,29 @@ impl Host for NativeHost {
 }
 
 /// One file opened for appending, with the durability point a rewrite needs.
-struct AppendFile(File);
+struct AppendFile {
+  file: File,
+  #[cfg(test)]
+  fail: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl Write for AppendFile {
   fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-    self.0.write(buf)
+    #[cfg(test)]
+    if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+      return Err(io::Error::other("injected result append failure"));
+    }
+    self.file.write(buf)
   }
 
   fn flush(&mut self) -> io::Result<()> {
-    self.0.flush()
+    self.file.flush()
   }
 }
 
 impl Append for AppendFile {
   fn sync(&mut self) -> io::Result<()> {
-    self.0.sync_all()
+    self.file.sync_all()
   }
 }
 
@@ -173,16 +202,16 @@ impl Storage for FsStorage {
       .create_new(true)
       .append(true)
       .open(self.path(key))?;
-    Ok(Box::new(AppendFile(file)))
+    Ok(Box::new(self.append_file(file)))
   }
 
   fn replace(&self, key: &Key) -> io::Result<Box<dyn Append>> {
-    Ok(Box::new(AppendFile(File::create(self.path(key))?)))
+    Ok(Box::new(self.append_file(File::create(self.path(key))?)))
   }
 
   fn append(&self, key: &Key) -> io::Result<Box<dyn Append>> {
     let file = OpenOptions::new().append(true).open(self.path(key))?;
-    Ok(Box::new(AppendFile(file)))
+    Ok(Box::new(self.append_file(file)))
   }
 
   fn open(&self, key: &Key) -> io::Result<Box<dyn Source>> {

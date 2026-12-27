@@ -67,7 +67,7 @@ fn a_unix_node_defaults_to_bash_and_no_pwsh() {
   assert!(executable(bash));
   assert!(shells.path(ShellKind::Pwsh).is_none());
   assert!(shells.path(ShellKind::Cmd).is_none());
-  assert!(shells.available().contains(&"bash".to_string()));
+  assert!(shells.available().iter().any(|name| name == "bash"));
 }
 
 #[test]
@@ -1222,6 +1222,246 @@ async fn a_foreground_command_timeout_kills_the_child_tree_exactly_once() {
     std::fs::read_to_string(&count).expect("count"),
     "run",
     "the command must have run exactly once"
+  );
+}
+
+/// A foreground output that cannot spill has no usable address: the command
+/// still ran once, and the answer is the read-only execution marker.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unclosed_foreground_spill_reports_execution_without_an_address() {
+  let dir = temp_dir("shell-unclosed-spill");
+  let count = dir.join("count");
+  let store_dir = temp_dir("shell-unclosed-spill-streams");
+  let streams = open_store(store_dir.clone(), Limits::default()).expect("stream store");
+  std::fs::remove_dir_all(&store_dir).expect("remove the result directory");
+  let command = format!(
+    "printf run >> '{count}'; i=0; while [ \"$i\" -lt 200 ]; do printf '%080d\\n' \"$i\"; i=$((i+1)); done",
+    count = count.display()
+  );
+  let (task, _rx) = task_with(
+    sigil_protocol::rpc::methods::METHOD_SHELL_RUN,
+    json!({
+        "shell": "bash",
+        "command": command,
+        "workdir": dir.to_string_lossy(),
+        "timeout_ms": 5_000,
+        "max_bytes": 4096,
+    }),
+    10_000,
+  );
+  let terminal = start(
+    unbridged(task),
+    &Shells::detect(),
+    &Registry::new(),
+    &streams,
+    true,
+  )
+  .await;
+  let Terminal::Err(error) = terminal else {
+    panic!("a result that never spilled must not answer success: {terminal:?}");
+  };
+  assert_eq!(error.code, ErrorCode::Gone);
+  assert_eq!(error.reason(), Some(REASON_RESULT_UNAVAILABLE));
+  let data = error.data.expect("structured data");
+  assert_eq!(data["execution_completed"], true);
+  assert_eq!(data["termination"]["reason"], "exit");
+  assert_eq!(data["termination"]["exit_code"], 0);
+  assert!(
+    data.get("id").is_none(),
+    "an unclosed spill publishes no id"
+  );
+  assert_eq!(
+    std::fs::read_to_string(&count).expect("count"),
+    "run",
+    "the command ran exactly once"
+  );
+}
+
+/// A close failure after the result spilled also withholds its allocated id;
+/// the sealed timeout case below keeps its existing with_output receipt.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unclosed_foreground_close_reports_execution_without_an_address() {
+  let dir = temp_dir("shell-unclosed-close");
+  let count = dir.join("count");
+  let release = dir.join("release");
+  let store_dir = temp_dir("shell-unclosed-close-streams");
+  let streams = open_store(store_dir.clone(), Limits::default()).expect("stream store");
+  let command = format!(
+    "printf run >> '{count}'; i=0; while [ \"$i\" -lt 200 ]; do printf '%080d\\n' \"$i\"; i=$((i+1)); done; printf 'READY-FOR-CLOSE\\n'; while [ ! -f '{release}' ]; do sleep 0.01; done",
+    count = count.display(),
+    release = release.display()
+  );
+  let (task, _rx) = task_with(
+    sigil_protocol::rpc::methods::METHOD_SHELL_RUN,
+    json!({
+        "shell": "bash",
+        "command": command,
+        "workdir": dir.to_string_lossy(),
+        "timeout_ms": 5_000,
+        "max_bytes": 4096,
+    }),
+    10_000,
+  );
+  let shells = Arc::new(Shells::detect());
+  let registry = Arc::new(Registry::new());
+  let probe = Arc::clone(&streams);
+  let handle =
+    tokio::spawn(async move { start(unbridged(task), &shells, &registry, &streams, true).await });
+  let mut spilled = false;
+  for _ in 0..500 {
+    let found = std::fs::read_dir(&store_dir)
+      .expect("result directory")
+      .flatten()
+      .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+      .any(|content| content.contains("READY-FOR-CLOSE"));
+    if found {
+      spilled = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert!(
+    spilled,
+    "the foreground result spilled before the close failure"
+  );
+  probe.storage().fail_appends(true);
+  std::fs::write(&release, "release").expect("release the command");
+  let terminal = handle.await.expect("task joins");
+  let Terminal::Err(error) = terminal else {
+    panic!("a result that did not close must not answer success: {terminal:?}");
+  };
+  assert_eq!(error.code, ErrorCode::Gone);
+  assert_eq!(error.reason(), Some(REASON_RESULT_UNAVAILABLE));
+  let data = error.data.expect("structured data");
+  assert_eq!(data["execution_completed"], true);
+  assert_eq!(data["termination"]["reason"], "exit");
+  assert_eq!(data["termination"]["exit_code"], 0);
+  assert!(
+    data.get("id").is_none(),
+    "an unclosed close publishes no id"
+  );
+  assert_eq!(
+    std::fs::read_to_string(&count).expect("count"),
+    "run",
+    "the command ran exactly once"
+  );
+  let unclosed = std::fs::read_dir(&store_dir)
+    .expect("result directory")
+    .flatten()
+    .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+    .any(|content| content.contains("READY-FOR-CLOSE") && !content.contains("\"k\":\"end\""));
+  assert!(
+    unclosed,
+    "the result file stayed open after the failed close"
+  );
+}
+
+/// When the command times out and its result cannot be sealed, the answer keeps
+/// the timeout termination facts, the read-only marker, and no result address.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unclosed_foreground_timeout_keeps_its_termination_facts() {
+  let dir = temp_dir("shell-unclosed-timeout");
+  let count = dir.join("count");
+  let store_dir = temp_dir("shell-unclosed-timeout-streams");
+  let streams = open_store(store_dir, Limits::default()).expect("stream store");
+  let timeout_ms = 300;
+  let command = format!(
+    "printf run >> '{count}'; i=0; while [ \"$i\" -lt 200 ]; do printf '%080d\\n' \"$i\"; i=$((i+1)); done; sleep 30",
+    count = count.display()
+  );
+  let (task, _rx) = task_with(
+    sigil_protocol::rpc::methods::METHOD_SHELL_RUN,
+    json!({
+        "shell": "bash",
+        "command": command,
+        "workdir": dir.to_string_lossy(),
+        "timeout_ms": timeout_ms,
+        "max_bytes": 4096,
+    }),
+    10_000,
+  );
+  let shells = Arc::new(Shells::detect());
+  let registry = Arc::new(Registry::new());
+  streams.storage().fail_appends(true);
+  let terminal = start(unbridged(task), &shells, &registry, &streams, true).await;
+  let Terminal::Err(error) = terminal else {
+    panic!("a timed-out result that did not close must fail: {terminal:?}");
+  };
+  assert_eq!(error.code, ErrorCode::Gone);
+  assert_eq!(error.reason(), Some(REASON_RESULT_UNAVAILABLE));
+  assert!(
+    error.message.contains("300 ms budget") && error.message.contains("do not repeat"),
+    "the message preserves the timeout and the no-replay rule: {}",
+    error.message
+  );
+  let data = error.data.expect("structured data");
+  assert_eq!(data["execution_completed"], true);
+  assert!(
+    data.get("id").is_none(),
+    "an unclosed timeout publishes no id"
+  );
+  assert_eq!(data["termination"]["code"], "timeout");
+  assert_eq!(data["termination"]["reason"], REASON_COMMAND_TIMEOUT);
+  assert_eq!(data["termination"]["timeout_ms"], timeout_ms);
+  assert_eq!(
+    std::fs::read_to_string(&count).expect("count"),
+    "run",
+    "the command ran exactly once"
+  );
+}
+
+/// A sealed timeout is still a readable disconnect receipt: only an unclosed
+/// stream loses its address.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_sealed_foreground_timeout_keeps_its_output_receipt() {
+  let dir = temp_dir("shell-sealed-timeout");
+  let store_dir = temp_dir("shell-sealed-timeout-streams");
+  let streams = open_store(store_dir, Limits::default()).expect("stream store");
+  let command =
+    "i=0; while [ \"$i\" -lt 200 ]; do printf '%080d\\n' \"$i\"; i=$((i+1)); done; sleep 30";
+  let (task, _rx) = task_with(
+    sigil_protocol::rpc::methods::METHOD_SHELL_RUN,
+    json!({
+        "shell": "bash",
+        "command": command,
+        "workdir": dir.to_string_lossy(),
+        "timeout_ms": 500,
+        "max_bytes": 4096,
+    }),
+    10_000,
+  );
+  let terminal = start(
+    unbridged(task),
+    &Shells::detect(),
+    &Registry::new(),
+    &streams,
+    true,
+  )
+  .await;
+  let Terminal::Err(error) = terminal else {
+    panic!("the command timeout must fail the call");
+  };
+  assert_eq!(error.code, ErrorCode::Timeout);
+  assert_eq!(error.reason(), Some(REASON_COMMAND_TIMEOUT));
+  let data = error.data.expect("timeout output receipt");
+  assert_eq!(data["reason"], REASON_COMMAND_TIMEOUT);
+  assert!(data["stdout"].as_str().is_some_and(|text| !text.is_empty()));
+  assert_eq!(data["stderr"], "");
+  let id = data["id"].as_str().expect("the sealed result has an id");
+  assert_eq!(data["facts"]["incomplete_reason"], "disconnect");
+  let key = streams
+    .resolve(Some(&ResultOwner::node(Some("caller")).key()), id)
+    .expect("the sealed result address resolves");
+  let page = streams
+    .page(&key, &["1-10".to_string()])
+    .expect("read the sealed result");
+  assert!(
+    page.closed,
+    "the timeout result is sealed with its end record"
   );
 }
 
