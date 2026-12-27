@@ -66,6 +66,24 @@ export { resultEntryExpired } from '#arcanist/runtime/result-index'
 export type { ResultEntry, ResultIndexStore } from '#arcanist/runtime/result-index'
 export { project } from '#arcanist/tools/project'
 export type { JsonSchema, JsonSchemaObject } from '#arcanist/tools/schema'
+export {
+  GLOBAL_AGENTS_PATH,
+  GLOBAL_BODY_MAX_BYTES,
+  GLOBAL_ROOT,
+  globalBodyRefusal,
+  globalFilePath,
+} from '#arcanist/domain/global'
+export { ActivationLedger } from '#arcanist/runtime/activation'
+export type { ActivationLedgerView, SettledActivation } from '#arcanist/runtime/activation'
+export { startDelegation } from '#arcanist/runtime/delegation'
+export type { DelegationAdmission } from '#arcanist/runtime/delegation'
+export { registerAgentInstance, releaseAgentInstance } from '#arcanist/runtime/agent-lifecycle'
+export {
+  createJobNoticeDedup,
+  deliverJobNotice,
+  targetNoticeRecipients,
+} from '#arcanist/runtime/notifications'
+export type { NoticeDelivery } from '#arcanist/runtime/notifications'
 export { MemoryAgentAccessStore, requireAgentAccess } from '#arcanist/domain/access'
 export type { AgentAccess, AgentAccessStore } from '#arcanist/domain/access'
 export { TARGET_KINDS, formatTarget, parseTarget, selectTarget } from '#arcanist/domain/target'
