@@ -3,10 +3,13 @@
 //! None of these starts a server: each takes one claim on a running instance and
 //! answers from it, so a name that is not running is an error and never a process.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use familiar_schema_ts::{ToolSchema, render_mcp_describe};
 use rmcp::model::{
-  CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest,
-  ReadResourceRequest, ReadResourceRequestParams, RequestId, ServerResult,
+  CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest, Cursor,
+  PaginatedRequestParams, ReadResourceRequest, ReadResourceRequestParams, RequestId, ServerResult,
 };
 use rmcp::service::{Peer, PeerRequestOptions, RequestHandle, RoleClient, ServiceError};
 use serde_json::{Map, Value, json};
@@ -21,7 +24,7 @@ use vfs_render::mcp::{
   read_listing, read_resource,
 };
 
-use super::content::{PartBody, call_blocks, content_of, encode_failure, encoded};
+use super::content::{PartBody, call_blocks, content_of, encoded};
 use super::process::{Active, Instance, Slot};
 use super::{Absent, McpRuntime};
 use crate::workspace::mcp::catalog::{ResourceSnapshot, ToolSnapshot};
@@ -174,20 +177,30 @@ impl McpRuntime {
         &error,
       )
     })?;
-    match reply {
-      ServerResult::CallToolResult(result) => {
-        let result_frame = recorded_result(&instance.tap, &id, &config.name, "tools/call")?;
-        Ok(CallAnswer {
-          result: result_frame,
-          blocks: call_blocks(&result),
-        })
+    let typed = match reply {
+      ServerResult::CallToolResult(result) => Some(result),
+      // Match rmcp's metadata-only fallback while keeping the request id
+      // needed to retrieve the original frame.
+      ServerResult::CustomResult(custom)
+        if custom.0.as_object().is_some_and(|fields| {
+          fields.len() == 1 && fields.get("_meta").is_some_and(Value::is_object)
+        }) =>
+      {
+        None
       }
       ServerResult::InputRequiredResult(_) => {
-        Err(unsupported(workspace, config, name, "input_required"))
+        return Err(unsupported(workspace, config, name, "input_required"));
       }
-      ServerResult::CreateTaskResult(_) => Err(unsupported(workspace, config, name, "task")),
-      _ => Err(unsupported(workspace, config, name, "unrecognized")),
-    }
+      ServerResult::CreateTaskResult(_) => {
+        return Err(unsupported(workspace, config, name, "task"));
+      }
+      _ => return Err(unsupported(workspace, config, name, "unrecognized")),
+    };
+    let result = recorded_result(&instance.tap, &id, &config.name, "tools/call")?;
+    Ok(CallAnswer {
+      result,
+      blocks: typed.as_ref().map_or_else(Vec::new, call_blocks),
+    })
   }
 }
 
@@ -224,12 +237,34 @@ impl McpRuntime {
   }
 }
 
+/// Follow opaque cursors under the caller's deadline instead of the SDK's
+/// default page cap. A repeated cursor makes the upstream walk invalid.
+async fn walk_pages<T, P, Fut>(
+  list_page: impl Fn(Option<PaginatedRequestParams>) -> Fut,
+  split: impl Fn(P) -> (Vec<T>, Option<Cursor>),
+) -> Result<Vec<T>, ServiceError>
+where
+  Fut: Future<Output = Result<P, ServiceError>>,
+{
+  let (mut items, mut cursor) = split(list_page(Some(PaginatedRequestParams::default())).await?);
+  let mut seen = HashSet::new();
+  while let Some(next) = cursor {
+    if !seen.insert(next.clone()) {
+      return Err(ServiceError::UnexpectedResponse);
+    }
+    let params = PaginatedRequestParams::default().with_cursor(Some(next));
+    let (page, next_cursor) = split(list_page(Some(params)).await?);
+    items.extend(page);
+    cursor = next_cursor;
+  }
+  Ok(items)
+}
+
 /// Only an explicit list without a selector forces a fresh walk.
 ///
-/// The walk is the SDK's, and it is also the authority on which tools exist. The
-/// recorded frames decide how each of those tools is spelled, so an unknown tool
-/// field survives. A walk whose pages are not available is an explicit failure, not
-/// a fall back to the SDK's normalized models.
+/// The SDK decodes each page and is the authority on which tools exist. The
+/// recorded frames decide how each tool is spelled, so unknown fields survive.
+/// Missing frames cause an explicit failure, not a fallback to normalized models.
 async fn tool_catalog(
   instance: &Instance,
   config: &McpServer,
@@ -244,7 +279,12 @@ async fn tool_catalog(
   loop {
     let generation = instance.catalog.generation();
     let mark = instance.tap.mark();
-    let listed = instance.peer.list_all_tools().await.map_err(|error| {
+    let listed = walk_pages(
+      |params| instance.peer.list_tools(params),
+      |page| (page.tools, page.next_cursor),
+    )
+    .await
+    .map_err(|error| {
       client::service_failure(
         REASON_MCP_LIST_FAILED,
         &config.name,
@@ -252,15 +292,8 @@ async fn tool_catalog(
         &error,
       )
     })?;
-    let mut typed = Vec::with_capacity(listed.len());
-    for tool in listed {
-      typed.push(serde_json::to_value(tool).map_err(|error| encode_failure(&config.name, &error))?);
-    }
-    let tools = native(&instance.tap, mark, &typed, &config.name);
-    // The pages were kept for this walk, so they are released whatever its
-    // verdict: a walk that cannot build its answer retains nothing for a later
-    // caller to mistake for its own.
-    instance.tap.release_pages_since(mark);
+    let pages = instance.tap.take_tool_pages_since(mark);
+    let tools = native(pages, &listed, &config.name);
     if let Some(snapshot) = instance.catalog.publish(generation, tools?) {
       return Ok(snapshot);
     }
@@ -278,26 +311,24 @@ async fn tool_catalog(
 /// not available, and that is reported rather than quietly answered with the SDK's
 /// normalized models.
 fn native(
-  tap: &Tap,
-  mark: u64,
-  typed: &[Value],
+  pages: Vec<Value>,
+  typed: &[rmcp::model::Tool],
   server: &str,
 ) -> Result<Vec<Value>, ProtocolError> {
-  let pages = tap.tool_pages_since(mark);
   let mut raw = Vec::with_capacity(typed.len());
   for page in pages {
-    let Some(tools) = page.as_array() else {
+    let Value::Array(tools) = page else {
       return Err(frame_unavailable(
         server,
         "a tools/list page the server sent carries no tools array",
       ));
     };
-    raw.extend(tools.iter().cloned());
+    raw.extend(tools);
   }
   let agrees = raw.len() == typed.len()
     && raw.iter().zip(typed).all(|(raw, typed)| {
       let name = raw.get("name").and_then(Value::as_str);
-      name.is_some() && name == typed.get("name").and_then(Value::as_str)
+      name.is_some() && name == Some(typed.name.as_ref())
     });
   if agrees {
     Ok(raw)
@@ -543,7 +574,7 @@ impl McpRuntime {
     selected: &[&McpServer],
     selector: Option<&[String]>,
   ) -> Result<(Vec<McpServerResources>, ReadPage), ProtocolError> {
-    let mut facts: Vec<(&McpServer, Result<ResourceSnapshot, ProtocolError>)> =
+    let mut facts: Vec<(&McpServer, Result<Arc<ResourceSnapshot>, ProtocolError>)> =
       Vec::with_capacity(selected.len());
     for config in selected {
       let listing = match self.enter(workspace, config) {
@@ -738,7 +769,7 @@ async fn resource_items(
   active: &Active,
   workspace: &McpWorkspace,
   config: &McpServer,
-) -> Result<ResourceSnapshot, ProtocolError> {
+) -> Result<Arc<ResourceSnapshot>, ProtocolError> {
   let instance = active.instance();
   if instance.resources.capability().is_none() {
     return Err(capability_unsupported(workspace, config));
@@ -755,35 +786,39 @@ async fn resource_items(
 async fn enumerate_resources(
   instance: &Instance,
   config: &McpServer,
-) -> Result<ResourceSnapshot, ProtocolError> {
+) -> Result<Arc<ResourceSnapshot>, ProtocolError> {
+  let failure = |error| {
+    client::service_failure(
+      REASON_MCP_RESOURCES_FAILED,
+      &config.name,
+      instance.transport,
+      &error,
+    )
+  };
   let mut attempt = 1;
   loop {
     let generation = instance.resources.generation();
-    let resources = instance.peer.list_all_resources().await.map_err(|error| {
-      client::service_failure(
-        REASON_MCP_RESOURCES_FAILED,
-        &config.name,
-        instance.transport,
-        &error,
-      )
-    })?;
-    let templates = instance
-      .peer
-      .list_all_resource_templates()
-      .await
-      .map_err(|error| {
-        client::service_failure(
-          REASON_MCP_RESOURCES_FAILED,
-          &config.name,
-          instance.transport,
-          &error,
-        )
-      })?;
-    let snapshot = ResourceSnapshot {
+    let resources = walk_pages(
+      |params| instance.peer.list_resources(params),
+      |page| (page.resources, page.next_cursor),
+    )
+    .await
+    .map_err(failure)?;
+    let templates = walk_pages(
+      |params| instance.peer.list_resource_templates(params),
+      |page| (page.resource_templates, page.next_cursor),
+    )
+    .await
+    .map_err(failure)?;
+    let snapshot = Arc::new(ResourceSnapshot {
       resources: encoded(&config.name, resources)?,
       templates: encoded(&config.name, templates)?,
-    };
-    if instance.resources.publish(generation, snapshot.clone()) || attempt == LIST_ATTEMPTS {
+    });
+    let published = instance
+      .resources
+      .publish(generation, Arc::clone(&snapshot))
+      .is_some();
+    if published || attempt == LIST_ATTEMPTS {
       return Ok(snapshot);
     }
     attempt += 1;

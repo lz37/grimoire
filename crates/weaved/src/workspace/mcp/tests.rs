@@ -2306,7 +2306,7 @@ async fn a_withdrawn_reload_still_accepts_and_runs_its_reconcile() {
   };
 
   {
-    let mut accepting = std::pin::pin!(accept(&params, registry.clone(), harness.runtime.clone()));
+    let mut accepting = std::pin::pin!(accept(params, registry.clone(), harness.runtime.clone()));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     // One poll hands the transaction to the blocking pool; from there the caller's
     // own future can disappear without taking it along.

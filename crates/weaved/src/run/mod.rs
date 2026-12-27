@@ -78,8 +78,6 @@ pub async fn run(
   node: &NodeIdentity,
   state_dir: &std::path::Path,
 ) -> Result<(), RunError> {
-  install_crypto_provider();
-
   // The result store belongs to the process, not to a link: a job keeps writing
   // while no sigil is connected, and the janitor keeps sweeping.
   let (streams, store_id) = crate::stream::native::open_for_node(
@@ -759,15 +757,6 @@ fn random_unit() -> f64 {
     Ok(()) => (u64::from_le_bytes(bytes) >> 11) as f64 / (1u64 << 53) as f64,
     Err(_) => 0.5,
   }
-}
-
-/// rustls needs a process-level crypto provider before the first `wss://`
-/// connection; this crate enables the `ring` provider (see Cargo.toml).
-fn install_crypto_provider() {
-  static INSTALL: std::sync::Once = std::sync::Once::new();
-  INSTALL.call_once(|| {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-  });
 }
 
 #[cfg(test)]

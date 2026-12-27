@@ -424,7 +424,7 @@ pub fn reload(
       let params = params.clone();
       let registry = Arc::clone(&registry);
       let runtime = Arc::clone(&runtime);
-      async move { accept(&params, registry, runtime).await }
+      async move { accept(params, registry, runtime).await }
     });
     tokio::pin!(accepting);
     let jobs = tokio::select! {
@@ -441,7 +441,7 @@ pub fn reload(
     };
     // Every server of one call shares the one deadline, and each job is itself
     // shared: a concurrent caller joins it instead of restarting the server.
-    let waiting = tokio::spawn(async move {
+    let waiting = async move {
       let mut servers = Vec::with_capacity(jobs.len());
       for job in jobs {
         let left = budget.saturating_sub(started.elapsed());
@@ -451,18 +451,17 @@ pub fn reload(
         }
       }
       Some(servers)
-    });
+    };
     tokio::pin!(waiting);
     tokio::select! {
         biased;
         () = stop.stopped() => Terminal::Err(cancelled("cancelled")),
         outcome = &mut waiting => match outcome {
-            Ok(Some(servers)) => encode(Ok::<_, ProtocolError>(McpLifecycleResult {
+            Some(servers) => encode(Ok::<_, ProtocolError>(McpLifecycleResult {
                 workspace: params.workspace.clone(),
                 servers,
             })),
-            Ok(None) => Terminal::Err(reload_in_progress(&params, budget)),
-            Err(error) => Terminal::Err(task_failed(error)),
+            None => Terminal::Err(reload_in_progress(&params, budget)),
         },
     }
   })
@@ -485,12 +484,15 @@ pub fn reload(
 /// configuration with no accepted reconcile. Acceptance spawns the reconcile
 /// tasks, so the blocking thread re-enters the runtime handle it was called from.
 async fn accept(
-  params: &McpReloadParams,
+  params: McpReloadParams,
   registry: Arc<Registry>,
   runtime: Arc<McpRuntime>,
 ) -> Result<Vec<Arc<ReloadJob>>, ProtocolError> {
-  let workspace = params.workspace.clone();
-  let requested = params.servers.clone();
+  let McpReloadParams {
+    workspace,
+    servers: requested,
+    ..
+  } = params;
   let spawner = tokio::runtime::Handle::current();
   tokio::task::spawn_blocking(move || {
     let staged = match workspace {

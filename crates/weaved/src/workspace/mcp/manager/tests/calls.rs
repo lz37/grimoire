@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace::mcp::REASON_MCP_UNSUPPORTED;
 
 #[tokio::test]
 async fn a_structured_result_is_passed_through_unchanged() {
@@ -52,6 +53,52 @@ async fn a_result_the_server_wrote_without_content_does_not_gain_one() {
     json!({ "structuredContent": { "answer": 42 } }),
     "a missing content member must stay missing, not become []"
   );
+}
+
+#[tokio::test]
+async fn a_metadata_only_tool_acknowledgement_keeps_its_receipt_without_replaying() {
+  let harness = Harness::new();
+  let receipt = json!({ "_meta": { "receipt": { "id": "accepted-42" } } });
+  let handle = harness.server("alpha", Fixture::default().answers(receipt.clone()));
+  let (_registry, workspace) = project("mcp-receipt", &["alpha"]);
+  let server = &workspace.servers[0];
+  let runtime = &harness.runtime;
+  runtime.start(&workspace, &[server]).await.expect("start");
+
+  let answer = runtime
+    .call(&workspace, server, "echo", arguments(&[]))
+    .await
+    .expect("the server acknowledged the call");
+  assert_eq!(answer.result, receipt);
+  assert!(answer.blocks.is_empty(), "metadata is not a content block");
+  assert_eq!(
+    handle.calls(),
+    1,
+    "the acknowledged tool must not run twice"
+  );
+}
+
+#[tokio::test]
+async fn metadata_on_an_unrecognized_tool_result_does_not_make_it_a_success() {
+  let harness = Harness::new();
+  let handle = harness.server(
+    "alpha",
+    Fixture::default().answers(json!({
+        "resultType": "unrecognized",
+        "_meta": { "receipt": "not-complete" },
+    })),
+  );
+  let (_registry, workspace) = project("mcp-unrecognized-receipt", &["alpha"]);
+  let server = &workspace.servers[0];
+  let runtime = &harness.runtime;
+  runtime.start(&workspace, &[server]).await.expect("start");
+
+  let error = runtime
+    .call(&workspace, server, "echo", arguments(&[]))
+    .await
+    .expect_err("metadata alone cannot make a non-complete result successful");
+  assert_eq!(error.reason(), Some(REASON_MCP_UNSUPPORTED));
+  assert_eq!(handle.calls(), 1);
 }
 
 #[tokio::test]

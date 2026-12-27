@@ -44,7 +44,9 @@ pub(crate) struct Fixture {
   pub tools: Vec<Value>,
   /// Tools per page; `None` lists them all at once.
   pub page_size: Option<usize>,
-  /// The `CallToolResult` every `tools/call` answers with.
+  /// On the final tools page, point back at cursor "1" instead of stopping.
+  pub tool_cursor_cycle: bool,
+  /// The result every `tools/call` answers with.
   pub call_result: Value,
   /// How long a `tools/call` waits before answering.
   pub call_delay: Option<Duration>,
@@ -78,7 +80,7 @@ pub(crate) struct Fixture {
   pub templates: Vec<Value>,
   /// The content part `resources/read` answers with, per URI.
   pub reads: BTreeMap<String, Value>,
-  /// Resources per page; `None` lists them all at once.
+  /// Resources or templates per page; `None` lists them all at once.
   pub resource_page_size: Option<usize>,
 }
 
@@ -96,6 +98,7 @@ impl Default for Fixture {
           "annotations": { "readOnlyHint": true },
       })],
       page_size: None,
+      tool_cursor_cycle: false,
       call_result: json!({
           "content": [{ "type": "text", "text": "ok" }],
       }),
@@ -133,7 +136,7 @@ impl Fixture {
     self
   }
 
-  /// Answer `tools/call` with this exact `CallToolResult`.
+  /// Answer `tools/call` with this exact result object.
   pub fn answers(mut self, result: Value) -> Self {
     self.call_result = result;
     self
@@ -233,7 +236,7 @@ impl Fixture {
     self
   }
 
-  /// One page of this many resources per `resources/list` answer.
+  /// Use this page size for both resource and template listings.
   pub fn paged_resources(mut self, size: usize) -> Self {
     self.resource_page_size = Some(size);
     self
@@ -644,18 +647,9 @@ async fn answer(fixture: &Fixture, handle: &Handle, writer: &Writer, line: &str)
     }
     "tools/list" => {
       handle.lists.fetch_add(1, Ordering::SeqCst);
-      let cursor = message["params"]["cursor"]
-        .as_str()
-        .and_then(|cursor| cursor.parse::<usize>().ok())
-        .unwrap_or(0);
-      let size = fixture
-        .page_size
-        .unwrap_or_else(|| fixture.tools.len().max(1));
-      let start = (cursor * size).min(fixture.tools.len());
-      let end = (start + size).min(fixture.tools.len());
-      let mut result = json!({ "tools": &fixture.tools[start..end] });
-      if end < fixture.tools.len() {
-        result["nextCursor"] = json!((cursor + 1).to_string());
+      let mut result = list_page(&message, "tools", &fixture.tools, fixture.page_size);
+      if fixture.tool_cursor_cycle && result.get("nextCursor").is_none() {
+        result["nextCursor"] = json!("1");
       }
       if let Some(ttl) = fixture.list_ttl_ms {
         // A fresh, cacheable page is what lets the SDK's own client answer
@@ -704,37 +698,18 @@ async fn answer(fixture: &Fixture, handle: &Handle, writer: &Writer, line: &str)
         None => respond(writer, id, result).await,
       }
     }
-    "resources/list" => {
+    "resources/list" | "resources/templates/list" => {
       let Some(resources) = &fixture.resources else {
         respond_error(writer, id, -32601, "no resources capability".to_string()).await;
         return;
       };
-      let cursor = message["params"]["cursor"]
-        .as_str()
-        .and_then(|cursor| cursor.parse::<usize>().ok())
-        .unwrap_or(0);
-      let size = fixture
-        .resource_page_size
-        .unwrap_or_else(|| resources.len().max(1));
-      let start = (cursor * size).min(resources.len());
-      let end = (start + size).min(resources.len());
-      let mut result = json!({ "resources": &resources[start..end] });
-      if end < resources.len() {
-        result["nextCursor"] = json!((cursor + 1).to_string());
-      }
+      let (key, items) = if method == "resources/list" {
+        ("resources", resources)
+      } else {
+        ("resourceTemplates", &fixture.templates)
+      };
+      let result = list_page(&message, key, items, fixture.resource_page_size);
       respond(writer, id, result).await;
-    }
-    "resources/templates/list" => {
-      if fixture.resources.is_none() {
-        respond_error(writer, id, -32601, "no resources capability".to_string()).await;
-        return;
-      }
-      respond(
-        writer,
-        id,
-        json!({ "resourceTemplates": fixture.templates }),
-      )
-      .await;
     }
     "resources/read" => {
       let uri = message["params"]["uri"].as_str().unwrap_or_default();
@@ -760,6 +735,21 @@ async fn answer(fixture: &Fixture, handle: &Handle, writer: &Writer, line: &str)
       .await;
     }
   }
+}
+
+fn list_page(request: &Value, key: &str, items: &[Value], size: Option<usize>) -> Value {
+  let cursor = request["params"]["cursor"]
+    .as_str()
+    .and_then(|cursor| cursor.parse::<usize>().ok())
+    .unwrap_or(0);
+  let size = size.unwrap_or_else(|| items.len().max(1));
+  let start = (cursor * size).min(items.len());
+  let end = (start + size).min(items.len());
+  let mut result = json!({ (key): &items[start..end] });
+  if end < items.len() {
+    result["nextCursor"] = json!((cursor + 1).to_string());
+  }
+  result
 }
 
 async fn respond(writer: &Writer, id: Option<Value>, result: Value) {

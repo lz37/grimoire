@@ -520,7 +520,8 @@ mod tests {
     assert!(
       rendered
         .degraded
-        .contains(&"unsupported_keyword".to_string())
+        .iter()
+        .any(|reason| reason == "unsupported_keyword")
     );
     assert!(rendered.raw_schema.contains("patternProperties"));
   }

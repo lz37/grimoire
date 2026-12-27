@@ -54,7 +54,7 @@ struct ResourcesState {
   /// Bumped by every `resources/list_changed`.
   generation: u64,
   /// The complete upstream enumeration for the current generation.
-  snapshot: Option<ResourceSnapshot>,
+  snapshot: Option<Arc<ResourceSnapshot>>,
 }
 
 /// One complete resources and templates enumeration.
@@ -88,18 +88,22 @@ impl Resources {
   }
 
   /// The complete resource enumeration for the current generation.
-  pub(crate) fn snapshot(&self) -> Option<ResourceSnapshot> {
+  pub(crate) fn snapshot(&self) -> Option<Arc<ResourceSnapshot>> {
     self.lock().snapshot.clone()
   }
 
   /// Publish one complete enumeration unless a list_changed raced it.
-  pub(crate) fn publish(&self, generation: u64, snapshot: ResourceSnapshot) -> bool {
+  pub(crate) fn publish(
+    &self,
+    generation: u64,
+    snapshot: Arc<ResourceSnapshot>,
+  ) -> Option<Arc<ResourceSnapshot>> {
     let mut state = self.lock();
     if state.generation != generation {
-      return false;
+      return None;
     }
-    state.snapshot = Some(snapshot);
-    true
+    state.snapshot = Some(Arc::clone(&snapshot));
+    Some(snapshot)
   }
 
   fn lock(&self) -> MutexGuard<'_, ResourcesState> {

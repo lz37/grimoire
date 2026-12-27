@@ -170,7 +170,8 @@ fn type_arrays_with_structured_members_degrade() {
   assert!(
     rendered
       .degraded
-      .contains(&"unsupported_type_array_member".to_string())
+      .iter()
+      .any(|reason| reason == "unsupported_type_array_member")
   );
 }
 
@@ -305,7 +306,8 @@ fn additional_properties_forms_are_valid_typescript() {
   assert!(
     conflict
       .degraded
-      .contains(&"additional_properties_with_fields".to_string())
+      .iter()
+      .any(|reason| reason == "additional_properties_with_fields")
   );
 }
 
@@ -368,7 +370,12 @@ fn recursive_refs_and_unsupported_keywords_degrade() {
     "t",
   );
   assert!(recursive.args_type.contains("next?: unknown;"));
-  assert!(recursive.degraded.contains(&"recursive_ref".to_string()));
+  assert!(
+    recursive
+      .degraded
+      .iter()
+      .any(|reason| reason == "recursive_ref")
+  );
 
   let pattern = render_named(
     &json!({ "type": "object", "patternProperties": { "^x": { "type": "string" } } }),
@@ -378,7 +385,8 @@ fn recursive_refs_and_unsupported_keywords_degrade() {
   assert!(
     pattern
       .degraded
-      .contains(&"unsupported_keyword".to_string())
+      .iter()
+      .any(|reason| reason == "unsupported_keyword")
   );
 
   let conditional = render_named(
@@ -389,7 +397,8 @@ fn recursive_refs_and_unsupported_keywords_degrade() {
   assert!(
     conditional
       .degraded
-      .contains(&"unsupported_keyword".to_string())
+      .iter()
+      .any(|reason| reason == "unsupported_keyword")
   );
 
   for schema in [
@@ -401,7 +410,8 @@ fn recursive_refs_and_unsupported_keywords_degrade() {
     assert!(
       rendered
         .degraded
-        .contains(&"unsupported_keyword".to_string())
+        .iter()
+        .any(|reason| reason == "unsupported_keyword")
     );
   }
 }
@@ -417,7 +427,12 @@ fn depth_limit_does_not_hang() {
     });
   }
   let rendered = render_named(&schema, "t");
-  assert!(rendered.degraded.contains(&"depth_limit".to_string()));
+  assert!(
+    rendered
+      .degraded
+      .iter()
+      .any(|reason| reason == "depth_limit")
+  );
   assert!(rendered.args_type.contains("next?: unknown;"));
 }
 

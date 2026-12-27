@@ -61,10 +61,21 @@ fn a_local_close_never_reconnects() {
   );
 }
 
-#[test]
-fn crypto_provider_install_is_idempotent() {
-  install_crypto_provider();
-  install_crypto_provider();
+#[tokio::test]
+async fn wss_starts_tls_on_both_first_connect_and_reconnect() {
+  use tokio::io::AsyncReadExt;
+
+  for _ in 0..2 {
+    let (client, mut server) = tokio::io::duplex(4096);
+    let (result, ()) = tokio::join!(
+      tokio_tungstenite::client_async_tls("wss://localhost", client),
+      async move {
+        // A TLS handshake record, not the plaintext HTTP upgrade.
+        assert_eq!(server.read_u8().await.expect("TLS record type"), 0x16);
+      }
+    );
+    assert!(result.is_err(), "peer closed during the handshake");
+  }
 }
 
 #[test]

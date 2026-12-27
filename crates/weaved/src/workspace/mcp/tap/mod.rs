@@ -1,7 +1,7 @@
 //! A passive recorder of one MCP connection's JSON-RPC frames.
 //!
 //! The SDK is the client and stays the protocol's authority: it frames, handshakes,
-//! correlates request ids, paginates and cancels. This module never sends, never
+//! correlates request ids, decodes responses and cancels. This module never sends, never
 //! decides what a message means and never overrides a decision the SDK made. Its
 //! only job is to keep the bytes that already crossed the pipe so a caller can be
 //! handed the server's own JSON instead of this crate's reconstruction of it.
@@ -209,13 +209,13 @@ impl Tap {
       if !matches!(decoded, JsonRpcMessage::Response(_)) {
         continue;
       }
-      let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+      let Ok(Value::Object(mut message)) = serde_json::from_slice::<Value>(&line) else {
         continue;
       };
-      let Some(id) = message.get("id").filter(|id| !id.is_null()).cloned() else {
+      let Some(id) = message.remove("id").filter(|id| !id.is_null()) else {
         continue;
       };
-      let Some(result) = message.get("result").cloned() else {
+      let Some(result) = message.remove("result") else {
         continue;
       };
       // The first accepted answer for an id is the one the SDK correlates.
@@ -347,53 +347,40 @@ impl Tap {
     }
   }
 
-  /// Every `tools/list` page the server answered after `mark`, in arrival order,
-  /// as the pages' own `tools` arrays.
+  /// Take every `tools/list` page the server answered after `mark`, in arrival
+  /// order, as the pages' own moved `tools` arrays.
   ///
   /// Each page is attributed through the request id it answers, so a page cannot
-  /// be credited to the wrong walk by arrival order alone.
-  pub(crate) fn tool_pages_since(&self, mark: u64) -> Vec<Value> {
-    let state = self.lock();
-    let mut pages = Vec::new();
-    for record in &state.records {
-      let Record::Answer {
-        method,
-        result,
-        seq,
-        ..
-      } = record
-      else {
-        continue;
-      };
-      if *seq <= mark || method.as_deref() != Some("tools/list") {
-        continue;
-      }
-      let Some(Value::Array(tools)) = result.get("tools") else {
-        continue;
-      };
-      pages.push(Value::Array(tools.clone()));
-    }
-    pages
-  }
-
-  /// Release the pages one walk recorded, keeping everything else it passed.
-  pub(crate) fn release_pages_since(&self, mark: u64) {
+  /// be credited to the wrong walk by arrival order alone. Taking releases the
+  /// records whether or not the caller builds an answer from them.
+  pub(crate) fn take_tool_pages_since(&self, mark: u64) -> Vec<Value> {
     let mut state = self.lock();
+    let mut pages = Vec::new();
     let mut index = 0;
     while index < state.records.len() {
-      let release = matches!(
+      let take = matches!(
           &state.records[index],
           Record::Answer { method, seq, .. }
               if *seq > mark && method.as_deref() == Some("tools/list")
       );
-      if !release {
+      if !take {
         index += 1;
         continue;
       }
-      if let Some(record) = state.records.remove(index) {
-        state.retained = state.retained.saturating_sub(record.bytes());
+      let Some(record) = state.records.remove(index) else {
+        break;
+      };
+      state.retained = state.retained.saturating_sub(record.bytes());
+      if let Record::Answer {
+        result: Value::Object(mut result),
+        ..
+      } = record
+        && let Some(Value::Array(tools)) = result.remove("tools")
+      {
+        pages.push(Value::Array(tools));
       }
     }
+    pages
   }
 
   /// Latch the connection's end, so whatever is supervising it can finish.

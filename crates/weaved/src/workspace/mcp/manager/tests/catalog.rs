@@ -4,6 +4,7 @@ use sigil_protocol::frame::NOTIFY_MCP_CATALOG_CHANGED;
 
 use super::*;
 use crate::notices::Ready;
+use crate::workspace::mcp::REASON_MCP_LIST_FAILED;
 
 async fn wait_for_tools_changed(notices: &Notices, workspace: &McpWorkspace, server: &McpServer) {
   eventually("tools catalog change notice", || notices.len() != 0).await;
@@ -362,33 +363,104 @@ async fn an_unknown_tool_is_path_invalid_even_with_a_cold_catalog() {
 }
 
 #[tokio::test]
-async fn every_page_of_a_paginated_catalog_is_enumerated() {
+async fn every_page_of_a_long_paginated_tool_catalog_is_enumerated() {
   let harness = Harness::new();
-  harness.server("alpha", Fixture::tools(&["one", "two", "three"]).paged(1));
+  let names: Vec<String> = (0..65).map(|index| format!("tool-{index:02}")).collect();
+  let expected: Vec<&str> = names.iter().map(String::as_str).collect();
+  let handle = harness.server("alpha", Fixture::tools(&expected).paged(1));
   let (_registry, workspace) = project("mcp-pages", &["alpha"]);
   let server = &workspace.servers[0];
-  harness
-    .runtime
-    .start(&workspace, &[server])
-    .await
-    .expect("start");
+  let runtime = &harness.runtime;
+  runtime.start(&workspace, &[server]).await.expect("start");
 
-  let (catalog, page) = harness
-    .runtime
+  let (catalog, page) = runtime
     .list(&workspace, &[server], None)
     .await
-    .expect("list");
+    .expect("list across more than 64 upstream pages");
   let names: Vec<&str> = catalog[0]
     .tools
     .iter()
     .map(|tool| tool.name.as_str())
     .collect();
+  assert_eq!(names, expected);
+  assert_eq!(page.total_lines, 67);
   assert_eq!(
-    names,
-    ["one", "three", "two"],
-    "one page per tool still yields every tool"
+    handle.lists(),
+    65,
+    "one request per page, including the last"
   );
-  assert_eq!(page.total_lines, 5);
+}
+
+#[tokio::test]
+async fn a_tool_catalog_cursor_cycle_fails_before_requesting_a_page_twice() {
+  let harness = Harness::new();
+  let handle = harness.server(
+    "alpha",
+    Fixture {
+      tool_cursor_cycle: true,
+      ..Fixture::tools(&["one", "two", "three"]).paged(1)
+    },
+  );
+  let (_registry, workspace) = project("mcp-cursor-cycle", &["alpha"]);
+  let server = &workspace.servers[0];
+  let runtime = &harness.runtime;
+  runtime.start(&workspace, &[server]).await.expect("start");
+
+  let error = tokio::time::timeout(
+    Duration::from_secs(5),
+    runtime.list(&workspace, &[server], None),
+  )
+  .await
+  .expect("a repeated cursor must end the walk")
+  .expect_err("a cycle is not a complete listing");
+  assert_eq!(error.reason(), Some(REASON_MCP_LIST_FAILED));
+  assert_eq!(handle.lists(), 3, "the last page points back to the second");
+}
+
+#[tokio::test]
+async fn every_page_of_long_resource_and_template_catalogs_is_enumerated() {
+  let harness = Harness::new();
+  let resources: Vec<Value> = (0..65)
+    .map(|index| json!({ "uri": format!("file:///srv/resource-{index:02}"), "name": "resource" }))
+    .collect();
+  let templates: Vec<Value> = (0..65)
+    .map(|index| {
+      json!({ "uriTemplate": format!("file:///srv/template-{index:02}/{{path}}"), "name": "template" })
+    })
+    .collect();
+  harness.server(
+    "alpha",
+    Fixture::default()
+      .listing(&resources)
+      .templates(&templates)
+      .paged_resources(1),
+  );
+  let (_registry, workspace) = project("mcp-resource-pages", &["alpha"]);
+  let server = &workspace.servers[0];
+  let runtime = &harness.runtime;
+  runtime.start(&workspace, &[server]).await.expect("start");
+
+  let (listed, _) = runtime
+    .resources(&workspace, &[server], None)
+    .await
+    .expect("list resources and templates");
+  let alpha = &listed[0];
+  assert!(alpha.error.is_none(), "{:?}", alpha.error);
+  assert_eq!(alpha.total, 65);
+  assert!(
+    alpha
+      .resources
+      .iter()
+      .map(|row| &row["uri"])
+      .eq(resources.iter().map(|row| &row["uri"]))
+  );
+  assert!(
+    alpha
+      .templates
+      .iter()
+      .map(|row| &row["uriTemplate"])
+      .eq(templates.iter().map(|row| &row["uriTemplate"]))
+  );
 }
 
 #[tokio::test]

@@ -168,22 +168,21 @@ fn pages_are_scoped_to_what_arrived_after_the_mark() {
             b"{not json}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"after\",\"x\":1}]}}\n",
         );
 
-  let pages = tap.tool_pages_since(mark);
+  let pages = tap.take_tool_pages_since(mark);
   assert_eq!(
     pages,
     vec![json!([{ "name": "after", "x": 1 }])],
     "only this walk's page, with its unknown field intact"
   );
 
-  tap.release_pages_since(mark);
   assert!(
-    tap.tool_pages_since(mark).is_empty(),
-    "a released walk retains no pages"
+    tap.take_tool_pages_since(mark).is_empty(),
+    "a claimed walk retains no pages"
   );
   assert_eq!(
-    tap.tool_pages_since(0),
+    tap.take_tool_pages_since(0),
     vec![json!([{ "name": "before" }])],
-    "releasing one walk keeps an earlier walk's pages"
+    "claiming one walk keeps an earlier walk's pages"
   );
 }
 
@@ -191,7 +190,7 @@ fn pages_are_scoped_to_what_arrived_after_the_mark() {
 fn a_page_without_its_request_is_not_attributed() {
   let tap = Tap::new();
   tap.observe_inbound(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"tools\":[]}}\n");
-  assert!(tap.tool_pages_since(0).is_empty());
+  assert!(tap.take_tool_pages_since(0).is_empty());
 }
 
 #[test]
@@ -202,7 +201,7 @@ fn a_response_before_its_outbound_record_is_still_a_page() {
   );
   tap.observe_outbound(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\",\"params\":{}}\n");
   assert_eq!(
-    tap.tool_pages_since(0),
+    tap.take_tool_pages_since(0),
     vec![json!([{ "name": "fast", "x": 1 }])]
   );
 }
@@ -231,7 +230,7 @@ fn a_page_whose_request_was_evicted_is_not_credited_to_any_walk() {
   tap.observe_inbound(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n");
 
   assert!(
-    tap.tool_pages_since(0).is_empty(),
+    tap.take_tool_pages_since(0).is_empty(),
     "a page whose request is no longer retained belongs to no walk"
   );
   assert_eq!(
