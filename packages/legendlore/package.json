@@ -27,6 +27,6 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@vectorize-io/hindsight-client": "1.3.0"
+    "@vectorize-io/hindsight-client": "1.4.1"
   }
 }

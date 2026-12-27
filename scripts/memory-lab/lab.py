@@ -144,7 +144,9 @@ def config_profile():
         "dependencies": {"dsh-grimoire": f"link:{plugin}"},
         "dsh": {"profile": {"bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless", "dsh-grimoire"]}},
     }, indent=2) + "\n")
-    (profile / "pnpm-workspace.yaml").write_text("packages:\n  - .\n")
+    (profile / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n"
+    )
     (profile / "cordis.yml").write_text("[]\n")
     (profile / "cordis.patch.yml").write_text(f'''- insert:
     - id: host-webserver
@@ -153,8 +155,10 @@ def config_profile():
     - id: grimoire-mode
       name: dsh-grimoire/mode
       config: {{ preset: '*' }}
-- id: tool-executor-native
+- id: tool-registry-native
   disabled: true
+- id: tool-registry-ptc
+  disabled: false
 - id: dsh-grimoire
   config:
     lsp: {{ configHints: false }}
@@ -184,6 +188,8 @@ def config_profile():
             input: [text]
 - id: agent-default-model
   config: {{ provider: local, model: {MODEL} }}
+- id: auxiliary-model-session-title
+  config: {{ model: primary }}
 ''')
 
 

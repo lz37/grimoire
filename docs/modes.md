@@ -38,6 +38,10 @@ records the separate Web check.
 | `dsh-grimoire`      | host   | `/sigil`, `SigilHub`, one `arcanist` runtime, the global storage domain, Agent lifetime, `grimoireHost` |
 | `dsh-grimoire/mode` | preset | remote tool registration, local-tool mask, per-Agent `grimoire-workflow`                                |
 
+The `/sigil` WebSocket upgrade does not require a dsh browser session. Nodes
+must still prove possession of a trusted key before the host admits them. This
+does not change authentication for other Web routes.
+
 In Web profiles, the mode follows the live preset binding. Switching a blank
 session mounts or removes the remote tools, masks, and workflow prompt before
 the next turn. Standard Agents receive no Grimoire notices and keep their
@@ -51,8 +55,9 @@ built-in first; it accepts only `description`, `prompt`, `default_target`, and
 advisory. `send_message` and `interrupt_agent` keep the dsh implementation.
 
 The mask excludes host execution and host-owned state: host `bash`/`pwsh`,
-`read_image`, the host editor, and host skill/workflow/schedule tools. The
-Grimoire preset selects native execution in its own scope; custom Grimoire
+`read_image`, the host editors (including `apply_patch`), host document tools,
+`cordis_inspect`, and host skill/workflow/schedule tools. The Grimoire preset
+selects native execution in its own scope; custom Grimoire
 presets must also select native there. A dedicated mount (`preset: "*"` or
 omitted) selects native per Agent even if the deployment default is PTC.
 MCP prompts, MCP tasks, and sampling are not exposed. Connection details are configuration, never tool arguments.

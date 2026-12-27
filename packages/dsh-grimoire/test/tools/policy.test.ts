@@ -19,7 +19,18 @@ function builtin(name: string): ToolDefinition {
   return { name } as ToolDefinition
 }
 
-const EXCLUDED = ['working_directory', 'str_replace_editor', 'bash', 'pwsh', 'read_image'] as const
+const EXCLUDED = [
+  'working_directory',
+  'str_replace_editor',
+  'bash',
+  'pwsh',
+  'read_image',
+  'apply_patch',
+  'cordis_inspect',
+  'document_render',
+  'document_convert',
+  'document_recalculate',
+] as const
 // Names the remote surface registers over an inherited dsh tool.
 const REPLACED = ['read', 'write', 'edit', 'glob', 'grep'] as const
 // A `replace` row the flat surface covers with names of its own (`lsp_ls`,

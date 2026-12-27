@@ -58,7 +58,7 @@ export const DEFAULT_PRESET_CONFIG: PresetConfig = {
  * from the plugin that implements them.
  *
  * The declaration composes only what a remote session needs: the persona, the
- * instruction chain, the time context, the native tool executor, the mode plane,
+ * instruction chain, the time context, the native tool registry, the mode plane,
  * and dsh's own todo, web, ask-user, compaction, and delegation rows. It has no
  * `tool-bash`, `tool-fs`, `tool-fs-search`, or `tool-jobs` row: the whole point
  * of this preset is that the local execution surface is replaced, not augmented.
@@ -89,7 +89,7 @@ export function grimoirePreset(config: PresetConfig): PresetDefinition {
         },
       },
       { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
-      { id: 'tool-executor-native', name: '@deepseek-ai/dsh-tool-executor-native' },
+      { id: 'tool-registry-native', name: '@deepseek-ai/dsh-tool-registry-native' },
       {
         id: 'grimoire-mode',
         name: 'dsh-grimoire/mode',
@@ -110,7 +110,12 @@ export function grimoirePreset(config: PresetConfig): PresetDefinition {
               group: true,
               isolate: { compaction: true, toolResultPruner: true } as const,
               config: [
-                { id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic' },
+                {
+                  id: 'compaction-basic',
+                  name: '@deepseek-ai/dsh-compaction-basic',
+                  // Preserve original tail messages rather than quoting them in a checkpoint.
+                  config: { retainTail: true },
+                },
                 { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
                 {
                   id: 'tool-result-pruner',
@@ -122,7 +127,6 @@ export function grimoirePreset(config: PresetConfig): PresetDefinition {
               id: 'delegation',
               name: 'cordis:group',
               group: true,
-              isolate: { workflowEngine: true } as const,
               config: [
                 { id: 'tool-subagent-control', name: '@deepseek-ai/dsh-tool-subagent-control' },
                 {

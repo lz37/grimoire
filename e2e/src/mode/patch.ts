@@ -40,6 +40,7 @@ ${
 - id: compaction-basic
   config:
     auto: false
+    retainTail: true
     retainTokens: 0
     headroomTokens: 1024
     summarizationProvider: local
@@ -52,6 +53,8 @@ ${
   config:
     provider: local
     model: grimoire-smoke
+- id: auxiliary-model-session-title
+  config: { model: primary }
 `
 
 /** Write the overlay patch: both trusted keys, the stub provider, no hints. */
@@ -88,9 +91,7 @@ export function headlessPatchBody(sdk = false): string {
   const preset = fs.readFileSync(path.join(PACKAGE_ROOT, 'fixtures', 'presets.yml'), 'utf8')
   // The SDK bundle already mounts the scheduler and adds unrelated desktop tools.
   const transport = sdk
-    ? `- id: tool-office
-  disabled: true
-- id: tool-ask-user
+    ? `- id: tool-ask-user
   disabled: true
 - id: present
   disabled: true

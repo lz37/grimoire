@@ -1,4 +1,4 @@
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
 import { CONTRACTS, isMemoryAdapter, memoryVisible } from 'arcanist'
 
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
@@ -24,7 +24,7 @@ const noop = (): void => {}
 
 export interface ModeConfig {
   /**
-   * Preset id for a preset-scoped mount with its own native executor. Omit or
+   * Preset id for a preset-scoped mount with its own native registry. Omit or
    * use `*` for a dedicated deployment that applies Grimoire to every Agent.
    */
   readonly preset?: string
@@ -34,9 +34,9 @@ export interface ModeConfig {
  * The grimoire preset's tool and prompt plane.
  *
  * This plugin is mounted as a child of the grimoire preset. It installs the
- * remote surface only into Agents whose durable session header belongs to that
- * preset, and it never owns the hub, the registry, the runtime, or storage. The
- * standard preset has no mode row and therefore keeps every local tool.
+ * remote surface only into Agents composed under that preset, and it never
+ * owns the hub, the runtime, or storage. Standard has no mode row and keeps
+ * its local tools.
  */
 export function apply(ctx: Context, config: ModeConfig = {}): void {
   const current = getGrimoireHost()
@@ -60,7 +60,8 @@ function agentToolTarget(agent: Agent): AgentToolTarget {
   return {
     id: String(agent.id),
     tools: {
-      get: (toolName) => agent.ctx.tools.get(toolName, agent),
+      // Mask registrations, not the selected root's model-facing entries.
+      get: (toolName) => agent.ctx.tools.getRegistration(toolName, agent),
       register: (definition) => agent.ctx.tools.register(definition),
       restrict: (filter) => agent.ctx.tools.restrict(filter),
     },
@@ -125,9 +126,9 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
     if (!belongs(agent) || host.isModeAgent(id)) return
     // A standalone mount can inherit deployment-wide PTC. Select native in
     // the Agent itself so neither the surrounding preset nor sibling Agents
-    // change. A conflicting executor in this same scope must abort creation.
+    // change. A conflicting root in this same scope must abort creation.
     if (standalone && !nativeAgents.has(agent)) {
-      agent.ctx.tools.setExecutor(new NativeToolExecutor(agent.ctx))
+      agent.ctx.tools.setRoot(new NativeToolRegistry())
       nativeAgents.add(agent)
     }
     try {
@@ -159,7 +160,7 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
       try {
         install(agent)
       } catch (error) {
-        // This Agent already exists; an incompatible executor prevents backfill.
+        // This Agent already exists; a conflicting root prevents backfill.
         log.error(`mode: cannot backfill agent ${String(agent.id)}: ${String(error)}`)
       }
     }

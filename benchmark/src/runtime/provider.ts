@@ -123,6 +123,7 @@ ${
 - id: compaction-basic
   config:
     auto: false
+    retainTail: true
     retainTokens: 0
     headroomTokens: 1024
     summarizationProvider: bench
@@ -133,6 +134,8 @@ ${
   config:
     provider: bench
     model: ${JSON.stringify(model)}
+- id: auxiliary-model-session-title
+  config: { model: primary }
 `
   let phase: 'solve' | 'review' = 'solve'
   const blankWire = {

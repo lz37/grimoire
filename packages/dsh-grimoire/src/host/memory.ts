@@ -4,7 +4,7 @@ import z from '@deepseek-ai/schemastery'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { MemoryMessage } from 'arcanist'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'grimoire-memory': { kind: 'grimoire-memory'; form: 'recall' }
     'grimoire-notice': { kind: 'grimoire-notice'; form: 'notice' }

@@ -85,9 +85,11 @@ describe('the bundled declaration', () => {
     })
   })
 
-  it('replaces the local execution surface instead of adding to it', () => {
+  it('selects direct remote tools even when a deployment defaults to PTC', () => {
     const names = grimoirePreset(DEFAULT_PRESET_CONFIG).plugins.map((row) => row.name)
+    expect(names).toContain('@deepseek-ai/dsh-tool-registry-native')
     for (const local of [
+      '@deepseek-ai/dsh-tool-registry-ptc',
       '@deepseek-ai/dsh-tool-bash',
       '@deepseek-ai/dsh-tool-fs',
       '@deepseek-ai/dsh-tool-fs-search',

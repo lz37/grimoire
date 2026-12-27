@@ -5,17 +5,20 @@ import { join } from 'node:path'
 
 import { Context } from '@deepseek-ai/cordis'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { buildSessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { SIGIL_WS_PATH } from 'sigil'
 import { recordingLogger } from 'sigil/testing'
 
 import { Config, apply } from '#dsh-grimoire/index'
 import { apply as applyMode } from '#dsh-grimoire/mode'
 
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import { sessionFixture } from './session.js'
+
+import type { Agent, SessionStartSource } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import type { ToolDefinition, ToolExecutor, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { Session } from '@deepseek-ai/dsh-session'
+import type { ToolDefinition, ToolRegistry, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { ToolOutcome } from 'arcanist'
 import type { LogLine } from 'sigil/testing'
 
@@ -81,6 +84,7 @@ export interface FakeAgentOptions {
   readonly origin?: 'subagent'
   /** Supply an existing Session when inherited or restored history matters. */
   readonly session?: Session
+  readonly source?: SessionStartSource
 }
 
 /** One live fake agent: identity plus the scoped registry face. */
@@ -90,7 +94,10 @@ export interface FakeAgent {
   readonly status: 'idle' | 'running'
   readonly session: Session
   readonly ctx: {
-    readonly tools: AgentToolScope & { setExecutor(executor: ToolExecutor): () => void }
+    readonly tools: AgentToolScope & {
+      getRegistration(name: string): ToolDefinition | undefined
+      setRoot(registry: ToolRegistry): () => void
+    }
     get(name: string): unknown
     on(
       event: 'session/event',
@@ -303,24 +310,38 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
     const sessionId = SessionId(id)
     const session =
       agentOptions.session ??
-      Session.create(sessionId, undefined, {
-        version: SESSION_FORMAT_VERSION,
-        id: sessionId,
-        createdAt: 0,
-        isSeeded: false,
-        ...(agentOptions.agentPreset === undefined
-          ? {}
-          : { agentPreset: agentOptions.agentPreset }),
-        ...(agentOptions.origin === undefined ? {} : { origin: agentOptions.origin }),
-      })
+      sessionFixture(
+        buildSessionHeader(sessionId, {
+          createdAt: 0,
+          ...(agentOptions.agentPreset === undefined
+            ? {}
+            : { agentPreset: agentOptions.agentPreset }),
+          ...(agentOptions.origin === undefined ? {} : { origin: agentOptions.origin }),
+        }),
+      )
+    const tools = registry.scope(id)
+    let root: ToolRegistry | undefined
     return {
       id,
       status: 'idle',
       session,
       ctx: {
         tools: {
-          ...registry.scope(id),
-          setExecutor: () => () => undefined,
+          ...tools,
+          get: (name) => root?.get(name),
+          getRegistration: (name) => tools.get(name),
+          setRoot: (selected) => {
+            if (root !== undefined) throw new Error('An Agent tool root is already selected')
+            const remove = selected.include({
+              get: (name) => tools.get(name),
+              getAll: () => [...registry.visible(id).values()],
+            })
+            root = selected
+            return () => {
+              root = undefined
+              remove()
+            }
+          },
         },
         get: () => undefined,
         inject: () => ({ dispose: () => undefined }),
@@ -483,7 +504,7 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
       const agent = agentFor(id, agentOptions)
       agents.set(id, agent)
       try {
-        dispatch('agent/created', { agent })
+        dispatch('agent/created', { agent, source: agentOptions?.source ?? 'startup' })
       } catch (error) {
         agents.delete(id)
         throw error

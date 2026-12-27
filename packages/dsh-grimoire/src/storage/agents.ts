@@ -3,7 +3,13 @@ import { z } from 'zod'
 
 import { fail } from '#dsh-grimoire/errors'
 
-import type { AgentAccess, AgentAccessStore, Permissions, Target } from 'arcanist'
+import type {
+  AgentAccess,
+  AgentAccessStore,
+  DelegationAdmission,
+  Permissions,
+  Target,
+} from 'arcanist'
 import type { ZodType } from 'zod'
 
 /**
@@ -339,19 +345,7 @@ export class DurableAgentAccessStore implements AgentAccessStore {
 
   async registerManaged(agentId: string, access: AgentAccess): Promise<void> {
     const table = this.#medium('register a managed access record for agent ' + agentId)
-    // Encoding refuses a malformed policy before anything is written.
-    const record = encodeAccess(access)
-    return serializeOnTable(table, async () => {
-      // The check and the insert are one step on the table's chain, so a second
-      // store cannot register the same id between them.
-      if (table.get(agentId) !== undefined) {
-        fail(
-          'precondition_failed',
-          `agent ${agentId} already has a managed access record; managed registration is create-only`,
-        )
-      }
-      await table.put(agentId, record)
-    })
+    return registerManagedRow(table, agentId, access)
   }
 
   async setDefaultTarget(agentId: string, target: Target | undefined): Promise<void> {
@@ -403,9 +397,7 @@ export class DurableAgentAccessStore implements AgentAccessStore {
    */
   async remove(agentId: string): Promise<void> {
     const table = this.#medium('remove a managed access record for agent ' + agentId)
-    return serializeOnTable(table, async () => {
-      await table.delete(agentId)
-    })
+    return removeManagedRow(table, agentId)
   }
 
   /**
@@ -423,6 +415,25 @@ export class DurableAgentAccessStore implements AgentAccessStore {
     }
     return this.#table
   }
+}
+
+function registerManagedRow(table: AgentTableLike, id: string, access: AgentAccess): Promise<void> {
+  const record = encodeAccess(access)
+  return serializeOnTable(table, async () => {
+    if (table.get(id) !== undefined) {
+      fail(
+        'precondition_failed',
+        `agent ${id} already has a managed access record; managed registration is create-only`,
+      )
+    }
+    await table.put(id, record)
+  })
+}
+
+function removeManagedRow(table: AgentTableLike, id: string): Promise<void> {
+  return serializeOnTable(table, async () => {
+    await table.delete(id)
+  })
 }
 
 /** One domain spec, as the facility validates and `descriptorOf` projects it. */
@@ -662,6 +673,8 @@ async function releaseLease(slot: DomainSlot, domain: DomainLike): Promise<void>
 /** One leased domain: its declared table handle plus the release that hands it back. */
 interface DomainLease<Row> {
   readonly table: StorageTable<Row>
+  /** Loan this incarnation independently of the owning attachment. */
+  retain(): () => Promise<void>
   release(): Promise<void>
 }
 
@@ -707,10 +720,9 @@ export async function leaseStorageDomain<Row>(
       slot.leases += 1
       try {
         const table = declaredTable<Row>(domain, tableName)
-        let released = false
-        return {
-          table,
-          release: async () => {
+        const releaseOnce = (): (() => Promise<void>) => {
+          let released = false
+          return async () => {
             if (released) return
             released = true
             try {
@@ -718,7 +730,15 @@ export async function leaseStorageDomain<Row>(
             } finally {
               forgetIdle(facility, spec.name, slot)
             }
+          }
+        }
+        return {
+          table,
+          retain() {
+            slot.leases += 1
+            return releaseOnce()
           },
+          release: releaseOnce(),
         }
       } catch (error) {
         // oxlint-disable-next-line no-await-in-loop -- Return the unusable lease before the outer finally can forget its slot.
@@ -734,9 +754,10 @@ export async function leaseStorageDomain<Row>(
 
 /** Everything {@link attachAgentAccessStorage} hands its owner. */
 export interface AgentAccessStorage {
+  admit(agentId: string): DelegationAdmission | undefined
   /**
-   * Release the medium: managed policies stop being readable first, then the
-   * lease is handed back — which closes the domain when it was the last one.
+   * Stop admission and drain writes and their pre-start rollback before detaching.
+   * Dispatched launches keep their own rollback lease, not the attachment.
    * Idempotent.
    * @returns resolution once this lease is released.
    */
@@ -777,10 +798,34 @@ export async function attachAgentAccessStorage(
     await lease.release()
     throw error
   }
+  const registering = new Set<Promise<void>>()
+  let accepting = true
   let closing: Promise<void> | undefined
   return {
-    close: () => {
+    admit(agentId) {
+      if (!accepting) return undefined
+      const release = lease.retain()
+      const staged = Promise.withResolvers<void>()
+      registering.add(staged.promise)
+      const dispatched = () => {
+        registering.delete(staged.promise)
+        staged.resolve()
+      }
+      return {
+        isOpen: () => accepting,
+        write: (policy) => registerManagedRow(lease.table, agentId, policy),
+        dispatched,
+        rollback: () => removeManagedRow(lease.table, agentId),
+        close() {
+          dispatched()
+          return release()
+        },
+      }
+    },
+    close() {
+      accepting = false
       closing ??= (async () => {
+        if (registering.size > 0) await Promise.all(registering)
         store.detach()
         await lease.release()
       })()

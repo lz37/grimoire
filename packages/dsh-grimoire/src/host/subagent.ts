@@ -1,30 +1,18 @@
 /**
  * The host's replacement for dsh's built-in `subagent` tool.
  *
- * The built-in delegates with the parent's ambient host surface. This wrapper
- * does the same delegation under the Grimoire contract: the child starts with an
- * explicit, closed target policy that is a subset of the caller's, its durable
- * access row exists before the child does and disappears if startup fails, and
- * its one completion message is delivered by this host instead of the default
- * parent-delivery path.
+ * Arcanist owns authorization and activation state; this adapter supplies
+ * dsh's live instance, startup, and conversation delivery.
  */
 import { randomUUID } from 'node:crypto'
 
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import {
-  assertPermissionsSubset,
-  CONTRACTS,
-  CoreError,
-  evaluateTarget,
-  parsePermissions,
-  parseTarget,
-} from 'arcanist'
+import { CONTRACTS, CoreError, startDelegation } from 'arcanist'
 import { describeError } from 'sigil'
 
 import { toDshParameters } from '#dsh-grimoire/adapter/schema'
-import { settledText } from '#dsh-grimoire/host/activation'
 
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type {
@@ -34,61 +22,59 @@ import type {
   SubagentSettledMessageSource,
 } from '@deepseek-ai/dsh-subagent'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import type { AgentAccessStore, Permissions, Target, WorkspaceLocation } from 'arcanist'
+import type {
+  ActivationLedger,
+  AgentAccessStore,
+  DelegationAdmission,
+  SettledActivation,
+  WorkspaceLocation,
+} from 'arcanist'
 
-import type { ActivationLedger, ActivationTable } from '#dsh-grimoire/host/activation'
 import type { HostBroker } from '#dsh-grimoire/host/wait'
 
 /** The catalog adapter this host wrapper implements. */
 const SUBAGENT_ADAPTER = 'subagent.start'
 
 /** The provider the grimoire preset's delegation group already configures. */
-export const SUBAGENT_PROVIDER = 'spawn'
+const SUBAGENT_PROVIDER = 'spawn'
 
-/** The exact argument object the wrapper accepts. */
-export interface SubagentArgs {
+/** The argument shape validated by dsh's catalog-driven tool schema. */
+type SubagentArgs = {
   readonly description: string
   readonly prompt: string
   readonly default_target?: string
-  readonly permissions: {
-    readonly allow?: readonly string[]
-    readonly deny?: readonly string[]
-  }
+  readonly permissions: unknown
 }
 
 /** What the wrapper needs from one live parent Agent. */
 export interface SubagentParent {
   readonly id: string
   readonly status: 'idle' | 'running'
-  readonly session: { readonly id: string }
   followup(message: UserMessage): void
   inject(message: UserMessage): void
 }
 
 /** The live Agent registry, reduced to lookup by durable id. */
-export interface SubagentAgents {
+interface SubagentAgents {
   get(id: string): SubagentParent | undefined
 }
 
 /** The one subagent service method this tool calls. */
-export interface SubagentService {
+interface SubagentService {
   startActivation(spec: SubagentActivationSpec): Promise<SubagentActivation>
 }
 
 /** Everything the wrapper reads. */
-export interface SubagentToolOptions {
+interface SubagentToolOptions {
   /** Resolve the service at call time; a composition may mount it after this plugin. */
   readonly service: () => SubagentService | undefined
   readonly agents: SubagentAgents
-  readonly access: AgentAccessStore
+  readonly access: Pick<AgentAccessStore, 'get'>
+  readonly admit: (childId: string) => DelegationAdmission | undefined
   readonly ledger: ActivationLedger
-  readonly activations: ActivationTable
   readonly broker: Pick<HostBroker, 'announce'>
   readonly log: (message: string) => void
-  /** Resolve one workspace alias to its node for a default-target policy check. */
-  readonly locateWorkspace?: (name: string) => WorkspaceLocation
-  /** Provider name; defaults to the preset's `spawn`. */
-  readonly provider?: string
+  readonly locateWorkspace: (name: string) => WorkspaceLocation
 }
 
 /** Why one child ended, as its one completion notice states it. */
@@ -110,18 +96,19 @@ function stopSummary(stopReason: SubagentResult['stopReason']): string {
 }
 
 /** The one message a settled child delivers to its parent. */
-function completionMessage(childId: SessionId, result: SubagentResult): UserMessage {
+function completionMessage(result: SettledActivation<SubagentResult['stopReason']>): UserMessage {
+  const childId = SessionId(result.id)
   const summary = `[subagent finished] subagent ${childId} ${stopSummary(result.stopReason)}`
   const body =
     result.stopReason === 'completed'
-      ? settledText(result) || 'It left no closing message.'
-      : (result.diagnostic ??
-        (settledText(result) || 'It stopped before finishing and left no diagnostic.'))
+      ? (result.text ?? 'It left no closing message.')
+      : (result.diagnostic ?? result.text ?? 'It stopped before finishing and left no diagnostic.')
   const source: SubagentSettledMessageSource = {
     kind: 'subagent-settled',
     form: 'notice',
     // The source summary is a one-line account, not the closing text.
     summary: summary.length > 200 ? `${summary.slice(0, 197)}...` : summary,
+    stopReason: result.stopReason,
     senderSessionId: childId,
   }
   return createUserMessage({
@@ -133,32 +120,19 @@ function completionMessage(childId: SessionId, result: SubagentResult): UserMess
   })
 }
 
-/** A target string the store would accept back; refuses a malformed spelling. */
-function childPolicy(
-  args: SubagentArgs,
-  locateWorkspace: ((name: string) => WorkspaceLocation) | undefined,
-): {
-  readonly permissions: Permissions
-  readonly defaultTarget: Target | undefined
-} {
-  const permissions = parsePermissions(args.permissions)
-  const wireTarget = args.default_target
-  const defaultTarget = wireTarget === undefined ? undefined : parseTarget(wireTarget)
-  // A default the child's own policy does not allow would make every unspecified
-  // call fail after the child already exists; refuse it before startup instead.
-  // A workspace target uses the host mirror only to decide which node's rule
-  // covers it; an unknown or ambiguous alias stays `unresolved` and fails closed.
-  const location =
-    defaultTarget?.kind === 'workspace' ? locateWorkspace?.(defaultTarget.workspace) : undefined
-  const node = location?.kind === 'unique' ? location.node : undefined
-  if (defaultTarget !== undefined && evaluateTarget(permissions, defaultTarget, node) !== 'allow') {
-    throw new CoreError(
-      'target_denied',
-      `${String(wireTarget)} is outside this child's permissions`,
-      { target: String(wireTarget) },
-    )
+/** Project the dsh result once, for both wait state and the completion message. */
+function activationReport(result: SubagentResult) {
+  let text = ''
+  for (const block of result.output) {
+    if (block.type === 'text' && block.text.length > 0) {
+      text = text.length === 0 ? block.text : `${text}\n\n${block.text}`
+    }
   }
-  return { permissions, defaultTarget }
+  return {
+    stopReason: result.stopReason,
+    ...(text.length === 0 ? {} : { text }),
+    ...(result.diagnostic === undefined ? {} : { diagnostic: result.diagnostic }),
+  }
 }
 
 /**
@@ -172,53 +146,6 @@ export function createSubagentTool(options: SubagentToolOptions): ToolDefinition
   const contract = CONTRACTS.find((entry) => entry.adapter === SUBAGENT_ADAPTER)
   if (contract === undefined) {
     throw new Error(`the tool catalog has no ${SUBAGENT_ADAPTER} declaration`)
-  }
-  const provider = options.provider ?? SUBAGENT_PROVIDER
-
-  const deliverSettlement = (
-    parentId: string,
-    expectedParent: SubagentParent,
-    childId: SessionId,
-    result: SubagentResult,
-  ): void => {
-    const parent = options.agents.get(parentId)
-    if (parent !== expectedParent) {
-      options.log(
-        `grimoire: subagent ${childId} settled after its parent ${parentId} was disposed; no message was delivered`,
-      )
-      return
-    }
-    try {
-      const message = completionMessage(childId, result)
-      // An idle parent must be woken by the one notice; a running parent reads it
-      // at its next step without this message starting a second turn.
-      if (parent.status === 'idle') parent.followup(message)
-      else parent.inject(message)
-      options.ledger.markDelivered(childId)
-      options.broker.announce(parentId)
-    } catch (error) {
-      options.log(
-        `grimoire: cannot deliver subagent ${childId} completion to ${parentId}: ${describeError(error)}`,
-      )
-    }
-  }
-
-  /** Record one activation once, no matter which settlement path reports it. */
-  const watchActivation = (
-    parentId: string,
-    parent: SubagentParent,
-    activation: SubagentActivation,
-  ): void => {
-    let recorded = false
-    const record = (result: SubagentResult): void => {
-      if (recorded) return
-      recorded = true
-      options.ledger.settle(activation.childId, result)
-      deliverSettlement(parentId, parent, activation.childId, result)
-    }
-    activation.result.then(record, (error: unknown) => {
-      record({ output: [], stopReason: 'error', diagnostic: describeError(error) })
-    })
   }
 
   return defineTool({
@@ -247,67 +174,70 @@ export function createSubagentTool(options: SubagentToolOptions): ToolDefinition
     async execute(input, exec) {
       // dsh validates the generated schema before execution. The runtime catalog
       // cannot retain the literal keys defineTool would infer from an inline spec.
-      const args = input as unknown as SubagentArgs
+      const args = input as SubagentArgs
       const parent = exec.agent
       if (parent === undefined) {
         throw new CoreError('target_invalid', 'the subagent tool requires a calling agent')
       }
       const parentId = String(parent.id)
-      const parentAccess = options.access.get(parentId)
-      if (parentAccess === undefined) {
-        throw new CoreError('target_denied', `agent ${parentId} has no target policy record`, {
-          reason: 'agent_record_missing',
-        })
-      }
-      const policy = childPolicy(args, options.locateWorkspace)
-      // Widening is the one thing a delegation can never do: the check names the
-      // first target class the child would reach and the parent would not.
-      assertPermissionsSubset(parentAccess.permissions, policy.permissions)
-
-      const service = options.service()
-      if (service === undefined) {
-        throw new CoreError(
-          'upstream_error',
-          'the subagent service is unavailable; delegation cannot start',
-        )
-      }
-
-      const childId = SessionId(`session-${randomUUID()}`)
-      // The durable row must exist before the child is published, so a child that
-      // is already visible can never be read as unrestricted while its policy is
-      // still in flight.
-      await options.access.registerManaged(childId, {
-        permissions: policy.permissions,
-        ...(policy.defaultTarget === undefined ? {} : { defaultTarget: policy.defaultTarget }),
-      })
-
-      try {
-        const activation = await service.startActivation({
-          provider,
-          label: args.description,
-          childId,
-          prompt: [{ type: 'text', text: args.prompt }],
-          parent,
+      const childId = await startDelegation<SubagentResult['stopReason']>(
+        {
+          parentId,
+          permissions: args.permissions,
+          defaultTarget: args.default_target,
           signal: exec.signal,
-          delivery: 'caller',
-        })
-        options.ledger.begin(childId, parentId)
-        options.activations.keep(childId, { parentId, activation })
-        watchActivation(parentId, parent, activation)
-        return { subagentId: String(childId) }
-      } catch (error) {
-        options.ledger.remove(childId)
-        try {
-          await options.access.remove(childId)
-        } catch (cleanup: unknown) {
-          // The startup failure is the caller's answer; a cleanup failure is
-          // this host's problem and must not replace it.
-          options.log(
-            `grimoire: failed to remove the access row for subagent ${childId}: ${describeError(cleanup)}`,
-          )
-        }
-        throw error
-      }
+        },
+        {
+          access: options.access,
+          admit: options.admit,
+          ledger: options.ledger,
+          locateWorkspace: options.locateWorkspace,
+          parentStatus: () => (options.agents.get(parentId) === parent ? parent.status : undefined),
+          prepare() {
+            const service = options.service()
+            if (service === undefined) {
+              throw new CoreError(
+                'upstream_error',
+                'the subagent service is unavailable; delegation cannot start',
+              )
+            }
+            const childId = SessionId(`session-${randomUUID()}`)
+            return {
+              childId,
+              async start() {
+                const activation = await service.startActivation({
+                  provider: SUBAGENT_PROVIDER,
+                  label: args.description,
+                  childId,
+                  prompt: [{ type: 'text', text: args.prompt }],
+                  parent,
+                  signal: exec.signal,
+                  delivery: 'caller',
+                })
+                return { result: activation.result.then(activationReport) }
+              },
+            }
+          },
+          deliver(entry, method) {
+            try {
+              parent[method](completionMessage(entry))
+              return true
+            } catch (error) {
+              options.log(
+                `grimoire: cannot deliver subagent ${entry.id} completion to ${parentId}: ${describeError(error)}`,
+              )
+              return false
+            }
+          },
+          announce: (id) => options.broker.announce(id),
+          cleanupFailed(childId, error) {
+            options.log(
+              `grimoire: access cleanup failed for subagent ${childId}: ${describeError(error)}`,
+            )
+          },
+        },
+      )
+      return { subagentId: childId }
     },
   })
 }

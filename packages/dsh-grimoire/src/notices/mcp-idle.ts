@@ -1,9 +1,7 @@
 import { reloadTimeoutMs } from 'arcanist'
-import { NOTIFY_MCP_IDLE_STOPPED } from 'sigil'
+import { isNodeName, NOTIFY_MCP_IDLE_STOPPED } from 'sigil'
 
 import type { NodeNotice } from 'sigil'
-
-import type { NoticeAgent } from '#dsh-grimoire/notices/agent'
 
 /** Label every injected idle-stop notice starts with. */
 export const MCP_IDLE_STOPPED_LABEL = '[mcp idle stopped]'
@@ -39,7 +37,7 @@ export function asMcpIdleStop(notice: NodeNotice): McpIdleStop | undefined {
   const workspace = record.workspace
   const server = record.server
   const idleMs = record.idle_ms
-  if (typeof workspace !== 'string' || workspace.length === 0) return undefined
+  if (typeof workspace !== 'string' || !isNodeName(workspace)) return undefined
   if (typeof server !== 'string' || server.length === 0) return undefined
   if (typeof idleMs !== 'number' || !Number.isSafeInteger(idleMs) || idleMs < 0) return undefined
   return { workspace, server, idleMs }
@@ -66,51 +64,4 @@ export function mcpIdleStoppedText(node: string, stop: McpIdleStop): string {
     `If that workspace is no longer open, find it with \`ws_ls\` and reopen it with ` +
     `\`ws_open { target: ${JSON.stringify(`node:${node}`)}, path: "..." }\`.`
   )
-}
-
-/** Everything one delivery needs. */
-export interface McpIdleDelivery {
-  /** Every live Agent, as the plugin sees them right now. */
-  readonly agents: readonly NoticeAgent[]
-  /** Registry name of the node that sent the notice. */
-  readonly node: string
-  /** The reclaim the notice described. */
-  readonly stop: McpIdleStop
-  /**
-   * Deliver one labelled user-source message to one agent.
-   *
-   * The caller owns message construction and the "agent already gone" case, and
-   * answers whether it reached anybody.
-   */
-  readonly inject: (agentId: string, text: string) => boolean
-}
-
-/**
- * Deliver one idle-stop to every live agent.
- *
- * `mcp_idle_stopped`: the node ended an MCP server it had left unused.
- *
- * Reclamation is the node's own decision — `[mcp] idle_ms` — so nothing here asks
- * for it, retries it, or starts the server again.
- *
- * Two rules shape the delivery:
- *
- * - **the notice is injected, never followed up.** An agent that is idle did not
- *   ask anything, and waking it to learn about a server it is not using would be
- *   this plugin inventing work;
- * - **one reclaim is one message.** The node emits one notice per reclaimed
- *   server, so the frame itself is the once-only mark: a notice that names a kind
- *   this build does not know reaches nobody, and a known one reaches every agent
- *   exactly once.
- * @param delivery - the audience, the notice, and the injector.
- * @returns the ids of the agents the message reached.
- */
-export function deliverMcpIdleStopped(delivery: McpIdleDelivery): string[] {
-  const text = mcpIdleStoppedText(delivery.node, delivery.stop)
-  const delivered: string[] = []
-  for (const agent of delivery.agents) {
-    if (!delivery.inject(agent.id, text)) continue
-    delivered.push(agent.id)
-  }
-  return delivered
 }

@@ -76,6 +76,9 @@ function overlay(key: string): string {
     provider: litellm
     model: ${MODEL}
     reasoningEffort: max
+
+- id: auxiliary-model-session-title
+  config: { model: primary }
 `
 }
 

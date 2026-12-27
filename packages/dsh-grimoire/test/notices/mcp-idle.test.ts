@@ -5,7 +5,6 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   MCP_IDLE_STOPPED_LABEL,
   asMcpIdleStop,
-  deliverMcpIdleStopped,
   mcpIdleStoppedText,
 } from '#dsh-grimoire/notices/mcp-idle'
 
@@ -37,10 +36,8 @@ const RECLAIM: McpIdleStop = { workspace: 'proj', server: 'docs', idleMs: 900_00
  * `mcp_idle_stopped` notices: what the plugin does with the one frame a node
  * sends when it reclaims an MCP server nobody used.
  *
- * The unit cases pin the two halves separately — reading the payload, and
- * choosing the audience — so a malformed payload never becomes a sentence. The
- * plugin case runs the real `apply` over a real socket: a fake node sends the
- * notice, and the assertions are what the agents actually received.
+ * The unit cases cover decoding and display. The socket cases observe which
+ * Agents receive a notice and whether it opens another turn.
  */
 describe('reading an idle-stop payload', () => {
   it('accepts the payload the node writes', () => {
@@ -67,6 +64,7 @@ describe('reading an idle-stop payload', () => {
       { workspace: 'proj', idle_ms: 1 },
       { workspace: 'proj', server: 'docs' },
       { workspace: '', server: 'docs', idle_ms: 1 },
+      { workspace: 'proj\nspoofed', server: 'docs', idle_ms: 1 },
       { workspace: 'proj', server: 7, idle_ms: 1 },
       { workspace: 'proj', server: 'docs', idle_ms: -1 },
       { workspace: 'proj', server: 'docs', idle_ms: 1.5 },
@@ -92,36 +90,8 @@ describe('reading an idle-stop payload', () => {
   })
 })
 
-describe('choosing the audience', () => {
-  it('delivers once to every live agent', () => {
-    const received: Array<{ id: string; text: string }> = []
-    const delivered = deliverMcpIdleStopped({
-      agents: [{ id: 'agent-1' }, { id: 'agent-2' }, { id: 'agent-3' }],
-      node: 'alpha',
-      stop: RECLAIM,
-      inject: (agentId, text) => {
-        received.push({ id: agentId, text })
-        return true
-      },
-    })
-    expect(delivered).toEqual(['agent-1', 'agent-2', 'agent-3'])
-    expect(received).toHaveLength(3)
-    expect(received[0]?.text).toBe(mcpIdleStoppedText('alpha', RECLAIM))
-  })
-
-  it('reports nobody when the agent is already gone', () => {
-    const delivered = deliverMcpIdleStopped({
-      agents: [{ id: 'agent-1' }],
-      node: 'alpha',
-      stop: RECLAIM,
-      inject: () => false,
-    })
-    expect(delivered).toEqual([])
-  })
-})
-
 describe('a notice over a live link', () => {
-  it('injects one labelled message into every live agent, once per reclaim', async () => {
+  it('injects once per reclaim without notifying an Agent lacking workspace access', async () => {
     const keys = keypair()
     const host = await startPlugin({
       trusted: [{ name: 'alpha', key: keys.publicKey }],
@@ -129,6 +99,7 @@ describe('a notice over a live link', () => {
     hosts.push(host)
     const covered = host.createAgent('agent-1')
     const other = host.createAgent('agent-2')
+    const unreachable = host.createAgent('managed-without-access', { origin: 'subagent' })
 
     const node = connectFakeNode({ url: host.url, keys, nodeId: 'node-1', name: 'self-reported' })
     nodes.push(node)
@@ -167,6 +138,10 @@ describe('a notice over a live link', () => {
       },
     ])
     expect(other.injected).toHaveLength(2)
+    expect(unreachable.injected).toEqual([])
+    expect(covered.wakes).toEqual([])
+    expect(other.wakes).toEqual([])
+    expect(unreachable.wakes).toEqual([])
   })
 
   it('ignores a notice whose payload this build cannot read', async () => {

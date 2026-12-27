@@ -1,9 +1,8 @@
-# A Grimoire session works on remote nodes, so the host checkout is not this
-# session's project. Keep dsh's user-global instruction chain (`$DSH_HOME/AGENTS.md`
-# and the shared agents home, which is the deployment's baseline) and stop the
-# loader from injecting the host checkout's `AGENTS.md`/`CLAUDE.md` into every
-# session. A deployment that also works on the host can override this row in its
-# profile patch; `samples/dsh/host-project-rules.patch.yml` is that override.
+# Dedicated remote profiles use this host instruction row. Keep dsh's user-global
+# chain, but omit the host checkout's AGENTS.md and CLAUDE.md. Preset profiles use
+# their own instruction rows instead; Standard keeps its project instructions.
+# See samples/dsh/host-project-rules.patch.yml for the host-row override.
+# Tool roots are selected by the Grimoire preset or by each standalone Agent.
 - id: agent-instructions
   config:
     maxBytes: 65536

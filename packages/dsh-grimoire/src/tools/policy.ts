@@ -34,6 +34,26 @@ export const BUILT_IN_TOOL_POLICY = {
     reason:
       'Remote images are read through the explicit `read ...:img` selector; the host read_image tool has separate local attachment semantics.',
   },
+  apply_patch: {
+    mode: 'excluded',
+    reason: 'The host patch editor applies changes to local paths without a node target.',
+  },
+  cordis_inspect: {
+    mode: 'excluded',
+    reason: 'Runtime inspection addresses the controlling Host or its Client, not a node.',
+  },
+  document_render: {
+    mode: 'excluded',
+    reason: 'Rendering opens a document in the host workspace.',
+  },
+  document_convert: {
+    mode: 'excluded',
+    reason: 'Conversion reads and publishes files on the host.',
+  },
+  document_recalculate: {
+    mode: 'excluded',
+    reason: 'Recalculation uses a spreadsheet from the host workspace.',
+  },
   // The node owns background jobs for its whole process, shared by every agent.
   job_output: { mode: 'replace' },
   job_list: { mode: 'replace' },
@@ -114,9 +134,9 @@ export const BUILT_IN_TOOL_POLICY = {
 
   /**
    * Special case: never pass run_code to restrict, and never mask it. dsh
-   * reserves the name for the PTC executor's generated transport, which refuses
+   * reserves the name for the PTC registry's generated transport, which refuses
    * registration and restriction outright; Grimoire selects the native
-   * executor in each mode Agent, so it never produces the name. The row is
+   * registry in each mode Agent, so it never produces the name. The row is
    * composition documentation only. Unlock by either proving that the local PTC
    * has no host ambient access, or by implementing weaved code.run.
    */
@@ -158,6 +178,6 @@ export type BuiltInToolName = keyof typeof BUILT_IN_TOOL_POLICY
  */
 export const MASKED_TOOL_NAMES: readonly BuiltInToolName[] = Object.entries(BUILT_IN_TOOL_POLICY)
   // `run_code` is the reserved PTC transport: dsh refuses to restrict it, and a
-  // native-executor Agent never generates it, so denying it would only throw.
+  // native-registry Agent never generates it, so denying it would only throw.
   .filter(([name, policy]) => policy.mode !== 'inherit' && name !== 'run_code')
   .map(([name]) => name as BuiltInToolName)

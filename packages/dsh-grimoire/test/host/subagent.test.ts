@@ -1,7 +1,12 @@
-import { CONTRACTS, evaluateTarget, MemoryAgentAccessStore, parseTarget } from 'arcanist'
-import { describe, expect, it, vi } from 'vitest'
+import {
+  ActivationLedger,
+  CONTRACTS,
+  evaluateTarget,
+  MemoryAgentAccessStore,
+  parseTarget,
+} from 'arcanist'
+import { describe, expect, it } from 'vitest'
 
-import { ActivationLedger, ActivationTable } from '#dsh-grimoire/host/activation'
 import { createSubagentTool } from '#dsh-grimoire/host/subagent'
 import { createWaitPort, HostBroker } from '#dsh-grimoire/host/wait'
 
@@ -9,7 +14,8 @@ import { runWaitTool } from './wait-fixture.js'
 
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SubagentActivationSpec, SubagentResult } from '@deepseek-ai/dsh-subagent'
-import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { AgentAccess, WorkspaceLocation } from 'arcanist'
 import type { SigilHub } from 'sigil'
 
 import type { SubagentParent } from '#dsh-grimoire/host/subagent'
@@ -26,7 +32,6 @@ function fakeParent(id: string, status: 'idle' | 'running' = 'idle'): FakeParent
   return {
     id,
     status,
-    session: { id },
     injected,
     wakes,
     inject(message) {
@@ -44,39 +49,37 @@ function execFor(parent: FakeParent, signal: AbortSignal): ToolRunContext {
 }
 
 interface Harness {
-  readonly tool: ReturnType<typeof createSubagentTool>
+  readonly tool: ToolDefinition
   readonly access: MemoryAgentAccessStore
   readonly ledger: ActivationLedger
   readonly broker: HostBroker
   readonly starts: SubagentActivationSpec[]
-  resolve(result: SubagentResult): void
-  reject(error: unknown): void
+  resolve(result: SubagentResult): Promise<void>
+  reject(error: unknown): Promise<void>
   setParent(parent: FakeParent | undefined): void
 }
 
 function harness(options: {
   readonly parent: FakeParent
   readonly failingStart?: Error
-  readonly locate?: (
-    name: string,
-  ) =>
-    | { readonly kind: 'unique'; readonly node: string; readonly path: string }
-    | { readonly kind: 'unknown' }
+  readonly locate?: (name: string) => WorkspaceLocation
+  readonly onStart?: (id: string, policy: AgentAccess | undefined) => void | Promise<void>
 }): Harness {
   const access = new MemoryAgentAccessStore()
   const ledger = new ActivationLedger()
   const broker = new HostBroker()
   const starts: SubagentActivationSpec[] = []
   const deferred = Promise.withResolvers<SubagentResult>()
-  let agent: FakeParent | undefined = options.parent
+  const agents = new Map([[options.parent.id, options.parent]])
 
   const tool = createSubagentTool({
     service: () => ({
       async startActivation(spec) {
         starts.push(spec)
-        if (options.failingStart !== undefined) throw options.failingStart
         const childId = spec.childId
         if (childId === undefined) throw new Error('the wrapper must reserve a child id')
+        await options.onStart?.(childId, access.get(childId))
+        if (options.failingStart !== undefined) throw options.failingStart
         return {
           childId,
           name: String(childId),
@@ -85,16 +88,18 @@ function harness(options: {
         }
       },
     }),
-    agents: {
-      // The wrapper looks the parent up by its durable id, then requires the
-      // exact instance it started under.
-      get: (id) => (id === options.parent.id ? agent : undefined),
-    },
+    agents,
     access,
+    admit: (childId) => ({
+      isOpen: () => true,
+      write: (policy) => access.registerManaged(childId, policy),
+      dispatched: () => {},
+      rollback: () => access.remove(childId),
+      close: () => Promise.resolve(),
+    }),
     ledger,
-    activations: new ActivationTable(),
     broker,
-    ...(options.locate === undefined ? {} : { locateWorkspace: options.locate }),
+    locateWorkspace: options.locate ?? (() => ({ kind: 'unknown' })),
     log: () => {},
   })
 
@@ -104,10 +109,20 @@ function harness(options: {
     ledger,
     broker,
     starts,
-    resolve: deferred.resolve,
-    reject: deferred.reject,
-    setParent: (parent) => {
-      agent = parent
+    async resolve(result) {
+      deferred.resolve(result)
+      await deferred.promise
+      // The adapter projects a dsh result before the core observes settlement.
+      await Promise.resolve()
+    },
+    async reject(error) {
+      deferred.reject(error)
+      await deferred.promise.catch(() => undefined)
+      await Promise.resolve()
+    },
+    setParent(parent) {
+      if (parent === undefined) agents.delete(options.parent.id)
+      else agents.set(parent.id, parent)
     },
   }
 }
@@ -139,6 +154,26 @@ describe('subagent wrapper: schema', () => {
 })
 
 describe('subagent wrapper: policy', () => {
+  it('refuses a live parent without a durable or root access record', async () => {
+    const parent = fakeParent('parent')
+    const h = harness({ parent })
+    await expect(
+      h.tool.execute(ARGS, execFor(parent, new AbortController().signal)),
+    ).rejects.toMatchObject({ code: 'target_denied', data: { reason: 'agent_record_missing' } })
+    expect(h.starts).toEqual([])
+  })
+
+  it('does not borrow the access record of a replacement parent', async () => {
+    const parent = fakeParent('parent')
+    const h = harness({ parent })
+    h.access.registerRoot(parent.id)
+    h.setParent(fakeParent(parent.id))
+    await expect(
+      h.tool.execute(ARGS, execFor(parent, new AbortController().signal)),
+    ).rejects.toMatchObject({ code: 'target_denied' })
+    expect(h.starts).toEqual([])
+  })
+
   it('refuses child permissions that exceed the parent before any startup', async () => {
     const parent = fakeParent('parent')
     const h = harness({ parent })
@@ -216,6 +251,19 @@ describe('subagent wrapper: policy', () => {
     expect(h.starts).toHaveLength(0)
   })
 
+  it('rejects a result address as an execution default before startup', async () => {
+    const parent = fakeParent('parent')
+    const h = harness({ parent })
+    h.access.registerRoot(parent.id)
+    await expect(
+      h.tool.execute(
+        { ...ARGS, default_target: 'result' },
+        execFor(parent, new AbortController().signal),
+      ),
+    ).rejects.toMatchObject({ code: 'target_invalid' })
+    expect(h.starts).toEqual([])
+  })
+
   it('resolves a workspace default target against the node-scoped permission', async () => {
     const parent = fakeParent('parent')
     const h = harness({
@@ -240,20 +288,63 @@ describe('subagent wrapper: policy', () => {
     expect(h.access.get(started.subagentId)?.defaultTarget).toEqual(parseTarget('ws:proj'))
   })
 
-  it('registers the child policy before startup and removes it on a failed start', async () => {
+  it('lets startup observe only the assigned policy, then removes it on a failed start', async () => {
     const parent = fakeParent('parent')
-    const h = harness({ parent, failingStart: new Error('provider unavailable') })
-    await h.access.registerManaged('parent', { permissions: {} })
+    const failure = new Error('provider unavailable')
+    const seen: (AgentAccess | undefined)[] = []
+    const h = harness({
+      parent,
+      failingStart: failure,
+      onStart: (_id, policy) => {
+        seen.push(policy)
+      },
+    })
+    h.access.registerRoot('parent')
 
     await expect(
-      h.tool.execute({ ...ARGS }, execFor(parent, new AbortController().signal)),
-    ).rejects.toThrow('provider unavailable')
+      h.tool.execute(
+        { ...ARGS, default_target: 'node:alpha', permissions: { allow: ['node:alpha'] } },
+        execFor(parent, new AbortController().signal),
+      ),
+    ).rejects.toBe(failure)
+    expect(seen).toEqual([
+      {
+        permissions: { allow: [parseTarget('node:alpha')] },
+        defaultTarget: parseTarget('node:alpha'),
+      },
+    ])
 
     expect(h.starts).toHaveLength(1)
     const childId = h.starts[0]?.childId
     expect(childId).toBeDefined()
     expect(h.access.get(String(childId))).toBeUndefined()
     expect(h.ledger.get(String(childId))).toBeUndefined()
+  })
+
+  it('enforces the managed parent policy at every level without inheriting a default', async () => {
+    const root = fakeParent('parent')
+    const h = harness({ parent: root })
+    h.access.registerRoot(root.id)
+    const signal = new AbortController().signal
+    const first = (await h.tool.execute(
+      { ...ARGS, default_target: 'node:alpha', permissions: { allow: ['node:alpha'] } },
+      execFor(root, signal),
+    )) as { subagentId: string }
+    const child = fakeParent(first.subagentId)
+    h.setParent(child)
+
+    await expect(h.tool.execute(ARGS, execFor(child, signal))).rejects.toMatchObject({
+      code: 'target_denied',
+      data: { reason: 'permissions_not_subset' },
+    })
+    expect(h.starts).toHaveLength(1)
+    const grandchild = (await h.tool.execute(
+      { ...ARGS, permissions: { allow: ['node:alpha'], deny: ['ws:private'] } },
+      execFor(child, signal),
+    )) as { subagentId: string }
+    expect(h.access.get(grandchild.subagentId)).toEqual({
+      permissions: { allow: [parseTarget('node:alpha')], deny: [parseTarget('ws:private')] },
+    })
   })
 })
 
@@ -262,8 +353,7 @@ describe('subagent wrapper: completion', () => {
     const parent = fakeParent('parent', 'idle')
     const h = harness({ parent })
     await h.access.registerManaged('parent', { permissions: {} })
-    const announcements: number[] = []
-    h.broker.onAnnounce('parent', () => announcements.push(1))
+    const announced: (string | undefined)[] = []
 
     const started = (await h.tool.execute(
       { ...ARGS, prompt: 'summarise the module' },
@@ -277,14 +367,21 @@ describe('subagent wrapper: completion', () => {
       prompt: [{ type: 'text', text: 'summarise the module' }],
     })
 
-    h.resolve({
+    h.broker.onAnnounce('parent', () => {
+      announced.push(h.ledger.get(started.subagentId)?.status)
+    })
+    await h.resolve({
       output: [
         { type: 'text', text: 'the module does two things' },
         { type: 'text', text: 'and nothing else' },
       ],
       stopReason: 'completed',
     })
-    await vi.waitFor(() => expect(parent.wakes).toHaveLength(1))
+    expect(parent.wakes).toHaveLength(1)
+    expect(parent.wakes[0]?.source).toMatchObject({
+      kind: 'subagent-settled',
+      stopReason: 'completed',
+    })
 
     const text = (parent.wakes[0]?.content ?? [])
       .map((block) => (block.type === 'text' ? block.text : ''))
@@ -298,7 +395,7 @@ describe('subagent wrapper: completion', () => {
       stopReason: 'completed',
       delivered: true,
     })
-    expect(announcements).toHaveLength(1)
+    expect(announced).toEqual(['completed'])
 
     // A wait reads the same row and never delivers the completion again.
     const port = createWaitPort({
@@ -333,8 +430,8 @@ describe('subagent wrapper: completion', () => {
       execFor(parent, new AbortController().signal),
     )) as { subagentId: string }
 
-    h.resolve({ output: [], stopReason: 'error', diagnostic: 'the child lost its provider' })
-    await vi.waitFor(() => expect(parent.injected).toHaveLength(1))
+    await h.reject(new Error('the child lost its provider'))
+    expect(parent.injected).toHaveLength(1)
 
     const text = (parent.injected[0]?.content ?? [])
       .map((block) => (block.type === 'text' ? block.text : ''))
@@ -359,11 +456,44 @@ describe('subagent wrapper: completion', () => {
     const reused = fakeParent('parent', 'idle')
     h.setParent(reused)
 
-    h.resolve({ output: [{ type: 'text', text: 'late answer' }], stopReason: 'completed' })
-    await vi.waitFor(() => expect(h.ledger.get(started.subagentId)).toBeUndefined())
+    await h.resolve({ output: [{ type: 'text', text: 'late answer' }], stopReason: 'completed' })
+    expect(h.ledger.get(started.subagentId)).toBeUndefined()
 
     expect(reused.wakes).toHaveLength(0)
     expect(reused.injected).toHaveLength(0)
     expect(parent.wakes).toHaveLength(0)
   })
+
+  it.each(['dispose', 'unload'] as const)(
+    'does not attach a child published after parent %s to another runtime',
+    async (edge) => {
+      const parent = fakeParent('parent')
+      const entered = Promise.withResolvers<string>()
+      const publish = Promise.withResolvers<void>()
+      const h = harness({
+        parent,
+        onStart: (id) => {
+          entered.resolve(id)
+          return publish.promise
+        },
+      })
+      h.access.registerRoot(parent.id)
+      const launch = h.tool.execute(ARGS, execFor(parent, new AbortController().signal))
+      const id = await entered.promise
+      const reused = fakeParent('parent')
+      if (edge === 'dispose') {
+        h.ledger.removeParent(parent.id)
+        h.setParent(reused)
+      } else {
+        h.ledger.close()
+      }
+      publish.resolve()
+      expect(await launch).toEqual({ subagentId: id })
+      await h.resolve({ output: [], stopReason: 'completed' })
+      expect(h.ledger.get(id)).toBeUndefined()
+      expect(h.access.get(id)).toEqual({ permissions: {} })
+      expect(parent.wakes).toEqual([])
+      expect(reused.wakes).toEqual([])
+    },
+  )
 })

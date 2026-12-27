@@ -2,14 +2,14 @@
 #
 # dsh-headless creates Agents without a session preset header, so the static
 # field harness mounts the mode plugin directly with `preset: "*"`. This is the
-# dedicated single-mode deployment. Start with a deployment-wide PTC executor
+# dedicated single-mode deployment. Start with a deployment-wide PTC registry
 # and host scheduler to verify the mode neither inherits PTC nor leaks host tasks.
-- id: tool-executor-native
+- id: tool-registry-native
   disabled: true
-- id: tool-executor-ptc
+- id: tool-registry-ptc
   disabled: false
 - insert:
     - id: grimoire-mode
-      name: "dsh-grimoire/mode"
+      name: 'dsh-grimoire/mode'
       config:
-        preset: "*"
+        preset: '*'

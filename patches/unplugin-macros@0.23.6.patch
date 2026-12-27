@@ -1,0 +1,13 @@
+diff --git a/dist/src-3bd2fa53.mjs b/dist/src-3bd2fa53.mjs
+index 874b5ac7c32981f1cd5c3872f6628ae4712337e2..f627fc0648b739b9a6123572bee2119e5cf23c8c 100644
+--- a/dist/src-3bd2fa53.mjs
++++ b/dist/src-3bd2fa53.mjs
+@@ -344,7 +344,7 @@ async function transformMacros(context) {
+ 		const type = Object.prototype.toString.call(value);
+ 		if (type === "[object Promise]") throw new SyntaxError(`Cannot stringify a Promise value`);
+ 		if (value == null || type === "[object RegExp]") return String(value);
+-		if (ty === "object" && type === "[object Object]") return `{ ${Object.entries(value).map(([k, v]) => `${JSON.stringify(k)}: ${stringifyValue(v)}`).join(", ")} }`;
++		if (ty === "object" && type === "[object Object]") return `{ ${Object.entries(value).map(([k, v]) => `${k === "__proto__" ? '["__proto__"]' : JSON.stringify(k)}: ${stringifyValue(v)}`).join(", ")} }`;
+ 		if (type === "[object Date]") return `new Date(${value.getTime()})`;
+ 		return JSON.stringify(value);
+ 	}

@@ -5,8 +5,6 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   JOB_FINISHED_LABEL,
   asJobFinished,
-  createJobFinishedDedup,
-  deliverJobFinished,
   jobFinishedText,
 } from '#dsh-grimoire/notices/job-finished'
 
@@ -16,7 +14,7 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { NodeNotice } from 'sigil'
 import type { FakeNode } from 'sigil/testing'
 
-import type { DeliverableAgent, JobFinished } from '#dsh-grimoire/notices/job-finished'
+import type { JobFinished } from '#dsh-grimoire/notices/job-finished'
 
 import type { PluginHost } from '../support/plugin.js'
 
@@ -54,11 +52,6 @@ const JOB: JobFinished = { id: '3-1k', status: 'completed', exitCode: 0, bytes: 
 /** One system-issued opaque logical result path. */
 const RESULT_PATH = '0123456789abcdef0123456789abcdef'
 
-/** One notice audience member; the unit cases never open either message door. */
-function audience(id: string, status: 'idle' | 'running' = 'idle'): DeliverableAgent {
-  return { id, status, followup: () => {}, inject: () => {} }
-}
-
 /** The text of one injected message. */
 function textOf(message: UserMessage | undefined): string {
   const content = message?.content ?? []
@@ -69,11 +62,8 @@ function textOf(message: UserMessage | undefined): string {
  * `job_finished` notices: the one frame a node sends when one background job's
  * result is closed.
  *
- * The unit cases pin the halves separately — reading the payload, and choosing the
- * single Agent it is addressed to — so a malformed payload never becomes a
- * sentence and a missing address never becomes a broadcast. The live-link cases
- * run the real `apply` over a real socket: a fake node finishes two jobs for two
- * Agents, and the assertions are what each Agent actually received.
+ * The unit cases cover decoding and display. The socket cases observe which
+ * Agents receive completion notices and whether they open another turn.
  */
 describe('reading a finished-job payload', () => {
   it('accepts the payload the node writes', () => {
@@ -241,108 +231,6 @@ describe('the message one job becomes', () => {
   })
 })
 
-describe('choosing the audience', () => {
-  it('delivers once, to the Agent the payload names', () => {
-    const received: Array<{ id: string; text: string }> = []
-    const outcome = deliverJobFinished({
-      agents: [audience('agent-1'), audience('agent-2')],
-      agent: 'agent-2',
-      path: RESULT_PATH,
-      job: JOB,
-      deliver: (target, text) => {
-        received.push({ id: target.id, text })
-        return true
-      },
-    })
-    expect(outcome).toEqual({ delivered: true, agent: 'agent-2' })
-    expect(received).toEqual([{ id: 'agent-2', text: jobFinishedText(RESULT_PATH, JOB) }])
-  })
-
-  it('suppresses a duplicate frame for the same node identity, Agent, and job', () => {
-    const received: string[] = []
-    const dedup = createJobFinishedDedup()
-    const delivery = {
-      agents: [audience('agent-1')],
-      agent: 'agent-1',
-      nodeId: 'node-1',
-      dedup,
-      path: RESULT_PATH,
-      job: JOB,
-      deliver: (_target: DeliverableAgent, text: string) => {
-        received.push(text)
-        return true
-      },
-    }
-    expect(deliverJobFinished(delivery)).toEqual({ delivered: true, agent: 'agent-1' })
-    expect(deliverJobFinished(delivery)).toEqual({ delivered: false, reason: 'duplicate' })
-    expect(received).toEqual([jobFinishedText(RESULT_PATH, JOB)])
-  })
-
-  it('scopes dedup identities by node, Agent, and job id and bounds retained entries', () => {
-    const dedup = createJobFinishedDedup(2)
-    expect(dedup.claim('node-1', 'agent-1', '3-1k')).toBe(true)
-    expect(dedup.claim('node-2', 'agent-1', '3-1k')).toBe(true)
-    expect(dedup.claim('node-2', 'agent-1', '3-1k')).toBe(false)
-    // A different Agent is a different identity; adding it evicts the oldest entry.
-    expect(dedup.claim('node-1', 'agent-2', '3-1k')).toBe(true)
-    // The evicted identity can be claimed again after the window moves on.
-    expect(dedup.claim('node-1', 'agent-1', '3-1k')).toBe(true)
-    // A different job id on the same node and Agent is a different identity.
-    expect(dedup.claim('node-1', 'agent-1', '4-2k')).toBe(true)
-  })
-
-  it('does not invent a result path when none was confirmed', () => {
-    const received: string[] = []
-    const outcome = deliverJobFinished({
-      agents: [audience('agent-1')],
-      agent: 'agent-1',
-      job: JOB,
-      deliver: (_target, text) => {
-        received.push(text)
-        return true
-      },
-    })
-    expect(outcome).toEqual({ delivered: true, agent: 'agent-1' })
-    expect(received).toEqual([jobFinishedText(undefined, JOB)])
-    expect(received[0]).toContain('no confirmed read target')
-    expect(received[0]).not.toContain('path: "3-1k"')
-  })
-
-  it('reports a drop instead of broadcasting', () => {
-    const received: string[] = []
-    const deliver = (target: DeliverableAgent): boolean => {
-      received.push(target.id)
-      return true
-    }
-    const base = {
-      agents: [audience('agent-1')],
-      path: RESULT_PATH,
-      job: JOB,
-      deliver,
-    }
-    expect(deliverJobFinished({ ...base, agent: undefined })).toEqual({
-      delivered: false,
-      reason: 'agent_missing',
-    })
-    expect(deliverJobFinished({ ...base, agent: 'agent-9' })).toEqual({
-      delivered: false,
-      reason: 'agent_unknown',
-    })
-    // The failing deliverer still records the attempt: "undelivered" means the
-    // address was right and the Agent disappeared in between, not that nobody
-    // was tried.
-    const failing = (target: DeliverableAgent): boolean => {
-      received.push(target.id)
-      return false
-    }
-    expect(deliverJobFinished({ ...base, agent: 'agent-1', deliver: failing })).toEqual({
-      delivered: false,
-      reason: 'undelivered',
-    })
-    expect(received).toEqual(['agent-1'])
-  })
-})
-
 describe('a notice over a live link', () => {
   it('gives each Agent exactly one notice, for its own job only', async () => {
     const keys = keypair()
@@ -356,10 +244,11 @@ describe('a notice over a live link', () => {
     await node.welcome
 
     node.send(notice(NOTIFY_JOB_FINISHED, finished('agent-1', '3-1k')))
+    node.send(notice(NOTIFY_JOB_FINISHED, finished('agent-1', '3-1k')))
     node.send(notice(NOTIFY_JOB_FINISHED, finished('agent-2', '4-2k', 7)))
 
     await waitFor(() => first.wakes.length === 1 && second.wakes.length === 1)
-    // Nothing else arrives afterwards: one job is one frame, one frame one message.
+    // Replaying a completion frame must not wake its owner a second time.
     expect(first.wakes).toHaveLength(1)
     expect(second.wakes).toHaveLength(1)
 

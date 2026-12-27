@@ -13,7 +13,9 @@ orchestration stay here even when dsh events trigger them.
 - Change public names, argument schemas, target and selector metadata, and
   execution flags in `conformance/tools/*.pkl` using the [shared declaration](../../conformance/tools/shared/Tool.pkl).
   The [catalog](src/contracts/catalog.ts) is inlined at build time. Bind each
-  core adapter in [operations](src/operations/index.ts); leave `subagent` to the host.
+  core adapter in [operations](src/operations/index.ts). The host registers `subagent`
+  and supplies the live instance and launcher. Keep [admission and rollback](src/runtime/delegation.ts)
+  and [wait coordination](src/operations/wait-coordinator.ts) in the core.
 - Keep argument validation, target selection and authorization in the
   [contract pipeline](src/tools/pipeline.ts). Derive [SDK methods](src/program/methods.ts)
   from that catalog. Pin the resolved target across queue waits and let

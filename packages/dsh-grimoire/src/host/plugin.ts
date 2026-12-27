@@ -6,19 +6,15 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import z from '@deepseek-ai/schemastery'
 import {
-  configChangesText,
+  ActivationLedger,
   CoreError,
   createArcanist,
   createMemoryRuntime,
-  evaluateTarget,
-  formatTarget,
+  registerAgentInstance,
+  releaseAgentInstance,
 } from 'arcanist'
 import {
   describeError,
-  isNodeName,
-  NOTIFY_CONFIG_CHANGED,
-  NOTIFY_JOB_FINISHED,
-  NOTIFY_MCP_IDLE_STOPPED,
   parseTrustedKeys,
   HEARTBEAT_PING_INTERVAL_MS,
   HEARTBEAT_PONG_TIMEOUT_MS,
@@ -27,7 +23,6 @@ import {
 } from 'sigil'
 
 import { GRIMOIRE_HOST, setGrimoireHost } from '#dsh-grimoire/contract'
-import { ActivationLedger, ActivationTable } from '#dsh-grimoire/host/activation'
 import { ShellCommands } from '#dsh-grimoire/host/commands'
 import { memoryConfig, memoryMessages, recallMessage } from '#dsh-grimoire/host/memory'
 import { buildPorts } from '#dsh-grimoire/host/ports'
@@ -42,12 +37,7 @@ import {
   createHostMcpRuntime,
   REASON_MCP_INVALID_CONFIG,
 } from '#dsh-grimoire/mcp/index'
-import {
-  asJobFinished,
-  createJobFinishedDedup,
-  deliverJobFinished,
-} from '#dsh-grimoire/notices/job-finished'
-import { asMcpIdleStop, deliverMcpIdleStopped } from '#dsh-grimoire/notices/mcp-idle'
+import { installNotices } from '#dsh-grimoire/notices/runtime'
 import { ContextPush } from '#dsh-grimoire/push/context-push'
 import { createHostResultProvider } from '#dsh-grimoire/result/index'
 import { attachAgentAccessStorage, DurableAgentAccessStore } from '#dsh-grimoire/storage/agents'
@@ -60,16 +50,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import type {
-  Arcanist,
-  HostMcpPort,
-  MemoryConfig,
-  MemoryRuntime,
-  PushPort,
-  Target,
-  WorkspaceLocation,
-} from 'arcanist'
-import type { SigilLink, HeartbeatBudget, NodeNotice } from 'sigil'
+import type { Arcanist, HostMcpPort, MemoryConfig, MemoryRuntime, PushPort } from 'arcanist'
+import type { HeartbeatBudget } from 'sigil'
 
 import type { GrimoireHost } from '#dsh-grimoire/contract'
 import type { PresetConfig } from '#dsh-grimoire/host/preset'
@@ -78,7 +60,7 @@ import type { KernelLimits } from '#dsh-grimoire/kernel/pool'
 import type { LspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
 import type { McpServerConfig } from '#dsh-grimoire/mcp/config'
 import type { HostMcpRuntime } from '#dsh-grimoire/mcp/runtime'
-import type { DeliverableAgent } from '#dsh-grimoire/notices/job-finished'
+import type { NodeNotices } from '#dsh-grimoire/notices/runtime'
 import type { HostResultProvider } from '#dsh-grimoire/result/index'
 import type { AgentAccessStorage } from '#dsh-grimoire/storage/agents'
 import type { OpenedStorageDomains } from '#dsh-grimoire/storage/global'
@@ -178,7 +160,7 @@ export interface Config {
 }
 
 /** Runtime configuration schema for the sigil plugin. */
-export const Config: z<any, Config> = z.object({
+export const Config: z<Record<string, unknown>, Config> = z.object({
   trusted: z
     .array(
       z.object({
@@ -239,8 +221,6 @@ export const Config: z<any, Config> = z.object({
     .default({}),
 })
 
-const unknownWorkspace = (): WorkspaceLocation => ({ kind: 'unknown' })
-
 /**
  * Register the `/sigil` upgrade, build the one arcanist runtime, and install
  * its tool surface into every Agent scope.
@@ -287,31 +267,6 @@ export function apply(ctx: Context, config?: Config): void {
 
   /** The Agent target-policy index; built once, attached to storage when it opens. */
   const access = new DurableAgentAccessStore()
-  /** What this plugin's own wait and subagent surfaces share. */
-  const ledger = new ActivationLedger()
-  const activations = new ActivationTable()
-  const broker = new HostBroker()
-  /**
-   * The workspace mirror the subagent policy check reads.
-   *
-   * The arcanist runtime is built later in this function; the wrapper is a tool
-   * definition and cannot be rebuilt, so it reads this one late-bound locator.
-   * No call reaches the wrapper before `installArcanist` has filled it in.
-   */
-  let locateWorkspace: (workspace: string) => WorkspaceLocation = unknownWorkspace
-  const subagentTool = createSubagentTool({
-    service: () => ctx.get('subagents'),
-    agents: { get: (id) => ctx.agents.get(SessionId(id)) },
-    access,
-    ledger,
-    activations,
-    broker,
-    locateWorkspace: (workspace) => locateWorkspace(workspace),
-    log: (message) => {
-      log.warn(message)
-    },
-  })
-
   const host: Host = {
     ctx,
     log,
@@ -337,13 +292,8 @@ export function apply(ctx: Context, config?: Config): void {
      * managed records do not, which is the fail-closed half of that seam.
      */
     access,
-    /** The subagent ledger and the activations this host keeps by child id. */
-    ledger,
-    activations,
-    /** The message door a parked wait watches. */
-    broker,
-    /** The built-in `subagent` replacement every Agent scope registers. */
-    subagentTool,
+    ledger: new ActivationLedger(),
+    broker: new HostBroker(),
     /** One token per mode mount, even if a later mount reuses the Agent id. */
     modeAgents: new Map<string, symbol>(),
     /** Listeners the host surface publishes to the preset-scoped mode plane. */
@@ -361,7 +311,7 @@ export function apply(ctx: Context, config?: Config): void {
   }
   const presetConfig = config?.preset ?? DEFAULT_PRESET_CONFIG
 
-  openStorageDomains(host)
+  const admit = openStorageDomains(host)
   installHostPlane(host)
   const parts = installArcanist(
     host,
@@ -369,19 +319,24 @@ export function apply(ctx: Context, config?: Config): void {
     config?.memory ?? {},
   )
   const { arcanist } = parts
-  const deliverNotice = createNotices(host, arcanist, config)
-  locateWorkspace = (workspace) => arcanist.locateWorkspace(workspace)
+  const subagentTool = createSubagentTool({
+    service: () => ctx.get('subagents'),
+    agents: { get: (id) => ctx.agents.get(SessionId(id)) },
+    access,
+    admit,
+    ledger: host.ledger,
+    broker: host.broker,
+    locateWorkspace: (workspace) => arcanist.locateWorkspace(workspace),
+    log: (message) => log.warn(message),
+  })
   // Publishing the surface can synchronously mount a waiting mode and scan live Agents.
   installAgentPlane(host, arcanist)
-  installHostSurface(host, parts)
+  const notices = installNotices(host, arcanist)
+  installMcpConfigUpdates(host, config, notices.configChanged)
+  installHostSurface(host, parts, subagentTool)
   installPreset(host, presetConfig)
-  installNodeReplacement(host, parts)
+  installNodeReplacement(host, parts, notices.notifyTarget)
   installSigilRoute(host)
-  // A notice answers no request: it is delivered to the agents that could have
-  // used what it describes, and settles nothing.
-  host.hub.onNotify((link, notice) => {
-    deliverNotice(link, notice)
-  })
 }
 
 /** Everything one plugin instance owns, named once so the phases can share it. */
@@ -396,12 +351,8 @@ interface Host {
   readonly access: DurableAgentAccessStore
   /** What every settled child reported, and what a wait reads. */
   readonly ledger: ActivationLedger
-  /** The exact activations this host started, by child id. */
-  readonly activations: ActivationTable
   /** The one message door a parked wait is interrupted by. */
   readonly broker: HostBroker
-  /** The `subagent` definition the mode plane registers in every scope. */
-  readonly subagentTool: ToolDefinition
   readonly modeAgents: Map<string, symbol>
   readonly agentCreated: Set<(agent: Agent) => void>
   readonly agentPresetChanged: Set<Parameters<GrimoireHost['onAgentPresetChanged']>[0]>
@@ -572,7 +523,8 @@ function installHostPlane(host: Host): void {
  * what each managed Session may reach. Each one fails on its own, so a medium
  * that refuses one still serves the other.
  */
-function openStorageDomains({ ctx, log, access, releases }: Host): void {
+function openStorageDomains({ ctx, log, access, releases }: Host): AgentAccessStorage['admit'] {
+  let currentAccess: AgentAccessStorage | undefined
   // Tool paths resolve them structurally (`ctx.get('storageDomain')`), so a
   // missing facility simply means the global tools answer `storage_unavailable`;
   // an open failure is logged and leaves the same behaviour rather than failing
@@ -627,6 +579,7 @@ function openStorageDomains({ ctx, log, access, releases }: Host): void {
         return
       }
       agentAccess = storage
+      currentAccess = storage
     })().catch((error: unknown) => {
       log.warn(
         `sigil: agent access storage is unavailable: ${describeError(error)}; ` +
@@ -642,17 +595,13 @@ function openStorageDomains({ ctx, log, access, releases }: Host): void {
     }
     scope.effect(() => () => {
       disposed = true
+      if (currentAccess === agentAccess) currentAccess = undefined
+      // Stop admission in this synchronous disposal edge, not after other domains settle.
+      const closingAccess = agentAccess?.close()
       return (async () => {
-        await Promise.allSettled([files, agents, restoring])
-        // Closing forgets every managed policy before its domain goes, and each
-        // closer is idempotent, so a chain that closed its own result above is
-        // not closed again.
-        const closes = await Promise.allSettled([
-          opened?.close(),
-          agentAccess?.close(),
-          closeJournal(),
-        ])
-        for (const result of closes) {
+        const [accessClosed] = await Promise.allSettled([closingAccess, files, agents, restoring])
+        const closes = await Promise.allSettled([opened?.close(), closeJournal()])
+        for (const result of [accessClosed, ...closes]) {
           if (result.status === 'rejected') {
             log.warn(`sigil: storage did not close cleanly: ${describeError(result.reason)}`)
           }
@@ -660,215 +609,31 @@ function openStorageDomains({ ctx, log, access, releases }: Host): void {
       })()
     })
   })
+  return (agentId) => currentAccess?.admit(agentId)
 }
 
-/**
- * Build the notice path: one message door, one alias lookup, and the two
- * handlers a node can push to.
- * @param host - the plugin's shared state.
- * @returns the router `hub.onNotify` calls for every frame.
- */
-function createNotices(
-  host: Host,
-  arcanist: Arcanist,
+/** Apply trusted MCP-only updates without restarting the host fiber. */
+function installMcpConfigUpdates(
+  { ctx, mcpStarted }: Host,
   config: Config | undefined,
-): (link: SigilLink, notice: NodeNotice) => void {
-  const { ctx, hub, log, modeAgents } = host
-
-  /**
-   * The one way a plugin-originated message reaches an agent's conversation.
-   *
-   * Node identity replacement and an MCP server the node reclaimed use this
-   * door, so a later change to how messages are labelled or delivered happens
-   * once. Delivery is best-effort: an agent that has gone away must not turn an
-   * undeliverable notice into a second failure.
-   */
-  const injectAgentMessage = (agentId: string, text: string): boolean => {
-    const target = ctx.agents.list().find((agent) => String(agent.id) === agentId)
-    if (target?.inject === undefined) return false
-    try {
-      target.inject(
-        createUserMessage({
-          content: [{ type: 'text', text }],
-          source: { kind: 'grimoire-notice', form: 'notice' },
-        }),
-      )
-      // Any message this host injects interrupts a parked wait: the Agent has
-      // something new to read, and the wait's caller should decide what to do
-      // with it instead of sleeping through it.
-      host.broker.announce(agentId)
-      return true
-    } catch (error) {
-      log.warn(`sigil: cannot deliver message to agent ${agentId}: ${describeError(error)}`)
-      return false
-    }
-  }
-
-  /**
-   * Deliver one notice under the busy/idle policy.
-   *
-   * A running Agent is given context for its next step and no second turn; an
-   * idle Agent is woken with a follow-up so the notice is actually read. Either
-   * way the message is announced to a parked wait.
-   */
-  const deliverAgentMessage = (target: DeliverableAgent, text: string): boolean => {
-    try {
-      const message = createUserMessage({
-        content: [{ type: 'text', text }],
-        source: { kind: 'grimoire-notice', form: 'notice' },
-      })
-      if (target.status === 'idle') target.followup(message)
-      else target.inject(message)
-      host.broker.announce(target.id)
-      return true
-    } catch (error) {
-      log.warn(`sigil: cannot deliver message to agent ${target.id}: ${describeError(error)}`)
-      return false
-    }
-  }
-
-  /**
-   * The registry name of the node behind one accepted link.
-   *
-   * A notice names its node nowhere it can be trusted: the link is the
-   * authenticated identity of the machine that sent the frame, so the payload is
-   * never consulted for it.
-   * @param link - the connection the frame arrived on.
-   * @param kind - the notice kind, for the log line a drop produces.
-   * @returns the alias, or `undefined` when the link is not registered.
-   */
-  const noticeNode = (link: SigilLink, kind: string): string | undefined => {
-    const nodeId = link.nodeId
-    const node = nodeId === undefined ? undefined : hub.registry.get(nodeId)?.name
-    if (node === undefined) log.warn(`sigil: dropping ${kind} notice from an unregistered node`)
-    return node
-  }
-
-  const deliverChanges = (target: Target, changes: unknown, owner?: string): void => {
-    const text = configChangesText(formatTarget(target), changes)
-    if (!text) return
-    for (const id of modeAgents.keys()) {
-      const permissions = host.access.get(id)?.permissions
-      if (permissions && evaluateTarget(permissions, target, owner) === 'allow') {
-        injectAgentMessage(id, text)
-      }
-    }
-  }
-
-  const deliverNodeChanges = (link: SigilLink, notice: NodeNotice): void => {
-    const node = noticeNode(link, notice.kind)
-    const data = notice.data
-    if (!node || !data || typeof data !== 'object' || !('changes' in data)) return
-    if (!('workspace' in data)) {
-      deliverChanges({ kind: 'node', node }, data.changes)
-      return
-    }
-    const workspace = data.workspace
-    if (typeof workspace !== 'string' || !isNodeName(workspace)) return
-    const location = arcanist.locateWorkspace(workspace, link.nodeId)
-    if (location.kind !== 'unique' || location.node !== node) return
-    deliverChanges({ kind: 'workspace', workspace }, data.changes, node)
-  }
-
-  // Cordis restarts the whole fiber by default. Consume only MCP-only updates:
-  // changing trust, storage or the mode must still run the normal lifecycle.
+  configChanged: NodeNotices['configChanged'],
+): void {
   let timer: ReturnType<typeof setTimeout> | undefined
-  ctx.effect(() => () => clearTimeout(timer))
+  let active = true
+  ctx.effect(() => () => {
+    active = false
+    clearTimeout(timer)
+  })
   ctx.on('internal/update', async (updated: Config, next) => {
     const { mcp, ...settings } = updated
     const { mcp: _initial, ...initial } = config ?? Config({})
     if (!isDeepStrictEqual(initial, settings)) return next()
-    const runtime = await host.mcpStarted
-    if (!runtime.observeConfig(mcp).length) return
+    const runtime = await mcpStarted
+    if (!active || !runtime.observeConfig(mcp).length) return
     clearTimeout(timer)
-    timer = setTimeout(() => deliverChanges({ kind: 'global' }, runtime.pendingConfig()), 100)
+    timer = setTimeout(() => configChanged({ kind: 'global' }, runtime.pendingConfig()), 100)
     timer.unref()
   })
-
-  /**
-   * Deliver one reclaim to the live agents.
-   *
-   * Reclamation is the node's own decision: this side only tells the agents, and
-   * never starts the server again itself.
-   */
-  const deliverIdleStop = (link: SigilLink, notice: NodeNotice): void => {
-    const idle = asMcpIdleStop(notice)
-    if (idle === undefined) return
-    const node = noticeNode(link, notice.kind)
-    if (node === undefined) return
-    deliverMcpIdleStopped({
-      agents: ctx.agents.list().filter((agent) => modeAgents.has(String(agent.id))),
-      node,
-      stop: idle,
-      inject: injectAgentMessage,
-    })
-  }
-
-  /**
-   * Deliver one finished background job to the Agent that started it.
-   *
-   * One notice is one job, so nothing here can merge or replay it: the frame is
-   * the once-only mark, and its payload names the single Agent the job's result
-   * belongs to. A running Agent receives the notice without a second turn; an
-   * idle Agent is woken so it actually reads it. A drop is logged with its
-   * reason: losing the notice costs the Agent nothing — `job_ls` still reports
-   * the job and its id — but losing it silently would hide a link between the
-   * two halves that is no longer working.
-   */
-  const finishedJobs = createJobFinishedDedup()
-  const deliverFinishedJob = async (link: SigilLink, notice: NodeNotice): Promise<void> => {
-    const finished = asJobFinished(notice)
-    if (finished === undefined) {
-      log.warn('sigil: dropping a job_finished notice whose payload cannot be read')
-      return
-    }
-    const node = noticeNode(link, notice.kind)
-    const nodeId = link.nodeId
-    if (node === undefined || nodeId === undefined) return
-    const path =
-      finished.agent === undefined
-        ? undefined
-        : await arcanist.finishJob(finished.agent, node, nodeId, finished.job, finished.workspace)
-    if (hub.registry.findByName(node)?.node_id !== nodeId) return
-    const outcome = deliverJobFinished({
-      nodeId,
-      dedup: finishedJobs,
-      agents: ctx.agents.list().filter((agent) => modeAgents.has(String(agent.id))),
-      agent: finished.agent,
-      path,
-      job: finished.job,
-      deliver: deliverAgentMessage,
-    })
-    if (!outcome.delivered && outcome.reason !== 'duplicate') {
-      log.warn(`sigil: dropping job_finished for job ${finished.job.id}: ${outcome.reason}`)
-    }
-  }
-
-  /**
-   * Route one unsolicited node notice to the handler for its kind.
-   *
-   * The dispatch is by kind, not by payload contents, and each kind keeps its own
-   * identity: a notice is one event about one thing, so nothing here coalesces
-   * two of them into a later one. A kind this build does not render reaches
-   * nobody.
-   */
-  return (link: SigilLink, notice: NodeNotice): void => {
-    switch (notice.kind) {
-      case NOTIFY_CONFIG_CHANGED:
-        deliverNodeChanges(link, notice)
-        break
-      case NOTIFY_MCP_IDLE_STOPPED:
-        deliverIdleStop(link, notice)
-        return
-      case NOTIFY_JOB_FINISHED:
-        void deliverFinishedJob(link, notice).catch((error: unknown) =>
-          log.warn(`sigil: cannot deliver job completion: ${describeError(error)}`),
-        )
-        return
-      default:
-        return
-    }
-  }
 }
 
 interface ArcanistParts {
@@ -1039,12 +804,16 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
 }
 
 /** Publish the host plane's one service to the preset-scoped mode plane. */
-function installHostSurface(host: Host, { arcanist, memory }: ArcanistParts): void {
+function installHostSurface(
+  host: Host,
+  { arcanist, memory }: ArcanistParts,
+  subagentTool: ToolDefinition,
+): void {
   const { ctx, toolErrors, modeAgents, agentCreated, agentPresetChanged, agentDisposed } = host
   const hostSurface: GrimoireHost = {
     contextFor: arcanist.contextFor,
     toolSpecs: arcanist.toolSpecs,
-    subagentTool: host.subagentTool,
+    subagentTool,
     errorBoundary: toolErrors,
     memoryRole: (agentId) => memory?.role(agentId) ?? 'off',
     claimModeAgent: (agentId) => {
@@ -1139,36 +908,20 @@ function installPreset(host: Host, presetConfig: PresetConfig): void {
  * @param host - the plugin's shared state.
  * @param parts - the runtime and the two objects it created.
  */
-function installNodeReplacement(host: Host, parts: ArcanistParts): void {
-  const { ctx, hub, log, modeAgents } = host
-  const { arcanist, lspAdvice, contextPush } = parts
-  hub.onIdentityReplaced((replacement) => {
-    arcanist.forgetNodeId(replacement.previousNodeId)
-    // The previous identity is gone: an advice probe still running for it must
-    // neither deliver nor keep a claim alive, and the new machine starts with no
-    // delivery history under that identity.
-    lspAdvice.forgetNode(replacement.previousNodeId)
-    // What the old machine's rules said is not what the new one's say.
-    contextPush.forgetNode(replacement.previousNodeId)
-    const text = `Node ${replacement.name} replaced: node_id ${replacement.previousNodeId} -> ${replacement.nodeId}. Re-check this node's status and workspace list before continuing.`
-    for (const agent of ctx.agents
-      .list()
-      .filter((candidate) => modeAgents.has(String(candidate.id)))) {
-      try {
-        agent.inject(
-          createUserMessage({
-            content: [{ type: 'text', text }],
-            source: { kind: 'grimoire-notice', form: 'notice' },
-          }),
-        )
-        host.broker.announce(String(agent.id))
-      } catch (error) {
-        log.warn(
-          `sigil: cannot notify agent ${String(agent.id)} of node replacement: ${describeError(error)}`,
-        )
-      }
-    }
-  })
+function installNodeReplacement(
+  { ctx, hub }: Host,
+  { arcanist, lspAdvice, contextPush }: ArcanistParts,
+  notifyTarget: NodeNotices['notifyTarget'],
+): void {
+  ctx.effect(() =>
+    hub.onIdentityReplaced((replacement) => {
+      arcanist.forgetNodeId(replacement.previousNodeId)
+      lspAdvice.forgetNode(replacement.previousNodeId)
+      contextPush.forgetNode(replacement.previousNodeId)
+      const text = `Node ${replacement.name} replaced: node_id ${replacement.previousNodeId} -> ${replacement.nodeId}. Re-check this node's status and workspace list before continuing.`
+      notifyTarget({ kind: 'node', node: replacement.name }, text)
+    }),
+  )
 }
 
 /**
@@ -1184,6 +937,8 @@ function installSigilRoute({ ctx, hub, releases }: Host): void {
   ctx.effect(() => {
     const route: WebUpgradeRoute = {
       path: SIGIL_WS_PATH,
+      // Nodes authenticate in the Sigil handshake, not with a dsh browser session.
+      auth: 'anonymous',
       handler: (request, socket, head) => hub.handleUpgrade(request, socket, head),
     }
     const disposeRoute = ctx.webServer.registerUpgrade(route)
@@ -1232,13 +987,16 @@ function installAgentPlane(host: Host, arcanist: Arcanist): void {
     disposeHooks,
     compactHooks,
   } = host
+  const sessionListeners = new Map<Agent, () => void>()
   const attachAgent = (agent: Agent): void => {
-    // Durable access rows still take precedence. A child with no row receives
-    // no access, regardless of whether its runtime owner is available.
-    if (isRootSession(agent.session)) {
-      access.registerRoot(String(agent.id))
-    }
-    agent.ctx.on('session/event', (_session, event) => {
+    if (sessionListeners.has(agent)) return
+    registerAgentInstance(
+      String(agent.id),
+      isRootSession(agent.session) ? 'root' : 'managed',
+      access,
+    )
+    const stop = agent.ctx.on('session/event', (_session, event) => {
+      if (ctx.agents.get(agent.id) !== agent) return
       // SessionEventMap is merge-extensible: observing compaction does not make
       // this plugin depend on the package that happens to implement it.
       const type: string = event.type
@@ -1249,45 +1007,45 @@ function installAgentPlane(host: Host, arcanist: Arcanist): void {
         for (const listener of compactHooks) listener(String(agent.id))
       }
     })
+    sessionListeners.set(agent, stop)
   }
 
   ctx.on('agent/created', ({ agent }) => {
     attachAgent(agent)
     for (const listener of agentCreated) listener(agent)
+    return undefined
   })
 
   ctx.on('agent/disposed', ({ agent }) => {
-    for (const listener of agentDisposed) listener(agent)
-    // Only a root's in-memory policy goes here. A managed row belongs to the
-    // Session, not to this runtime Agent, and its one cleanup path is a failed
-    // creation (P9); disposal must never delete durable access.
-    access.releaseRoot(String(agent.id))
-    // A child's completion belongs to the parent that asked for it: once that
-    // parent is gone there is no message to deliver it to and no wait that may
-    // still name the child under a later Agent that reuses the id.
-    host.ledger.removeParent(String(agent.id))
-    host.activations.forgetParent(String(agent.id))
-    // A probe that outlived the agent must not deliver into a later agent that
-    // reuses the same id.
-    for (const listener of disposeHooks) listener(String(agent.id))
-    // The leases this Agent acquired end with it: every connected node drops
-    // what that identity still holds, including the graceful close of a
-    // workspace nobody else holds. A node that fails is logged inside the
-    // fan-out, never thrown here — dsh's disposal has already committed.
-    void host.releases.release(String(agent.id))
+    sessionListeners.get(agent)?.()
+    sessionListeners.delete(agent)
+    releaseAgentInstance(
+      { id: String(agent.id), instance: agent, current: ctx.agents.get(agent.id) },
+      {
+        access,
+        ledger: host.ledger,
+        dispose(id) {
+          try {
+            for (const listener of agentDisposed) listener(agent)
+          } finally {
+            for (const listener of disposeHooks) listener(id)
+          }
+        },
+        releaseLeases: (id) => void host.releases.release(id),
+      },
+    )
   })
 
   ctx.effect(() => {
     for (const agent of ctx.agents.list()) attachAgent(agent)
     return () => {
+      for (const stop of sessionListeners.values()) stop()
+      sessionListeners.clear()
       // The version map describes reads made by this plugin instance; a reload
       // starts with nothing observed, so a stale version can never authorize a
       // write the new instance did not see.
       arcanist.observations.clear()
-      // The ledger and the activation handles describe this process's children,
-      // not a later instance's: a reload starts with neither.
-      host.ledger.clear()
-      host.activations.clear()
+      host.ledger.close()
     }
   })
 }
