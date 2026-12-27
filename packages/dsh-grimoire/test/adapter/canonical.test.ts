@@ -1,7 +1,7 @@
 import { project } from 'arcanist'
 import { describe, expect, it } from 'vitest'
 
-import { toCanonical } from '#dsh-grimoire/adapter/result'
+import { renderOutcome, toCanonical } from '#dsh-grimoire/adapter/result'
 
 import type { Advisory } from 'arcanist'
 
@@ -65,7 +65,11 @@ describe('toCanonical', () => {
       advisories: [advisory('first', 1), advisory('second', 2)],
     }
 
-    expect(toCanonical(outcome).content).toEqual([
+    const canonical = toCanonical(outcome)
+    expect(renderOutcome(canonical)).toEqual([
+      { type: 'text', text: 'body\n\nfirst text\n\nsecond text' },
+    ])
+    expect(canonical.content).toEqual([
       { type: 'text', text: 'body' },
       { type: 'text', text: '\n\nfirst text' },
       { type: 'text', text: '\n\nsecond text' },
@@ -110,6 +114,11 @@ describe('toCanonical', () => {
     expect(part).toEqual({ type: 'attachment', attachment })
     expect(part?.type === 'attachment' && part.attachment).toBe(attachment)
     expect(canonical.content[2]).toEqual({ type: 'text', text: '\n\nafter text' })
+    expect(renderOutcome(canonical)).toEqual([
+      { type: 'text', text: 'envelope' },
+      { type: 'image', attachment },
+      { type: 'text', text: '\n\nafter text' },
+    ])
     expect(canonical.value).toBe(outcome.value)
   })
 })

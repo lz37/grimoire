@@ -53,7 +53,9 @@ export function toCanonical(outcome: ToolOutcome): CanonicalOutcome {
 /**
  * Model-visible content for a canonical outcome.
  *
- * A text part is its own text. An attachment part is the image block the model
+ * Adjacent text already carries its own separators. Render one block per run:
+ * the provider inserts newlines between blocks, but headless joins them verbatim.
+ * An attachment part is the image block the model
  * receives: the bytes were saved once by the deployment's store, so the block
  * carries only that reference. The cast is the one place the two vocabularies
  * meet — the core names the store's reference structurally, and dsh's block
@@ -64,9 +66,15 @@ export function toCanonical(outcome: ToolOutcome): CanonicalOutcome {
  * @returns the blocks dsh materializes for the model.
  */
 export function renderOutcome(value: CanonicalOutcome): ContentBlock[] {
-  return value.content.map((part) =>
-    part.type === 'text'
-      ? { type: 'text' as const, text: part.text }
-      : ({ type: 'image', attachment: part.attachment } as unknown as ImageBlock),
-  )
+  const blocks: ContentBlock[] = []
+  for (const part of value.content) {
+    if (part.type === 'attachment') {
+      blocks.push({ type: 'image', attachment: part.attachment } as unknown as ImageBlock)
+      continue
+    }
+    const previous = blocks.at(-1)
+    if (previous?.type === 'text') previous.text += part.text
+    else blocks.push({ type: 'text', text: part.text })
+  }
+  return blocks
 }
