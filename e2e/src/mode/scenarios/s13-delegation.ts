@@ -67,6 +67,10 @@ export const s13Delegation: Scenario = {
       },
       { tool: 'read', args: '$FINISHED_JOB' },
       { tool: 'job_kill', args: { id: '$GUARD_ID' } },
+      // Cancellation only requests a stop. Settle the guard before the child's
+      // final answer so its own completion notice cannot start a second turn.
+      { tool: 'wait', args: { jobs: [{ id: '$GUARD_ID' }], timeout: 6000 } },
+      { tool: 'job_ls', args: {} },
       { text: 'Child completed its scoped read.' },
     ],
   },
@@ -176,6 +180,12 @@ export const s13Delegation: Scenario = {
           child.text.split(`[job finished] job ${job} finished`).length === 2 &&
           !parent.text.includes('[job finished]'),
         'only the child receives the job notice once',
+      ],
+      [
+        guard !== undefined &&
+          child.callsOf('job_ls')[0]?.content.includes(`| ${guard} | killed |`) === true &&
+          child.text.split(`[job finished] job ${guard} finished`).length === 2,
+        'the cancelled guard settles and delivers exactly one notice before the final answer',
       ],
       [
         parent.text.split('[subagent finished]').length === 2 &&

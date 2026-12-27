@@ -7,7 +7,14 @@ import { PACKAGE_ROOT } from '../harness/context.ts'
 import { finalText, readNdjson, terminalFinal, toolOutcomes } from '../harness/events.ts'
 import { isListening, waitPort } from '../harness/ports.ts'
 import { start } from '../harness/process.ts'
-import { configOf, ensureIdentity, homeOf, stateOf, writeProfile } from '../harness/profile.ts'
+import {
+  configOf,
+  ensureIdentity,
+  homeOf,
+  stateOf,
+  writeNodeConfig,
+  writeProfile,
+} from '../harness/profile.ts'
 import { auditProviderSurface } from '../harness/surface.ts'
 import { waitLog } from '../harness/wait.ts'
 import { CONTEXT, PROVIDER_PORT, SIGIL_PORT, STANDARD_PATCH } from '../mode/config.ts'
@@ -65,27 +72,6 @@ function spawnLogged(
   }
 }
 
-function writeNodeConfigWithDirenv(node: Node, url: string, direnvBin: string): void {
-  const toml = [
-    `name = "${node.alias}"`,
-    `sigil = "${url}"`,
-    'description = "lifecycle facts"',
-    'machine = "lifecycle-lab"',
-    'global_shell = true',
-    '',
-    '[environment]',
-    'direnv = true',
-    `direnv_bin = ${JSON.stringify(direnvBin)}`,
-    'direnv_timeout_ms = 5000',
-    '',
-    '[shells]',
-    `bash = ${JSON.stringify(fs.realpathSync('/bin/bash'))}`,
-    `sh = ${JSON.stringify(fs.realpathSync('/bin/sh'))}`,
-    '',
-  ].join('\n')
-  fs.writeFileSync(configOf(node), toml)
-}
-
 const lifecycleCase = async (test: Case): Promise<void> => {
   const id = test.id
   const dir = test.dir
@@ -112,7 +98,12 @@ const lifecycleCase = async (test: Case): Promise<void> => {
 
   const url = `ws://127.0.0.1:${LINK_PORT}/sigil`
   const key = await ensureIdentity(node, CONTEXT.weaved, url)
-  writeNodeConfigWithDirenv(node, url, direnv)
+  writeNodeConfig(node, {
+    url,
+    description: 'lifecycle facts',
+    machine: 'lifecycle-lab',
+    direnvBin: direnv,
+  })
 
   const dshHome = path.join(dir, 'dsh-home')
   const config = {

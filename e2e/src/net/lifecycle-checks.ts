@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { object } from '../harness/arguments.ts'
-import { correlatedResults } from '../harness/scripted.ts'
+import { correlatedResults, messageText } from '../harness/scripted.ts'
 import { lastMessages, providerToolText } from '../harness/surface.ts'
 
 import { childProofProven, parseChildProof, parseReadyPid } from './child-proof.ts'
@@ -507,17 +507,18 @@ export function verifyLifecycle(input: LifecycleCheckInput): {
   )
   const parentTranscript = lastMessages(dir, id, false)
     .filter((message) => message.role === 'user')
-    .map((message) =>
-      typeof message.content === 'string' ? message.content : JSON.stringify(message.content),
-    )
+    .map(messageText)
     .join('\n')
+  const completions = parentTranscript
+    .split('\n')
+    .filter((line) => line.includes(`[job finished] job ${disconnectJob} finished`))
   record(
     checks,
     'disconnect.completion-notice-bound-to-job',
     disconnectPath !== undefined &&
-      parentTranscript.split(`[job finished] job ${disconnectJob} finished (completed, exit 0`)
-        .length === 2 &&
-      parentTranscript.includes(
+      completions.length === 1 &&
+      completions[0].includes('finished (completed, exit 0,') &&
+      completions[0].includes(
         `read: read { target: "result", path: ${JSON.stringify(disconnectPath)}, selector: ["-200"] }`,
       ) &&
       (childJob === undefined ||

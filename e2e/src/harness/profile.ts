@@ -48,12 +48,13 @@ export interface NodeConfigOptions {
   readonly url: string
   readonly description: string
   readonly machine: string
+  readonly direnvBin?: string
 }
 
 /** Write this node's config: no sandbox, no deny roots, one machine. */
 export function writeNodeConfig(
   node: Node,
-  { url, description, machine }: NodeConfigOptions,
+  { url, description, machine, direnvBin }: NodeConfigOptions,
 ): void {
   const toml = [
     `name = "${node.alias}"`,
@@ -63,7 +64,9 @@ export function writeNodeConfig(
     'global_shell = true',
     '',
     '[environment]',
-    'direnv = false',
+    ...(direnvBin === undefined
+      ? ['direnv = false']
+      : ['direnv = true', `direnv_bin = ${JSON.stringify(direnvBin)}`, 'direnv_timeout_ms = 5000']),
     '',
     '[shells]',
     `bash = ${JSON.stringify(process.env.E2E_BASH ?? '/bin/bash')}`,
