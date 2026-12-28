@@ -11,20 +11,7 @@ import type { ShellInput } from '#arcanist/sources/types'
 import type { Operation } from '#arcanist/tools/pipeline'
 import type { OperationTable } from '#arcanist/tools/registry'
 
-/**
- * `shell.run`: one command in a fresh shell on the resolved target.
- *
- * `workdir`, `command`, `shell`, `timeout` and `run_in_background` map onto the
- * current shell port unchanged, in the order the flat contract names: an
- * explicit path shape is checked against the scope before the node ever sees
- * it, while omitted `workdir` lets the shell source resolve the target default.
- * The timeout is the validated contract budget, with the contract default
- * already supplied when the caller omitted it.
- *
- * `description` is job metadata: the operation forwards it with the request and
- * the shell source sends it only on a background start, where a job exists to
- * carry it. A foreground run's wire parameters are unchanged.
- */
+/** Run on the resolved target; only the node knows the current shell directory. */
 export const shellRun: Operation = async (args, ctx) => {
   const scope = operationScope(ctx)
   const workdir = optionalString(args, 'workdir')
@@ -35,6 +22,7 @@ export const shellRun: Operation = async (args, ctx) => {
     command: requiredString(args, 'command'),
     shell: optionalString(args, 'shell'),
     runInBackground: optionalBoolean(args, 'run_in_background') ?? false,
+    ...(optionalBoolean(args, 'fresh') === true ? { fresh: true } : {}),
     timeoutMs: requiredNumber(args, 'timeout'),
     ...(description === undefined ? {} : { description }),
   }

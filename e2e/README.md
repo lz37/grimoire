@@ -82,8 +82,9 @@ by the named service. `r1-overlap`, `r1-results`, `x1-attribution` and
 checks foreground and background processes. `code-mode-reconnect` checks that
 an inner stored result becomes unavailable while its node is offline and
 readable again after reconnect, without repeating the upstream call.
-`command-bridge` checks real `toolcall` and PATH aliases, their permissions,
-argument formats, and a background job's use of the reloaded MCP server.
+`command-bridge` checks real `targetcall`, its `__targetcall` and `tgtcl`
+entries, PATH precedence, multi-call aliases, their permissions, argument
+formats, and a background job's use of the reloaded MCP server.
 `memory-faults` records tagged requests to a loopback HTTP fault fixture and
 checks auto-recall cancellation, authentication denial, fallback, and healthy
 zero hits. It is not Hindsight ingestion or inference acceptance.

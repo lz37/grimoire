@@ -9,9 +9,9 @@ import {
   storedPreview,
   storedReceipt,
 } from '#arcanist/sources/result'
-import { withProgram } from '#arcanist/tools/produced'
+import { programOf, withProgram } from '#arcanist/tools/produced'
 
-import type { Facts, ShellRunResult, ShellStartResult, SigilError } from 'sigil'
+import type { Facts, ShellRunResult, ShellStartResult, ShellState, SigilError } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
@@ -47,19 +47,66 @@ function renderFacts(facts: Facts, execution: Execution): string {
   return notes.length === 0 ? '' : `\n${notes.join('\n')}`
 }
 
-function render(result: ShellRunResult, execution: Execution): string {
+function renderSession(session?: ShellState, lost?: string, oneShot = false): string {
+  const reset = session?.reset ?? lost
+  const notice =
+    reset === undefined
+      ? ''
+      : `\nShell state lost (${reset}); previous directory, variables, functions and aliases are gone.`
+  if (session !== undefined) return `${notice}\nShell cwd: ${JSON.stringify(session.workdir)}`
+  return oneShot ? `${notice}\nShell state is not retained on this node/interpreter.` : notice
+}
+
+function shellState(value: unknown): ShellState | undefined {
+  if (!isRecord(value) || typeof value.workdir !== 'string') return undefined
+  return {
+    workdir: value.workdir,
+    ...(typeof value.reset === 'string' ? { reset: value.reset } : {}),
+  }
+}
+
+/** Node state is already in bounded program data. Overlay only a loss the host observed. */
+function withHostReset(result: ShellRunResult, reset: string, budget?: number): ShellRunResult {
+  if (result.session?.reset !== undefined) return result
+  const session = result.session === undefined ? undefined : { ...result.session, reset }
+  const program = result.program
+  const data = isRecord(program?.value)
+    ? { ...program.value, ...(session === undefined ? { session_reset: reset } : { session }) }
+    : undefined
+  const measured = data !== undefined && isJson(data) ? programOf(data, budget) : undefined
+  return {
+    ...result,
+    ...(session === undefined ? {} : { session }),
+    ...(measured === undefined
+      ? {}
+      : {
+          program:
+            measured.status === 'complete' && program?.status === 'partial'
+              ? { ...measured, status: 'partial', reason: program.reason }
+              : measured,
+        }),
+  }
+}
+
+function render(
+  result: ShellRunResult,
+  execution: Execution,
+  fresh: boolean,
+  reset?: string,
+): string {
   const body = storedPreview(
     [result.tail.stdout, result.tail.stderr].filter(Boolean).join('\n'),
     execution,
   )
   const head = `[${renderStatus(result.facts)}]`
-  return `${head}${body.length > 0 ? `\n${body}` : ''}${renderFacts(result.facts, execution)}`
+  return `${head}${body.length > 0 ? `\n${body}` : ''}${renderFacts(result.facts, execution)}${renderSession(result.session, reset, !fresh)}`
 }
 
 /** `data.reason` values carrying a foreground result through `with_output`. */
 const FAILURE_OUTPUT_REASONS: Readonly<Record<string, true>> = {
   wait_failed: true,
   command_timeout: true,
+  cancelled: true,
   deadline: true,
   output_too_large: true,
 }
@@ -113,13 +160,14 @@ function renderFailure(
   error: SigilError,
   output: ShellFailureOutput,
   execution: Execution,
+  reset: string | undefined,
 ): string {
   const body = storedPreview([output.stdout, output.stderr].filter(Boolean).join('\n'), execution)
   // Keep the terminal cause visible without duplicating the tail or exposing a provider id.
   const cause = { reason: output.data['reason'], timeout_ms: output.data['timeout_ms'] }
   const head = `${error.code}: ${error.message} (${JSON.stringify(cause)})`
   const recovery = execution.recovery === 'read_only' ? `\n${READ_ONLY_NOTE}` : ''
-  return `${head}${body.length > 0 ? `\n${body}` : ''}${renderFacts(output.facts, execution)}${recovery}`
+  return `${head}${body.length > 0 ? `\n${body}` : ''}${renderFacts(output.facts, execution)}${renderSession(shellState(output.data.session), reset)}${recovery}`
 }
 
 function failedRun(
@@ -127,7 +175,8 @@ function failedRun(
   output: ShellFailureOutput,
   target: string,
   scope: Scope,
-  register?: RegisterResult,
+  register: RegisterResult | undefined,
+  reset: string | undefined,
 ): Produced {
   const receipt =
     output.id === null
@@ -149,26 +198,35 @@ function failedRun(
     execution,
     programReceipt: { facts: output.facts },
     isError: true,
-    text: renderFailure(error, output, execution),
+    text: renderFailure(error, output, execution, reset),
   }
 }
 
 export interface ShellChannel {
   readonly commands: { readonly channel: string; readonly names: readonly string[] }
+  /** Transfer a successfully admitted command channel to its registered job. */
+  bindJob?(id: string): void
   close(): void
+}
+
+interface ShellSourceOptions {
+  readonly open?: (scope: Scope, background: boolean) => Promise<ShellChannel | undefined>
+  readonly reset?: () => string | undefined
+  readonly programBytes?: number
 }
 
 /** Remote shell over `shell.run` / `shell.start`. */
 export function shellSource(
   rpc: RpcPort,
   register?: RegisterResult,
-  open?: (scope: Scope) => Promise<ShellChannel | undefined>,
+  options: ShellSourceOptions = {},
 ): ShellSource {
   return {
     async run(scope, input: ShellInput): Promise<Produced> {
       if (input.command.trim().length === 0) throw new CoreError('path_invalid', 'command is empty')
       const target = placeTarget(scope)
-      const channel = open && (await open(scope))
+      const background = input.runInBackground === true
+      const channel = options.open === undefined ? undefined : await options.open(scope, background)
       const common = {
         command: input.command,
         ...(input.workdir === undefined ? {} : { workdir: input.workdir }),
@@ -177,7 +235,7 @@ export function shellSource(
         ...(input.shell === undefined ? {} : { shell: input.shell }),
         ...(channel === undefined ? {} : { commands: channel.commands }),
       }
-      if (input.runInBackground === true) {
+      if (background) {
         let started: ShellStartResult
         try {
           started = await rpc.request<ShellStartResult>(scope.node, METHOD_SHELL_START, {
@@ -189,6 +247,7 @@ export function shellSource(
           throw error
         }
         // After registration, the job (not this start request) owns the channel.
+        channel?.bindJob?.(started.id)
         const receipt = storedReceipt(
           register,
           scope,
@@ -213,12 +272,15 @@ export function shellSource(
       } catch (error) {
         if (isSigilError(error) && error.delivery === 'answered') {
           const output = failureOutput(error)
-          if (output !== undefined) return failedRun(error, output, target, scope, register)
+          if (output !== undefined)
+            return failedRun(error, output, target, scope, register, options.reset?.())
         }
         throw error
       } finally {
         channel?.close()
       }
+      const reset = options.reset?.()
+      if (reset !== undefined) result = withHostReset(result, reset, options.programBytes)
       return withProgram(result, (display, program) => {
         const { id, ...value } = display
         const execution: Execution =
@@ -246,7 +308,7 @@ export function shellSource(
         const body = raw?.stderr === '' && typeof raw.stdout === 'string' ? raw.stdout : undefined
         return {
           value: value as Json,
-          text: render(display, execution),
+          text: render(display, execution, input.fresh === true, reset),
           execution,
           programReceipt: { facts: value.facts, ...(body === undefined ? {} : { body }) },
         }

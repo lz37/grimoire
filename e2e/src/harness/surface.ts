@@ -258,9 +258,9 @@ export function checkRequest(
     assert(!requiredOf(name).includes('timeout'), `remote ${name} must not require timeout`)
   }
   assert.deepEqual(requiredOf('shell').toSorted(), ['command'], 'shell requires only command')
-  assert.match(tools.get('shell')?.description ?? '', /\btoolcall ls\b/u)
-  assert.match(system, /\btoolcall ls\b/u)
-  assert(system.includes('"$TOOLCALL_BIN"'), 'missing shell command collision guidance')
+  assert.match(tools.get('shell')?.description ?? '', /\btargetcall ls\b/u)
+  assert.match(system, /\btargetcall ls\b/u)
+  assert(system.includes('"$TARGETCALL_BIN"'), 'missing shell command collision guidance')
   assert.deepEqual(requiredOf('glob').toSorted(), ['pattern'], 'glob requires only pattern')
   assert.deepEqual(requiredOf('grep').toSorted(), ['pattern'], 'grep requires only pattern')
   assert.deepEqual(

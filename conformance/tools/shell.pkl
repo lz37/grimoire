@@ -4,8 +4,9 @@ tool = new Tool.Tool {
   name = "shell"
   description =
     """
-    Run a command or script in a fresh shell. Scripts can use injected MCP and workspace LSP commands by name: `toolcall ls` lists them, `--help` shows arguments, `--json` returns data for pipelines.
-    workdir is relative for a ws target, absolute otherwise, and may be omitted for the target's default. run_in_background=true returns a job id and pushes a completion notice when done. To read output, use `read` with {target: "result", path: "<opaque-id>", selector?}. Keep the original target and id for job control. Use `wait` to block for jobs and subagents.
+    Run a non-interactive command or script. On supported Linux nodes, foreground Bash keeps its directory, variables and functions across calls for this Agent and target. Use fresh=true for a one-off shell. Other shells run once. Standard input defaults to EOF.
+    Scripts can use `targetcall ls` to discover commands, `--help` for arguments and `--json` for pipelines. Use `"$TARGETCALL_BIN"` if the name is shadowed.
+    run_in_background=true starts an independent job and pushes a completion notice when done. Read output with `read` {target: "result", path: "<opaque-id>", selector?}. Keep the original target and id for job control. Use `wait` to block for jobs and subagents.
     """
   adapter = "shell.run"
   execution = "by_parameter"
@@ -29,12 +30,13 @@ tool = new Tool.Tool {
     ["target"] = Tool.nodeTarget
     ["workdir"] =
       Tool.string(
-        "Working directory: relative for a ws target, absolute otherwise; omit for the target's default",
+        "Relative to the workspace root or absolute on a node. Omit to keep the current directory, or use the target default at startup",
       )
     ["command"] = Tool.string("Command line to run")
     ["description"] =
       Tool.string("Short human-readable command summary for tool cards and background job listings")
     ["shell"] = Tool.string("Shell executable to run the command with")
+    ["fresh"] = Tool.boolean("Run once without inheriting or changing foreground shell state")
     ["run_in_background"] =
       Tool.boolean(
         "Start a background job and return its id instead of waiting for foreground output",

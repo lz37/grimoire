@@ -5,6 +5,7 @@ import { CoreError } from '#arcanist/domain/errors'
 import { assertTargetAllowed } from '#arcanist/domain/permissions'
 import { formatTarget } from '#arcanist/domain/target'
 import { resultPath } from '#arcanist/operations/result'
+import { sameOrigin } from '#arcanist/program/catalog'
 import { BudgetError } from '#arcanist/runtime/budget'
 import {
   admitMemory,
@@ -24,6 +25,7 @@ import type { WorkspaceCatalog, WorkspaceFence } from '#arcanist/runtime/binding
 import type { BudgetLease } from '#arcanist/runtime/budget'
 import type { MemoryAdmission } from '#arcanist/runtime/memory'
 import type { Origin, ResultIndex } from '#arcanist/runtime/result-index'
+import type { AdmitShell, ShellInvocation } from '#arcanist/runtime/shell-sessions'
 import type { RuntimePorts } from '#arcanist/runtime/types'
 import type { ValidatedArgs } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
@@ -44,14 +46,18 @@ export class Dispatch {
   origin?: Origin
 
   readonly #results?: ResultIndex
+  readonly #admitShell?: AdmitShell
+  shell?: ShellInvocation
 
   constructor(
     ports: RuntimePorts,
     catalog: WorkspaceCatalog,
     call: CallContext,
     results?: ResultIndex,
+    admitShell?: AdmitShell,
   ) {
     this.#results = results
+    this.#admitShell = admitShell
     this.#ports = ports
     this.#catalog = catalog
     this.#call = call
@@ -95,7 +101,8 @@ export class Dispatch {
       if (memory?.dispatched) throw new CoreError('cancelled', 'memory execution interrupted')
       throw beforeSendCancelled()
     }
-    this.#call.program?.checkOrigin?.()
+    this.#call.checkOrigin?.()
+    this.#call.bridge?.checkOrigin()
     if (memory !== undefined) {
       memory.checkSession?.()
       checkMemory(this.#ports, this.#catalog, agentId, memory.binding)
@@ -208,6 +215,14 @@ export class Dispatch {
     }
   }
 
+  /** Reserve recovery for this foreground send, not for commands still in the queue. */
+  submitShell(deadlineMs: number) {
+    const ownerSignal = this.shell?.ownerSignal
+    if (this.origin !== undefined && ownerSignal !== undefined) {
+      return this.#results?.submitShell(this.#call, this.origin, ownerSignal, deadlineMs)
+    }
+  }
+
   /** Local validation may fail after admission; count only the actual send. */
   markDispatched(): void {
     this.#lease?.markDispatched()
@@ -227,13 +242,16 @@ export class Dispatch {
     send: (binding: RequestBinding | undefined, markDispatched?: () => void) => Promise<T>,
     measure?: (outcome: T) => number,
   ): Promise<T> {
-    const { agentId, program } = this.#call
+    const { agentId, bridge, program } = this.#call
+    const budget = program?.budget ?? bridge?.budget
     const target = this.#target
     const node = target !== undefined && target.kind !== 'global' ? target.node : undefined
     let lease: BudgetLease | undefined
     try {
-      if (program?.budget !== undefined) {
-        lease = await program.budget.acquire({ agent: agentId, node, service, signal })
+      if (budget !== undefined) {
+        const enter = (signal: AbortSignal) =>
+          budget.acquire({ agent: agentId, node, service, signal })
+        lease = await (this.shell === undefined ? enter(signal) : this.shell.prepare(enter))
       }
       if (signal.aborted) throw beforeSendCancelled()
       if (node === undefined) this.check()
@@ -264,7 +282,8 @@ export class Dispatch {
     args: ValidatedArgs,
     send: () => Promise<Produced>,
   ): Promise<Produced> {
-    const { program, signal, agentId } = this.#call
+    const { agentId, bridge, program, signal } = this.#call
+    const budget = program?.budget ?? bridge?.budget
     if (
       program !== undefined &&
       (!Number.isSafeInteger(program.maxBytes) ||
@@ -279,7 +298,7 @@ export class Dispatch {
     // The operation still receives the logical resource, not an execution
     // target. Resolve again inside the slot to recheck ownership after queuing.
     this.#readingResult = adapter === 'fs.read' && args.target === 'result'
-    if (this.#readingResult && program?.budget && this.#results) {
+    if (this.#readingResult && budget !== undefined && this.#results) {
       const path = resultPath(args)
       if (path !== '.') {
         const { place } = this.#results.resolve(agentId, path)
@@ -292,6 +311,13 @@ export class Dispatch {
       }
     }
     this.pin(target)
+    const resourceOrigin = bridge?.files?.origin
+    if (
+      resourceOrigin !== undefined &&
+      (!this.origin || !sameOrigin(this.origin, resourceOrigin))
+    ) {
+      throw staleBinding()
+    }
     if (this.origin && !this.#readingResult) program?.pin?.(this.origin)
     const port = this.#ports.memory
     const checkOpenSession =
@@ -305,14 +331,22 @@ export class Dispatch {
       adapter === 'shell.run' && args.run_in_background === true && this.origin
         ? this.#results?.admitting(this.#call.agentId, this.origin)
         : undefined
+    let leaveShell: (() => void) | undefined
     try {
       this.check()
+      const origin = this.origin
+      if (adapter === 'shell.run' && this.#admitShell !== undefined && origin?.nodeId) {
+        this.shell = this.#admitShell({ ...origin, nodeId: origin.nodeId }, args)
+        leaveShell = await this.shell.enter()
+        this.check()
+        this.shell.check()
+      }
       // Fan-out acquires one slot per real destination, never an outer slot
       // that would deadlock its children at perAgent = 1.
       if (adapter === 'job.list' || adapter === 'wait.settle') {
         return await send()
       }
-      if (program?.budget === undefined) {
+      if (budget === undefined) {
         const outcome = await send()
         if (
           program === undefined &&
@@ -325,7 +359,7 @@ export class Dispatch {
         this.#notifyMemoryOpen(adapter, outcome, checkOpenSession)
         return outcome
       }
-      if (adapter === 'fs.read') this.#staged = []
+      if (adapter === 'fs.read' && program !== undefined) this.#staged = []
       const service = JSON.stringify([
         target !== undefined && target.kind !== 'global' ? target.node : undefined,
         this.origin?.target,
@@ -361,6 +395,8 @@ export class Dispatch {
     } finally {
       this.#staged = undefined
       this.#openedWorkspace = undefined
+      this.shell = undefined
+      leaveShell?.()
       admitted?.()
     }
   }

@@ -1,3 +1,4 @@
+import { CAPABILITY_SHELL_RESULT_RECOVERY } from 'sigil'
 import { expect, vi } from 'vitest'
 
 import { MemoryAgentAccessStore } from '#arcanist/domain/access'
@@ -10,7 +11,7 @@ import type { Facts, McpResult, ResultReadResult } from 'sigil'
 import type { Json } from '#arcanist/domain/errors'
 import type { HostMcpPort, HostResultPort, NodeRegistryPort, RpcPort } from '#arcanist/ports/types'
 import type { ResultEntry, ResultIndexStore } from '#arcanist/runtime/result-index'
-import type { Arcanist, RuntimePorts } from '#arcanist/runtime/types'
+import type { Arcanist, RuntimePorts, ShellLink } from '#arcanist/runtime/types'
 import type { Produced } from '#arcanist/tools/produced'
 import type { CallContext } from '#arcanist/tools/spec'
 
@@ -61,6 +62,7 @@ interface HarnessOptions {
   readonly hostResults?: HostResultPort
   readonly hostMcp?: HostMcpPort
   readonly retention?: (nodeId: string) => Retention | undefined
+  readonly shellRecovery?: boolean
 }
 
 function testClock(): TestClock {
@@ -245,10 +247,28 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     resultRetention: (nodeId) =>
       onlineGeneration(nodeId) === undefined ? undefined : retention(nodeId),
   }
+  const links = new Map<string, ShellLink>()
+  const shellLink: NonNullable<RuntimePorts['shellLink']> = (nodeId) => {
+    const generation = onlineGeneration(nodeId)
+    if (generation === undefined) return undefined
+    const existing = links.get(nodeId)
+    if (existing?.generation === generation) return existing
+    const alias = [...nodes].find(([, record]) => record.nodeId === nodeId)?.[0]
+    if (alias === undefined) return undefined
+    const link: ShellLink = {
+      generation,
+      supports: (capability) => capability === CAPABILITY_SHELL_RESULT_RECOVERY,
+      request: (method, params, { agent, binding, deadlineMs, signal }) =>
+        rpc.request(alias, method, params, { agent, binding, deadlineMs, signal }),
+    }
+    links.set(nodeId, link)
+    return link
+  }
   const ports: RuntimePorts = {
     access,
     rpc,
     registry,
+    ...(options.shellRecovery ? { shellLink } : {}),
     global: {
       async list() {
         return []
@@ -275,7 +295,18 @@ function makeHarness(options: HarnessOptions = {}): Harness {
   }
   const arcanist = createArcanist(ports)
   const specs = new Map(arcanist.toolSpecs.map((spec) => [spec.name, spec]))
+  const instances = new Map<string, object>()
+  const retireShellOwner = (agentId: string) => {
+    const instance = instances.get(agentId)
+    if (instance !== undefined) arcanist.releaseShellAgent(agentId, instance)
+    instances.delete(agentId)
+  }
   const call: Harness['call'] = (name, args, agentId = 'parent', program) => {
+    const instance = options.shellRecovery ? (instances.get(agentId) ?? {}) : undefined
+    if (instance !== undefined && !instances.has(agentId)) {
+      instances.set(agentId, instance)
+      arcanist.claimShellAgent(agentId, instance)
+    }
     const spec = specs.get(name)
     if (spec === undefined) throw new Error(`missing spec ${name}`)
     return spec.execute(
@@ -284,6 +315,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         agentId,
         signal: new AbortController().signal,
         log: () => {},
+        ...(instance === undefined ? {} : { agentInstance: instance }),
         ...(program === undefined ? {} : { program }),
       }),
     )
@@ -299,6 +331,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     index,
     listWorkspaces,
     nodes,
+    retireShellOwner,
     rpcCalls,
     routes,
     workspaces,
@@ -327,6 +360,7 @@ interface Harness {
   readonly index: TestIndex
   readonly listWorkspaces: (agentId?: string) => Promise<void>
   readonly nodes: Map<string, NodeRecord>
+  readonly retireShellOwner: (agentId: string) => void
   readonly rpcCalls: RecordedCall[]
   readonly routes: Record<string, RouteHandler>
   readonly workspaces: Map<string, WorkspaceRow[]>

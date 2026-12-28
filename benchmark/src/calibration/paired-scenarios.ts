@@ -104,7 +104,7 @@ return { found: references.length, errors }`
 export const cliBridgeCommand = `node --input-type=commonjs - <<'NODE'
 const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
-const run = (args) => JSON.parse(execFileSync('toolcall', args, { encoding: 'utf8' }))
+const run = (args) => JSON.parse(execFileSync('targetcall', args, { encoding: 'utf8' }))
 const document = { path: 'src/registry.mjs', timeout: 10 }
 run(['lsp', 'diagnostics', '--json', '-j', JSON.stringify(document)])
 // One fan-out: a failed server must not cost the healthy server's locations.

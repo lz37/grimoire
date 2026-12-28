@@ -115,7 +115,7 @@ await test('paired code-mode and command bridge scenarios stay on their real cal
       const args = shell.args
       if (typeof args !== 'object' || args === null || !('command' in args))
         return assert.fail('missing bridge shell command')
-      assert.match(String(args.command), /\btoolcall\b/u)
+      assert.match(String(args.command), /\btargetcall\b/u)
     } else {
       assert.ok(solve.some((step) => 'tool' in step && step.tool === 'lsp_references'))
     }

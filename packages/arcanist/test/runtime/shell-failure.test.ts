@@ -8,7 +8,7 @@ import { executeContract } from '#arcanist/tools/pipeline'
 
 import { makeContext } from '../support/context.js'
 
-import type { Facts } from 'sigil'
+import type { Facts, ShellState } from 'sigil'
 
 import type { RpcPort } from '#arcanist/ports/types'
 import type { RegisterResult } from '#arcanist/sources/result'
@@ -42,6 +42,7 @@ function failure(
     readonly code?: 'timeout' | 'upstream_error'
     readonly reason?: string
     readonly id?: string | null
+    readonly session?: ShellState
     readonly delivery?: 'answered' | 'sent' | 'unsent'
   } = {},
 ): SigilError {
@@ -57,6 +58,7 @@ function failure(
       stdout: 'partial out\n',
       stderr: 'partial err\n',
       id: options.id === undefined ? 'local-7' : options.id,
+      ...(options.session === undefined ? {} : { session: options.session }),
       facts,
     },
   })
@@ -91,7 +93,8 @@ describe('foreground shell failure recovery', () => {
       return 'logical-result-1'
     }
 
-    const { produced, upstream } = await callShell(failure(), register)
+    const session = { workdir: '/work', reset: 'the command timed out' }
+    const { produced, upstream } = await callShell(failure({ session }), register)
 
     expect(upstream()).toBe(1)
     expect(registrations).toEqual([
@@ -110,6 +113,7 @@ describe('foreground shell failure recovery', () => {
         timeout_ms: 5000,
         stdout: 'partial out\n',
         stderr: 'partial err\n',
+        session,
         facts,
       },
     })
@@ -124,6 +128,8 @@ describe('foreground shell failure recovery', () => {
     expect(produced.text).toContain('partial out')
     expect(produced.text).toContain('partial err')
     expect(produced.text).toContain('incomplete (disconnect)')
+    expect(produced.text).toContain('Shell state lost (the command timed out)')
+    expect(produced.text).toContain('Shell cwd: "/work"')
     expect(produced.text).toContain(
       'read with read { target: "result", path: "logical-result-1", selector: ["1-2"] }',
     )

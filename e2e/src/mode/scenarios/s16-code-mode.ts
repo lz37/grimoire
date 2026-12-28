@@ -40,13 +40,16 @@ const faultParser = `async (action) => {
   catch (error) { return error.code ?? String(error); }
 }`
 const identityAndInventory = `printf 'home=%s\\n' "$HOME"; pwd; cat ${inventory}`
+// The probe's exit status is local to the probe, not a request to end the resident Bash.
 const aCommand = [
+  '(',
   "printf 'ready\\n' > code-a-started",
   'for ((i=0;i<240;i++)); do',
   `  if test -f code-a-release; then ${identityAndInventory}; exit 0; fi`,
   '  sleep 0.05',
   'done',
   'exit 71',
+  ')',
 ].join('\n')
 const code = (source: string): Step => ({ tool: 'code_mode', args: { code: source } })
 

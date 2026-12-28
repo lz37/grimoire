@@ -1,6 +1,12 @@
 import core from '#wasm'
 
-import type { CommandEntry, CommandView, SchemaResolver } from '#magehand/types'
+import type {
+  BuiltinFamily,
+  CommandEntry,
+  CommandRoute,
+  CommandView,
+  SchemaResolver,
+} from '#magehand/types'
 
 export const isUnixAlias = core.is_unix_alias
 
@@ -10,24 +16,19 @@ export function isSchemaRecord(value: unknown): value is Record<string, unknown>
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-type Destination =
+export type Destination =
   | { kind: 'alias'; name: string }
   | { kind: 'mcp'; layer: string; server: string; tool: string }
   | { kind: 'lsp'; method: string }
+  | { kind: 'entry'; family: BuiltinFamily; verb: string; layer?: string }
 
-type Plan = { json: boolean; help: boolean; offset: number } & (
-  | Destination
-  | { kind: 'builtin'; topic: string }
-  | { kind: 'list' }
-)
-
-interface Parsed {
+type Parsed = {
   help: boolean
   json: boolean
   input: Record<string, unknown>
 }
 
-type Prepared =
+export type Prepared =
   | { kind: 'list'; json: boolean }
   | { kind: 'output'; stdout: string }
   | { kind: 'invoke'; entry: CommandEntry; input: Record<string, unknown>; json: boolean }
@@ -43,6 +44,16 @@ function decode<T>(call: () => string): T {
   }
 }
 
+/** Classify argv through the shared WASM grammar without touching a catalog. */
+export function classify(command: string, args: readonly string[]): CommandRoute {
+  const line = new core.CommandLine(args as string[])
+  try {
+    return decode<CommandRoute>(() => line.plan(command))
+  } finally {
+    line.free()
+  }
+}
+
 export async function prepare(
   program: string,
   args: readonly string[],
@@ -52,35 +63,42 @@ export async function prepare(
   // wasm-bindgen copies the array into Vec<String>; it never mutates argv.
   const line = new core.CommandLine(args as string[])
   try {
-    const plan = decode<Plan>(() => line.plan(program))
+    const plan = decode<CommandRoute>(() => line.plan(program))
     if (plan.kind === 'builtin')
       return { kind: 'output', stdout: core.builtin_help(plan.topic, plan.json) }
-    if (plan.kind === 'list') return plan
+    if (plan.kind === 'list') return { kind: 'list', json: plan.json }
     const view = select(plan)
     const { entry, kind, layer, method, aliases } = view
     const raw = resolveSchema ? await resolveSchema(entry) : entry.schema
     if (!isSchemaRecord(raw))
       throw new Error(`schema resolver returned no schema object for '${entry.name}'`)
     const schema = JSON.stringify(raw)
-    const lsp = kind === 'lsp'
+    const mode = kind === 'lsp' ? 1 : kind === 'builtin' ? 2 : 0
     let json = plan.json
     if (!plan.help) {
-      const parsed = decode<Parsed>(() => line.parse(plan.offset, lsp, schema))
+      const parsed = decode<Parsed>(() => line.parse(plan.offset, mode, schema))
       json ||= parsed.json
       if (!parsed.help) return { kind: 'invoke', entry, input: parsed.input, json }
     }
+    const name =
+      plan.kind === 'alias'
+        ? plan.name
+        : kind === 'builtin'
+          ? `${entry.family ?? plan.kind} ${entry.name}`
+          : aliases[0]
     const metadata = JSON.stringify({
-      name: plan.kind === 'alias' ? plan.name : aliases[0],
+      name,
       kind,
       layer,
       method,
-      aliases,
+      ...(kind === 'builtin' ? {} : { aliases }),
       target: entry.target,
       server: entry.server,
       tool: entry.name,
       description: entry.description,
+      ...(kind === 'builtin' ? { family: entry.family } : {}),
     })
-    return { kind: 'output', stdout: core.command_help(metadata, schema, lsp, json) }
+    return { kind: 'output', stdout: core.command_help(metadata, schema, mode, json) }
   } finally {
     line.free()
   }

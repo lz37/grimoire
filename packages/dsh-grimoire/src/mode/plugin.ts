@@ -103,16 +103,20 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
   }
   const surfaces = { off: surface('off'), reader: surface('reader'), writer: surface('writer') }
 
-  const claimed = new Map<string, () => void>()
+  const claimed = new Map<Agent, () => void>()
   const claim = (agent: Agent, disposePrompt: () => void): void => {
-    claimed.set(String(agent.id), disposePrompt)
-    host.claimModeAgent(String(agent.id))
+    const release = host.claimModeAgent(agent)
+    claimed.set(agent, () => {
+      disposePrompt()
+      release()
+    })
   }
   const remove = (agent: Agent): void => {
-    const id = String(agent.id)
-    for (const { installer } of Object.values(surfaces)) installer.remove(id)
-    claimed.get(id)?.()
-    if (claimed.delete(id)) host.releaseModeAgent(id)
+    const release = claimed.get(agent)
+    if (!release) return
+    claimed.delete(agent)
+    for (const { installer } of Object.values(surfaces)) installer.remove(String(agent.id))
+    release()
   }
 
   const standalone = config.preset === undefined || config.preset === '*'
@@ -185,10 +189,7 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
       offPresetChanged?.()
       offDisposed()
       for (const { installer } of Object.values(surfaces)) void installer.dispose(standalone)
-      for (const [agentId, disposePrompt] of claimed) {
-        disposePrompt()
-        host.releaseModeAgent(agentId)
-      }
+      for (const release of claimed.values()) release()
       claimed.clear()
     }
   })

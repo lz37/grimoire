@@ -1,11 +1,11 @@
 import { CommandUsageError, isSchemaRecord, isUnixAlias, prepare } from '#magehand/core'
 import { renderInvocationResult, renderListings } from '#magehand/render'
-import { TOOLCALL } from '#magehand/types'
+import { BUILTIN_FAMILIES, TARGETCALL, TARGETCALL_ALIASES } from '#magehand/types'
 
 import type {
+  BuiltinFamily,
   CommandEntry,
   CommandInvoke,
-  CommandKind,
   CommandLayer,
   CommandListing,
   CommandResult,
@@ -13,14 +13,17 @@ import type {
   SchemaResolver,
 } from '#magehand/types'
 
-export { TOOLCALL }
+export { BUILTIN_FAMILIES, TARGETCALL, TARGETCALL_ALIASES } from '#magehand/types'
+export { classify, CommandUsageError } from '#magehand/core'
 export type {
+  BuiltinFamily,
   CommandEntry,
   CommandInvoke,
   CommandInvokeResult,
   CommandKind,
   CommandLayer,
   CommandResult,
+  CommandRoute,
   SchemaResolver,
 } from '#magehand/types'
 
@@ -36,20 +39,36 @@ function targetLayer(target: string): CommandLayer {
 }
 
 function validateEntry(entry: CommandEntry): void {
-  if (typeof entry.target !== 'string' || entry.target.length === 0) {
-    throw new Error('command entry target must be a non-empty string')
+  if (entry.family !== undefined) {
+    if (!(BUILTIN_FAMILIES as readonly string[]).includes(entry.family)) {
+      throw new Error(`command entry has invalid family '${String(entry.family)}'`)
+    }
+    if (entry.server !== undefined) {
+      throw new Error(`builtin entry '${entry.name}' cannot have a server`)
+    }
+    if (entry.target !== undefined) {
+      if (typeof entry.target !== 'string' || entry.target.length === 0) {
+        throw new Error(`builtin entry '${entry.name}' target must be a non-empty string`)
+      }
+      targetLayer(entry.target)
+    }
+  } else {
+    if (typeof entry.target !== 'string' || entry.target.length === 0) {
+      throw new Error('command entry target must be a non-empty string')
+    }
+    targetLayer(entry.target)
+    if (
+      entry.server !== undefined &&
+      (typeof entry.server !== 'string' || entry.server.length === 0)
+    ) {
+      throw new Error(`command entry '${entry.name}' server must be a non-empty string`)
+    }
   }
   if (typeof entry.name !== 'string' || entry.name.length === 0) {
     throw new Error('command entry name must be a non-empty string')
   }
   if (typeof entry.description !== 'string') {
     throw new Error(`command entry '${entry.name}' description must be a string`)
-  }
-  if (
-    entry.server !== undefined &&
-    (typeof entry.server !== 'string' || entry.server.length === 0)
-  ) {
-    throw new Error(`command entry '${entry.name}' server must be a non-empty string`)
   }
   if (!isSchemaRecord(entry.schema)) {
     throw new Error(`command entry '${entry.name}' schema must be an object`)
@@ -58,7 +77,8 @@ function validateEntry(entry: CommandEntry): void {
 
 function programName(command: string): string {
   const base = command.slice(command.lastIndexOf('/') + 1)
-  return base.length === 0 ? TOOLCALL : base
+  if (base.length === 0) return TARGETCALL
+  return (TARGETCALL_ALIASES as readonly string[]).includes(base) ? TARGETCALL : base
 }
 
 function uniqueViews(views: readonly CommandView[]): CommandView[] {
@@ -70,7 +90,7 @@ function success(stdout: string): CommandResult {
 }
 
 /**
- * CLI-facing catalog of the MCP and LSP tools visible to one shell.
+ * CLI-facing catalog of the MCP, LSP, and built-in tools visible to one shell.
  *
  * The host supplies authorized entries, fresh schemas and dispatch. Resolve
  * aliases against that catalog before asking the shared core to parse values.
@@ -93,31 +113,50 @@ export class MageHand {
     const seen = new Set<string>()
     for (const entry of entries) {
       validateEntry(entry)
-      const kind: CommandKind = entry.server === undefined ? 'lsp' : 'mcp'
-      const layer = targetLayer(entry.target)
-      const identity = `${kind}\0${entry.target}\0${entry.server ?? ''}\0${entry.name}`
+      const family = entry.family
+      const layer = entry.target === undefined ? undefined : targetLayer(entry.target)
+      const identity =
+        family !== undefined
+          ? `builtin\0${family}\0${entry.target ?? ''}\0${entry.name}`
+          : `${entry.server === undefined ? 'lsp' : 'mcp'}\0${entry.target}\0${entry.server ?? ''}\0${entry.name}`
       if (seen.has(identity)) continue
       seen.add(identity)
-      if (kind === 'mcp') {
-        const server = entry.server!
+      if (family !== undefined) {
+        views.push({
+          entry,
+          kind: 'builtin',
+          ...(layer === undefined ? {} : { layer }),
+          aliases: [],
+        })
+        continue
+      }
+      if (entry.server !== undefined) {
+        const server = entry.server
         const fullName = `mcp__${layer}__${server}_${entry.name}`
         const shortName = `mcp__${server}_${entry.name}`
         views.push({
           entry,
-          kind,
-          layer,
+          kind: 'mcp',
+          layer: layer!,
           aliases: [fullName, shortName],
           fullName,
           shortName,
         })
-      } else {
-        const method = entry.name.startsWith('lsp_') ? entry.name.slice(4) : entry.name
-        if (method.length === 0) {
-          throw new Error(`command entry '${entry.name}' has an empty LSP method`)
-        }
-        const lspName = `lsp_${method}`
-        views.push({ entry, kind, layer, aliases: [lspName], lspName, method })
+        continue
       }
+      const method = entry.name.startsWith('lsp_') ? entry.name.slice(4) : entry.name
+      if (method.length === 0) {
+        throw new Error(`command entry '${entry.name}' has an empty LSP method`)
+      }
+      const lspName = `lsp_${method}`
+      views.push({
+        entry,
+        kind: 'lsp',
+        layer: layer!,
+        aliases: [lspName],
+        lspName,
+        method,
+      })
     }
     this.#views = views
     const aliases = new Set<string>()
@@ -153,6 +192,8 @@ export class MageHand {
               return this.#findMcp(route.layer, route.server, route.tool)
             case 'lsp':
               return this.#findLsp(route.method)
+            case 'entry':
+              return this.#findBuiltin(route.family, route.verb, route.layer)
           }
         },
         this.#resolveSchema,
@@ -206,19 +247,19 @@ export class MageHand {
       .join(', ')
     const mcp = candidates.some((view) => view.kind === 'mcp')
     const hint = mcp
-      ? "; use 'toolcall mcp <layer> <server> <tool>' or a full layered alias"
+      ? "; use 'targetcall mcp <layer> <server> <tool>' or a full layered alias"
       : '; name the LSP tool through a single workspace'
     return new CommandUsageError(`ambiguous command '${name}': ${matches}${hint}`)
   }
 
   #resolveAlias(name: string): CommandView {
     const view = this.#chooseAlias(name)
-    // The same spelling may be used as a PATH command or a toolcall subcommand.
+    // The same spelling may be used as a PATH command or a targetcall subcommand.
     if (this.#initial && this.#initial.#aliasSet.has(name)) {
       const prior = this.#initial.#chooseAlias(name).entry
       const { target, server, name: tool } = view.entry
       if (prior.target !== target || prior.server !== server || prior.name !== tool)
-        throw new CommandUsageError('Alias changed; select the intended layer with toolcall mcp')
+        throw new CommandUsageError('Alias changed; select the intended layer with targetcall mcp')
     }
     return view
   }
@@ -226,7 +267,7 @@ export class MageHand {
   #chooseAlias(name: string): CommandView {
     if (!this.#aliasSet.has(name)) {
       throw new CommandUsageError(
-        `unknown command '${name}'; run 'toolcall ls' to list available commands`,
+        `unknown command '${name}'; run 'targetcall ls' to list available commands`,
       )
     }
     const candidates = this.#candidatesFor(name)
@@ -328,5 +369,42 @@ export class MageHand {
       throw new CommandUsageError(`ambiguous LSP tool '${method}': ${targets}`)
     }
     return candidates[0]
+  }
+
+  #findBuiltin(family: BuiltinFamily, verb: string, layer: string | undefined): CommandView {
+    const candidates = this.#views.filter(
+      (view) => view.kind === 'builtin' && view.entry.family === family && view.entry.name === verb,
+    )
+    if (layer !== undefined) {
+      const exact = candidates.filter((view) => view.entry.target === layer)
+      if (exact.length === 0) {
+        throw new CommandUsageError(
+          `no builtin '${family} ${verb}' is available at layer '${layer}'`,
+        )
+      }
+      if (exact.length > 1) {
+        throw new CommandUsageError(`ambiguous builtin '${family} ${verb}' at layer '${layer}'`)
+      }
+      return exact[0]
+    }
+    if (candidates.length === 0) {
+      throw new CommandUsageError(`no builtin '${family} ${verb}' is available`)
+    }
+    if (candidates.length === 1) return candidates[0]
+    const unlayered = candidates.filter((view) => view.entry.target === undefined)
+    if (unlayered.length > 0) {
+      throw new CommandUsageError(`ambiguous builtin '${family} ${verb}'; use --layer <target>`)
+    }
+    for (const layer of LAYER_ORDER) {
+      const inLayer = candidates.filter((view) => view.layer === layer)
+      if (inLayer.length === 1) return inLayer[0]
+      if (inLayer.length > 1) {
+        const targets = inLayer.map((view) => view.entry.target).join(', ')
+        throw new CommandUsageError(
+          `ambiguous builtin '${family} ${verb}' in the ${layer} layer: ${targets}; use --layer <target>`,
+        )
+      }
+    }
+    throw new CommandUsageError(`ambiguous builtin '${family} ${verb}'; use --layer <target>`)
   }
 }

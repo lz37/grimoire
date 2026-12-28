@@ -573,6 +573,14 @@ void test('optional timeouts keep their declared defaults and units', () => {
   )
 })
 
+void test('shell opts out of foreground state without exposing a session or changing job admission', () => {
+  const shell = getContract('shell')
+  assert.equal(shell.parameters.fresh?.type, 'boolean')
+  assert.equal(shell.required.includes('fresh'), false)
+  assert.equal(shell.parameters.session, undefined)
+  assert.equal(shell.execution_parameter, 'run_in_background')
+})
+
 void test('remaining required fields stay exact after optional timeout, workdir, and path defaults', () => {
   assert.deepEqual(
     Object.keys(EXPECTED_REQUIRED_FIELDS).toSorted(),

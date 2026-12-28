@@ -20,10 +20,15 @@ const bridgeSetupTools: Readonly<Record<string, true>> = {
   shell: true,
 }
 
+// Frozen baseline builds used the pre-cutover spelling; current builds use the
+// managed targetcall entry and its equivalent aliases.
+const bridgeEntry = /\b(?:targetcall|__targetcall|tgtcl|TARGETCALL_BIN|toolcall|TOOLCALL_BIN)\b/u
+
 /**
  * Admission for the paired CLI bridge arm. Direct setup is allowed, but the
- * LSP and MCP workload itself must arrive through a successful `toolcall` shell
- * command and the fixture servers must have received the authenticated RPCs.
+ * LSP and MCP workload itself must arrive through a successful `targetcall`
+ * shell command and the fixture servers must have received the authenticated
+ * RPCs.
  */
 export function cliBridgeChain(
   rows: readonly ToolRow[],
@@ -56,7 +61,7 @@ export function cliBridgeChain(
   const command = 'command' in input ? input.command : undefined
   if (
     typeof command !== 'string' ||
-    !/\b(?:toolcall|TOOLCALL_BIN)\b/u.test(command) ||
+    !bridgeEntry.test(command) ||
     !command.includes('lsp') ||
     !command.includes('mcp')
   )

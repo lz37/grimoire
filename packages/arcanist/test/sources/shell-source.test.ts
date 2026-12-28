@@ -31,7 +31,7 @@ describe('shell source', () => {
       command: 'true',
       timeoutMs: 120_000,
     })
-    expect(run.text).toBe('[exit 0]\nok')
+    expect(run.text).toBe('[exit 0]\nok\nShell state is not retained on this node/interpreter.')
 
     const bg = await source.run(scope, {
       workdir: 'src',

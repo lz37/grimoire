@@ -14,6 +14,7 @@ import { DEFAULT_FANOUT, lspPort, mcpPort } from '#arcanist/runtime/fanout'
 import { checkMemory, memoryTargets } from '#arcanist/runtime/memory'
 import { ResultIndex } from '#arcanist/runtime/result-index'
 import { MirroringRpc } from '#arcanist/runtime/rpc'
+import { ShellSessions } from '#arcanist/runtime/shell-sessions'
 import { createTargetStages } from '#arcanist/runtime/target-stages'
 import { fsSource } from '#arcanist/sources/fs'
 import { globalSource } from '#arcanist/sources/global'
@@ -197,7 +198,8 @@ function workspacePort(
   const agentId = call.agentId === ANONYMOUS_AGENT_ID ? undefined : call.agentId
   const push = agentId === undefined ? undefined : ports.push
   const observeMemory = agentId !== undefined && ports.memory?.opened !== undefined
-  if (record === undefined && push === undefined && !observeMemory) return inner
+  const { onWorkspaceOpen } = call
+  if (record === undefined && push === undefined && !observeMemory && !onWorkspaceOpen) return inner
   return {
     ...inner,
     async open(node, path, name, options) {
@@ -206,6 +208,19 @@ function workspacePort(
       const workspace = typeof opened?.name === 'string' ? opened.name : undefined
       if (workspace === undefined) return outcome
       const binding = rpc.openedBinding(workspace)
+      if (
+        onWorkspaceOpen &&
+        binding?.registration !== undefined &&
+        typeof opened?.path === 'string'
+      ) {
+        onWorkspaceOpen({
+          node,
+          nodeId: binding.node_id,
+          workspace,
+          root: opened.path,
+          registration: binding.registration,
+        })
+      }
       if (binding !== undefined && binding.node_id !== nodeIdentity(ports, node)) return outcome
       if (
         observeMemory &&
@@ -272,6 +287,7 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
   const catalog = new WorkspaceCatalog()
   const results = new ResultIndex(ports, catalog)
   const targetStages = createTargetStages(catalog)
+  const shells = new ShellSessions(ports.shellLink)
   const toolSpecs = createContractTools(
     CONTRACTS.filter((contract) => contract.adapter !== 'subagent.start'),
     targetStages,
@@ -282,13 +298,16 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
   const identity = (node: string): string => nodeIdentity(ports, node)
 
   const contextFor: ContextFor = (input) => {
-    const overall = input.program?.budget?.signal
+    const overall = input.program?.budget?.signal ?? input.bridge?.budget.signal
     const call =
       overall === undefined ? input : { ...input, signal: AbortSignal.any([input.signal, overall]) }
-    const dispatch = new Dispatch(ports, catalog, call, results)
+    const dispatch = new Dispatch(ports, catalog, call, results, shells.capture(call))
     const versions =
       programFs(call)?.observations ??
-      (call.program === undefined ? observations : dispatch.observations(observations))
+      call.bridge?.files?.observations ??
+      (call.program === undefined && call.bridge === undefined
+        ? observations
+        : dispatch.observations(observations))
     const register: RegisterResult = (place, id, facts) => {
       const origin = dispatch.origin
       if (origin === undefined || origin.target !== placeTarget(place)) return undefined
@@ -319,6 +338,7 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
               return
             offers.push(offer)
           }
+    const openCommands = ports.shellCommands
     const runtime = {
       nodeId: (alias: string) => ports.registry.nodeId(alias),
       bindings,
@@ -329,7 +349,19 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
       lsp: lspPort(rpc, bindings, fanout, register),
       global: globalSource(ports.global, call, versions),
       results: resultSource(rpc, call.agentId, results, ports.hostResults, call.program?.maxBytes),
-      shell: shellSource(rpc, register, ports.shellCommands?.bind(undefined, call)),
+      shell: shellSource(rpc, register, {
+        open:
+          openCommands &&
+          ((scope, background) => {
+            dispatch.check()
+            const shell = dispatch.shell
+            if (shell === undefined) return openCommands(call, scope, background)
+            shell.check()
+            return shell.prepare((signal) => openCommands({ ...call, signal }, scope, background))
+          }),
+        reset: () => dispatch.shell?.reset,
+        programBytes: call.program?.maxBytes,
+      }),
       codeMode: ports.codeMode?.bind(undefined, call),
       memory: ports.memory,
       job: jobSource(rpc),
@@ -352,6 +384,9 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
     observations,
     toolSpecs,
     contextFor,
+    claimShellAgent: (id, instance) => shells.claim(id, instance),
+    releaseShellAgent: (id, instance) => shells.release(id, instance),
+    disposeShellAgents: () => shells.close(),
     memoryTargets: (agentId) => memoryTargets(ports, catalog, agentId),
     checkMemory: (agentId, binding) => checkMemory(ports, catalog, agentId, binding),
     registerProgramResult: (agent, id, facts) =>

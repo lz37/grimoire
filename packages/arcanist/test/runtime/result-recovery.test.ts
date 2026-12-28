@@ -17,9 +17,30 @@ import {
   testIndex,
 } from './result-index-fixture.js'
 
-import type { ResultListResult } from 'sigil'
+import type { ResultInfo, ResultListResult } from 'sigil'
 
 import type { HostResultPort } from '#arcanist/ports/types'
+
+import type { Harness } from './result-index-fixture.js'
+
+const EMPTY_PAGE = { text: '', first_line: 1, last_line: 1, total_lines: 1, truncated: false }
+
+function sealedRow(id: string, at: number): ResultInfo {
+  return { id, bytes: 21, lines: 2, closed: true, created_s: at, last_read_s: at }
+}
+
+function reportWorkspace(h: Harness) {
+  h.routes['workspace.status'] = () => ({
+    ...h.workspaces.get('alpha')?.[0],
+    status: 'running',
+    lifecycle: 'open',
+    holder_count: 1,
+    lsp: [],
+    mcp: [],
+    page: EMPTY_PAGE,
+  })
+  return h.listWorkspaces()
+}
 
 describe('runtime result recovery and lifetime', () => {
   it('keeps same-node local ids isolated across store swaps, including an index restart', async () => {
@@ -76,6 +97,159 @@ describe('runtime result recovery and lifetime', () => {
     expect(receipt.execution?.stored).toBeUndefined()
     policy = verified
     expect((await read()).text).toContain('1:private output')
+  })
+
+  it.each([
+    { code: 'cancelled', target: 'node:alpha', inspection: 'node_info' },
+    { code: 'node_offline', target: 'node:alpha', inspection: 'node_info' },
+    { code: 'cancelled', target: 'ws:repo-a', inspection: 'ws_stat' },
+  ] as const)(
+    'registers only the original interrupted Shell output after $code on $target',
+    async ({ code, target, inspection }) => {
+      const h = makeHarness({ shellRecovery: true })
+      await h.access.registerManaged('sibling', {
+        permissions: {
+          allow: [
+            { kind: 'node', node: 'alpha' },
+            { kind: 'workspace', workspace: 'repo-a' },
+          ],
+        },
+      })
+      if (inspection === 'ws_stat') await reportWorkspace(h)
+      const inspect = (agent = 'parent') => h.call(inspection, { target }, agent)
+      const list = (agent = 'parent') => h.call('read', { target: 'result', path: '.' }, agent)
+      const at = h.clock.now() / 1000
+      const unrelated = sealedRow('4-1', at)
+      const interrupted = sealedRow('4-2', at)
+      let proof: string | undefined
+      let sealed = false
+      h.routes['shell.run'] = (_node, params) => {
+        if (typeof params.result_submission === 'string') proof = params.result_submission
+        throw new SigilError(code, 'terminal answer did not arrive', { delivery: 'sent' })
+      }
+      h.routes['result.list'] = () => {
+        return {
+          results: [unrelated],
+          total: 1,
+          page: EMPTY_PAGE,
+          // The exact match is outside the regular catalogue page. A sibling
+          // receiving a misrouted answer still cannot register it.
+          ...(sealed && proof !== undefined
+            ? { submissions: { [proof]: interrupted, ['e'.repeat(32)]: unrelated } }
+            : {}),
+        }
+      }
+      await inspect() // Cache the ordinary recovery page on this admission.
+      const outcome = await h.call('shell', {
+        target,
+        command: 'printf partial; sleep 30',
+        timeout: 20_000,
+      })
+      expect(failureOf(outcome)).toMatchObject({ code })
+      expect(outcome.text).toContain(inspection)
+      if (proof === undefined) throw new Error('the original call did not submit recovery')
+      expect(outcome.text).not.toContain(proof)
+      if (code === 'node_offline') {
+        h.nodes.set('alpha', { nodeId: 'alpha-id', online: true, generation: 2 })
+      }
+      await inspect() // Cancellation may be answered before the writer closes.
+      expect((await list()).value).toMatchObject({ total: 0 })
+      sealed = true
+      await inspect('sibling')
+      expect((await list('sibling')).value).toMatchObject({ total: 0 })
+      await inspect()
+      const result = await list()
+      expect(result.value).toMatchObject({
+        total: 1,
+        results: [{ id: expect.stringMatching(/^[0-9a-f]{32}$/u), closed: true, lines: 2 }],
+      })
+      const path = result.text?.match(/\b[0-9a-f]{32}\b/u)?.[0]
+      if (path === undefined) throw new Error('the listing did not publish a logical path')
+      h.routes['result.read'] = (_node, params) =>
+        readPage(params.id === interrupted.id ? '1:original interrupted output' : '1:wrong output')
+      expect((await h.call('read', { target: 'result', path })).text).toContain(
+        'original interrupted output',
+      )
+      expect(failureOf(await h.call('read', { target: 'result', path }, 'sibling'))).toMatchObject({
+        code: 'gone',
+      })
+      await inspect()
+      expect((await list()).value).toMatchObject({ total: 1, results: [{ id: path }] })
+      expect(h.rpcCalls.filter((call) => call.method === 'shell.run')).toHaveLength(1)
+    },
+  )
+
+  it.each(['store', 'workspace', 'owner'] as const)(
+    'refuses first registration across a changed %s',
+    async (changed) => {
+      let storeId = 'a'.repeat(32)
+      const h = makeHarness({
+        shellRecovery: true,
+        retention: () => ({
+          store_id: storeId,
+          idle_ttl_ms: IDLE_MS,
+          max_lifetime_ms: LIFETIME_MS,
+        }),
+      })
+      const workspace = changed === 'workspace'
+      const target = workspace ? 'ws:repo-a' : 'node:alpha'
+      let proof: string | undefined
+      h.routes['shell.run'] = (_node, params) => {
+        if (typeof params.result_submission === 'string') proof = params.result_submission
+        throw new SigilError('node_offline', 'interrupted', { delivery: 'sent' })
+      }
+      if (workspace) await reportWorkspace(h)
+      await h.call('shell', { target, command: 'printf old; sleep 30', timeout: 20_000 })
+      if (proof === undefined) throw new Error('the original call did not submit recovery')
+      const submitted = proof
+      const row = sealedRow('4-1', h.clock.now() / 1000)
+      h.routes['result.list'] = () => {
+        // Invalidate the old inspection's owner while its reply is in flight.
+        if (changed === 'owner') h.retireShellOwner('parent')
+        return { results: [row], total: 1, page: EMPTY_PAGE, submissions: { [submitted]: row } }
+      }
+      if (changed === 'store') {
+        storeId = 'b'.repeat(32)
+        h.nodes.set('alpha', { nodeId: 'alpha-id', online: true, generation: 2 })
+      } else if (workspace) {
+        h.workspaces.set('alpha', [
+          { name: 'repo-a', path: '/roots/alpha/repo-a', registration: 'replacement' },
+        ])
+        await h.listWorkspaces()
+      }
+      await h.call(workspace ? 'ws_stat' : 'node_info', { target })
+      expect((await h.call('read', { target: 'result', path: '.' })).value).toMatchObject({
+        total: 0,
+      })
+    },
+  )
+
+  it('does not recover a healthy inline reply or a Shell call that was not sent', async () => {
+    const h = makeHarness({ shellRecovery: true })
+    const proofs: string[] = []
+    h.routes['shell.run'] = (_node, params) => {
+      if (typeof params.result_submission === 'string') proofs.push(params.result_submission)
+      if (params.command === 'unsent') {
+        throw new SigilError('node_offline', 'not sent', { delivery: 'unsent' })
+      }
+      return shellResult()
+    }
+    const shell = (command: string) =>
+      h.call('shell', { target: 'node:alpha', command, timeout: 20_000 })
+    expect((await shell('inline')).execution?.stored).toBeUndefined()
+    expect(failureOf(await shell('unsent'))).toMatchObject({ code: 'node_offline' })
+    expect(h.rpcCalls.map((call) => call.method)).toEqual(['shell.run', 'shell.run'])
+    const row = sealedRow('4-1', h.clock.now() / 1000)
+    h.routes['result.list'] = () => ({
+      results: [row],
+      total: 1,
+      page: EMPTY_PAGE,
+      submissions: Object.fromEntries(proofs.map((proof) => [proof, row])),
+    })
+    await h.call('node_info', { target: 'node:alpha' })
+    expect((await h.call('read', { target: 'result', path: '.' })).value).toMatchObject({
+      total: 0,
+    })
   })
 
   it('reconciles a sealed stream once per connection without restarting the host', async () => {

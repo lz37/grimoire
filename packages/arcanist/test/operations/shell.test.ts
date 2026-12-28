@@ -151,11 +151,13 @@ describe('shell.run', () => {
     const explicit = validateArguments(contract.parameters, {
       workdir: '/srv/app',
       command: 'ls',
+      fresh: true,
       timeout: 250,
     })
     await shellRun(explicit, ctx)
     expect(run.mock.calls[1]?.[1]).toMatchObject({
       workdir: '/srv/app',
+      fresh: true,
       timeoutMs: 250,
     })
   })

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { MageHand } from '#magehand/index'
+import { CommandUsageError, MageHand, classify } from '#magehand/index'
 
 import type {
   CommandEntry,
@@ -93,7 +93,7 @@ function recorder(response: Partial<CommandInvokeResult> = {}): {
 }
 
 describe('MageHand discovery and aliases', () => {
-  it('exposes sorted unique aliases excluding toolcall', () => {
+  it('exposes sorted unique aliases excluding targetcall', () => {
     const catalog = new MageHand([globalGithub, nodeGithub, wsGithub, lspHover])
     expect(catalog.names).toEqual([
       'lsp_hover',
@@ -102,7 +102,7 @@ describe('MageHand discovery and aliases', () => {
       'mcp__node__github_search_code',
       'mcp__ws__github_search_code',
     ])
-    expect(catalog.names).not.toContain('toolcall')
+    expect(catalog.names).not.toContain('targetcall')
   })
 
   it('normalizes an LSP entry without the lsp_ prefix', () => {
@@ -117,12 +117,12 @@ describe('MageHand discovery and aliases', () => {
     expect(catalog.names).toEqual(['mcp__github_search_code', 'mcp__global__github_search_code'])
     const empty = new MageHand([])
     expect(empty.names).toEqual([])
-    expect(await empty.execute('toolcall', ['ls'], recorder().invoke)).toEqual({
+    expect(await empty.execute('targetcall', ['ls'], recorder().invoke)).toEqual({
       stdout: '',
       stderr: '',
       exit_code: 0,
     })
-    expect(await empty.execute('toolcall', ['ls', '--json'], recorder().invoke)).toEqual({
+    expect(await empty.execute('targetcall', ['ls', '--json'], recorder().invoke)).toEqual({
       stdout: '[]\n',
       stderr: '',
       exit_code: 0,
@@ -201,11 +201,11 @@ describe('MageHand discovery and aliases', () => {
     expect(calls).toHaveLength(1)
   })
 
-  it('invokes through toolcall <alias>, toolcall mcp and toolcall lsp original names', async () => {
+  it('invokes through targetcall <alias>, targetcall mcp and targetcall lsp original names', async () => {
     const catalog = new MageHand([globalGithub, wsGithub, lspHover])
     const viaAlias = recorder()
     await catalog.execute(
-      'toolcall',
+      'targetcall',
       ['mcp__global__github_search_code', '--query', 'x'],
       viaAlias.invoke,
     )
@@ -213,18 +213,18 @@ describe('MageHand discovery and aliases', () => {
 
     const viaMcp = recorder()
     await catalog.execute(
-      'toolcall',
+      'targetcall',
       ['mcp', 'global', 'github', 'search_code', '--query', 'y'],
       viaMcp.invoke,
     )
     expect(viaMcp.calls).toEqual([{ entry: globalGithub, input: { query: 'y' } }])
 
     const viaMethod = recorder()
-    await catalog.execute('toolcall', ['lsp', 'hover', '--path', 'a.ts'], viaMethod.invoke)
+    await catalog.execute('targetcall', ['lsp', 'hover', '--path', 'a.ts'], viaMethod.invoke)
     expect(viaMethod.calls).toEqual([{ entry: lspHover, input: { path: 'a.ts' } }])
 
     const viaToolName = recorder()
-    await catalog.execute('toolcall', ['lsp', 'lsp_hover', '--path', 'b.ts'], viaToolName.invoke)
+    await catalog.execute('targetcall', ['lsp', 'lsp_hover', '--path', 'b.ts'], viaToolName.invoke)
     expect(viaToolName.calls).toEqual([{ entry: lspHover, input: { path: 'b.ts' } }])
   })
 
@@ -236,7 +236,7 @@ describe('MageHand discovery and aliases', () => {
     const args = ['--query', 'new']
     for (const [command, flags] of [
       [alias, args],
-      ['toolcall', ['--json', alias, ...args]],
+      ['targetcall', ['--json', alias, ...args]],
     ] as const) {
       const result = await updated.execute(command, flags, run.invoke)
       expect(result.exit_code).toBe(2)
@@ -246,7 +246,7 @@ describe('MageHand discovery and aliases', () => {
     expect(
       (
         await updated.execute(
-          'toolcall',
+          'targetcall',
           ['mcp', 'global', 'github', 'search_code', ...args],
           run.invoke,
         )
@@ -267,7 +267,7 @@ describe('MageHand discovery and aliases', () => {
     expect(catalog.names).toEqual([])
     const run = recorder()
     const out = await catalog.execute(
-      'toolcall',
+      'targetcall',
       ['mcp', 'global', 'my-server.v2', 'do thing'],
       run.invoke,
     )
@@ -275,7 +275,7 @@ describe('MageHand discovery and aliases', () => {
     expect(run.calls).toEqual([{ entry: weird, input: {} }])
   })
 
-  it('excludes invalid Unix aliases but keeps toolcall route names', async () => {
+  it('excludes invalid Unix aliases but keeps targetcall route names', async () => {
     const slash: CommandEntry = {
       target: 'global',
       server: 'bad/name',
@@ -316,7 +316,7 @@ describe('MageHand discovery and aliases', () => {
 
     const slashRun = recorder()
     const slashOut = await catalog.execute(
-      'toolcall',
+      'targetcall',
       ['mcp', 'global', 'bad/name', 'tool'],
       slashRun.invoke,
     )
@@ -325,7 +325,7 @@ describe('MageHand discovery and aliases', () => {
 
     const spaceRun = recorder()
     const spaceOut = await catalog.execute(
-      'toolcall',
+      'targetcall',
       ['mcp', 'global', 's', 'has space'],
       spaceRun.invoke,
     )
@@ -333,7 +333,7 @@ describe('MageHand discovery and aliases', () => {
     expect(spaceRun.calls[0].entry).toBe(space)
 
     const lspRun = recorder()
-    const lspOut = await catalog.execute('toolcall', ['lsp', 'a/b'], lspRun.invoke)
+    const lspOut = await catalog.execute('targetcall', ['lsp', 'a/b'], lspRun.invoke)
     expect(lspOut.exit_code).toBe(0)
     expect(lspRun.calls[0].entry).toBe(slashLsp)
   })
@@ -344,7 +344,7 @@ describe('MageHand discovery and aliases', () => {
     expect(catalog.resolveAlias('mcp__node__github_search_code')).toBe(nodeGithub)
     expect(catalog.resolveAlias('mcp__global__github_search_code')).toBe(globalGithub)
     expect(catalog.resolveAlias('lsp_hover')).toBe(lspHover)
-    expect(() => catalog.resolveAlias('toolcall')).toThrow(/unknown command/)
+    expect(() => catalog.resolveAlias('targetcall')).toThrow(/unknown command/)
     expect(() => catalog.resolveAlias('nope')).toThrow(/unknown command/)
 
     const ambiguous = new MageHand([
@@ -358,7 +358,7 @@ describe('MageHand discovery and aliases', () => {
     const catalog = new MageHand([globalGithub])
     const run = recorder()
     const out = await catalog.execute(
-      '/tmp/toolcall-bin/mcp__global__github_search_code',
+      '/tmp/targetcall-bin/mcp__global__github_search_code',
       ['--query', 'x'],
       run.invoke,
     )
@@ -391,7 +391,7 @@ describe('MageHand discovery and aliases', () => {
       expect(run.calls).toHaveLength(0)
     }
     const original = recorder()
-    const out = await catalog.execute('toolcall', ['mcp', 'ws', 'fs', 'read'], original.invoke)
+    const out = await catalog.execute('targetcall', ['mcp', 'ws', 'fs', 'read'], original.invoke)
     expect(out.exit_code).toBe(2)
     expect(out.stderr).toContain('ambiguous')
     expect(original.calls).toHaveLength(0)
@@ -417,7 +417,7 @@ describe('MageHand discovery and aliases', () => {
     ).toBe(2)
     const exact = recorder()
     const exactOut = await splitCatalog.execute(
-      'toolcall',
+      'targetcall',
       ['mcp', 'global', 'a', 'b_c'],
       exact.invoke,
     )
@@ -432,13 +432,13 @@ describe('MageHand discovery and aliases', () => {
     expect(unknown.stdout).toBe('')
     expect(unknown.stderr).toContain("unknown command 'nope'")
 
-    const subcommand = await catalog.execute('toolcall', ['nope'], recorder().invoke)
+    const subcommand = await catalog.execute('targetcall', ['nope'], recorder().invoke)
     expect(subcommand.exit_code).toBe(2)
     expect(subcommand.stdout).toBe('')
     expect(subcommand.stderr).toContain("unknown command 'nope'")
 
     const layer = await catalog.execute(
-      'toolcall',
+      'targetcall',
       ['mcp', 'other', 'github', 'search_code'],
       recorder().invoke,
     )
@@ -446,22 +446,22 @@ describe('MageHand discovery and aliases', () => {
     expect(layer.stderr).toContain("invalid layer 'other'")
 
     const missingTool = await catalog.execute(
-      'toolcall',
+      'targetcall',
       ['mcp', 'global', 'github', 'missing'],
       recorder().invoke,
     )
     expect(missingTool.exit_code).toBe(2)
     expect(missingTool.stderr).toContain("no MCP tool 'github/missing'")
 
-    const missingLsp = await catalog.execute('toolcall', ['lsp', 'missing'], recorder().invoke)
+    const missingLsp = await catalog.execute('targetcall', ['lsp', 'missing'], recorder().invoke)
     expect(missingLsp.exit_code).toBe(2)
     expect(missingLsp.stderr).toContain("no LSP tool 'missing'")
 
-    const missingMcpArgs = await catalog.execute('toolcall', ['mcp', 'global'], recorder().invoke)
+    const missingMcpArgs = await catalog.execute('targetcall', ['mcp', 'global'], recorder().invoke)
     expect(missingMcpArgs.exit_code).toBe(2)
     expect(missingMcpArgs.stderr).toContain('mcp expects <layer> <server> <tool>')
 
-    const missingLspArgs = await catalog.execute('toolcall', ['lsp'], recorder().invoke)
+    const missingLspArgs = await catalog.execute('targetcall', ['lsp'], recorder().invoke)
     expect(missingLspArgs.exit_code).toBe(2)
     expect(missingLspArgs.stderr).toContain('lsp expects <method>')
   })
@@ -470,7 +470,7 @@ describe('MageHand discovery and aliases', () => {
 describe('MageHand discovery output', () => {
   it('lists aliases with descriptions and JSON metadata', async () => {
     const catalog = new MageHand([globalGithub, nodeGithub, wsGithub, lspHover])
-    const text = await catalog.execute('toolcall', ['ls'], recorder().invoke)
+    const text = await catalog.execute('targetcall', ['ls'], recorder().invoke)
     expect(text.exit_code).toBe(0)
     expect(text.stderr).toBe('')
     const lines = text.stdout.trimEnd().split('\n')
@@ -479,7 +479,7 @@ describe('MageHand discovery output', () => {
     expect(lines).toContain('mcp__global__github_search_code  Search global GitHub code')
     expect(lines).toContain('lsp_hover  Hover documentation for a symbol')
 
-    const json = await catalog.execute('toolcall', ['ls', '--json'], recorder().invoke)
+    const json = await catalog.execute('targetcall', ['ls', '--json'], recorder().invoke)
     const rows = JSON.parse(json.stdout) as Array<Record<string, unknown>>
     expect(rows).toHaveLength(5)
     expect(rows.find((row) => row.name === 'mcp__github_search_code')).toMatchObject({
@@ -497,7 +497,7 @@ describe('MageHand discovery output', () => {
       tool: 'lsp_hover',
     })
 
-    const leading = await catalog.execute('toolcall', ['--json', 'ls'], recorder().invoke)
+    const leading = await catalog.execute('targetcall', ['--json', 'ls'], recorder().invoke)
     expect(JSON.parse(leading.stdout)).toEqual(rows)
   })
 
@@ -506,7 +506,7 @@ describe('MageHand discovery output', () => {
       { target: 'ws:a', server: 'fs', name: 'read', description: 'Read A', schema: {} },
       { target: 'ws:b', server: 'fs', name: 'read', description: 'Read B', schema: {} },
     ])
-    const out = await catalog.execute('toolcall', ['ls', '--json'], recorder().invoke)
+    const out = await catalog.execute('targetcall', ['ls', '--json'], recorder().invoke)
     const rows = JSON.parse(out.stdout) as Array<Record<string, unknown>>
     expect(rows.find((row) => row.name === 'mcp__fs_read')).toMatchObject({ ambiguous: true })
     expect(rows.find((row) => row.name === 'mcp__ws__fs_read')).toMatchObject({
@@ -518,32 +518,32 @@ describe('MageHand discovery output', () => {
     const catalog = new MageHand([globalGithub, lspHover])
     const invoke = recorder().invoke
 
-    const main = await catalog.execute('toolcall', ['help'], invoke)
+    const main = await catalog.execute('targetcall', ['help'], invoke)
     expect(main.exit_code).toBe(0)
-    expect(main.stdout).toContain('Usage: toolcall <command> [options]')
+    expect(main.stdout).toContain('Usage: targetcall <command> [options]')
     expect(main.stdout).toContain('mcp <layer> <server> <tool>')
     expect(main.stdout).toContain('--json')
-    expect((await catalog.execute('toolcall', [], invoke)).stdout).toBe(main.stdout)
+    expect((await catalog.execute('targetcall', [], invoke)).stdout).toBe(main.stdout)
 
-    const mainJson = await catalog.execute('toolcall', ['help', '--json'], invoke)
-    expect(JSON.parse(mainJson.stdout)).toMatchObject({ name: 'toolcall' })
-    expect((await catalog.execute('toolcall', ['--help'], invoke)).stdout).toBe(main.stdout)
-    expect((await catalog.execute('toolcall', ['--json', '--help'], invoke)).stdout).toBe(
+    const mainJson = await catalog.execute('targetcall', ['help', '--json'], invoke)
+    expect(JSON.parse(mainJson.stdout)).toMatchObject({ name: 'targetcall' })
+    expect((await catalog.execute('targetcall', ['--help'], invoke)).stdout).toBe(main.stdout)
+    expect((await catalog.execute('targetcall', ['--json', '--help'], invoke)).stdout).toBe(
       mainJson.stdout,
     )
 
     for (const topic of ['ls', 'help', 'mcp', 'lsp']) {
-      const text = await catalog.execute('toolcall', ['help', topic], invoke)
+      const text = await catalog.execute('targetcall', ['help', topic], invoke)
       expect(text.exit_code).toBe(0)
       expect(text.stdout).toContain('Usage:')
-      const json = await catalog.execute('toolcall', ['help', topic, '--json'], invoke)
+      const json = await catalog.execute('targetcall', ['help', topic, '--json'], invoke)
       expect(JSON.parse(json.stdout)).toMatchObject({ name: topic })
-      expect((await catalog.execute('toolcall', [topic, '--help'], invoke)).stdout).toContain(
+      expect((await catalog.execute('targetcall', [topic, '--help'], invoke)).stdout).toContain(
         'Usage:',
       )
     }
 
-    const unknown = await catalog.execute('toolcall', ['help', 'nope'], invoke)
+    const unknown = await catalog.execute('targetcall', ['help', 'nope'], invoke)
     expect(unknown.exit_code).toBe(2)
     expect(unknown.stdout).toBe('')
     expect(unknown.stderr).toContain("unknown command 'nope'")
@@ -554,14 +554,14 @@ describe('MageHand discovery output', () => {
     const invoke = recorder().invoke
 
     const byHelp = await catalog.execute(
-      'toolcall',
+      'targetcall',
       ['help', 'mcp__global__github_search_code'],
       invoke,
     )
     expect(byHelp.exit_code).toBe(0)
     expect(byHelp.stdout).toContain('mcp__global__github_search_code [options]')
     expect(byHelp.stdout).toContain('mcp__github_search_code [options]')
-    expect(byHelp.stdout).toContain('toolcall mcp global github search_code [options]')
+    expect(byHelp.stdout).toContain('targetcall mcp global github search_code [options]')
     expect(byHelp.stdout).toContain('--query <string>  (required)  Search query')
     expect(byHelp.stdout).toContain('default: 30')
     expect(byHelp.stdout).toContain('minimum: 1')
@@ -591,14 +591,14 @@ describe('MageHand discovery output', () => {
     })
 
     const viaMcp = await catalog.execute(
-      'toolcall',
+      'targetcall',
       ['mcp', 'global', 'github', 'search_code', '--help'],
       invoke,
     )
     expect(viaMcp.exit_code).toBe(0)
     expect(viaMcp.stdout).toContain('--query <string>')
     const viaMcpJson = await catalog.execute(
-      'toolcall',
+      'targetcall',
       ['mcp', 'global', 'github', 'search_code', '--help', '--json'],
       invoke,
     )
@@ -606,9 +606,9 @@ describe('MageHand discovery output', () => {
       name: 'mcp__global__github_search_code',
     })
 
-    const lsp = await catalog.execute('toolcall', ['help', 'lsp', 'hover'], invoke)
+    const lsp = await catalog.execute('targetcall', ['help', 'lsp', 'hover'], invoke)
     expect(lsp.exit_code).toBe(0)
-    expect(lsp.stdout).toContain('toolcall lsp hover [options]')
+    expect(lsp.stdout).toContain('targetcall lsp hover [options]')
     expect(lsp.stdout).toContain('--path <string>')
     expect(lsp.stdout).not.toContain('--target')
     expect(lsp.stdout).toContain('The target is fixed by the command route.')
@@ -641,10 +641,10 @@ describe('MageHand discovery output', () => {
     }
     const catalog = new MageHand(placeholders, resolveSchema)
 
-    expect((await catalog.execute('toolcall', ['ls'], recorder().invoke)).exit_code).toBe(0)
-    expect((await catalog.execute('toolcall', ['ls', '--json'], recorder().invoke)).exit_code).toBe(
-      0,
-    )
+    expect((await catalog.execute('targetcall', ['ls'], recorder().invoke)).exit_code).toBe(0)
+    expect(
+      (await catalog.execute('targetcall', ['ls', '--json'], recorder().invoke)).exit_code,
+    ).toBe(0)
     expect(calls).toHaveLength(0)
 
     const run = recorder()
@@ -766,5 +766,289 @@ describe('MageHand discovery output', () => {
     expect(bad.exit_code).toBe(1)
     expect(bad.stdout).toBe('')
     expect(bad.stderr).toContain('returned an invalid result')
+  })
+})
+
+describe('MageHand targetcall entry names and builtin families', () => {
+  const builtinSchema = schema(
+    {
+      query: { type: 'string' },
+      limit: { type: 'integer', minimum: 1 },
+    },
+    ['query'],
+  )
+  const wsMemory: CommandEntry = {
+    family: 'memory',
+    target: 'ws:proj',
+    name: 'recall',
+    description: 'Recall from the workspace',
+    schema: builtinSchema,
+  }
+  const nodeMemory: CommandEntry = {
+    family: 'memory',
+    target: 'node:dev',
+    name: 'recall',
+    description: 'Recall from the node',
+    schema: builtinSchema,
+  }
+  const globalMemory: CommandEntry = {
+    family: 'memory',
+    target: 'global',
+    name: 'recall',
+    description: 'Recall from global',
+    schema: builtinSchema,
+  }
+  const unlayeredResult: CommandEntry = {
+    family: 'result',
+    name: 'read',
+    description: 'Read a visible result',
+    schema: schema({ id: { type: 'string' } }, ['id']),
+  }
+
+  it('treats targetcall, __targetcall and tgtcl as one identical entry', async () => {
+    const catalog = new MageHand([globalGithub])
+    const results: Array<{
+      readonly stdout: string
+      readonly stderr: string
+      readonly exit_code: number
+    }> = []
+    for (const command of ['targetcall', '__targetcall', 'tgtcl', '/tmp/bin/tgtcl']) {
+      const run = recorder()
+      const result = await catalog.execute(
+        command,
+        ['mcp', 'global', 'github', 'search_code', '--query', 'x'],
+        run.invoke,
+      )
+      expect(run.calls).toEqual([{ entry: globalGithub, input: { query: 'x' } }])
+      results.push(result)
+    }
+    expect(new Set(results.map((result) => JSON.stringify(result))).size).toBe(1)
+    expect(results[0]).toEqual({ stdout: 'result:search_code\n', stderr: '', exit_code: 0 })
+
+    const help = await catalog.execute('targetcall', ['help'], recorder().invoke)
+    expect(help.stdout).toContain('__targetcall')
+    expect(help.stdout).toContain('tgtcl')
+    expect(help.stdout).toContain('TARGETCALL_BIN')
+    expect((await catalog.execute('__targetcall', ['help'], recorder().invoke)).stdout).toBe(
+      help.stdout,
+    )
+    expect((await catalog.execute('tgtcl', ['--help'], recorder().invoke)).stdout).toBe(help.stdout)
+    expect((await catalog.execute('tgtcl', ['nope'], recorder().invoke)).stderr).toContain(
+      "targetcall: unknown command 'nope'",
+    )
+    expect(catalog.names).not.toContain('__targetcall')
+    expect(catalog.names).not.toContain('tgtcl')
+  })
+
+  it('classifies builtin routes and layer selectors through the shared grammar', () => {
+    expect(
+      classify('__targetcall', [
+        '--json',
+        'memory',
+        'recall',
+        '--layer',
+        'node:dev',
+        '--query',
+        'x',
+      ]),
+    ).toEqual({
+      kind: 'entry',
+      family: 'memory',
+      verb: 'recall',
+      layer: 'node:dev',
+      json: true,
+      help: false,
+      offset: 5,
+    })
+    expect(classify('targetcall', ['help', 'memory', 'recall'])).toEqual({
+      kind: 'entry',
+      family: 'memory',
+      verb: 'recall',
+      json: false,
+      help: true,
+      offset: 3,
+    })
+    expect(classify('tgtcl', ['result', 'read', '--id', 'r1'])).toEqual({
+      kind: 'entry',
+      family: 'result',
+      verb: 'read',
+      json: false,
+      help: false,
+      offset: 2,
+    })
+    expect(() => classify('targetcall', ['memory', 'recall', '--layer', 'ws:'])).toThrow(
+      CommandUsageError,
+    )
+  })
+
+  it('selects a printed builtin entry by family, verb and optional exact layer', async () => {
+    const catalog = new MageHand([globalMemory, nodeMemory, wsMemory])
+    const invoked: Array<{ entry: CommandEntry; input: Record<string, unknown> }> = []
+    const invoke: CommandInvoke = async (entry, input) => {
+      invoked.push({ entry, input })
+      return { value: input, text: 'ok' }
+    }
+    const run = (args: readonly string[]) => catalog.execute('targetcall', args, invoke)
+
+    expect(await run(['memory', 'recall', '--query', 'nearest'])).toMatchObject({
+      exit_code: 0,
+    })
+    expect(invoked.at(-1)).toEqual({ entry: wsMemory, input: { query: 'nearest' } })
+
+    expect(
+      await run(['memory', 'recall', '--layer', 'global', '--query', 'explicit']),
+    ).toMatchObject({ exit_code: 0 })
+    expect(invoked.at(-1)).toEqual({ entry: globalMemory, input: { query: 'explicit' } })
+
+    expect(await run(['memory', 'recall', '--layer=node:dev', '--query', 'node'])).toMatchObject({
+      exit_code: 0,
+    })
+    expect(invoked.at(-1)).toEqual({ entry: nodeMemory, input: { query: 'node' } })
+
+    const nodeOnly = new MageHand([globalMemory, nodeMemory])
+    const nodeRun = recorder()
+    await nodeOnly.execute('targetcall', ['memory', 'recall', '--query', 'x'], nodeRun.invoke)
+    expect(nodeRun.calls[0].entry).toBe(nodeMemory)
+
+    const globalOnly = new MageHand([globalMemory])
+    const globalRun = recorder()
+    await globalOnly.execute('targetcall', ['memory', 'recall', '--query', 'x'], globalRun.invoke)
+    expect(globalRun.calls[0].entry).toBe(globalMemory)
+
+    const missing = recorder()
+    const wrongLayer = await globalOnly.execute(
+      'tgtcl',
+      ['memory', 'recall', '--layer', 'ws:proj', '--query', 'x'],
+      missing.invoke,
+    )
+    expect(wrongLayer.exit_code).toBe(2)
+    expect(wrongLayer.stdout).toBe('')
+    expect(wrongLayer.stderr).toContain(
+      "no builtin 'memory recall' is available at layer 'ws:proj'",
+    )
+    expect(missing.calls).toHaveLength(0)
+  })
+
+  it('handles target-less builtins and rejects arbitrary layer routing', async () => {
+    const catalog = new MageHand([unlayeredResult, wsMemory])
+    expect(catalog.names).toEqual([])
+    const run = recorder()
+    const read = await catalog.execute('targetcall', ['result', 'read', '--id', 'r1'], run.invoke)
+    expect(read.exit_code).toBe(0)
+    expect(run.calls).toEqual([{ entry: unlayeredResult, input: { id: 'r1' } }])
+
+    const listed = await catalog.execute('targetcall', ['ls'], recorder().invoke)
+    expect(listed.stdout).toBe('')
+
+    const layered = await catalog.execute(
+      'targetcall',
+      ['result', 'read', '--layer', 'global', '--id', 'r1'],
+      recorder().invoke,
+    )
+    expect(layered.exit_code).toBe(2)
+    expect(layered.stderr).toContain("no builtin 'result read' is available at layer 'global'")
+
+    const mixed = new MageHand([
+      unlayeredResult,
+      { ...unlayeredResult, target: 'global', description: 'Layered result' },
+    ])
+    const ambiguous = await mixed.execute(
+      'targetcall',
+      ['result', 'read', '--id', 'r1'],
+      recorder().invoke,
+    )
+    expect(ambiguous.exit_code).toBe(2)
+    expect(ambiguous.stderr).toContain("ambiguous builtin 'result read'")
+  })
+
+  it('requires --layer only when same-layer builtin targets compete', async () => {
+    const wsA: CommandEntry = { ...wsMemory, target: 'ws:a', description: 'A' }
+    const wsB: CommandEntry = { ...wsMemory, target: 'ws:b', description: 'B' }
+    const catalog = new MageHand([wsA, wsB])
+    const ambiguous = await catalog.execute(
+      'targetcall',
+      ['memory', 'recall', '--query', 'x'],
+      recorder().invoke,
+    )
+    expect(ambiguous.exit_code).toBe(2)
+    expect(ambiguous.stderr).toContain("ambiguous builtin 'memory recall'")
+    expect(ambiguous.stderr).toContain('ws:a')
+    expect(ambiguous.stderr).toContain('ws:b')
+
+    const exact = recorder()
+    const out = await catalog.execute(
+      'targetcall',
+      ['memory', 'recall', '--layer', 'ws:b', '--query', 'x'],
+      exact.invoke,
+    )
+    expect(out.exit_code).toBe(0)
+    expect(exact.calls).toEqual([{ entry: wsB, input: { query: 'x' } }])
+  })
+
+  it('renders live builtin help without invoking the business tool', async () => {
+    const resolved: CommandEntry[] = []
+    const invoke = recorder().invoke
+    const catalog = new MageHand([wsMemory], async (entry) => {
+      resolved.push(entry)
+      return builtinSchema
+    })
+    const text = await catalog.execute('targetcall', ['help', 'memory', 'recall'], invoke)
+    expect(text.exit_code).toBe(0)
+    expect(text.stdout).toContain('targetcall memory recall [options]')
+    expect(text.stdout).toContain('targetcall memory recall --layer ws:proj [options]')
+    expect(text.stdout).toContain('--query <string>  (required)')
+    expect(text.stdout).toContain('The target is fixed by the command route.')
+    expect(text.stdout).toContain('--layer <target>')
+
+    const json = await catalog.execute(
+      'tgtcl',
+      ['memory', 'recall', '--layer', 'ws:proj', '--help', '--json'],
+      invoke,
+    )
+    expect(JSON.parse(json.stdout)).toMatchObject({
+      name: 'memory recall',
+      kind: 'builtin',
+      family: 'memory',
+      layer: 'ws',
+      target: 'ws:proj',
+      tool: 'recall',
+      aliases: [],
+    })
+    expect(resolved).toEqual([wsMemory, wsMemory])
+
+    const familyHelp = await catalog.execute('targetcall', ['memory', '--help'], invoke)
+    expect(familyHelp.exit_code).toBe(0)
+    expect(familyHelp.stdout).toContain('Usage: targetcall memory <verb>')
+    const familyJson = await catalog.execute('__targetcall', ['help', 'memory', '--json'], invoke)
+    expect(JSON.parse(familyJson.stdout)).toMatchObject({ name: 'memory' })
+  })
+
+  it('rejects target and layer business overrides for builtins', async () => {
+    const catalog = new MageHand([wsMemory])
+    for (const [args, message] of [
+      [
+        ['memory', 'recall', '--layer', 'ws:proj', '--query', 'x', '--target', 'global'],
+        "argument 'target' is fixed by the command route",
+      ],
+      [
+        ['memory', 'recall', '--layer', 'ws:proj', '--query', 'x', '--layer', 'global'],
+        "argument 'layer' is reserved by the command route",
+      ],
+      [
+        ['memory', 'recall', '--layer', 'ws:proj', '-j', '{"query":"x","target":"global"}'],
+        "argument 'target' is fixed by the command route",
+      ],
+      [
+        ['memory', 'recall', '--layer', 'ws:proj', '-j', '{"query":"x","layer":"global"}'],
+        "argument 'layer' is reserved by the command route",
+      ],
+    ] as const) {
+      const run = recorder()
+      const out = await catalog.execute('targetcall', args, run.invoke)
+      expect(out.exit_code).toBe(2)
+      expect(out.stdout).toBe('')
+      expect(out.stderr).toContain(message)
+      expect(run.calls).toHaveLength(0)
+    }
   })
 })

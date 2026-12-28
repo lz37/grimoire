@@ -17,11 +17,13 @@ export function renderListings(listings: readonly CommandListing[], json: boolea
         return {
           name: listing.name,
           kind: view.kind,
-          layer: view.layer,
-          target: view.entry.target,
+          ...(view.layer === undefined ? {} : { layer: view.layer }),
+          ...(view.entry.target === undefined ? {} : { target: view.entry.target }),
           ...(view.kind === 'mcp'
             ? { server: view.entry.server, tool: view.entry.name }
-            : { method: view.method, tool: view.entry.name }),
+            : view.kind === 'lsp'
+              ? { method: view.method, tool: view.entry.name }
+              : { family: view.entry.family, tool: view.entry.name }),
           description: collapse(view.entry.description),
           ...(listing.ambiguous ? { ambiguous: true } : {}),
         }

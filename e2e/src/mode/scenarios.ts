@@ -18,6 +18,7 @@ import { s16CodeMode } from './scenarios/s16-code-mode.ts'
 import { s17MemoryAccess } from './scenarios/s17-memory-access.ts'
 import { s18MemoryContext } from './scenarios/s18-memory-context.ts'
 import { s19MemoryLive } from './scenarios/s19-memory-live.ts'
+import { s20Resident } from './scenarios/s20-resident.ts'
 
 import type { Scenario } from './scenario.ts'
 
@@ -43,4 +44,5 @@ export const SCENARIOS: readonly Scenario[] = [
   s17MemoryAccess,
   s18MemoryContext,
   s19MemoryLive,
+  s20Resident,
 ]

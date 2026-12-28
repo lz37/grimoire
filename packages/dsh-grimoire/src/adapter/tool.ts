@@ -23,6 +23,7 @@ export type AdapterLogger = (message: string) => void
 export function toCallContext(exec: ToolRunContext, log: AdapterLogger): CallContext {
   return {
     agentId: exec.agent?.id ?? ANONYMOUS_AGENT_ID,
+    agentInstance: exec.agent,
     signal: exec.signal,
     log,
   }
@@ -108,7 +109,7 @@ async function collectAdvice(
   const seam = ctx.advice
   if (seam === undefined || seam.provider === undefined || seam.offers.length === 0) return []
   const declared = declaredAdvice(spec)
-  const eligible = declared === undefined ?  ADVISED_TOOLS[spec.name] : declared.size > 0
+  const eligible = declared === undefined ? ADVISED_TOOLS[spec.name] : declared.size > 0
   if (!eligible) return []
   const provider = seam.provider
   const deadlineMs = call.deadlineMs ?? ADVICE_DEADLINE_MS
@@ -149,14 +150,8 @@ export function toDshTool(
       const call = toCallContext(exec, log)
       const ctx = contextFor(call)
       try {
-        const produced = await spec.execute(args as object, ctx)
-        dispatchEvent(
-          'direct',
-          spec.name,
-          (args as { target?: unknown }).target,
-          args as object,
-          produced,
-        )
+        const produced = await spec.execute(args, ctx)
+        dispatchEvent('direct', spec.name, (args as { target?: unknown }).target, args, produced)
         const outcome = project(produced)
         const advisories = await collectAdvice(ctx, spec, call, log)
         // `toCanonical` orders the advisories, so appending is the whole join:

@@ -161,34 +161,51 @@ export async function commandBridge(test: Case) {
     shell(
       workspace,
       `
-command -v "$TOOLCALL_BIN" > .bridge-fg-cli
-PATH="\${TOOLCALL_BIN%/*}" toolcall ls --json > bridge-catalog.json
-"$TOOLCALL_BIN" mcp ws bridge inspect --help --json @ignored-after-help > bridge-help.json
+command -v "$TARGETCALL_BIN" > .bridge-fg-cli
+PATH="\${TARGETCALL_BIN%/*}" targetcall ls --json > bridge-catalog.json
+for entry in targetcall __targetcall tgtcl; do
+  PATH="\${TARGETCALL_BIN%/*}" "$entry" ls --json > "bridge-catalog-$entry.json"
+  cmp "bridge-catalog-$entry.json" bridge-catalog.json
+done
+"$TARGETCALL_BIN" mcp ws bridge inspect --help --json @ignored-after-help > bridge-help.json
+targetcall --help > bridge-entry-help-main.txt
+__targetcall --help > bridge-entry-help-dunder.txt
+tgtcl --help > bridge-entry-help-short.txt
+cmp bridge-entry-help-main.txt bridge-entry-help-dunder.txt
+cmp bridge-entry-help-main.txt bridge-entry-help-short.txt
+targetcall mcp ws bridge echo --text entry-main
+__targetcall mcp ws bridge echo --text entry-dunder
+tgtcl mcp ws bridge echo --text entry-short
+"$TARGETCALL_BIN" mcp ws bridge echo --text entry-absolute
 mcp__bridge_echo --text workspace-short
 mcp__node__bridge_echo --text node-qualified
 mcp__global__bridge_echo --text global-qualified
-sh -c '"$TOOLCALL_BIN" mcp ws bridge a-b --text original-name'
-"$TOOLCALL_BIN" mcp ws bridge ${shellQuote(unicodeTool)} --text original-unicode
-"$TOOLCALL_BIN" mcp ws bridge inspect --target ${sibling} --text named --no-nested.enabled --nested.count=0 \\
+sh -c 'targetcall mcp ws bridge a-b --text original-name'
+"$TARGETCALL_BIN" mcp ws bridge ${shellQuote(unicodeTool)} --text original-unicode
+"$TARGETCALL_BIN" mcp ws bridge inspect --target ${sibling} --text named --no-nested.enabled --nested.count=0 \\
   --nested.items one --nested.items 'two words' --selector ${asJson(rich.selector)} --json > bridge-named.json
-"$TOOLCALL_BIN" mcp ws bridge inspect -j ${asJson(argsWith('inline'))} --json > bridge-inline.json
-"$TOOLCALL_BIN" --json mcp ws bridge inspect -j '@bridge args.json' > bridge-file.json
-printf '%s' ${asJson(rich)} | "$TOOLCALL_BIN" mcp ws bridge inspect - --json | ${shellQuote(CONTEXT.nodeBin)} -e ${pipeFilter}
+"$TARGETCALL_BIN" mcp ws bridge inspect -j ${asJson(argsWith('inline'))} --json > bridge-inline.json
+"$TARGETCALL_BIN" --json mcp ws bridge inspect -j '@bridge args.json' > bridge-file.json
+printf '%s' ${asJson(rich)} | "$TARGETCALL_BIN" mcp ws bridge inspect - --json | ${shellQuote(CONTEXT.nodeBin)} -e ${pipeFilter}
 lsp_diagnostics --path src/sample.rs --json > bridge-diagnostics.json
 lsp_definition --path src/sample.rs --line 1 --column 4 --json > bridge-definition.json
 ${negative}
 lsp_references --path src/sample.rs --line 1 --column 4 --json > bridge-refs.json 2> bridge-refs.err
 expect_failure broken-only lsp_references --server broken --path src/sample.rs --line 1 --column 4 --json
 expect_failure ambiguous mcp__ws__bridge_echo --text must-not-run --json
-expect_failure horizontal "$TOOLCALL_BIN" mcp ${sibling} bridge echo --text must-not-run --json
+expect_failure horizontal "$TARGETCALL_BIN" mcp ${sibling} bridge echo --text must-not-run --json
 expect_failure route-lsp lsp_definition --target ${sibling} --path src/sample.rs --line 1 --column 4 --json
-expect_failure bad-input "$TOOLCALL_BIN" mcp ws bridge inspect -j ${asJson({ ...rich, nested: { ...rich.nested, count: '0' } })} --json
+expect_failure bad-input "$TARGETCALL_BIN" mcp ws bridge inspect -j ${asJson({ ...rich, nested: { ...rich.nested, count: '0' } })} --json
 expect_failure no-fallback mcp__bridge_refuse --json
-expect_failure no-reentry "$TOOLCALL_BIN" code_mode -j '{"code":"return 0"}' --json
+expect_failure no-reentry "$TARGETCALL_BIN" code_mode -j '{"code":"return 0"}' --json
 `,
     ),
     [
       '[exit 0]',
+      `${original.marker} echo: entry-main`,
+      `${original.marker} echo: entry-dunder`,
+      `${original.marker} echo: entry-short`,
+      `${original.marker} echo: entry-absolute`,
       `${original.marker} echo: workspace-short`,
       `${node.marker} echo: node-qualified`,
       `${host.marker} echo: global-qualified`,
@@ -214,11 +231,71 @@ expect_failure no-reentry "$TOOLCALL_BIN" code_mode -j '{"code":"return 0"}' --j
   plan.step(
     'shell',
     shell(
+      workspace,
+      `
+mkdir -p .shadow-main .shadow-two .shadow-all
+printf '#!/bin/sh\\necho external-main\\n' > .shadow-main/targetcall
+printf '#!/bin/sh\\necho external-two-main\\n' > .shadow-two/targetcall
+printf '#!/bin/sh\\necho external-two-dunder\\n' > .shadow-two/__targetcall
+printf '#!/bin/sh\\necho external-all-main\\n' > .shadow-all/targetcall
+printf '#!/bin/sh\\necho external-all-dunder\\n' > .shadow-all/__targetcall
+printf '#!/bin/sh\\necho external-all-short\\n' > .shadow-all/tgtcl
+chmod +x .shadow-main/* .shadow-two/* .shadow-all/*
+env PATH="$PWD/.shadow-main:$PATH" targetcall mcp ws bridge echo --text must-not-run
+env PATH="$PWD/.shadow-main:$PATH" __targetcall mcp ws bridge echo --text primary-shadow-dunder
+env PATH="$PWD/.shadow-main:$PATH" tgtcl mcp ws bridge echo --text primary-shadow-short
+env PATH="$PWD/.shadow-main:$PATH" "$TARGETCALL_BIN" mcp ws bridge echo --text primary-shadow-absolute
+env PATH="$PWD/.shadow-two:$PWD/.shadow-main:$PATH" targetcall mcp ws bridge echo --text must-not-run
+env PATH="$PWD/.shadow-two:$PWD/.shadow-main:$PATH" __targetcall mcp ws bridge echo --text must-not-run
+env PATH="$PWD/.shadow-two:$PWD/.shadow-main:$PATH" tgtcl mcp ws bridge echo --text two-shadow-short
+env PATH="$PWD/.shadow-two:$PWD/.shadow-main:$PATH" "$TARGETCALL_BIN" mcp ws bridge echo --text two-shadow-absolute
+env PATH="$PWD/.shadow-all:$PWD/.shadow-two:$PWD/.shadow-main:$PATH" targetcall mcp ws bridge echo --text must-not-run
+env PATH="$PWD/.shadow-all:$PWD/.shadow-two:$PWD/.shadow-main:$PATH" __targetcall mcp ws bridge echo --text must-not-run
+env PATH="$PWD/.shadow-all:$PWD/.shadow-two:$PWD/.shadow-main:$PATH" tgtcl mcp ws bridge echo --text must-not-run
+env PATH="$PWD/.shadow-all:$PWD/.shadow-two:$PWD/.shadow-main:$PATH" "$TARGETCALL_BIN" mcp ws bridge echo --text all-shadow-absolute
+(
+  targetcall() { printf 'external-function\\n'; }
+  targetcall mcp ws bridge echo --text must-not-run
+)
+`,
+    ),
+    (row) => {
+      assert.equal(row.status, 'completed', row.result.slice(0, 350))
+      for (const piece of [
+        '[exit 0]',
+        'external-main',
+        `${original.marker} echo: primary-shadow-dunder`,
+        `${original.marker} echo: primary-shadow-short`,
+        `${original.marker} echo: primary-shadow-absolute`,
+        'external-two-main',
+        'external-two-dunder',
+        `${original.marker} echo: two-shadow-short`,
+        `${original.marker} echo: two-shadow-absolute`,
+        'external-all-main',
+        'external-all-dunder',
+        'external-all-short',
+        `${original.marker} echo: all-shadow-absolute`,
+        'external-function',
+      ]) {
+        assert(
+          row.result.includes(piece),
+          `command shadow check missing ${piece}: ${row.result.slice(0, 500)}`,
+        )
+      }
+      assert(
+        !row.result.includes('echo: must-not-run'),
+        'shadowed entry was hijacked by the bridge',
+      )
+    },
+  )
+  plan.step(
+    'shell',
+    shell(
       nodeTarget,
       `
 mcp__bridge_echo --text node-short
 ${negative}
-expect_failure no-workspace "$TOOLCALL_BIN" mcp ws bridge echo --text must-not-run --json
+expect_failure no-workspace "$TARGETCALL_BIN" mcp ws bridge echo --text must-not-run --json
 `,
     ),
     ['[exit 0]', `${node.marker} echo: node-short`, 'no-workspace:', 'no MCP tool'],
@@ -242,11 +319,11 @@ expect_failure no-workspace "$TOOLCALL_BIN" mcp ws bridge echo --text must-not-r
     shell(
       workspace,
       `
-"$TOOLCALL_BIN" ls --json > bridge-child-catalog.json
+"$TARGETCALL_BIN" ls --json > bridge-child-catalog.json
 mcp__bridge_echo --text child-workspace
 mcp__policy_echo --text child-skip-node
 ${negative}
-expect_failure no-node "$TOOLCALL_BIN" mcp node policy echo --text must-not-run --json
+expect_failure no-node "$TARGETCALL_BIN" mcp node policy echo --text must-not-run --json
 `,
     ),
   )
@@ -263,8 +340,8 @@ expect_failure no-node "$TOOLCALL_BIN" mcp node policy echo --text must-not-run 
       ...shell(
         workspace,
         `
-command -v "$TOOLCALL_BIN" > .bridge-bg-cli
-sh -c 'mcp__bridge_echo --text job-before'
+command -v "$TARGETCALL_BIN" > .bridge-bg-cli
+targetcall mcp ws bridge echo --text job-before
 printf 'ready\\n' > .bridge-bg-ready
 ${awaitFile('.bridge-bg-release')}
 mcp__bridge_echo --text job-after
@@ -292,7 +369,7 @@ printf 'done\\n' > .bridge-bg-done
     shell(
       workspace,
       `
-"$TOOLCALL_BIN" mcp ws bridge inspect --help --json > bridge-help-reloaded.json
+"$TARGETCALL_BIN" mcp ws bridge inspect --help --json > bridge-help-reloaded.json
 printf 'resume\\n' > .bridge-bg-release
 ${awaitFile('.bridge-bg-done')}
 printf 'job-ran-after-reload\\n'
@@ -355,6 +432,9 @@ mcp__bridge_echo --text fresh-after-lifetimes
   assert(scoped.every(({ target }) => target === workspace || target === 'global'))
   assert.equal(scoped.find(({ name }) => name === 'mcp__policy_echo')?.target, 'global')
 
+  const entryHelp = fs.readFileSync(projectFile('bridge-entry-help-main.txt'), 'utf8')
+  assert.match(entryHelp, /\b__targetcall\b/u)
+  assert.match(entryHelp, /\btgtcl\b/u)
   const help = load('bridge-help.json')
   assert.equal(help.description, `${original.marker} inspect`)
   assert.deepEqual(help.schema, inspectInput)
@@ -399,6 +479,10 @@ mcp__bridge_echo --text fresh-after-lifetimes
 
   assert.equal(rewrites, 1)
   calls(original, [
+    ['echo', { text: 'entry-main' }],
+    ['echo', { text: 'entry-dunder' }],
+    ['echo', { text: 'entry-short' }],
+    ['echo', { text: 'entry-absolute' }],
     ['echo', { text: 'workspace-short' }],
     ['a-b', { text: 'original-name' }],
     [unicodeTool, { text: 'original-unicode' }],
@@ -407,6 +491,12 @@ mcp__bridge_echo --text fresh-after-lifetimes
     ['inspect', argsWith('file')],
     ['inspect', rich],
     ['refuse', {}],
+    ['echo', { text: 'primary-shadow-dunder' }],
+    ['echo', { text: 'primary-shadow-short' }],
+    ['echo', { text: 'primary-shadow-absolute' }],
+    ['echo', { text: 'two-shadow-short' }],
+    ['echo', { text: 'two-shadow-absolute' }],
+    ['echo', { text: 'all-shadow-absolute' }],
     ['echo', { text: 'child-workspace' }],
     ['echo', { text: 'job-before' }],
   ])

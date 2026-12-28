@@ -12,7 +12,7 @@ independent packages.
 flowchart LR
   Tool[Direct tool call] --> Host[dsh-grimoire]
   Kernel[Familiar kernel] -->|receiver call| Host
-  CLI[Node shell] -->|toolcall via weaved and Sigil| Catalog[MageHand host catalog]
+  CLI[Node shell] -->|targetcall via weaved and Sigil| Catalog[MageHand host catalog]
   Catalog -->|selected command| Host
   Host --> Policy[Arcanist]
   Policy -->|authorized memory operation| Memory[LegendLore]

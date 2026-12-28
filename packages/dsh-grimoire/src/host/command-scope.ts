@@ -1,18 +1,31 @@
 import {
   CoreError,
   evaluateTarget,
+  formatTarget,
+  inspectBridgeJob,
   parseTarget,
   programCatalog,
   requireAgentAccess,
 } from 'arcanist'
-import { MageHand, TOOLCALL } from 'magehand'
+import { MageHand, TARGETCALL } from 'magehand'
 import { MAX_PROGRAM_BYTES } from 'sigil'
 
+import {
+  builtinContinuation,
+  builtinEntries,
+  contractSpec,
+  invokeBuiltin,
+  replayBuiltin,
+} from '#dsh-grimoire/host/command-builtins'
+import { CommandResources } from '#dsh-grimoire/host/command-resources'
 import { dispatchEvent } from '#dsh-grimoire/host/dispatch-events'
 
-import type { Arcanist, CallContext, Produced, Scope } from 'arcanist'
-import type { CommandEntry } from 'magehand'
-import type { McpDescribeResult } from 'sigil'
+import type { Arcanist, CallContext, Produced, ResolvedTarget, Scope, ToolSpec } from 'arcanist'
+import type { CommandEntry, CommandRoute } from 'magehand'
+
+import type { ResourceCatalogFactory } from '#dsh-grimoire/host/command-resources'
+
+export type CommandContext = CallContext & { readonly bridge: NonNullable<CallContext['bridge']> }
 
 // An empty answer is useful. Neither a missing answer nor a list of failures is.
 function partialLspWarning({ program, isError }: Produced): string | undefined {
@@ -37,26 +50,42 @@ function partialLspWarning({ program, isError }: Produced): string | undefined {
       answered = true
   }
   return answered && failed.length
-    ? `${TOOLCALL}: partial LSP result: failed server(s): ${failed.join(', ')}`
+    ? `${TARGETCALL}: partial LSP result: failed server(s): ${failed.join(', ')}`
     : undefined
 }
 
 /** Captured by an authenticated shell, not constructed from CLI arguments. */
 export class CommandScope {
   readonly #core: Arcanist
+  readonly #agentId: string
   readonly #scope: Scope
   readonly #registration?: string
   readonly #current: () => boolean
   readonly #layers: string[]
+  readonly #resources = new CommandResources()
+  readonly #resourceCatalog: ResourceCatalogFactory
 
-  constructor(core: Arcanist, scope: Scope, current: () => boolean) {
+  constructor(
+    core: Arcanist,
+    agentId: string,
+    scope: Scope,
+    current: () => boolean,
+    resourceCatalog: ResourceCatalogFactory,
+  ) {
     this.#core = core
+    this.#agentId = agentId
     this.#scope = scope
     this.#current = current
+    this.#resourceCatalog = resourceCatalog
     this.#layers = [`node:${scope.node}`, 'global']
     if (scope.workspace) {
       const where = core.locateWorkspace(scope.workspace)
-      if (where.kind !== 'unique' || where.node !== scope.node || where.path !== scope.root)
+      if (
+        where.kind !== 'unique' ||
+        where.node !== scope.node ||
+        where.path !== scope.root ||
+        where.registration === undefined
+      )
         throw stale()
       this.#registration = where.registration
       this.#layers.unshift(`ws:${scope.workspace}`)
@@ -65,6 +94,7 @@ export class CommandScope {
 
   check(): void {
     if (!this.#current()) throw stale()
+    this.#checkLayer(this.#layers[0])
     const { workspace, node, root } = this.#scope
     if (!workspace) return
     const where = this.#core.locateWorkspace(workspace)
@@ -77,106 +107,265 @@ export class CommandScope {
       throw stale()
   }
 
-  #visible(call: CallContext, target: string): boolean {
-    const { permissions } = requireAgentAccess(this.#core.access.get(call.agentId), call.agentId)
+  #visible(target: string): boolean {
+    const { permissions } = requireAgentAccess(this.#core.access.get(this.#agentId), this.#agentId)
     return evaluateTarget(permissions, parseTarget(target), this.#scope.node) === 'allow'
+  }
+
+  #checkLayer(layer: string): void {
+    if (!this.#layers.includes(layer) || !this.#visible(layer)) {
+      throw new CoreError('target_denied', `Shell command channel cannot address ${layer}`)
+    }
+  }
+
+  #allowed(target: ResolvedTarget): boolean {
+    if (target.kind !== 'global' && target.node !== this.#scope.node) return false
+    const layer = formatTarget(target)
+    return this.#layers.includes(layer) && this.#visible(layer)
   }
 
   async #execute(
     call: CallContext,
-    method: string,
-    target: string,
+    spec: ToolSpec,
+    target: string | undefined,
     args: Record<string, unknown>,
-  ): Promise<Produced & { readonly warning?: string }> {
+  ): Promise<Produced> {
+    call.signal.throwIfAborted()
     this.check()
-    const spec = this.#core.toolSpecs.find((item) => item.name === method)
-    if (!spec) throw new Error(`No contract for ${method}`)
-    const ctx = this.#core.contextFor({
-      ...call,
-      program: {
-        maxBytes: MAX_PROGRAM_BYTES,
-        budget: call.program?.budget,
-        checkOrigin: () => this.check(),
-      },
-    })
-    const result = await spec.execute({ ...args, target }, ctx)
-    const warning = spec.contract?.adapter.startsWith('lsp.')
-      ? partialLspWarning(result)
-      : undefined
-    dispatchEvent('bridge', method, target, args, result, warning !== undefined)
-    if (result.isError) throw new Error(result.text ?? `${target} ${method} failed`)
-    return warning === undefined ? result : { ...result, warning }
+    if (target !== undefined && target !== 'result') this.#checkLayer(target)
+    const ctx = this.#core.contextFor(call)
+    const result = await spec.execute(target === undefined ? args : { ...args, target }, ctx)
+    call.signal.throwIfAborted()
+    this.check()
+    if (target !== undefined && target !== 'result') this.#checkLayer(target)
+    return result
   }
 
   async #schema(call: CallContext, entry: CommandEntry): Promise<Record<string, unknown>> {
-    if (!entry.server) return entry.schema
-    const desc = await this.#execute(call, 'mcp_tool_describe', entry.target, {
-      server: entry.server,
-      tool: entry.name,
-    })
-    const { tool } = desc.value as unknown as McpDescribeResult
-    return (tool.inputSchema ?? {}) as Record<string, unknown>
+    if (entry.server === undefined) return entry.schema
+    const desc = await this.#execute(
+      call,
+      contractSpec(this.#core, 'mcp.tool_describe'),
+      entry.target,
+      {
+        server: entry.server,
+        tool: entry.name,
+      },
+    )
+    if (desc.isError) throw new Error(desc.text ?? 'MCP schema lookup failed')
+    const tool = record(record(desc.value)?.tool)
+    if (tool === undefined) throw new Error('MCP description has no tool record')
+    const raw = tool.inputSchema
+    if (raw === undefined || raw === null) return {}
+    const schema = record(raw)
+    if (schema === undefined) throw new Error('MCP description has an invalid input schema')
+    return schema
   }
 
-  async #entries(call: CallContext, target: string): Promise<CommandEntry[]> {
+  #lsp(target: string | undefined): CommandEntry[] {
+    if (target === undefined) return []
     const entries: CommandEntry[] = []
-    if (target.startsWith('ws:')) {
-      for (const spec of this.#core.toolSpecs) {
-        if (!spec.contract?.adapter.startsWith('lsp.')) continue
-        const {
-          properties: { target: _target, selector: _selector, ...properties },
-          required,
-        } = spec.contract.parameters
-        entries.push({
-          target,
-          name: spec.name,
-          description: spec.description,
-          schema: {
-            type: 'object',
-            properties,
-            required: required.filter((key) => key !== 'target' && key !== 'selector'),
-            additionalProperties: false,
-          },
-        })
-      }
+    for (const spec of this.#core.toolSpecs) {
+      if (!spec.contract?.adapter.startsWith('lsp.')) continue
+      const {
+        properties: { target: _target, selector: _selector, ...properties },
+        required,
+      } = spec.contract.parameters
+      entries.push({
+        target,
+        name: spec.name,
+        description: spec.description,
+        schema: {
+          type: 'object',
+          properties,
+          required: required.filter((key) => key !== 'target' && key !== 'selector'),
+          additionalProperties: false,
+        },
+      })
     }
-    const servers = await programCatalog(this.#core, call, target)
-    for (const { server, tools } of servers) {
-      for (const { name, description } of tools) {
-        entries.push({ target, server, name, description: description ?? '', schema: {} })
+    return entries
+  }
+
+  async #mcp(call: CallContext, targets: readonly string[]): Promise<CommandEntry[]> {
+    const lists = await Promise.all(
+      targets.map((target) => programCatalog(this.#core, call, target)),
+    )
+    this.check()
+    const entries: CommandEntry[] = []
+    for (const [i, servers] of lists.entries()) {
+      const target = targets[i]
+      this.#checkLayer(target)
+      for (const { server, tools } of servers) {
+        for (const { name, description } of tools) {
+          entries.push({ target, server, name, description: description ?? '', schema: {} })
+        }
       }
     }
     return entries
   }
 
-  async catalog(call: CallContext, initial?: MageHand): Promise<MageHand> {
+  async catalog(call: CallContext, route?: CommandRoute, initial?: MageHand): Promise<MageHand> {
+    call.signal.throwIfAborted()
     this.check()
-    const layers = this.#layers.filter((target) => this.#visible(call, target))
-    const lists = await Promise.all(layers.map((target) => this.#entries(call, target)))
-    this.check()
-    const entries = lists.flatMap((list, i) => (this.#visible(call, layers[i]) ? list : []))
-    return new MageHand(entries, (entry) => this.#schema(call, entry), initial)
+    const layers = this.#layers.filter((target) => this.#visible(target))
+    if (route?.kind === 'entry') {
+      const writable =
+        route.family === 'memory' &&
+        this.#core.contextFor(call).memory?.canWrite(this.#agentId) === true
+      return new MageHand(builtinEntries(this.#core, route.family, route.verb, layers, writable))
+    }
+    if (route?.kind === 'builtin') return new MageHand([])
+    const aliases = route === undefined || route.kind === 'alias' || route.kind === 'list'
+    const program = { ...call, program: { maxBytes: MAX_PROGRAM_BYTES } }
+    const entries =
+      aliases || route?.kind === 'lsp'
+        ? this.#lsp(layers.find((layer) => layer.startsWith('ws:')))
+        : []
+    if (aliases || route?.kind === 'mcp') {
+      const targets =
+        route?.kind === 'mcp'
+          ? layers.filter((layer) => layer === route.layer || layer.startsWith(`${route.layer}:`))
+          : layers
+      entries.push(...(await this.#mcp(program, targets)))
+    }
+    return new MageHand(entries, (entry) => this.#schema(program, entry), initial)
   }
 
-  async invoke(call: CallContext, entry: CommandEntry, input: Record<string, unknown>) {
-    const method = entry.server === undefined ? entry.name : 'mcp_tool_call'
-    const output =
-      entry.server === undefined
-        ? await this.#execute(call, method, entry.target, input)
-        : await this.#execute(call, method, entry.target, {
-            server: entry.server,
-            tool: entry.name,
-            arguments: input,
-          })
-    if (output.program && output.program.status !== 'complete' && output.warning === undefined) {
+  async invoke(
+    call: CommandContext,
+    entry: CommandEntry,
+    args: Record<string, unknown>,
+    job: string | undefined,
+  ) {
+    const { family, target, server, name } = entry
+    if (target !== undefined) this.#checkLayer(target)
+    if (family !== undefined) {
+      const layers = this.#layers.filter((layer) => this.#visible(layer))
+      const output = await invokeBuiltin(
+        {
+          layers,
+          job,
+          inspectJob: async (layer, id) => {
+            const answer = await inspectBridgeJob(this.#core, call, { target: layer, id })
+            dispatchEvent('bridge', 'job.get', layer, { id }, answer)
+            return answer
+          },
+          resources: (kind, verb, adapter, layer, input) => {
+            const resources = this.#resourceCatalog({
+              agentId: this.#agentId,
+              checkOrigin: () => {
+                call.signal.throwIfAborted()
+                this.check()
+              },
+              targets: () => layers,
+              allowTarget: (resolved) => this.#allowed(resolved),
+            })
+            return this.#resources.invoke(
+              {
+                ...resources,
+                signal: call.signal,
+                query: async (load) => {
+                  const slot = await call.bridge.budget.acquire({
+                    agent: this.#agentId,
+                    node: this.#scope.node,
+                    service: 'targetcall.resources',
+                    signal: call.signal,
+                  })
+                  try {
+                    call.signal.throwIfAborted()
+                    this.check()
+                    slot.markDispatched()
+                    return await load()
+                  } finally {
+                    slot.release()
+                  }
+                },
+                execute: (method, target, args, files) =>
+                  this.#builtin(
+                    { ...call, bridge: { ...call.bridge, files } },
+                    method,
+                    target,
+                    args,
+                  ),
+              },
+              kind,
+              verb,
+              adapter,
+              layer,
+              input,
+            )
+          },
+          execute: (adapter, layer, input) => this.#builtin(call, adapter, layer, input),
+        },
+        family,
+        entry,
+        args,
+      )
+      // No aggregate is delivered after one of its admitted layers was revoked.
+      call.signal.throwIfAborted()
+      this.check()
+      if (target !== undefined) this.#checkLayer(target)
+      else if (family !== 'result') {
+        for (const layer of layers) this.#checkLayer(layer)
+      }
+      if (output.isError) throw new Error(output.text ?? `${family} ${name} failed`)
+      const text =
+        (output.text ?? JSON.stringify(output.value)) +
+        builtinContinuation(entry, args, output.value)
+      return { value: output.value, text }
+    }
+
+    const lsp = server === undefined
+    const spec = lsp
+      ? this.#core.toolSpecs.find((item) => item.name === name)
+      : contractSpec(this.#core, 'mcp.tool_call')
+    if (spec === undefined) throw new Error(`No tool contract for ${name}`)
+    const input = lsp ? args : { server, tool: name, arguments: args }
+    const output = await this.#execute(
+      { ...call, program: { maxBytes: MAX_PROGRAM_BYTES } },
+      spec,
+      target,
+      input,
+    )
+    const warning = lsp ? partialLspWarning(output) : undefined
+    dispatchEvent('bridge', spec.name, target, input, output, warning !== undefined)
+    if (output.isError) throw new Error(output.text ?? `${target} ${spec.name} failed`)
+    if (output.program && output.program.status !== 'complete' && warning === undefined) {
+      const stored = output.execution?.stored
+      const next =
+        stored === undefined
+          ? ''
+          : `\nRecover stdout with ${replayBuiltin(
+              { family: 'result', name: 'read' },
+              { path: stored.path, selector: stored.selector },
+            )}`
       throw new Error(
-        `${output.program.reason ?? output.program.status}: ${output.text ?? 'incomplete tool output'}`,
+        `${output.program.reason ?? output.program.status}: ${output.text ?? 'incomplete tool output'}${next}`,
       )
     }
-    const value = output.program ? output.program.value : output.value
+    const value = output.program === undefined ? output.value : output.program.value
     const text = output.text ?? JSON.stringify(value)
-    return { value, text, warning: output.warning }
+    return { value, text, warning }
   }
+
+  async #builtin(
+    call: CallContext,
+    adapter: string,
+    target: string | undefined,
+    input: Record<string, unknown>,
+  ) {
+    const spec = contractSpec(this.#core, adapter)
+    const output = await this.#execute(call, spec, target, input)
+    dispatchEvent('bridge', spec.name, target, input, output)
+    if (output.isError) throw new Error(output.text ?? `${spec.name} failed`)
+    return output
+  }
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
 }
 
 function stale(): CoreError {

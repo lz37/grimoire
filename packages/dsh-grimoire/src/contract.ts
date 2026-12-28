@@ -76,9 +76,7 @@ export interface GrimoireHost {
   /** The process-wide dsh failure boundary. */
   readonly errorBoundary: SigilToolErrorBoundary
   /** Record that one Agent was installed by the mode plane. */
-  claimModeAgent(agentId: string): void
-  /** Forget one Agent when its mode installation ends. */
-  releaseModeAgent(agentId: string): void
+  claimModeAgent(agent: Agent): () => void
   /** Whether one Agent belongs to the mode plane and may receive its notices. */
   isModeAgent(agentId: string): boolean
   /** Live Agents on the host carrier, for preset-scoped backfill. */

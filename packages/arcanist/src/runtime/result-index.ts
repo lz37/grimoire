@@ -1,4 +1,9 @@
-import { isSigilError, METHOD_RESULT_LIST } from 'sigil'
+import {
+  CAPABILITY_SHELL_RESULT_RECOVERY,
+  isSigilError,
+  MAX_RESULT_SUBMISSIONS,
+  METHOD_RESULT_LIST,
+} from 'sigil'
 
 import { CoreError } from '#arcanist/domain/errors'
 import { parseTarget } from '#arcanist/domain/target'
@@ -47,6 +52,16 @@ const IDLE_MS = 60 * 60 * 1000
 const LIFETIME_MS = 24 * IDLE_MS
 const MAX_ENTRIES = 4096
 
+interface PendingShell {
+  readonly instance: WeakRef<object>
+  readonly ownerSignal: AbortSignal
+  readonly registration?: string
+  readonly expiresMs: number
+  lost: boolean
+}
+
+type ShellSubmissions = Map<string, PendingShell>
+
 /** Tombstones stay until hard expiry, so replay cannot revive a reclaimed body. */
 export function resultEntryExpired(entry: ResultEntry, now: number): boolean {
   return now - entry.createdMs > (entry.lifetimeMs ?? LIFETIME_MS)
@@ -90,8 +105,10 @@ export class ResultIndex {
   readonly #ports: RuntimePorts
   readonly #catalog: WorkspaceLocator
   readonly #store: ResultIndexStore | null
-  readonly #recovered = new Map<string, number>()
+  readonly #recovered = new Map<string, { generation: number; inFlight: boolean }>()
   readonly #admissions = new Map<string, Set<Promise<void>>>()
+  readonly #submissions = new Map<string, ShellSubmissions>()
+  #submissionCount = 0
 
   constructor(ports: RuntimePorts, catalog: WorkspaceLocator) {
     this.#ports = ports
@@ -196,7 +213,75 @@ export class ResultIndex {
     return true
   }
 
-  /** One owner-scoped metadata page per admission, only on explicit inspection. */
+  #removeSubmission(key: string, batch: ShellSubmissions, id: string): void {
+    if (!batch.delete(id)) return
+    this.#submissionCount -= 1
+    if (batch.size === 0) this.#submissions.delete(key)
+  }
+
+  #pendingShells(key: string, now: number): ShellSubmissions | undefined {
+    const batch = this.#submissions.get(key)
+    if (batch === undefined) return undefined
+    for (const [id, pending] of batch) {
+      if (pending.expiresMs < now || pending.ownerSignal.aborted) {
+        this.#removeSubmission(key, batch, id)
+      }
+    }
+    return batch.size === 0 ? undefined : batch
+  }
+
+  /** A wire-only proof for one authorized send, kept only if delivery becomes uncertain. */
+  submitShell(call: CallContext, origin: Origin, ownerSignal: AbortSignal, deadlineMs: number) {
+    const instance = call.agentInstance
+    if (
+      this.#ports.resultIndex == null ||
+      instance === undefined ||
+      !origin.nodeId ||
+      !origin.storeId ||
+      (origin.target.startsWith('ws:') && (!origin.root || !origin.registration))
+    )
+      return undefined
+    const key = sourceOf(origin, call.agentId)
+    const now = this.#ports.clock.now()
+    const pending = this.#pendingShells(key, now)
+    if (this.#submissionCount >= MAX_ENTRIES) {
+      for (const scope of this.#submissions.keys()) this.#pendingShells(scope, now)
+    }
+    if (this.#submissionCount >= MAX_ENTRIES || (pending?.size ?? 0) >= MAX_RESULT_SUBMISSIONS) {
+      throw new CoreError(
+        'overloaded',
+        'too many pending Shell results; inspect the target first',
+        {
+          dispatched: false,
+        },
+      )
+    }
+    const batch: ShellSubmissions = pending ?? new Map()
+    const id = crypto.randomUUID().replaceAll('-', '')
+    const retention = this.#retention(origin)
+    const offer = {
+      instance: new WeakRef(instance),
+      ownerSignal,
+      registration: origin.registration,
+      expiresMs:
+        now +
+        deadlineMs +
+        Math.min(retention.idleMs ?? IDLE_MS, retention.lifetimeMs ?? LIFETIME_MS),
+      lost: false,
+    }
+    batch.set(id, offer)
+    if (pending === undefined) this.#submissions.set(key, batch)
+    this.#submissionCount += 1
+    return {
+      id,
+      finish: (lost: boolean) => {
+        if (lost && !ownerSignal.aborted) offer.lost = true
+        else this.#removeSubmission(key, batch, id)
+      },
+    }
+  }
+
+  /** One owner-scoped metadata page per admission, or while a send is unresolved. */
   async recover(call: CallContext, target: ResolvedTarget, dispatch: Dispatch): Promise<void> {
     const origin = dispatch.origin
     if (this.#ports.resultIndex == null || !origin) return
@@ -205,11 +290,33 @@ export class ResultIndex {
     const agent = call.agentId
     const key = sourceOf(origin, agent)
     const seen = this.#recovered.get(key)
-    if (seen === generation || (seen === undefined && this.#recovered.size >= MAX_ENTRIES)) return
-    this.#recovered.set(key, generation)
+    if (seen?.generation === generation && seen.inFlight) return
+    const pending = this.#pendingShells(key, this.#ports.clock.now())
+    let submissions: string[] | undefined
+    if (
+      pending &&
+      call.agentInstance !== undefined &&
+      origin.nodeId !== undefined &&
+      this.#ports.shellLink?.(origin.nodeId)?.supports(CAPABILITY_SHELL_RESULT_RECOVERY)
+    ) {
+      for (const [id, offer] of pending) {
+        if (
+          offer.lost &&
+          offer.instance.deref() === call.agentInstance &&
+          offer.registration === origin.registration
+        ) {
+          submissions ??= []
+          submissions.push(id)
+        }
+      }
+    }
+    const cache = seen !== undefined || this.#recovered.size < MAX_ENTRIES
+    if (submissions === undefined && (seen?.generation === generation || !cache)) return
+    const state = { generation, inFlight: true }
+    this.#recovered.set(key, state)
     // An old link can fail after its replacement already completed recovery.
     const forget = () => {
-      if (this.#recovered.get(key) === generation) this.#recovered.delete(key)
+      if (this.#recovered.get(key) === state) this.#recovered.delete(key)
     }
     try {
       if (target.kind === 'node') {
@@ -246,12 +353,17 @@ export class ResultIndex {
         page = await this.#ports.rpc.request<ResultListResult>(
           target.node,
           METHOD_RESULT_LIST,
-          { selector, ...(target.kind === 'workspace' ? { workspace: target.workspace } : {}) },
+          {
+            selector,
+            ...(target.kind === 'workspace' ? { workspace: target.workspace } : {}),
+            ...(submissions === undefined ? {} : { submissions }),
+          },
           { agent, binding, deadlineMs: 2000, signal: call.signal },
         )
       }
       if (!this.#identityValid(origin, target, generation)) return forget()
-      if (!page?.results.length) return
+      const matches = submissions === undefined ? undefined : page?.submissions
+      if (page === undefined || (page.results.length === 0 && matches === undefined)) return
       const now = this.#ports.clock.now()
       const rows = this.#load(agent)
       const known = new Map(rows.map((row, index) => [row.source, index]))
@@ -260,8 +372,7 @@ export class ResultIndex {
         if (!item.id || item.created_s <= 0) continue
         const source = sourceOf(origin, item.id)
         const index = known.get(source)
-        // Only an address this owner registered is reconcilable. Provider files
-        // without trusted ownership are never claimed or given a path here.
+        // Ordinary provider metadata can update only previously registered addresses.
         if (index === undefined) continue
         const prior = (changed ?? rows)[index]
         // A restart can seal a job without sending its terminal notice. Do
@@ -281,11 +392,57 @@ export class ResultIndex {
           createdMs: Math.min(prior.createdMs, facts.createdMs),
         }
       }
+      let consumed: string[] | undefined
+      if (pending && matches && submissions && currentShellAuthority(dispatch)) {
+        let entries: ResultEntry[] | undefined
+        for (const id of submissions) {
+          const offer = pending.get(id)
+          if (
+            offer === undefined ||
+            offer.ownerSignal.aborted ||
+            offer.expiresMs < now ||
+            !Object.hasOwn(matches, id)
+          )
+            continue
+          const item = matches[id]
+          if (!sealedSubmission(item)) continue
+          const source = sourceOf(origin, item.id)
+          if (!known.has(source)) {
+            const entry = this.#entry(
+              origin,
+              item.id,
+              source,
+              {
+                bytes: item.bytes,
+                lines: item.lines,
+                closed: true,
+                createdMs: item.created_s * 1000,
+              },
+              now,
+              Math.min(now, item.last_read_s * 1000),
+            )
+            if (!live(entry, now)) continue
+            entries ??= (changed ?? rows).filter((row) => !resultEntryExpired(row, now))
+            if (entries.length >= MAX_ENTRIES) break
+            entries.push(entry)
+            known.set(source, entries.length - 1)
+          }
+          consumed ??= []
+          consumed.push(id)
+        }
+        changed = entries ?? changed
+      }
       if (changed && !this.#save(agent, changed)) throw resultUnavailable()
+      if (pending && consumed) {
+        for (const id of consumed) this.#removeSubmission(key, pending, id)
+      }
     } catch (error) {
       forget()
       if (!isSigilError(error) && !(error instanceof CoreError)) throw error
       call.log(`result metadata recovery unavailable: ${error.code}`)
+    } finally {
+      if (cache) state.inFlight = false
+      else forget()
     }
   }
 
@@ -304,22 +461,32 @@ export class ResultIndex {
     if (existing !== undefined) return live(existing, now) ? existing.path : undefined
     const entries = rows.filter((row) => !resultEntryExpired(row, now))
     if (entries.length >= MAX_ENTRIES) return undefined
-    const path = crypto.randomUUID().replaceAll('-', '')
-    const entry = {
+    const entry = this.#entry(origin, localId, source, facts, now, now)
+    if (!live(entry, now)) return undefined
+    entries.push(entry)
+    return this.#save(agent, entries) ? entry.path : undefined
+  }
+
+  #entry(
+    origin: Origin,
+    localId: string,
+    source: string,
+    facts: ResultFacts,
+    now: number,
+    touchedMs: number,
+  ): ResultEntry {
+    return {
       ...origin,
       ...this.#retention(origin),
-      path,
+      path: crypto.randomUUID().replaceAll('-', ''),
       localId,
       source,
       createdMs: Math.min(now, facts.createdMs ?? now),
-      touchedMs: now,
+      touchedMs,
       bytes: facts.bytes,
       lines: facts.lines,
       closed: facts.closed,
     }
-    if (!live(entry, now)) return undefined
-    entries.push(entry)
-    return this.#save(agent, entries) ? path : undefined
   }
 
   list(agent: string): ResultInfo[] {
@@ -456,6 +623,33 @@ export class ResultIndex {
       throw error
     }
   }
+}
+
+function currentShellAuthority(dispatch: Dispatch): boolean {
+  try {
+    dispatch.check()
+    return true
+  } catch (error) {
+    if (!isSigilError(error) && !(error instanceof CoreError)) throw error
+    return false
+  }
+}
+
+function sealedSubmission(item: ResultInfo | null | undefined): item is ResultInfo {
+  return (
+    item != null &&
+    item.closed &&
+    typeof item.id === 'string' &&
+    item.id.length > 0 &&
+    Number.isSafeInteger(item.bytes) &&
+    item.bytes >= 0 &&
+    Number.isSafeInteger(item.lines) &&
+    item.lines >= 0 &&
+    Number.isSafeInteger(item.created_s) &&
+    item.created_s > 0 &&
+    Number.isSafeInteger(item.last_read_s) &&
+    item.last_read_s >= item.created_s
+  )
 }
 
 /** Only a definite provider miss retires a result; offline is recoverable. */

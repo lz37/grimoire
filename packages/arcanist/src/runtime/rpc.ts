@@ -1,4 +1,5 @@
 import {
+  CAPABILITY_SHELL_RESULT_RECOVERY,
   SigilError,
   isSigilError,
   METHOD_FS_READ,
@@ -6,6 +7,7 @@ import {
   METHOD_SEARCH_GLOB,
   METHOD_SEARCH_GREP,
   METHOD_SHELL_RUN,
+  METHOD_SHELL_START,
   METHOD_MCP_RESOURCE,
   METHOD_MCP_CALL,
   METHOD_LSP_DEFINITION,
@@ -153,40 +155,91 @@ export class MirroringRpc implements RpcPort {
       })
     }
     const program = this.#call.program
-    const wire =
-      program === undefined || !PROGRAM_METHODS.has(method)
-        ? params
-        : { ...input, program_bytes: program.maxBytes }
-    let result: Result
-    try {
+    const programFields =
+      program !== undefined && PROGRAM_METHODS.has(method)
+        ? { ...input, program_bytes: program.maxBytes }
+        : undefined
+    const shell =
+      method === METHOD_SHELL_RUN || method === METHOD_SHELL_START
+        ? this.#dispatch?.shell
+        : undefined
+    // Otherwise give the node time to reap the child and return its receipt.
+    const budget =
+      options.deadlineMs ??
+      this.#deadlines?.[method] ??
+      (method === METHOD_SHELL_RUN && typeof input?.timeout_ms === 'number'
+        ? input.timeout_ms + 5000
+        : deadlineFor(method))
+    let mayRecoverShell = false
+    const link = shell?.link
+    const saveInterrupted =
+      method === METHOD_SHELL_RUN &&
+      agent === this.#call.agentId &&
+      link?.supports(CAPABILITY_SHELL_RESULT_RECOVERY)
+    const request = (wire: unknown, deadlineMs: number): Promise<Result> => {
+      const submission = saveInterrupted ? this.#dispatch?.submitShell(deadlineMs) : undefined
       if (method !== METHOD_WORKSPACE_OPEN) this.#dispatch?.markDispatched()
-      result = await this.#inner.request<Result>(node, method, wire, {
+      const requestOptions = {
         ...(binding === undefined ? {} : { binding }),
-        ...(method === METHOD_WORKSPACE_OPEN && this.#dispatch !== undefined
+        deadlineMs,
+        signal: shell?.signal ?? options.signal ?? this.#call.signal,
+        ...(agent === undefined ? {} : { agent }),
+        ...(options.onEvent === undefined ? {} : { onEvent: options.onEvent }),
+      }
+      if (link !== undefined) {
+        if (submission === undefined) return link.request<Result>(method, wire, requestOptions)
+        return (async () => {
+          try {
+            return await link.request<Result>(
+              method,
+              { ...recordOf(wire), result_submission: submission.id },
+              requestOptions,
+            )
+          } catch (error) {
+            mayRecoverShell = isSigilError(error) && error.delivery === 'sent'
+            throw error
+          } finally {
+            submission.finish(mayRecoverShell)
+          }
+        })()
+      }
+      return this.#inner.request<Result>(
+        node,
+        method,
+        wire,
+        method === METHOD_WORKSPACE_OPEN && this.#dispatch !== undefined
           ? {
+              ...requestOptions,
               beforeSend: () => {
                 this.#dispatch?.check()
                 this.#dispatch?.markDispatched()
               },
             }
-          : {}),
-        // A deployment override can deliberately cut a long command short.
-        // Otherwise the node has time to reap the child and return its receipt.
-        deadlineMs:
-          options.deadlineMs ??
-          this.#deadlines?.[method] ??
-          (method === METHOD_SHELL_RUN && typeof input?.timeout_ms === 'number'
-            ? input.timeout_ms + 5000
-            : deadlineFor(method)),
-        signal: options.signal ?? this.#call.signal,
-        ...(agent === undefined ? {} : { agent }),
-        ...(options.onEvent === undefined ? {} : { onEvent: options.onEvent }),
-      })
+          : requestOptions,
+      )
+    }
+    let result: Result
+    try {
+      result =
+        shell === undefined
+          ? await request(programFields ?? params, budget)
+          : await shell.transmit(budget, (deadlineMs, fields) =>
+              request(
+                fields === undefined
+                  ? (programFields ?? params)
+                  : { ...(programFields ?? input), ...fields },
+                deadlineMs,
+              ),
+            )
     } catch (error) {
       if (!isSigilError(error)) throw error
       // The node's own code is the repair the model needs; the prefix says which
       // machine answered, which a multi-node conversation cannot infer.
-      throw new SigilError(error.code, `${node}: ${error.message}`, {
+      const inspection = name === undefined ? 'node_info' : 'ws_stat'
+      const hint = mayRecoverShell
+        ? ` To look for interrupted output, run ${inspection} on the original target, then read { target: "result", path: "." }. Do not repeat the command.`
+        : ''
+      throw new SigilError(error.code, `${node}: ${error.message}${hint}`, {
         cause: error,
         data: error.data,
         ...(error.delivery === undefined ? {} : { delivery: error.delivery }),

@@ -248,8 +248,14 @@ describe('MageHand -j input', () => {
     expect(calls[0].input).toEqual({ path: 'src/a.ts', line: 2, apply: true })
   })
 
-  it('works after toolcall mcp / toolcall lsp positional tokens and with --json', async () => {
-    const lsp = await run('toolcall', ['lsp', 'hover', '-j', '{"path":"a.ts","line":2}', '--json'])
+  it('works after targetcall mcp / targetcall lsp positional tokens and with --json', async () => {
+    const lsp = await run('targetcall', [
+      'lsp',
+      'hover',
+      '-j',
+      '{"path":"a.ts","line":2}',
+      '--json',
+    ])
     expect(lsp.result.exit_code).toBe(0)
     expect(lsp.calls[0].input).toEqual({ path: 'a.ts', line: 2 })
     expect(JSON.parse(lsp.result.stdout)).toEqual({
@@ -257,7 +263,7 @@ describe('MageHand -j input', () => {
       input: { path: 'a.ts', line: 2 },
     })
 
-    const mcp = await run('toolcall', [
+    const mcp = await run('targetcall', [
       'mcp',
       'global',
       'github',
@@ -516,5 +522,57 @@ describe('MageHand validation and errors', () => {
     expect(captured).toBeDefined()
     expect(Object.hasOwn(captured!, '__proto__')).toBe(true)
     expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+  })
+})
+
+describe('MageHand builtin route parsing', () => {
+  const builtin: CommandEntry = {
+    family: 'memory',
+    target: 'ws:proj',
+    name: 'recall',
+    description: 'Recall',
+    schema: mcpSchema,
+  }
+  const builtinCatalog = new MageHand([builtin])
+
+  it('parses business flags and -j after the reserved layer selector', async () => {
+    const calls: Call[] = []
+    const invoke: CommandInvoke = async (entry, input) => {
+      calls.push({ entry, input })
+      return { value: { ok: true, input }, text: 'ok' }
+    }
+    const result = await builtinCatalog.execute(
+      '__targetcall',
+      ['memory', 'recall', '--layer', 'ws:proj', '--query', 'q', '--tags', 'a'],
+      invoke,
+    )
+    expect(result.exit_code).toBe(0)
+    expect(calls[0].entry).toBe(builtin)
+    expect(calls[0].input).toEqual({ query: 'q', tags: ['a'] })
+
+    const json = await builtinCatalog.execute(
+      'tgtcl',
+      ['--json', 'memory', 'recall', '--layer=ws:proj', '-j', '{"query":"q"}'],
+      invoke,
+    )
+    expect(json.exit_code).toBe(0)
+    expect(JSON.parse(json.stdout)).toEqual({ ok: true, input: { query: 'q' } })
+    expect(calls).toHaveLength(2)
+  })
+
+  it('rejects a layer selector placed after business arguments', async () => {
+    const calls: Call[] = []
+    const result = await builtinCatalog.execute(
+      'targetcall',
+      ['memory', 'recall', '--query', 'q', '--layer', 'ws:proj'],
+      async (entry, input) => {
+        calls.push({ entry, input })
+        return { value: input, text: 'ok' }
+      },
+    )
+    expect(result.exit_code).toBe(2)
+    expect(result.stdout).toBe('')
+    expect(result.stderr).toContain("argument 'layer' is reserved by the command route")
+    expect(calls).toHaveLength(0)
   })
 })

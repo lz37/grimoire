@@ -88,7 +88,7 @@ it('binds reverse requests to one link, rejects replays, cancels discovery and r
         data: {
           channel,
           id,
-          command: 'toolcall',
+          command: 'targetcall',
           args: ['mcp', 'node', 'ops', 'record', '--json'],
         },
       })
@@ -149,6 +149,7 @@ it('keeps mixed LSP bridge results usable while failed, limited, and MCP partial
   const workspace = {
     name: 'proj',
     path: '/home/test/proj',
+    registration: '1',
     status: 'running',
     lifecycle: 'open',
     holder_count: 0,
@@ -226,7 +227,7 @@ it('keeps mixed LSP bridge results usable while failed, limited, and MCP partial
       peer!.send({
         type: 'notify',
         kind: NOTIFY_COMMAND_REQUEST,
-        data: { channel, id, command: 'toolcall', args },
+        data: { channel, id, command: 'targetcall', args },
       })
       await waitFor(() => requests('command.reply').length > before)
       expect(receipts).toHaveLength(1)

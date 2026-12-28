@@ -1,18 +1,19 @@
 # Shell
 
-One tool: `shell`. Every call runs on the target the call resolves, in a fresh shell. Nothing runs on the machine hosting dsh, and there is no local fallback when every node is offline.
+One tool: `shell`. It runs a non-interactive command on the resolved target and shares foreground state with `target(...).shell` in Code Mode on supporting Linux Bash nodes. Other platforms, shell families, and older nodes run one command per shell. Nothing runs on the dsh host, even when all nodes are offline.
 
 ## Arguments
 
-| Field               | Notes                                                                                                                    |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `target`            | `node:<node>` or `ws:<workspace>`. Omit to use this Agent's default target.                                              |
-| `workdir`           | Optional. Relative for a `ws:` target, absolute for a `node:` target. Omitting uses the target's safe default directory. |
-| `command`           | Required. The command line passed to that shell.                                                                         |
-| `description`       | Optional short summary for tool cards and background job listings; never part of the command.                            |
-| `shell`             | `bash`, `sh`, `zsh`, `fish`, `pwsh`, or `cmd`. Omitted, the node resolves it from its OS.                                |
-| `run_in_background` | `true` starts a job and returns immediately (`docs/jobs.md`).                                                            |
-| `timeout`           | Optional foreground command budget in milliseconds; defaults to `120000`. Background starts have no command budget.      |
+| Field               | Notes                                                                                                          |
+| ------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `target`            | `node:<node>` or `ws:<workspace>`. Omit to use this Agent's default target.                                    |
+| `workdir`           | Optional. Relative to the workspace root or absolute on a node. Omit to keep the foreground shell's directory. |
+| `command`           | Required. The command line or script passed to that shell.                                                     |
+| `description`       | Optional short summary for tool cards and background job listings; never part of the command.                  |
+| `shell`             | `bash`, `sh`, `zsh`, `fish`, `pwsh`, or `cmd`. Omit to let the node choose from its OS.                        |
+| `fresh`             | `true` starts an isolated one-shot foreground shell; defaults to `false`. Has no effect on a job.              |
+| `run_in_background` | `true` starts an independent [job](jobs.md) and immediately returns its id.                                    |
+| `timeout`           | Foreground command budget in milliseconds; defaults to `120000`. Jobs have no command budget.                  |
 
 There is no `max_bytes` argument: the inline budget is fixed at 50 KiB on every call. Output past it becomes a stored result with a trusted read receipt.
 
@@ -26,9 +27,9 @@ Defaults fill only an omitted field. An explicit `null` or empty `workdir`, and 
 { "target": "ws:proj", "command": "pnpm test" }
 ```
 
-The third example uses the workspace root `.` and the foreground default of 120 seconds. An explicit `workdir` must name an existing directory. When the target is a workspace, it is joined to that root and resolved like an absolute path; an absolute or escaping path is rejected. A relative `workdir` without a workspace is `path_invalid` (`not_absolute`).
+The third example uses the current foreground directory on a supporting node, otherwise the workspace root `.`. The foreground budget defaults to 120 seconds. An explicit `workdir` must name an existing directory. When the target is a workspace, it is resolved relative to the workspace root, never relative to the previous call's directory; an absolute or escaping path is rejected. A relative `workdir` without a workspace is `path_invalid` (`not_absolute`). An invalid explicit directory does not run the command or change the retained directory.
 
-When `workdir` is omitted:
+For a first foreground call, a one-shot call, or a job, omitted `workdir` uses the target's baseline:
 
 - On a `ws:` target, the directory is `.` — the workspace root.
 - On a `node:` target, the node resolves, in order, an explicitly configured `[shells] default_workdir`, the executing user's effective HOME or system user directory, and a trusted non-root startup directory. It never reads the dsh host's HOME and never automatically falls back to `/`. If no valid directory is available, the caller must supply `workdir`.
@@ -36,13 +37,25 @@ When `workdir` is omitted:
 - A node target remains a node target even when its resolved directory happens to be inside an open workspace; it does not inherit workspace target permissions. When the workdir lies inside an open workspace, the node associates it with that workspace for environment inheritance as described below.
 - When `node_info` reports a node's valid default working directory, it shows it only to an authorized caller and never exposes extra environment.
 
+## Foreground state
+
+On a supporting node, foreground Bash calls on one target run in order in the same Agent's shell. `cd`, shell variables, exported environment, functions and aliases survive. An explicit `workdir` changes the retained directory on success. Different Agent instances, workspace registrations and node links do not share state. A workspace and its host node never share a shell, even at the same directory. Changing the default target or compacting the conversation does not move or reset the shell.
+
+`fresh: true` starts from the target baseline or the explicit `workdir` without reading or modifying retained state. `run_in_background: true` always starts its own job using the applied environment at launch; it neither inherits foreground state nor waits for the foreground queue. A normal nonzero exit code need not reset the shell.
+
+Shells have no controlling terminal. Standard input starts at EOF, but explicit pipes, input redirections and heredocs still work. An incomplete command cannot read part of the next call as input. Use a job for a process that must outlive a command; unregistered descendants do not carry over to the next foreground call.
+
+A lost connection, exited interpreter, workspace/environment change, idle reclamation or interrupted command can discard the retained state. Affected calls report the loss instead of silently running at a different directory; select an explicit `workdir` to rebuild the shell. No operation is replayed automatically. A lost reply is not proof that the command never reached the node.
+
+If a foreground call is cancelled or the node connection drops, a supporting node can retain the output it captured before stopping, even below the inline budget. As the original Agent, inspect the original target with `node_info` or `ws_stat`, then use `read { target: "result", path: "." }` to find the logical result path. Reconcile while the original Agent is still active and the original target binding remains authorized. If the writer has not yet finished, inspect again. A call that did not produce saved output has no result to read; do not rerun it to recover output.
+
 ## Choosing the shell
 
 Leave `shell` out unless the command needs a particular family. The node then chooses from its own OS: `windows` gives `pwsh`, every other OS gives `bash`. That is the node's decision, so a node that reports a different OS picks a different default without any change here.
 
 To choose deliberately, name one of the six families. The node does not publish a per-family inventory to the model; naming a family it does not serve fails with `shell_unavailable`, and the error lists the families it does serve.
 
-The families invoke their command as:
+For one-shot calls and jobs, the interpreter invokes the command as:
 
 | Family                      | Invocation                   |
 | --------------------------- | ---------------------------- |
@@ -54,14 +67,18 @@ On a Windows node, `bash` means whatever POSIX environment the operator configur
 
 ## Where a command may run
 
-- A workspace target selects that workspace explicitly; its `workdir` is relative (default `.`) and inherits the workspace's environment, including the variables direnv exported when it opened.
-- A node target uses an absolute `workdir` when supplied, or its resolved default directory when omitted. When the resulting directory lies inside an open workspace the node associates it with the deepest matching workspace for environment inheritance.
-- The resolved `workdir` is subject to the node's `global_shell` policy: a directory outside every open workspace is allowed only when the node sets `global_shell = true`. Otherwise the call fails with `shell_unavailable` and `data.reason: "global_shell_disabled"`, which is a node policy answer, not a mistake in the command.
+- A workspace target selects its registration explicitly and uses the workspace's applied environment. A relative `workdir` is relative to that registration's root.
+- A node target uses an absolute `workdir` when supplied. Its effective directory may associate it with the deepest matching open workspace for environment inheritance, not authorization.
+- A `node:` shell requires the node's `global_shell = true` even if its directory happens to lie inside an open workspace. If disabled, the call fails with `shell_unavailable` and `data.reason: "global_shell_disabled"`. Address an authorized workspace as `ws:` to use its shell.
 - The `global` target is not accepted: commands never run on the dsh host. `result` is not a shell target either.
 
 ## Command bridge
 
-Inside a node or workspace shell, the node's MageHand command bridge injects `toolcall` and multi-call aliases into `PATH` for that command and every child process it starts. Injection is temporary and process-scoped: it changes no user shell configuration, has no `tools` switch, and disappears when a foreground command ends or a registered background job finishes. Existing `PATH` commands are never replaced: if a command such as `toolcall` already exists, invoke the injected bridge explicitly with `"$TOOLCALL_BIN" <same args>` (the environment variable names the bridge executable). Background jobs keep the bridge for their own lifetime. The bridge never receives parent credentials and does not read the three-tier configuration or open a second connection; each invocation routes through the shell's existing trusted link and re-checks the calling Agent's current permissions.
+On a compatible node, `targetcall` combines shell programs with services and trusted data available to the Agent. `__targetcall` and `tgtcl` are equivalent native entry points, not interactive shell aliases. They and the MCP/LSP shortcuts are available to scripts and their children, including one-shot `fresh` calls and registered jobs. Fixed entry points take precedence over dynamic shortcuts of the same name inside the bridge; use the exact route for a shadowed shortcut.
+
+The injection directory is appended to `PATH`: existing commands, functions and aliases keep their precedence. Use `"$TARGETCALL_BIN"` with the same arguments to address the injected executable directly, even when all three names are shadowed. Pick the entry point before the operation; never retry a failed or unanswered command through a different name.
+
+A foreground bridge is valid only during its own call, even when the Bash process survives. A job owns its bridge until the job ends or authority is withdrawn. The bridge receives no parent credentials and opens no second node connection. Every invocation checks the calling Agent's current permissions on its original authenticated link.
 
 The bridge requires a compatible Linux node with peer credentials and a working local socket. An older or unsupported node still runs ordinary shell commands without the injected bridge. Closing the owning Agent or losing the authenticated node connection revokes the bridge, not the background job itself. If the CLI exits while a command is queued, the host cancels that request. Already executed side effects are not rolled back.
 
@@ -71,40 +88,58 @@ The bridge requires a compatible Linux node with peer credentials and a working 
 - A node shell can call its node's MCP services and authorized global MCP services, but not LSP.
 - A global shell does not exist. Only network MCP servers can live on global; node and workspace services may be network or stdio.
 - The shell cannot cross to another target, even when the Agent has permission for that target elsewhere. There is no routing `--target` flag. An MCP schema may define a business argument named `target`, but it never changes the route. If an alias would switch layers after revocation or reload, it fails instead; choose a layer explicitly.
-- `toolcall mcp <layer> <server> <tool>` uses the layer's original server and tool names and is always available for visible services. Short aliases never overwrite shell commands; an ambiguous short name fails and asks for the qualified alias or original form.
+- `targetcall mcp <layer> <server> <tool>` uses the layer's original server and tool names and is available for visible services. Short aliases never overwrite shell commands; an ambiguous short name fails and asks for the qualified alias or original form.
+- Use `targetcall help` for result, memory, definition, job, node, and workspace commands. Each runs within the same target and Agent permissions; a shell cannot start another shell, open a workspace, launch a subagent, or run Code Mode through the bridge.
 
 ### Discovery and help
 
 ```sh
-toolcall ls
-toolcall ls --json
-toolcall help
-toolcall help mcp ws github search_code
-toolcall help lsp diagnostics
+targetcall ls
+targetcall ls --json
+targetcall help
+targetcall help mcp ws github search_code
+targetcall help lsp diagnostics
 lsp_diagnostics --help
 ```
 
-`toolcall ls` prints one alias per line as `<name>  <description>`. With `--json` it prints an array of objects carrying `name`, `kind` (`mcp` or `lsp`), `layer` (`ws`, `node`, or `global`), `target`, `server`/`tool` or `method`/`tool`, `description`, and `ambiguous: true` when a short alias is ambiguous. `toolcall` with no arguments or `--help` prints main help; `toolcall help <topic>` covers builtins (`ls`, `help`, `mcp`, `lsp`), and adding `--json` returns the structured document. Help and validation come from the active tool contract or MCP input schema, never from shell strings or Markdown.
+`targetcall ls` prints one shortcut per line as `<name>  <description>`. With `--json` it prints an array of objects carrying `name`, `kind` (`mcp` or `lsp`), `layer` (`ws`, `node`, or `global`), `target`, `server`/`tool` or `method`/`tool`, `description`, and `ambiguous: true` when a short alias is ambiguous. `targetcall` with no arguments or `--help` prints main help; `targetcall help <topic>` describes one builtin or route. Add `--json` for structured help. Help and validation come from the active tool contract or MCP input schema, never from shell strings or Markdown.
+
+### Built-in operations
+
+A workspace script can inspect its own workspace, its node and Global where authorized. The optional `--layer` chooses among those visible sources, not arbitrary targets. A node script cannot select a workspace just because it runs in that workspace's directory. Use a logical result ID from the calling Agent, not a job ID or a storage path.
+
+```sh
+targetcall ws ls --json
+targetcall node info
+targetcall job ls
+targetcall result ls
+targetcall result read --path "$result_id" --selector=-20
+targetcall help skill
+targetcall help command
+targetcall help memory recall
+```
+
+Reading or editing a definition does not invoke it. A child can recall authorized memory but cannot save, correct or forget it. A job can wait for another job but not for itself. Cancelling the wait does not kill the job.
 
 ### Aliases and calls
 
-MCP tools expose the short alias `mcp__<server>_<tool>` and the layer-qualified alias `mcp__<layer>__<server>_<tool>`, where `<layer>` is `ws`, `node`, or `global`. A short alias resolves the nearest visible layer in `ws → node → global` order: `ws` when it exposes the server/tool, otherwise `node`, otherwise `global`. Same-layer or split-name ambiguity fails with exit 2 instead of choosing one. `toolcall mcp <layer> <server> <tool>` selects a layer explicitly and accepts original names even when they are not shell-safe identifiers; aliases with characters that are not valid Unix command names are omitted from `toolcall ls` but remain callable through that original form. When `toolcall` itself is shadowed by an existing command, use `"$TOOLCALL_BIN"` with the same subcommand and arguments.
+MCP tools expose the short alias `mcp__<server>_<tool>` and the layer-qualified alias `mcp__<layer>__<server>_<tool>`, where `<layer>` is `ws`, `node`, or `global`. A short alias resolves the nearest visible layer in `ws → node → global` order. Same-layer or split-name ambiguity fails with exit 2 instead of choosing one. `targetcall mcp <layer> <server> <tool>` selects a layer explicitly and accepts original names even when they are not shell-safe identifiers. Such names are omitted from `targetcall ls` but remain callable through that exact form.
 
-A workspace LSP tool uses its tool alias `lsp_<method>` (for example `lsp_diagnostics`); `toolcall lsp <method>` accepts either the bare method (`diagnostics`) or the full tool name (`lsp_diagnostics`).
+A workspace LSP tool uses its tool alias `lsp_<method>` (for example `lsp_diagnostics`); `targetcall lsp <method>` accepts either the bare method (`diagnostics`) or the full tool name (`lsp_diagnostics`).
 
 Calls can use named options, `-j` with a JSON object, or complete-object input markers: `@file` loads a JSON object from a file, `-` reads it from stdin, and `-j @file` / `-j -` are accepted as the same markers. The node resolves the file or stdin locally and passes the raw JSON object to the command.
 
 ```sh
-toolcall lsp diagnostics --path src/app.ts --json
-toolcall lsp diagnostics -j '{"path":"src/app.ts"}' --json
-toolcall lsp diagnostics @diagnostics.json --json
-toolcall lsp diagnostics -j @diagnostics.json --json
-printf '%s' '{"path":"src/app.ts"}' | toolcall lsp diagnostics --json -
-printf '%s' '{"path":"src/app.ts"}' | toolcall lsp diagnostics --json -j -
+targetcall lsp diagnostics --path src/app.ts --json
+targetcall lsp diagnostics -j '{"path":"src/app.ts"}' --json
+targetcall lsp diagnostics @diagnostics.json --json
+targetcall lsp diagnostics -j @diagnostics.json --json
+printf '%s' '{"path":"src/app.ts"}' | targetcall lsp diagnostics --json -
+printf '%s' '{"path":"src/app.ts"}' | targetcall lsp diagnostics --json -j -
 
-toolcall lsp references --path src/app.ts --line 10 --column 5 --json
-toolcall mcp ws github search_code --query "createTarget" --json
-toolcall mcp ws github search_code -j '{"query":"createTarget"}' --json
+targetcall lsp references --path src/app.ts --line 10 --column 5 --json
+targetcall mcp ws github search_code --query "createTarget" --json
+targetcall mcp ws github search_code -j '{"query":"createTarget"}' --json
 mcp__github_search_code --json @github-args.json
 ```
 
@@ -112,7 +147,7 @@ Named options use `--name value` or `--name=value` and preserve schema property 
 
 ### Output and exits
 
-Without `--json`, a call prints the tool's compact text result. With `--json`, success writes the raw business value as compact JSON with no envelope; `--json` may also precede the builtin subcommand. Results exit `0` on success. A bridge LSP result that is partial because one server failed while at least one server answered is still usable: it exits `0`, prints the normal compact text or raw `--json` business value with per-server errors preserved in the structured rows, and writes a concise warning naming the failed server(s) to stderr. When every server failed, or the program data is limited/truncated or incomplete for another reason, the call exits `1`. An MCP `isError` reply or an invoke/dispatch failure exits `1` with empty stdout and a diagnostic on stderr. Unknown commands, ambiguity, schema validation, and bad options exit `2` with empty stdout and a diagnostic on stderr. Diagnostics never mix into stdout JSON. Unknown commands name `toolcall ls` as the fix. Help and discovery never execute a tool.
+Without `--json`, a call prints the tool's compact text result. With `--json`, success writes the raw business value as compact JSON with no envelope; `--json` may also precede the builtin subcommand. Results exit `0` on success. A bridge LSP result that is partial because one server failed while at least one server answered is still usable: it exits `0`, prints the normal compact text or raw `--json` business value with per-server errors preserved in the structured rows, and writes a concise warning naming the failed server(s) to stderr. When every server failed, or the program data is limited/truncated or incomplete for another reason, the call exits `1`. An MCP `isError` reply or an invoke/dispatch failure exits `1` with empty stdout and a diagnostic on stderr. Unknown commands, ambiguity, schema validation, and bad options exit `2` with empty stdout and a diagnostic on stderr. Diagnostics never mix into stdout JSON. Unknown commands name `targetcall ls` as the fix. Help and discovery never execute a tool.
 
 ## Example
 
@@ -123,6 +158,7 @@ Without `--json`, a call prints the tool's compact text result. With `--json`, s
 ```json
 {
   "resolved_as": "bash",
+  "session": { "workdir": "/home/dev/proj/src" },
   "tail": { "stdout": "PASS src/a.test.ts\n", "stderr": "" },
   "facts": {
     "bytes_seen": 21,
@@ -144,6 +180,7 @@ Without `--json`, a call prints the tool's compact text result. With `--json`, s
 | `resolved_as`                 | The family that actually interpreted the command.                                             |
 | `tail.stdout` / `tail.stderr` | The folded suffix of each channel, one real line per line, `↳` marking a folded continuation. |
 | `facts`                       | The honest half: what the tail is not showing, plus exit status and duration.                 |
+| `session`                     | Present on persistent runs: effective `workdir` and, after rebuilding, the `reset` reason.    |
 
 `facts` carries `bytes_seen`, `bytes_kept`, `total_lines`, `head_dropped`, `partial_first_line`, `source_complete`, `incomplete_reason` (`ceiling`, `disconnect`, `decode`, `node-shutdown`), `exit_code`, `signal`, `duration_ms`.
 
@@ -173,10 +210,10 @@ After sealing the result, the node sends one `job_finished` advisory with the jo
 
 ## Deadlines
 
-- `timeout` bounds a foreground command and is optional, defaulting to `120000` ms. When it elapses the node stops the whole process group and answers `timeout` with `data.reason: "command_timeout"`, `data.timeout_ms`, and the output produced so far.
+- `timeout` bounds a foreground command, including queued time, and defaults to `120000` ms. An expired queued call does not start. If it runs out during execution, the node stops the process tree and answers `timeout` with `data.reason: "command_timeout"`, `data.timeout_ms`, and the output captured before stopping.
 - A background start has no command deadline; `job_kill` is how it ends early. The foreground `timeout` field does not apply to it.
 - The request's own transport deadline is separate and bounds an answer that never arrives. It is not a second command budget.
-- A cancel stops the command's process group and answers `cancelled`.
+- A cancel withdraws a queued call or stops its running process tree. It cannot roll back completed side effects.
 
 ## Environment
 
@@ -185,24 +222,24 @@ A command inherits the documented basics and nothing else, so a secret the node 
 - Unix: `HOME`, `PATH`, `LANG`, `TMPDIR`, `USER`, `SHELL`.
 - Windows: `USERPROFILE`, `PATH`, `USERNAME`, `TEMP`, `TMP`, `SYSTEMROOT`, `PATHEXT`.
 
-`PATH` is always injected, even when the node's environment lacks it, so a command can resolve its own name. A workspace with a resolved direnv environment adds the variables that environment exported.
+`PATH` is always supplied to a newly started shell. Workspace shells use their registration's applied direnv snapshot; node shells may inherit from the deepest already-open workspace containing their actual working directory. A `cd` does not approve a new `.envrc`. Changing the applied source or environment invalidates dependent foreground state at the command boundary, including when a node shell borrows that workspace's environment. Editing `.envrc`, a failed reload, or reloading only an MCP or LSP service does not on its own replace an applied shell environment. Registered jobs keep their launch snapshot.
 
 ## Rules that bite
 
-- **Fresh shell per call.** No `cd` and no exported variable survives between calls. Encode state in the command or on disk.
-- **No session.** A background job is a job, not a resumable shell; it is controlled by its node-local job id, while its output has a separate logical result address.
-- **No wrapper.** The node runs the command directly; no confinement layer sits between the shell and the machine. The node's `global_shell` policy decides whether a workdir outside every workspace is allowed at all.
+- **State is not authority.** A persistent directory or exported variable does not grant new Target access. Shells run with the node user's rights; they are not filesystem sandboxes.
+- **Jobs have separate state.** A job is controlled by its node-local id; it does not become a resumable shell. Its output has a separate logical result address.
 - **Output is a tail plus a result.** Up to 50 KiB stays inline; past it the node stores the whole run and returns a trusted read receipt with the tail. `facts` says whether lines were dropped. A result path is not a job id.
 
 ## Common errors
 
-| Code                    | Meaning                                                                                                                                                                                                                                           |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `target_invalid`        | Malformed target, a target kind this tool does not accept (including `global`), or no target and no default.                                                                                                                                      |
-| `target_denied`         | The target is outside this Agent's permissions.                                                                                                                                                                                                   |
-| `path_invalid`          | The explicit workdir shape is wrong (`not_absolute`, `traversal`), it is missing (`not_found`), it is not a directory (`not_a_directory`), or the command is empty. An omitted workdir with no valid default is also refused rather than guessed. |
-| `shell_unavailable`     | The requested family is not configured, or `global_shell` is off for a workdir outside a workspace.                                                                                                                                               |
-| `timeout` / `cancelled` | The command budget elapsed, the transport deadline elapsed, or the call was cancelled.                                                                                                                                                            |
+| Code                    | Meaning                                                                                                                                                                                                                                                                           |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `target_invalid`        | Malformed target, a target kind this tool does not accept (including `global`), or no target and no default.                                                                                                                                                                      |
+| `target_denied`         | The target is outside this Agent's permissions.                                                                                                                                                                                                                                   |
+| `path_invalid`          | The explicit workdir shape is wrong (`not_absolute`, `traversal`), it is missing (`not_found`), it is not a directory (`not_a_directory`), or the command is empty. An omitted workdir with no valid default is also refused rather than guessed.                                 |
+| `shell_unavailable`     | The requested family is not configured, or the node disables node-scoped shells.                                                                                                                                                                                                  |
+| `precondition_failed`   | `shell_state_lost` means a call that depended on previous state did not start. Choose an explicit `workdir` to rebuild; when known, `data.session` gives the reset reason and baseline directory. `shell_queue_stale` means an older queued call did not run after state changed. |
+| `timeout` / `cancelled` | The command budget elapsed, the transport deadline elapsed, or the call was cancelled.                                                                                                                                                                                            |
 
 ## Limits
 

@@ -1,4 +1,4 @@
-import type { RequestBinding } from 'sigil'
+import type { RequestBinding, SigilLink } from 'sigil'
 
 import type { AgentAccessStore } from '#arcanist/domain/access'
 import type { Scope } from '#arcanist/domain/scope'
@@ -37,10 +37,18 @@ export interface PushPort {
   }): Promise<string | undefined>
 }
 
+/** A single authenticated admission; a replacement is a different link. */
+export type ShellLink = Pick<SigilLink, 'generation' | 'request' | 'supports'>
+
 /** Everything the core runtime is built from. */
 export interface RuntimePorts {
   readonly codeMode?: (call: CallContext, input: CodeModeInput) => Promise<Produced>
-  readonly shellCommands?: (call: CallContext, scope: Scope) => Promise<ShellChannel | undefined>
+  readonly shellCommands?: (
+    call: CallContext,
+    scope: Scope,
+    background: boolean,
+  ) => Promise<ShellChannel | undefined>
+  readonly shellLink?: (nodeId: string) => ShellLink | undefined
   /** Long-term memory runtime composed with the host's trusted facts. */
   readonly memory?: MemoryPort
   /** Agent target policies and durable defaults. */
@@ -96,6 +104,10 @@ export interface Arcanist {
   /** Arcanist-owned contract tools; the host adds the subagent wrapper. */
   readonly toolSpecs: readonly ToolSpec[]
   readonly contextFor: ContextFor
+  /** Start or retire shell authority for the current host Agent incarnation. */
+  claimShellAgent(agentId: string, instance: object): void
+  releaseShellAgent(agentId: string, instance?: object): void
+  disposeShellAgents(): void
   /** Physically bound, authorized candidates before project identity verification. */
   memoryTargets(agentId: string): MemoryBinding[]
   /** Revalidate an already captured target without redirecting an in-flight operation. */

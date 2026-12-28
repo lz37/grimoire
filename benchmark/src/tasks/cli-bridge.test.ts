@@ -34,7 +34,8 @@ const shell: ToolRow = {
   input: {
     target: 'ws:lab',
     workdir: '.',
-    command: 'toolcall lsp diagnostics && toolcall lsp references && toolcall mcp ws owner owner',
+    command:
+      'targetcall lsp diagnostics && targetcall lsp references && targetcall mcp ws owner owner',
     timeout: 30000,
   },
   status: 'completed',
@@ -83,7 +84,7 @@ await test('CLI bridge admission requires the shell command and server RPC proof
   const { dir, refs } = observations(t)
   assert.equal(impactServerProof(dir, refs), true)
   const rows = [open, catalog, shell]
-  // Server requests via a direct fixture socket, even with 'toolcall' in the command, aren't bridge calls.
+  // Server requests via a direct fixture socket, even with 'targetcall' in the command, aren't bridge calls.
   assert.equal(cliBridgeChain(rows, 'bridge', dir), false)
   fs.writeFileSync(
     path.join(dir, 'dispatch.jsonl'),
@@ -96,15 +97,22 @@ await test('CLI bridge admission requires the shell command and server RPC proof
       .join('\n'),
   )
   assert.equal(cliBridgeChain(rows, 'bridge', dir), true)
-  const shadowed: ToolRow = {
+  const commandFor = (entry: string): ToolRow => ({
     ...shell,
     input: {
       target: 'ws:lab',
-      command:
-        '"$TOOLCALL_BIN" lsp diagnostics && "$TOOLCALL_BIN" lsp references && "$TOOLCALL_BIN" mcp ws owner owner',
+      workdir: '.',
+      command: `${entry} lsp diagnostics && ${entry} lsp references && ${entry} mcp ws owner owner`,
+      timeout: 30000,
     },
+  })
+  for (const entry of ['__targetcall', 'tgtcl', '"$TARGETCALL_BIN"']) {
+    assert.equal(cliBridgeChain([open, catalog, commandFor(entry)], 'bridge', dir), true)
   }
-  assert.equal(cliBridgeChain([open, catalog, shadowed], 'bridge', dir), true)
+  // Frozen baseline artifacts still used the old spelling; scoring preserves them.
+  for (const entry of ['toolcall', '"$TOOLCALL_BIN"']) {
+    assert.equal(cliBridgeChain([open, catalog, commandFor(entry)], 'bridge', dir), true)
+  }
   assert.equal(dispatchStats(dir, 'bridge')?.partialCalls, 1)
   assert.equal(cliBridgeChain([...rows, { ...shell, callId: 'replay' }], 'bridge', dir), false)
   assert.equal(cliBridgeChain(rows, 'direct', dir), false)

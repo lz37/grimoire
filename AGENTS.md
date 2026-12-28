@@ -11,7 +11,7 @@ cross-module change, follow both ends of the interface. Paths in commands start 
 ## Keep one owner for each contract
 
 - Use the project's D&D naming convention for internal components. Use descriptive, unbranded
-  names on the model-facing surface: `code_mode`, `shell`, `toolcall`, not internal package names.
+  names on the model-facing surface: `code_mode`, `shell`, `targetcall`, not internal package names.
 - Declare flat tools in [Pkl](conformance/tools/). Change the declaration, implementation, consumers
   and affected assertions together. Do not maintain a second list of schemas in prompts or adapters.
 - Define wire types in [Sigil Protocol](crates/sigil-protocol/AGENTS.md). Generate the TS view.

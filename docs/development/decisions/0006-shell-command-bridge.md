@@ -13,7 +13,7 @@ lifetime of the shell that launched them.
 
 ## Decision
 
-Broker `toolcall` through the shell's existing authenticated link. On a
+Broker `targetcall` through the shell's existing authenticated link. On a
 supported node, [the Unix broker](../../../crates/magehand/src/native/unix.rs) injects
 applets for the shell process session. Require a verified peer from that session
 and bind each channel to its shell or registered background job and original
@@ -45,7 +45,8 @@ or tool route; an LSP top-level `target` is not accepted as input.
 
 Short MCP aliases prefer `ws`, then `node`, then `global`; ambiguity or a changed
 captured destination fails rather than silently rebinding. Use
-`toolcall mcp <layer> <server> <tool>` for exact selection by original names.
-Existing PATH commands win; use `"$TOOLCALL_BIN"` to select the injected applet
-explicitly. Ordinary shell commands still work on unsupported nodes. See
+`targetcall mcp <layer> <server> <tool>` for exact selection by original names.
+`__targetcall` and `tgtcl` are equivalent entry names. Existing PATH commands
+win; use `"$TARGETCALL_BIN"` to select the injected applet explicitly. Ordinary
+shell commands still work on unsupported nodes. See
 [the shell command contract](../../shell.md#command-bridge).

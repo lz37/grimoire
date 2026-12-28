@@ -1,0 +1,409 @@
+import {
+  CAPABILITY_SHELL_SESSION,
+  describeError,
+  isSigilError,
+  METHOD_SHELL_RELEASE,
+  REASON_SHELL_QUEUE_STALE,
+  REASON_SHELL_STATE_LOST,
+  SigilError,
+} from 'sigil'
+
+import { CoreError } from '#arcanist/domain/errors'
+import { isRecord } from '#arcanist/domain/json'
+import { optionalBoolean, optionalString, requiredNumber } from '#arcanist/operations/args'
+
+import type { ShellReleaseParams, ShellRunParams } from 'sigil'
+
+import type { Origin } from '#arcanist/runtime/result-index'
+import type { ShellLink } from '#arcanist/runtime/types'
+import type { ValidatedArgs } from '#arcanist/tools/pipeline'
+import type { CallContext } from '#arcanist/tools/spec'
+
+interface Reset {
+  readonly reason: string
+  readonly workdir?: string
+}
+
+interface Route {
+  readonly nodeId: string
+  readonly generation: number
+  readonly registration?: string
+  session?: string
+  lost?: Reset
+  rebuilding?: Reset
+  known: boolean
+}
+
+interface Owner {
+  readonly id: string
+  readonly instance: object
+  readonly stop: AbortController
+  readonly routes: Map<string, Route>
+  readonly lanes: Map<string, Set<() => void>>
+  resets?: Map<string, Reset>
+  log?: CallContext['log']
+}
+
+type LinkFor = (nodeId: string) => ShellLink | undefined
+type ShellOrigin = Origin & { readonly nodeId: string }
+export type AdmitShell = (origin: ShellOrigin, args: ValidatedArgs) => ShellInvocation
+
+const MAX_WAITING_PER_SHELL = 64
+
+function releaseSession(owner: Owner, route: Route, linkFor: LinkFor | undefined): void {
+  const session = route.session
+  if (session === undefined) return
+  route.session = undefined
+  const link = linkFor?.(route.nodeId)
+  if (link === undefined || link.generation !== route.generation) return
+  const params: ShellReleaseParams = { session }
+  void link
+    .request(METHOD_SHELL_RELEASE, params, { agent: owner.id, deadlineMs: 5_000 })
+    .catch((error: unknown) => {
+      owner.log?.(`shell: could not release the retired session: ${describeError(error)}`)
+    })
+}
+
+function revoked(): CoreError {
+  return new CoreError('target_denied', 'this Agent no longer has shell authority', {
+    reason: 'shell_authority_ended',
+    dispatched: false,
+  })
+}
+
+function timeout(): CoreError {
+  return new CoreError('timeout', 'the shell budget expired before dispatch', {
+    reason: 'deadline',
+    dispatched: false,
+  })
+}
+
+function lossOf(
+  route: Route | undefined,
+  origin: ShellOrigin,
+  generation?: number,
+): Reset | undefined {
+  if (route === undefined) return undefined
+  if (route.lost !== undefined) return route.lost
+  if (!route.known && route.rebuilding === undefined) return undefined
+  if (route.nodeId !== origin.nodeId) return { reason: 'the target now addresses a different node' }
+  if (route.registration !== origin.registration)
+    return { reason: 'the workspace registration changed' }
+  if (route.generation !== generation) return { reason: 'the node connection changed' }
+  return route.rebuilding
+}
+
+function stateLost(origin: ShellOrigin, reset: Reset): CoreError {
+  const workdir = reset.workdir ?? origin.root
+  return new CoreError(
+    'precondition_failed',
+    `Shell state lost (${reset.reason}); the previous directory, variables, functions and aliases are gone. The command did not run. Supply an explicit workdir to start over.`,
+    {
+      reason: REASON_SHELL_STATE_LOST,
+      dispatched: false,
+      ...(workdir === undefined ? {} : { session: { workdir, reset: reset.reason } }),
+    },
+  )
+}
+
+/** One shell operation, pinned before any scheduler or bridge-catalog wait. */
+export class ShellInvocation {
+  readonly link: ShellLink | undefined
+  readonly signal: AbortSignal
+  readonly #owner: Owner | undefined
+  readonly #linkFor: LinkFor | undefined
+  readonly #origin: ShellOrigin
+  readonly #workdir: string | undefined
+  readonly #timeoutMs: number | undefined
+  readonly #started = performance.now()
+  readonly #resident: boolean
+  readonly #bash: boolean
+  readonly #fresh: boolean
+  readonly #retained: boolean
+  readonly #admittedReset: Reset | undefined
+  #reset?: string
+
+  constructor(
+    call: CallContext,
+    origin: ShellOrigin,
+    args: ValidatedArgs,
+    owner?: Owner,
+    linkFor?: LinkFor,
+  ) {
+    this.#owner = owner
+    this.#linkFor = linkFor
+    this.#origin = origin
+    this.link = linkFor?.(origin.nodeId)
+    this.signal =
+      owner === undefined ? call.signal : AbortSignal.any([call.signal, owner.stop.signal])
+    const shell = optionalString(args, 'shell')
+    this.#bash = shell === undefined || shell === 'bash'
+    this.#workdir = optionalString(args, 'workdir')
+    const foreground = optionalBoolean(args, 'run_in_background') !== true
+    this.#timeoutMs = foreground ? requiredNumber(args, 'timeout') : undefined
+    this.#fresh = foreground && optionalBoolean(args, 'fresh') === true
+    this.#resident = this.link?.supports(CAPABILITY_SHELL_SESSION) === true
+    this.#retained = foreground && !this.#fresh && this.#bash
+    this.#admittedReset = this.#retained ? owner?.resets?.get(origin.target) : undefined
+    this.check()
+  }
+
+  get reset(): string | undefined {
+    return this.#reset
+  }
+
+  get ownerSignal(): AbortSignal | undefined {
+    return this.#owner?.stop.signal
+  }
+
+  #remaining(budget: number): number {
+    const left = Math.ceil(this.#started + budget - performance.now())
+    if (left < 1) throw timeout()
+    return left
+  }
+
+  #previous(): Route | undefined {
+    return this.#retained ? this.#owner?.routes.get(this.#origin.target) : undefined
+  }
+
+  check(): void {
+    if (this.#owner?.stop.signal.aborted) throw revoked()
+    if (this.signal.aborted) {
+      throw new CoreError('cancelled', 'cancelled before dispatch', { dispatched: false })
+    }
+    if (this.#timeoutMs !== undefined) this.#remaining(this.#timeoutMs)
+    const reset = this.#retained ? this.#owner?.resets?.get(this.#origin.target) : undefined
+    if (reset !== undefined && reset !== this.#admittedReset) {
+      throw new CoreError(
+        'precondition_failed',
+        `Shell state changed (${reset.reason}) after the command was queued. It did not run.`,
+        { reason: REASON_SHELL_QUEUE_STALE, reset: reset.reason, dispatched: false },
+      )
+    }
+    const current = this.#linkFor?.(this.#origin.nodeId)
+    const loss = lossOf(this.#previous(), this.#origin, current?.generation)
+    if (loss !== undefined && this.#workdir === undefined) throw stateLost(this.#origin, loss)
+    if (this.#linkFor !== undefined && (this.link === undefined || current !== this.link)) {
+      throw new SigilError('node_offline', 'the bound shell connection is no longer online', {
+        delivery: 'unsent',
+      })
+    }
+  }
+
+  /** Keep waiting effects on the host, where the current Agent grant can be rechecked. */
+  async enter(): Promise<(() => void) | undefined> {
+    const owner = this.#owner
+    if (owner === undefined || !this.#retained || !this.#resident) return undefined
+    const { target, nodeId, registration } = this.#origin
+    const key = JSON.stringify([target, nodeId, registration, this.link?.generation])
+    const pending = owner.lanes.get(key)
+    const queue = pending ?? new Set<() => void>()
+    if (pending === undefined) {
+      owner.lanes.set(key, queue)
+    } else {
+      if (queue.size >= MAX_WAITING_PER_SHELL) {
+        throw new CoreError('overloaded', 'too many commands waiting for this shell', {
+          dispatched: false,
+        })
+      }
+      await this.prepare((signal) => {
+        this.check()
+        const { promise, resolve, reject } = Promise.withResolvers<void>()
+        const turn = () => {
+          signal.removeEventListener('abort', cancel)
+          resolve()
+        }
+        const cancel = () => {
+          queue.delete(turn)
+          reject(
+            owner.stop.signal.aborted
+              ? revoked()
+              : new CoreError('cancelled', 'cancelled before dispatch', { dispatched: false }),
+          )
+        }
+        queue.add(turn)
+        signal.addEventListener('abort', cancel, { once: true })
+        return promise
+      })
+    }
+    return () => {
+      const next = queue.values().next()
+      if (next.done) owner.lanes.delete(key)
+      else {
+        queue.delete(next.value)
+        next.value()
+      }
+    }
+  }
+
+  /** Spend the same command budget waiting for a slot and preparing the bridge. */
+  async prepare<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    if (this.#timeoutMs === undefined) return work(this.signal)
+    const expiry = new AbortController()
+    const timer = setTimeout(() => expiry.abort(), this.#remaining(this.#timeoutMs))
+    timer.unref()
+    try {
+      return await work(AbortSignal.any([this.signal, expiry.signal]))
+    } catch (error) {
+      if (expiry.signal.aborted) throw timeout()
+      throw error
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  async transmit<T>(
+    rpcBudget: number,
+    send: (
+      deadlineMs: number,
+      foreground?: Pick<ShellRunParams, 'timeout_ms' | 'fresh' | 'session'>,
+    ) => Promise<T>,
+  ): Promise<T> {
+    this.check()
+    const deadlineMs = this.#remaining(rpcBudget)
+    const timeoutMs = this.#timeoutMs
+    if (timeoutMs === undefined) return send(deadlineMs)
+
+    const owner = this.#owner
+    const generation = this.link?.generation
+    const previous = this.#previous()
+    const loss = lossOf(previous, this.#origin, generation)
+    this.#reset = loss?.reason
+    const remaining = this.#remaining(timeoutMs)
+    if (this.#resident && this.#fresh) {
+      return send(deadlineMs, { timeout_ms: remaining, fresh: true })
+    }
+    if (owner === undefined || !this.#resident || !this.#bash || generation === undefined) {
+      const result = await send(
+        deadlineMs,
+        remaining === timeoutMs ? undefined : { timeout_ms: remaining },
+      )
+      // An explicit one-shot invocation can acknowledge a loss on a downgraded
+      // connection without inventing a new persistent session there.
+      if (previous !== undefined && owner?.routes.get(this.#origin.target) === previous) {
+        releaseSession(owner, previous, this.#linkFor)
+        owner.routes.delete(this.#origin.target)
+      }
+      return result
+    }
+    const { nodeId, registration, target } = this.#origin
+    const route =
+      previous?.lost === undefined &&
+      previous?.nodeId === nodeId &&
+      previous.generation === generation &&
+      previous.registration === registration
+        ? previous
+        : { nodeId, generation, registration, rebuilding: loss, known: false }
+    if (route !== previous) {
+      if (previous !== undefined) releaseSession(owner, previous, this.#linkFor)
+      owner.routes.set(target, route)
+    }
+    const session = (route.session ??= crypto.randomUUID())
+    const rememberReset = (reset: Reset) => {
+      // An answer from an old link cannot retire a newer binding's work.
+      if (owner.routes.get(target) === route) (owner.resets ??= new Map()).set(target, reset)
+    }
+    try {
+      const result = await send(deadlineMs, { timeout_ms: remaining, session })
+      if (isRecord(result) && isRecord(result.session)) {
+        route.known = true
+        const reason =
+          typeof result.session.reset === 'string' ? result.session.reset : route.rebuilding?.reason
+        if (reason !== undefined) rememberReset({ reason })
+        route.rebuilding = undefined
+      }
+      return result
+    } catch (error) {
+      if (isSigilError(error)) {
+        if (error.delivery === 'sent') {
+          const reset = { reason: 'the previous command did not return a completion' }
+          route.known = true
+          route.lost = reset
+          rememberReset(reset)
+          releaseSession(owner, route, this.#linkFor)
+        }
+        const data = error.delivery === 'answered' && isRecord(error.data) ? error.data : undefined
+        const state = isRecord(data?.session) ? data.session : undefined
+        const reason =
+          typeof state?.reset === 'string'
+            ? state.reset
+            : data?.reason === REASON_SHELL_STATE_LOST
+              ? typeof data.reset === 'string'
+                ? data.reset
+                : 'the node discarded the retained shell'
+              : undefined
+        if (reason !== undefined && route.rebuilding === undefined) {
+          route.known = true
+          const workdir = typeof state?.workdir === 'string' ? state.workdir : undefined
+          const reset = { reason, workdir }
+          route.rebuilding = reset
+          rememberReset(reset)
+        }
+      }
+      throw error
+    }
+  }
+}
+
+/** Agent incarnation ownership is separate from the user-visible, reusable Agent id. */
+export class ShellSessions {
+  readonly #owners = new Map<string, Owner>()
+  readonly #lost = new WeakMap<object, Map<string, Route>>()
+  readonly #linkFor?: LinkFor
+  #closed = false
+
+  constructor(linkFor?: LinkFor) {
+    this.#linkFor = linkFor
+  }
+
+  claim(id: string, instance: object): void {
+    if (this.#closed || this.#linkFor === undefined || this.#owners.get(id)?.instance === instance)
+      return
+    this.release(id)
+    const routes = this.#lost.get(instance) ?? new Map()
+    this.#lost.delete(instance)
+    this.#owners.set(id, {
+      id,
+      instance,
+      routes,
+      lanes: new Map(),
+      stop: new AbortController(),
+    })
+  }
+
+  release(id: string, instance?: object): void {
+    const owner = this.#owners.get(id)
+    if (owner === undefined || (instance !== undefined && owner.instance !== instance)) return
+    this.#owners.delete(id)
+    owner.stop.abort()
+    const lost = new Map<string, Route>()
+    const retired = { reason: 'the Agent shell authority ended' }
+    for (const [target, route] of owner.routes) {
+      releaseSession(owner, route, this.#linkFor)
+      if (route.known || route.rebuilding !== undefined)
+        lost.set(target, { ...route, lost: retired })
+    }
+    if (lost.size > 0) this.#lost.set(owner.instance, lost)
+  }
+
+  close(): void {
+    this.#closed = true
+    for (const id of this.#owners.keys()) this.release(id)
+  }
+
+  capture(call: CallContext): AdmitShell {
+    const owner = this.#owners.get(call.agentId)
+    return (origin, args) => {
+      if (this.#linkFor !== undefined) {
+        if (
+          owner === undefined ||
+          owner.instance !== call.agentInstance ||
+          owner.stop.signal.aborted
+        )
+          throw revoked()
+        owner.log ??= call.log
+      }
+      return new ShellInvocation(call, origin, args, owner, this.#linkFor)
+    }
+  }
+}

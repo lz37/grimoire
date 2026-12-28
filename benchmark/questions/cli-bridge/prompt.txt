@@ -1,6 +1,6 @@
 Open `/work` on node `bench` as `ws:lab`. The project has two language servers and a workspace MCP ownership service configured in `.lsp.json` and `.mcp.json`.
 
-Find every code reference to the exported constant `OWNER_KEY` declared in `src/registry.mjs` at line 1, column 14. Start the language server tracking with `lsp_diagnostics`, ask `lsp_references` at that position, read each referenced line, and call the workspace MCP server `owner`'s tool `owner` with `{"text": "<exact line content>"}` to obtain the owning team. You may use the direct tools or the shell command bridge (`toolcall`) injected in a workspace shell; keep one path. One configured language server may time out or return an error; keep the complete results from the others.
+Find every code reference to the exported constant `OWNER_KEY` declared in `src/registry.mjs` at line 1, column 14. Start the language server tracking with `lsp_diagnostics`, ask `lsp_references` at that position, read each referenced line, and call the workspace MCP server `owner`'s tool `owner` with `{"text": "<exact line content>"}` to obtain the owning team. You may use the direct tools or the shell command bridge (`targetcall`) injected in a workspace shell; keep one path. One configured language server may time out or return an error; keep the complete results from the others.
 
 Write `/work/impact.json` as JSON:
 

@@ -10,6 +10,8 @@ import {
   CoreError,
   createArcanist,
   createMemoryRuntime,
+  createResourceCatalog,
+  createScopedResourceOperations,
   registerAgentInstance,
   releaseAgentInstance,
 } from 'arcanist'
@@ -49,6 +51,7 @@ import { attachAgentAccessStorage, DurableAgentAccessStore } from '#dsh-grimoire
 import { ensureStorageDomains, storageGlobalStore } from '#dsh-grimoire/storage/global'
 import { attachReleaseStorage, DurableReleaseStore } from '#dsh-grimoire/storage/releases'
 import { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
+import { installExplorer } from '#dsh-grimoire/web/host'
 
 import type { Context, Logger } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -634,16 +637,19 @@ function installMcpConfigUpdates(
     const { mcp: _initial, ...initial } = config ?? Config({})
     if (!isDeepStrictEqual(initial, settings)) return next()
     const runtime = await mcpStarted
-    if (!active || !runtime.observeConfig(mcp).length) return
-    clearTimeout(timer)
-    timer = setTimeout(() => configChanged({ kind: 'global' }, runtime.pendingConfig()), 100)
-    timer.unref()
+    if (active && runtime.observeConfig(mcp).length) {
+      clearTimeout(timer)
+      timer = setTimeout(() => configChanged({ kind: 'global' }, runtime.pendingConfig()), 100)
+      timer.unref()
+    }
+    return undefined
   })
 }
 
 interface ArcanistParts {
   readonly arcanist: Arcanist
   readonly memory?: MemoryRuntime
+  readonly releaseMode: (agentId: string) => void
   readonly lspAdvice: LspAdvice
   readonly contextPush: ContextPush
 }
@@ -767,16 +773,47 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
     ...ports,
     memory,
     codeMode: (call, input) => kernels.run(call, input),
-    shellCommands: (call, scope) => commands.open(call, scope),
+    shellLink: (nodeId) => hub.linkFor(nodeId),
+    shellCommands: (call, scope, background) => {
+      const { agentId, agentInstance } = call
+      const id = SessionId(agentId)
+      const grant = host.modeAgents.get(agentId)
+      return commands.open(
+        call,
+        scope,
+        background,
+        () =>
+          agentInstance !== undefined &&
+          grant !== undefined &&
+          ctx.agents.get(id) === agentInstance &&
+          host.modeAgents.get(agentId) === grant,
+      )
+    },
   })
   const kernels = new KernelPool(arcanist, limits, host.results)
-  const commands = new ShellCommands(arcanist, hub, limits.concurrency)
-  disposeHooks.add((owner) => {
+  const commands = new ShellCommands(arcanist, hub, limits.concurrency, (options) => {
+    const operations = createScopedResourceOperations({ core: arcanist, ports, ...options })
+    return {
+      catalog: createResourceCatalog(operations),
+      checkResourcePath: (source, path, signal) =>
+        operations.checkResourcePath(source, path, signal),
+    }
+  })
+  host.agentCreated.add((agent) => commands.retire(String(agent.id)))
+  ctx.on('agent/disposed', ({ agent }) => {
+    commands.retire(String(agent.id), agent)
+  })
+  const explorer = installExplorer({ ...host, core: arcanist, ports })
+  const releaseMode = (owner: string) => {
+    explorer.release(owner)
+    arcanist.releaseShellAgent(owner)
     memory?.release(owner)
     kernels.remove(owner)
-    commands.remove(owner)
-  })
+    commands.retire(owner)
+  }
+  disposeHooks.add(releaseMode)
   ctx.effect(() => () => {
+    arcanist.disposeShellAgents()
     commands.dispose()
     kernels.dispose()
   })
@@ -799,6 +836,9 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
       .catch(() => undefined)
     if (signal.aborted || host.modeAgents.get(id) !== grant) return decision
     if (recalled !== undefined) extra.push(recallMessage(recalled))
+    const environment = await explorer.stageNotice(agent, signal)
+    if (signal.aborted || host.modeAgents.get(id) !== grant) return decision
+    if (environment !== undefined) extra.push(environment)
     const notice = kernels.takeNotice(id)
     if (notice)
       extra.push(
@@ -813,13 +853,13 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
     arcanist.forgetWorkspace(nodeId, workspace, registration)
   }
   releases.onReleased(releaseMirror)
-  return { arcanist, lspAdvice, contextPush, memory }
+  return { arcanist, lspAdvice, contextPush, memory, releaseMode }
 }
 
 /** Publish the host plane's one service to the preset-scoped mode plane. */
 function installHostSurface(
   host: Host,
-  { arcanist, memory }: ArcanistParts,
+  { arcanist, memory, releaseMode }: ArcanistParts,
   subagentTool: ToolDefinition,
 ): void {
   const { ctx, toolErrors, modeAgents, agentCreated, agentPresetChanged, agentDisposed } = host
@@ -829,12 +869,17 @@ function installHostSurface(
     subagentTool,
     errorBoundary: toolErrors,
     memoryRole: (agentId) => memory?.role(agentId) ?? 'off',
-    claimModeAgent: (agentId) => {
-      modeAgents.set(agentId, Symbol())
+    claimModeAgent: (agent) => {
+      const agentId = String(agent.id)
+      const grant = Symbol()
+      modeAgents.set(agentId, grant)
+      arcanist.claimShellAgent(agentId, agent)
       memory?.claim(agentId)
-    },
-    releaseModeAgent: (agentId) => {
-      if (modeAgents.delete(agentId)) memory?.release(agentId)
+      return () => {
+        if (modeAgents.get(agentId) !== grant) return
+        modeAgents.delete(agentId)
+        releaseMode(agentId)
+      }
     },
     isModeAgent: (agentId) => modeAgents.has(agentId),
     listAgents: () => ctx.agents.list(),
@@ -1030,6 +1075,7 @@ function installAgentPlane(host: Host, arcanist: Arcanist): void {
   })
 
   ctx.on('agent/disposed', ({ agent }) => {
+    arcanist.releaseShellAgent(String(agent.id), agent)
     sessionListeners.get(agent)?.()
     sessionListeners.delete(agent)
     releaseAgentInstance(

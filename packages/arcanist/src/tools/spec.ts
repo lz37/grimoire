@@ -64,8 +64,6 @@ export interface CallContext {
     readonly budget?: ProgramBudget
     /** A reused receiver must still address its original resource. */
     readonly pin?: (origin: Origin) => void
-    /** Check the originating shell as well as the called resource after waiting. */
-    readonly checkOrigin?: () => void
   }
   /** Recheck the host's captured authority before queued work can dispatch. */
   readonly checkOrigin?: () => void
