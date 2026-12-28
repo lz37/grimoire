@@ -1,5 +1,6 @@
 import path from 'node:path'
 
+import { PACKAGE_ROOT } from '../../harness/context.ts'
 import { isResultPath, parseFinishedJobNotice } from '../../harness/result-hints.ts'
 import { correlatedResults, messageText } from '../../harness/scripted.ts'
 import { lastMessages } from '../../harness/surface.ts'
@@ -10,7 +11,8 @@ import type { Scenario } from '../scenario.ts'
 
 const task = 'Inspect the scoped background task.'
 const id = 's13-delegation'
-const target = 'ws:proj'
+const workspace = 'proj'
+const target = `ws:${workspace}`
 const node = `node:${NODES.a.alias}`
 
 const startedId = (call?: { content: string }) =>
@@ -21,17 +23,20 @@ export const s13Delegation: Scenario = {
   id,
   task: 'delegate one workspace without granting node access',
   nodes: ['a'],
+  transforms: path.join(PACKAGE_ROOT, 'src', 'mode', 'delegation-transforms.ts'),
   steps: [
     { tool: 'get_default_target', args: {} },
     { tool: 'node_ls' },
-    { tool: 'ws_open', args: { target: '$NODE_TARGET', path: ROOT_A, name: 'proj' } },
+    { tool: 'ws_open', args: { target: '$NODE_TARGET', path: ROOT_A, name: workspace } },
+    { transform: 'startNoticeBarrier' },
     {
-      tool: 'subagent',
-      args: {
+      transform: 'delegateWithNoticeBarrier',
+      input: {
         description: 'Read workspace job output',
         prompt: task,
-        default_target: '$OPEN_TARGET',
-        permissions: { allow: ['$OPEN_TARGET'] },
+        // The latest receipt now belongs to the barrier job, not ws_open.
+        default_target: target,
+        permissions: { allow: [target] },
       },
     },
     { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout: 15000 } },
@@ -67,9 +72,7 @@ export const s13Delegation: Scenario = {
       },
       { tool: 'read', args: '$FINISHED_JOB' },
       { tool: 'job_kill', args: { id: '$GUARD_ID' } },
-      // Cancellation only requests a stop. Settle the guard before the child's
-      // final answer so its own completion notice cannot start a second turn.
-      { tool: 'wait', args: { jobs: [{ id: '$GUARD_ID' }], timeout: 6000 } },
+      { transform: 'waitForGuardNotice' },
       { tool: 'job_ls', args: {} },
       { text: 'Child completed its scoped read.' },
     ],
@@ -83,7 +86,7 @@ export const s13Delegation: Scenario = {
         .map(messageText)
         .join('\n')
       const callsOf = (tool: string) => calls.filter((call) => call.tool === tool)
-      return { calls, callsOf, text }
+      return { calls, callsOf, messages, text }
     }
     const child = read(true)
     const parent = read(false)
@@ -106,9 +109,15 @@ export const s13Delegation: Scenario = {
       (call) => call.tool === 'read' && call.args.target === node,
     )
     const deniedMemory = child.callsOf('recall').find(({ args }) => args.target === node)
+    const barrier = startedId(parent.callsOf('shell')[0])
     const shells = child.callsOf('shell')
     const guard = startedId(shells[0])
     const job = startedId(shells[1])
+    const guardNotice = `[job finished] job ${guard} finished`
+    const guardNotices = child.messages
+      .filter(({ role }) => role === 'user')
+      .map(messageText)
+      .filter((text) => text.startsWith(guardNotice))
     const resultRead = child.calls.find(
       (call) => call.tool === 'read' && call.args.target === 'result',
     )
@@ -121,6 +130,7 @@ export const s13Delegation: Scenario = {
       ),
     )
     const pending = child.text.split('\n').find((line) => line.startsWith('pending jobs:'))
+    const listedJobs = child.callsOf('job_ls')[0]?.content
     return [
       [
         parentIsolated &&
@@ -182,9 +192,15 @@ export const s13Delegation: Scenario = {
         'only the child receives the job notice once',
       ],
       [
+        barrier !== undefined && listedJobs?.includes(`| ${barrier} | running |`),
+        'the parent-owned notice barrier stays pending until the child answers',
+      ],
+      [
         guard !== undefined &&
-          child.callsOf('job_ls')[0]?.content.includes(`| ${guard} | killed |`) === true &&
-          child.text.split(`[job finished] job ${guard} finished`).length === 2,
+          listedJobs?.includes(`| ${guard} | killed |`) &&
+          guardNotices.length === 1 &&
+          guardNotices[0].startsWith(`${guardNotice} (killed,`) &&
+          child.text.split(guardNotice).length === 2,
         'the cancelled guard settles and delivers exactly one notice before the final answer',
       ],
       [
