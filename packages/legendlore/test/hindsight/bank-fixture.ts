@@ -1,0 +1,280 @@
+import { randomUUID } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { afterEach, assert } from 'vitest'
+
+import { createMemoryService } from '#legendlore/index'
+
+import { list, loopback, reply } from './http-fixture.js'
+
+import type { ServerResponse } from 'node:http'
+
+import type { LegendContext, MemoryResult, MemoryService } from '#legendlore/index'
+
+import type { Request } from './http-fixture.js'
+
+export const BANKS = '/v1/default/banks'
+export const LEGACY_BANK = 'test-bank'
+export const REVISION = '2026-06-04T10:01:02.123450+00:00'
+export const REFRESHED = '2026-06-04T10:01:03.123450+00:00'
+const REVISION_KEY = 'grimoire_legend_revision'
+
+type Source = { id: string; revision: string }
+type Fact = {
+  id: string
+  text: string
+  fact_type: 'world'
+  document_id: string
+  metadata: Record<string, string>
+  tags: string[]
+  state: 'valid' | 'invalidated'
+  updated_at: string
+  edited_at?: string
+}
+type Bank = { name: string; facts: Map<string, Fact>; operations: Set<string> }
+
+function bank(name: string): Bank {
+  return { name, facts: new Map(), operations: new Set() }
+}
+
+const resources: Array<() => void | Promise<void>> = []
+afterEach(async () => {
+  for (const close of resources.splice(0).reverse()) {
+    // oxlint-disable-next-line no-await-in-loop -- Close stores and listener before deleting fixtures.
+    await close()
+  }
+})
+
+export function directory(): string {
+  const path = mkdtempSync(join(tmpdir(), 'legend-owned-bank-'))
+  resources.push(() => rmSync(path, { recursive: true, force: true }))
+  return path
+}
+
+export function context(overrides: Partial<LegendContext> = {}): LegendContext {
+  return {
+    space: 'private-project-identity',
+    binding: 'left-machine/work/private-project',
+    canWrite: true,
+    signal: new AbortController().signal,
+    check: () => {},
+    verify: async () => {},
+    ...overrides,
+  }
+}
+
+export function receipt(result: MemoryResult): Source {
+  assert(result.id && result.revision, 'expected a memory receipt')
+  return { id: result.id, revision: result.revision }
+}
+
+function field(input: unknown, key: string): unknown {
+  return input !== null && typeof input === 'object' && key in input
+    ? (input as Record<string, unknown>)[key]
+    : undefined
+}
+
+export async function fixture() {
+  const banks = new Map([[LEGACY_BANK, bank(LEGACY_BANK)]])
+  const aliases = new Map<string, string>()
+  const retained: Array<{ bankId: string; sourceId: string; operationId: string }> = []
+  const deleted: string[] = []
+  const controls: {
+    before?: (request: Request, response: ServerResponse) => boolean
+    loseRetain?: boolean
+    failDelete?: boolean
+  } = {}
+  const http = await loopback((req, res) => {
+    if (controls.before?.(req, res)) return
+    if (req.url.pathname === BANKS && req.method === 'GET') {
+      const q = req.url.searchParams.get('q') ?? ''
+      const limit = Number(req.url.searchParams.get('limit'))
+      const offset = Number(req.url.searchParams.get('offset'))
+      const found = [...banks].flatMap(([bankId, data]) => {
+        const matched = [...aliases].filter(
+          ([alias, target]) => target === bankId && alias.includes(q),
+        )
+        return bankId.includes(q) || data.name.includes(q) || matched.length > 0
+          ? [{ bank_id: bankId, name: data.name, matched_aliases: matched.map(([alias]) => alias) }]
+          : []
+      })
+      reply(res, { banks: found.slice(offset, offset + limit), total: found.length, offset, limit })
+      return
+    }
+    const [, named, route = ''] =
+      /^\/v1\/default\/banks\/([^/]+)(.*)$/u.exec(req.url.pathname) ?? []
+    const bankId = aliases.get(named) ?? named
+    const entry = banks.get(bankId)
+    if (req.method === 'PUT' && !route && bankId) {
+      const name = field(req.body, 'name')
+      assert(typeof name === 'string')
+      const value = entry ?? bank(name)
+      value.name = name
+      banks.set(bankId, value)
+      reply(res, { bank_id: bankId, name })
+      return
+    }
+    if (!entry) {
+      reply(res, {}, 404)
+      return
+    }
+    if (req.method === 'GET' && route === '/config') {
+      reply(res, { bank_id: bankId, config: { store_document_text: false }, overrides: {} })
+      return
+    }
+    const tags = req.url.searchParams.getAll('tags')
+    const bodyTags = field(req.body, 'tags')
+    if (Array.isArray(bodyTags)) tags.push(...bodyTags)
+    const scoped = () =>
+      [...entry.facts.values()].filter(
+        (row) => row.tags.length === 1 && tags.length === 1 && row.tags[0] === tags[0],
+      )
+    if (req.method === 'POST' && route === '/memories') {
+      const operationId = field(req.body, 'operation_id')
+      const items = field(req.body, 'items')
+      assert(typeof operationId === 'string' && Array.isArray(items) && items.length === 1)
+      const input: unknown = items[0]
+      const sourceId = field(input, 'document_id')
+      const revision = field(field(input, 'metadata'), REVISION_KEY)
+      const content = field(input, 'content')
+      const inputTags = field(input, 'tags')
+      assert(
+        typeof sourceId === 'string' && typeof revision === 'string' && typeof content === 'string',
+      )
+      assert(Array.isArray(inputTags) && inputTags.length === 1 && typeof inputTags[0] === 'string')
+      const fact: Fact = {
+        id: randomUUID(),
+        text: content,
+        fact_type: 'world',
+        document_id: sourceId,
+        metadata: { [REVISION_KEY]: revision },
+        tags: [inputTags[0]],
+        state: 'valid',
+        updated_at: REVISION,
+      }
+      entry.facts.set(fact.id, fact)
+      entry.operations.add(operationId)
+      retained.push({ bankId, sourceId, operationId })
+      if (controls.loseRetain) {
+        controls.loseRetain = false
+        res.destroy()
+      } else {
+        reply(res, {
+          success: true,
+          bank_id: bankId,
+          async: true,
+          items_count: 1,
+          operation_id: operationId,
+        })
+      }
+      return
+    }
+    if (req.method === 'POST' && route === '/memories/recall') {
+      reply(res, {
+        results: scoped()
+          .filter((row) => row.state === 'valid')
+          .map((row) => ({ ...row, type: row.fact_type })),
+      })
+      return
+    }
+    if (req.method === 'GET' && route === '/memories/list') {
+      const state = req.url.searchParams.get('state')
+      const id = req.url.searchParams.get('document_id')
+      list(
+        req,
+        res,
+        scoped().filter((row) => row.state === state && (id === null || row.document_id === id)),
+      )
+      return
+    }
+    if (req.method === 'GET' && route.startsWith('/operations/')) {
+      const operationId = route.slice('/operations/'.length)
+      reply(res, {
+        operation_id: operationId,
+        operation_type: 'retain',
+        status: entry.operations.has(operationId) ? 'completed' : 'not_found',
+      })
+      return
+    }
+    if (req.method === 'GET' && route === '/documents') {
+      const q = req.url.searchParams.get('q')
+      list(
+        req,
+        res,
+        scoped()
+          .filter((fact) => q === null || fact.document_id === q)
+          .map((fact) => ({
+            id: fact.document_id,
+            bank_id: bankId,
+            tags: fact.tags,
+            document_metadata: fact.metadata,
+            memory_unit_count: 1,
+          })),
+      )
+      return
+    }
+    if (req.method === 'DELETE' && route.startsWith('/documents/')) {
+      if (controls.failDelete) {
+        reply(res, {}, 503)
+        return
+      }
+      const id = route.slice('/documents/'.length)
+      let removed = 0
+      for (const fact of entry.facts.values()) {
+        if (fact.document_id === id && entry.facts.delete(fact.id)) removed++
+      }
+      deleted.push(id)
+      reply(res, { success: true, document_id: id, memory_units_deleted: removed })
+      return
+    }
+    if (req.method === 'PATCH' && route.startsWith('/memories/')) {
+      const fact = entry.facts.get(route.slice('/memories/'.length))
+      assert(fact !== undefined)
+      const edit = field(req.body, 'text')
+      if (typeof edit === 'string') {
+        fact.text = edit
+        fact.updated_at = REFRESHED
+        fact.edited_at = REFRESHED
+      } else {
+        assert(field(req.body, 'state') === 'invalidated')
+        fact.state = 'invalidated'
+      }
+      reply(res, { ...fact, type: fact.fact_type })
+      return
+    }
+    if (req.method === 'GET' && route === '/directives') {
+      list(req, res, [])
+      return
+    }
+    reply(res, {}, 404)
+  })
+  resources.push(http.close)
+  const open = (
+    path: string,
+    config: {
+      bankMode?: 'per-space' | 'shared'
+      apiKey?: string
+      fallback?: boolean
+      rawlessBankGuard?: boolean
+    } = {},
+  ): MemoryService => {
+    const { bankMode = 'per-space', apiKey, fallback = false, rawlessBankGuard } = config
+    const service = createMemoryService(path, {
+      provider: 'hindsight',
+      fallback,
+      options: {
+        url: http.url,
+        bank: LEGACY_BANK,
+        bankMode,
+        apiKey,
+        singleTagGuard: true,
+        rawlessBankGuard,
+      },
+    })
+    resources.push(() => service.close())
+    return service
+  }
+  return { ...http, open, banks, aliases, controls, retained, deleted, bank }
+}

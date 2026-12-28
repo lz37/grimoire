@@ -384,7 +384,16 @@ describe('host memory', () => {
   )
 
   it('can disable local automatic recall without disabling explicit reads and writes', async () => {
-    host = await startPlugin({ trusted: [], memory: { autoRecall: false, options: {} } })
+    host = await startPlugin({
+      trusted: [],
+      memory: {
+        autoRecall: false,
+        rootRecall: 'reflect',
+        childRecall: 'reflect',
+        mentalModels: true,
+        options: {},
+      },
+    })
     const agent = host.createAgent('root')
     const retained = await call(agent, 'retain', { target: 'global', text: 'orchard memo' })
     expect(retained.isError).toBe(false)
@@ -394,6 +403,55 @@ describe('host memory', () => {
     expect((await call(agent, 'recall', { target: 'global' })).value.items).toMatchObject([
       { text: 'orchard memo' },
     ])
+  })
+
+  it('keeps the root automatic context on Global while a child recalls its granted node', async () => {
+    const keys = keypair()
+    const row = { permissions: { allow: ['node:alpha'] } }
+    const { storageDomain, attached } = managedStorage(new Map([['child', row]]))
+    host = await startPlugin({
+      trusted: [{ name: 'alpha', key: keys.publicKey }],
+      services: { storageDomain },
+      memory: {
+        rootRecall: 'reflect',
+        childRecall: 'reflect',
+        mentalModels: true,
+        options: {},
+      },
+    })
+    await attached
+    const root = host.createAgent('root')
+    const child = host.createAgent('child', {
+      session: sessionFixture(
+        buildSessionHeader(SessionId('child'), {
+          origin: 'subagent',
+          parentSession: SessionId(root.id),
+        }),
+      ),
+    })
+    const node = connectFakeNode({
+      url: host.url,
+      keys,
+      name: 'alpha',
+      nodeId: 'memory-node',
+    })
+    try {
+      await node.welcome
+      expect(
+        (await call(root, 'retain', { target: 'node:alpha', text: 'orchard node fact' })).isError,
+      ).toBe(false)
+      expect(
+        (await call(root, 'retain', { target: 'global', text: 'orchard global fact' })).isError,
+      ).toBe(false)
+      const rootContext = await step(root, 'orchard')
+      expect(rootContext).toContain('orchard global fact')
+      expect(rootContext).not.toContain('orchard node fact')
+      const childContext = await step(child, 'orchard')
+      expect(childContext).toContain('orchard node fact')
+      expect(childContext).not.toContain('orchard global fact')
+    } finally {
+      node.close()
+    }
   })
 
   it('does not advertise or read memory when the host explicitly disables it', async () => {

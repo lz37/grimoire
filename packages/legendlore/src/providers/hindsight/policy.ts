@@ -3,6 +3,8 @@ import { createClient, sdk } from '@vectorize-io/hindsight-client'
 import { ProviderError } from '#legendlore/common/remote'
 import { pathSegment } from '#legendlore/providers/hindsight/config'
 
+import type { Client } from '@vectorize-io/hindsight-client'
+
 import type { RemoteScope } from '#legendlore/common/remote'
 import type { HindsightConnection } from '#legendlore/providers/hindsight/config'
 
@@ -62,7 +64,26 @@ function unavailable(): ProviderError {
   )
 }
 
-export function configureHindsight(options: HindsightConnection) {
+type SdkCall = { client: Client; throwOnError: true; fetch: typeof fetch }
+type CheckedCall = SdkCall & { signal?: AbortSignal; responseValidator: () => Promise<void> }
+interface ProvisionFence {
+  reserve(): void
+  releaseUnsent(): void
+}
+export type HindsightSession = {
+  read: CheckedCall
+  write: SdkCall
+  provision(fence?: ProvisionFence): CheckedCall
+  probe: CheckedCall
+  signal: AbortSignal
+  tag: string
+  observations: boolean
+  rawlessBankGuard: boolean
+}
+
+export function configureHindsight(
+  options: HindsightConnection,
+): (scope: RemoteScope) => Promise<HindsightSession> {
   const url = URL.parse(options.url)
   if (
     url === null ||
@@ -115,18 +136,20 @@ export function configureHindsight(options: HindsightConnection) {
     // The SDK prepares the request asynchronously. Check the durable claim at
     // dispatch, not during serialization. Recall is also a POST, but read-only.
     const dispatch =
-      (write: boolean): typeof fetch =>
+      (mode: 'read' | 'write' | 'provision', fence?: ProvisionFence): typeof fetch =>
       async (request, init) => {
-        if (write) await scope.verify()
+        if (mode !== 'read') await scope.verify()
         check()
         if (deadline.aborted) throw unavailable()
-        if (write) scope.beforeWrite?.()
+        if (mode === 'write') scope.beforeWrite?.()
+        fence?.reserve()
         try {
           return await fetch(request, init)
         } catch (error) {
-          if (!write) scope.signal.throwIfAborted()
           const fault = networkFault(error)
-          if (write && (signal.aborted || fault !== 'unsent')) throw unknownWrite()
+          if (fault === 'unsent') fence?.releaseUnsent()
+          if (mode !== 'write') scope.signal.throwIfAborted()
+          if (mode === 'write' && (signal.aborted || fault !== 'unsent')) throw unknownWrite()
           if (deadline.aborted || fault) throw unavailable()
           throw new ProviderError(
             'rejected',
@@ -137,16 +160,25 @@ export function configureHindsight(options: HindsightConnection) {
     const read = {
       client,
       throwOnError: true as const,
-      fetch: dispatch(false),
+      fetch: dispatch('read'),
       responseValidator: async () => check(),
     }
-    const write = { client, throwOnError: true as const, fetch: dispatch(true) }
+    const write = { client, throwOnError: true as const, fetch: dispatch('write') }
+    // Bank creation can affect an empty bank, not the source's dispatch claim.
+    const provision = (fence?: ProvisionFence): CheckedCall => ({
+      ...read,
+      fetch: dispatch('provision', fence),
+    })
+    const probe = { ...read, fetch: dispatch('read') }
     client.interceptors.response.use(async (response, _, request) => {
       if (response.ok) return response
       // Never decode diagnostics that may echo the authorization header or the query.
       await response.body?.cancel().catch(() => undefined)
       const mutation = request.fetch === write.fetch
       if (!mutation) scope.signal.throwIfAborted()
+      if (request.fetch === probe.fetch && response.status === 404) {
+        throw new ProviderError('not_found', 'Hindsight bank was not found')
+      }
       throw httpFailure(response.status, mutation)
     })
     client.interceptors.error.use((error, response, _, request) => {
@@ -155,6 +187,7 @@ export function configureHindsight(options: HindsightConnection) {
       if (!response?.ok) return error
       if (request.fetch === write.fetch) return unknownWrite()
       scope.signal.throwIfAborted()
+      if (request.signal !== signal) request.signal?.throwIfAborted()
       if (deadline.aborted || networkFault(error)) return unavailable()
       return error instanceof SyntaxError
         ? new ProviderError('contract', 'Hindsight returned invalid JSON')
@@ -174,8 +207,15 @@ export function configureHindsight(options: HindsightConnection) {
         'Hindsight observations require the deployment single-tag guard or must be disabled',
       )
     }
-    return { read, write, tag: scope.key, observations }
+    return {
+      read,
+      write,
+      provision,
+      probe,
+      signal,
+      tag: scope.key,
+      observations,
+      rawlessBankGuard: options.rawlessBankGuard === true,
+    }
   }
 }
-
-export type HindsightSession = Awaited<ReturnType<ReturnType<typeof configureHindsight>>>

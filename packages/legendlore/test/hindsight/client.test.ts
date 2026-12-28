@@ -1,5 +1,4 @@
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -8,10 +7,14 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { createMemoryService, MemoryError } from '#legendlore/index'
 import { HindsightClient } from '#legendlore/providers/hindsight/client'
 
+import { FEATURES, list, loopback, reply } from './http-fixture.js'
+
 import type { ServerResponse } from 'node:http'
 
 import type { RemoteReference, RemoteScope, SourceVersion } from '#legendlore/common/remote'
 import type { MemoryService } from '#legendlore/index'
+
+import type { Handler, Request } from './http-fixture.js'
 
 // Wire fixtures use Hindsight's public v1.3.0 REST schema, not a fake provider client.
 const API = '/v1/default/banks/test-bank'
@@ -32,91 +35,24 @@ function scope(tag = TAG, signal = new AbortController().signal): RemoteScope {
   return { key: tag, signal, check: () => undefined, verify: async () => undefined }
 }
 
-type Request = { method: string; url: URL; body: unknown; authorization: string | undefined }
-type Handler = (request: Request, response: ServerResponse) => void
 const stops: Array<() => Promise<void>> = []
 
 afterEach(async () => {
   await Promise.all(stops.splice(0).map((stop) => stop()))
 })
 
-const FEATURES = {
-  observations: true,
-  mcp: false,
-  worker: true,
-  bank_config_api: false,
-  bank_llm_health: false,
-  file_upload_api: false,
-  document_export_api: false,
-  document_import_api: false,
-  knowledge_banks: false,
-  audit_log: false,
-  llm_trace: false,
-  store_document_text: true,
-}
-
-async function listen(
-  handle: Handler,
-  version: () => unknown = () => '1.3.0',
-  features: () => unknown = () => FEATURES,
-) {
-  const requests: Request[] = []
-  const server = createServer((req, res) => {
-    req.setEncoding('utf8')
-    let data = ''
-    req.on('data', (chunk: string) => {
-      data += chunk
-    })
-    req.on('end', () => {
-      if (req.url === undefined || req.method === undefined) {
-        res.writeHead(400).end()
-        return
-      }
-      const url = new URL(req.url, 'http://127.0.0.1')
-      const body: unknown = data === '' ? undefined : JSON.parse(data)
-      const request = { url, method: req.method, body, authorization: req.headers.authorization }
-      requests.push(request)
-      if (url.pathname === '/version' && request.method === 'GET') {
-        reply(res, { api_version: version(), features: features() })
-      } else handle(request, res)
-    })
-  })
-  const ready = Promise.withResolvers<void>()
-  server.once('error', ready.reject)
-  server.listen(0, '127.0.0.1', ready.resolve)
-  await ready.promise
-  const address = server.address()
-  if (address === null || typeof address === 'string')
-    throw new Error('fixture listener is unavailable')
-  let closing: Promise<void> | undefined
-  const close = () => {
-    if (closing !== undefined) return closing
-    const closed = Promise.withResolvers<void>()
-    closing = closed.promise
-    server.close(() => closed.resolve())
-    server.closeAllConnections()
-    return closing
-  }
-  stops.push(close)
-  const url = `http://127.0.0.1:${address.port}`
+async function listen(handle: Handler, version?: () => unknown, features?: () => unknown) {
+  const fixture = await loopback(handle, version, features)
+  stops.push(fixture.close)
   const client = (timeoutMs?: number) =>
-    new HindsightClient({ url, bank: 'test-bank', apiKey: AUTH, timeoutMs, singleTagGuard: true })
-  return { url, client, requests, close }
-}
-
-function reply(response: ServerResponse, body: unknown, status = 200): void {
-  response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
-}
-
-function list(request: Request, response: ServerResponse, entries: unknown[]): void {
-  const offset = Number(request.url.searchParams.get('offset'))
-  const limit = Number(request.url.searchParams.get('limit'))
-  reply(response, {
-    items: entries.slice(offset, offset + limit),
-    total: entries.length,
-    offset,
-    limit,
-  })
+    new HindsightClient({
+      url: fixture.url,
+      bank: 'test-bank',
+      apiKey: AUTH,
+      timeoutMs,
+      singleTagGuard: true,
+    })
+  return { ...fixture, client }
 }
 
 function unavailableRoute(_request: Request, response: ServerResponse): void {
@@ -177,7 +113,9 @@ describe('configured memory service', () => {
         { options },
         { provider: 'hindsight' },
         { provider: 'hindsight', options: { ...options, bank: '../invalid' } },
+        { provider: 'hindsight', options: { ...options, bankMode: 'unknown' } },
         { provider: 'hindsight', options: { ...options, singleTagGuard: 'false' } },
+        { provider: 'hindsight', options: { ...options, rawlessBankGuard: 'true' } },
         { provider: 'hindsight', options: { ...options, fallback: false } },
       ]) {
         expect(() => createMemoryService(directory, config)).toThrow(MemoryError)

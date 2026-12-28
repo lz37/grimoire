@@ -144,6 +144,9 @@ def hindsight_env():
         "WORKER_MAX_RETRIES": "1",
         "WORKER_TASK_RETRY_BACKOFF_SECONDS": "2",
         "ENABLE_OBSERVATIONS": "true",
+        # Enhanced recall must be attributable to live facts, not retained raw chunks.
+        "STORE_DOCUMENT_TEXT": "false",
+        "RECALL_INCLUDE_CHUNKS": "false",
         "RETAIN_CHUNK_SIZE": "1500",
         "RETAIN_BATCH_TOKENS": "4096",
         "RETAIN_MAX_COMPLETION_TOKENS": "2048",

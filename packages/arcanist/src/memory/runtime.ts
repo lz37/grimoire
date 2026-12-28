@@ -26,12 +26,25 @@ export interface MemoryConfig extends MemoryOptions {
   readonly enabled?: boolean
   readonly projects?: readonly ProjectBinding[]
   readonly autoRecall?: boolean
+  readonly rootRecall?: 'recall' | 'reflect'
+  readonly childRecall?: 'recall' | 'reflect'
+  readonly mentalModels?: boolean
 }
 
 interface MemoryHost extends BindingPorts {
   readonly access: Pick<AgentAccessStore, 'get'>
   readonly arcanist: () => Pick<Arcanist, 'checkMemory' | 'memoryTargets'>
   isRoot(agentId: string): boolean
+}
+
+interface PreparedCall {
+  readonly call: MemoryCall
+  readonly space: string
+  readonly check: () => void
+  readonly verify: (scope?: AbortSignal) => Promise<void>
+  readonly canWrite: boolean
+  readonly store: MemoryService
+  readonly ctx: LegendContext
 }
 
 /** Keep preflight failures distinct from provider failures without losing the core failure. */
@@ -50,6 +63,15 @@ class MemoryCheckError extends MemoryError {
 }
 
 const FAILED = 'memory service request failed'
+
+function enhancementDeadlineMs(timeoutMs: number): number {
+  const reserved = Math.min(
+    1_500,
+    Math.max(100, Math.floor(timeoutMs / 4)),
+    Math.floor(timeoutMs / 2),
+  )
+  return Math.max(1, timeoutMs - reserved)
+}
 
 function callbackError(error: unknown): MemoryError {
   if (error instanceof CoreError) {
@@ -90,6 +112,9 @@ export class MemoryRuntime implements MemoryPort {
   readonly #host: MemoryHost
   readonly #options: MemoryOptions
   readonly #autoRecall: boolean
+  readonly #rootReflect: boolean
+  readonly #childReflect: boolean
+  readonly #mentalModels: boolean
   readonly #directory: string
   readonly #bindings: ProjectBindings
   readonly #sessions = new Map<string, MemoryContext>()
@@ -103,6 +128,9 @@ export class MemoryRuntime implements MemoryPort {
     const { provider, options, fallback } = config
     this.#options = { provider, options, fallback }
     this.#autoRecall = config.autoRecall !== false
+    this.#rootReflect = config.rootRecall === 'reflect'
+    this.#childReflect = config.childRecall === 'reflect'
+    this.#mentalModels = config.mentalModels === true
     this.#bindings = new ProjectBindings(host, directory, config.projects ?? [])
   }
 
@@ -176,7 +204,11 @@ export class MemoryRuntime implements MemoryPort {
     }
   }
 
-  async #readOrWrite(call: MemoryCall, request: MemoryRequest): Promise<Selection> {
+  async #resolveCall(
+    call: MemoryCall,
+    request: MemoryRequest,
+    enhancementSignal?: AbortSignal,
+  ): Promise<PreparedCall> {
     const { agentId } = call
     const signal = AbortSignal.any([call.signal, this.#shutdown.signal])
     const validate = this.#check(agentId, call, signal)
@@ -197,19 +229,35 @@ export class MemoryRuntime implements MemoryPort {
       identity.check?.()
     }
     check()
-    const verify = async () => {
+    const verify = async (scope?: AbortSignal) => {
       check()
+      if (scope?.aborted) {
+        check()
+        throw new CoreError('cancelled', 'Memory verification cancelled.')
+      }
       if (call.target.kind === 'workspace') {
-        const now = await this.#bindings.resolve(call, agentId, signal, check)
-        if (now.binding !== identity.binding) unavailable()
+        const probeSignal = scope === undefined ? signal : AbortSignal.any([signal, scope])
+        try {
+          const now = await this.#bindings.resolve(call, agentId, probeSignal, check)
+          if (scope?.aborted && !signal.aborted) {
+            throw new CoreError('cancelled', 'Memory verification cancelled.')
+          }
+          if (now.binding !== identity.binding) unavailable()
+        } catch (error) {
+          if (scope?.aborted && !signal.aborted) {
+            throw new CoreError('cancelled', 'Memory verification cancelled.')
+          }
+          throw error
+        }
       }
       check()
     }
-    this.#store ??= createMemoryService(this.#directory, this.#options)
+    const store = (this.#store ??= createMemoryService(this.#directory, this.#options))
     const ctx: LegendContext = {
       ...identity,
       signal,
       canWrite,
+      ...(enhancementSignal === undefined ? {} : { enhancementSignal }),
       check: () => {
         try {
           check()
@@ -217,35 +265,54 @@ export class MemoryRuntime implements MemoryPort {
           throw callbackError(error)
         }
       },
-      verify: async () => {
+      verify: async (scope?: AbortSignal) => {
         try {
-          await verify()
+          await verify(scope)
         } catch (error) {
           throw callbackError(error)
         }
       },
     }
+    return { call, space: identity.space, check, verify, canWrite, store, ctx }
+  }
+
+  async #executeResolved(prepared: PreparedCall, request: MemoryRequest): Promise<Selection> {
+    const { call, space, check, verify, canWrite, store, ctx } = prepared
     const result =
       request.action === 'recall' && request.receipt !== undefined
-        ? await this.#store.status(ctx, request.receipt)
-        : await this.#store.execute(ctx, request)
+        ? await store.status(ctx, request.receipt)
+        : await store.execute(ctx, request)
     if (request.action === 'recall' && !request.automatic) await verify()
     else check()
     // A read-only recipient does not receive write affordances from a root's record.
     if (!canWrite && result.items) {
       for (const item of result.items) item.actions = []
     }
-    return { route: call, space: identity.space, result, check, verify }
+    return {
+      route: call,
+      space,
+      result,
+      check,
+      verify,
+      currentContext: (item) => store.currentContext(space, item),
+    }
   }
 
-  async #run(call: MemoryCall, request: MemoryRequest): Promise<Selection> {
-    const pending = this.#readOrWrite(call, request)
+  async #readOrWrite(call: MemoryCall, request: MemoryRequest): Promise<Selection> {
+    return this.#executeResolved(await this.#resolveCall(call, request), request)
+  }
+
+  async #track<T>(pending: Promise<T>): Promise<T> {
     this.#inFlight.add(pending)
     try {
       return await pending
     } finally {
       this.#inFlight.delete(pending)
     }
+  }
+
+  async #run(call: MemoryCall, request: MemoryRequest): Promise<Selection> {
+    return this.#track(this.#readOrWrite(call, request))
   }
 
   async execute(call: MemoryCall, request: MemoryRequest): Promise<MemoryResult> {
@@ -276,8 +343,15 @@ export class MemoryRuntime implements MemoryPort {
   ): Promise<string | undefined> {
     const context = this.#sessions.get(agentId)
     if (!context || !this.#autoRecall || parent.aborted) return undefined
-    const plan = context.select(messages, !this.canWrite(agentId), () =>
-      this.#host.arcanist().memoryTargets(agentId),
+    const child = !this.canWrite(agentId)
+    const plan = context.select(
+      messages,
+      child,
+      () => this.#host.arcanist().memoryTargets(agentId),
+      {
+        reflect: child ? this.#childReflect : this.#rootReflect,
+        mentalModels: this.#mentalModels,
+      },
     )
     if (!plan) return undefined
     if (!plan.routes.length) {
@@ -285,38 +359,90 @@ export class MemoryRuntime implements MemoryPort {
       return undefined
     }
     const active = this.capture(agentId)
+    let timeoutMs = 900
+    if (plan.enhance !== undefined) {
+      try {
+        const store = (this.#store ??= createMemoryService(this.#directory, this.#options))
+        const configured = store.requestTimeoutMs
+        if (typeof configured === 'number' && Number.isSafeInteger(configured) && configured > 0) {
+          timeoutMs = Math.min(configured, 2_147_483_647)
+        }
+      } catch {
+        // Automatic recall remains best effort; the worker reports provider failures.
+      }
+    }
     const budget = new AbortController()
     const signal = AbortSignal.any([parent, budget.signal, this.#shutdown.signal])
-    const timer = setTimeout(() => budget.abort(), 900)
-    const selections: Selection[] = []
-    let index = 0
-    const worker = async () => {
+    const timer = setTimeout(() => budget.abort(), timeoutMs)
+    const enhancementBudget = plan.enhance === undefined ? undefined : new AbortController()
+    const enhancementSignal =
+      enhancementBudget === undefined
+        ? undefined
+        : AbortSignal.any([signal, enhancementBudget.signal])
+    const enhancementTimer =
+      enhancementBudget === undefined
+        ? undefined
+        : setTimeout(() => enhancementBudget.abort(), enhancementDeadlineMs(timeoutMs))
+    const request: MemoryRequest = {
+      action: 'recall',
+      automatic: true,
+      query: plan.query,
+      limit: plan.limit,
+      ...(plan.enhance === undefined ? {} : { enhance: plan.enhance }),
+    }
+    const resolved: (PreparedCall | undefined)[] = []
+    let routeIndex = 0
+    const resolveWorker = async () => {
       while (
         !signal.aborted &&
-        index < plan.routes.length &&
+        routeIndex < plan.routes.length &&
         this.#sessions.get(agentId) === context
       ) {
-        const route = plan.routes[index++]
+        const position = routeIndex++
+        const route = plan.routes[position]
         if (!this.#bindings.candidate(route)) continue
         try {
-          // oxlint-disable-next-line no-await-in-loop -- Each of the four workers owns one in-flight recall.
-          const value = await this.#run(
-            { ...route, agentId, signal, check: active },
-            {
-              action: 'recall',
-              automatic: true,
-              query: plan.query,
-              limit: plan.limit,
-            },
+          // oxlint-disable-next-line no-await-in-loop -- Each of the four workers owns one in-flight binding resolution.
+          const value = await this.#track(
+            this.#resolveCall(
+              { ...route, agentId, signal, check: active },
+              request,
+              enhancementSignal,
+            ),
           )
-          if (value.result.items?.length) selections.push(value)
+          resolved[position] = value
         } catch {
           // One unavailable scope must neither fail the step nor widen the search.
         }
       }
     }
+    const selections: Selection[] = []
     try {
-      await Promise.all(Array.from({ length: Math.min(4, plan.routes.length) }, worker))
+      await Promise.all(Array.from({ length: Math.min(4, plan.routes.length) }, resolveWorker))
+      if (signal.aborted || this.#sessions.get(agentId) !== context) return undefined
+      const bySpace = new Map<string, PreparedCall>()
+      for (const value of resolved) {
+        if (value !== undefined && !bySpace.has(value.space)) bySpace.set(value.space, value)
+      }
+      const pending = [...bySpace.values()]
+      let pendingIndex = 0
+      const recallWorker = async () => {
+        while (
+          !signal.aborted &&
+          pendingIndex < pending.length &&
+          this.#sessions.get(agentId) === context
+        ) {
+          const prepared = pending[pendingIndex++]
+          try {
+            // oxlint-disable-next-line no-await-in-loop -- Each of the four workers owns one in-flight recall.
+            const value = await this.#track(this.#executeResolved(prepared, request))
+            if (value.result.items?.length || value.result.context?.length) selections.push(value)
+          } catch {
+            // One unavailable scope must neither fail the step nor widen the search.
+          }
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(4, pending.length) }, recallWorker))
       if (signal.aborted || this.#sessions.get(agentId) !== context) return undefined
       // Re-observe workspace evidence *after* the slowest search. A registration
       // alone cannot tell whether a root or its upstream was replaced in place.
@@ -327,6 +453,7 @@ export class MemoryRuntime implements MemoryPort {
             await selection.verify()
           } catch {
             selection.result.items = []
+            selection.result.context = []
           }
         }),
       )
@@ -335,6 +462,7 @@ export class MemoryRuntime implements MemoryPort {
       return context.render(selections, plan.limit, plan.bytes)
     } finally {
       clearTimeout(timer)
+      clearTimeout(enhancementTimer)
       if (parent.aborted) plan.retry()
       else if (this.#sessions.get(agentId) === context) plan.admit()
     }

@@ -13,6 +13,7 @@ import { rpcFixture } from '../support/rpc.js'
 import type { MemoryRequest } from 'legendlore'
 import type { WorkspaceIdentityResult } from 'sigil'
 
+import type { MemoryConfig } from '#arcanist/memory/runtime'
 import type { MemoryBinding } from '#arcanist/ports/memory'
 
 const remote = 'forge.example/Team/Repo'
@@ -34,16 +35,18 @@ function workspace(name: string): Workspace {
 async function setup(
   routes: Workspace[],
   probe: (name: string) => WorkspaceIdentityResult | Promise<WorkspaceIdentityResult>,
+  options: { readonly agent?: 'root' | 'child'; readonly config?: Partial<MemoryConfig> } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), 'grimoire-memory-context-'))
-  const agentId = 'root'
+  const agentId = options.agent ?? 'root'
   const signal = new AbortController().signal
   const access = new MemoryAgentAccessStore()
-  access.registerRoot(agentId)
+  access.registerRoot('root')
+  await access.registerManaged('child', { permissions: {} })
   const memory = new MemoryRuntime(
     {
       access,
-      isRoot: (id) => id === agentId,
+      isRoot: (id) => id === 'root',
       isNodeOnline: (id) => id === 'builder-id',
       arcanist: () => ({ checkMemory: () => {}, memoryTargets: () => routes }),
       rpc: rpcFixture((_node, _method, _params, options) => {
@@ -60,12 +63,14 @@ async function setup(
         project: target.workspace,
         remote,
       })),
+      ...options.config,
     },
   )
-  memory.claim(agentId)
+  memory.claim('root')
+  memory.claim('child')
   return {
     execute: (route: Workspace, request: MemoryRequest) =>
-      memory.execute({ ...route, agentId, signal, check: () => {} }, request),
+      memory.execute({ ...route, agentId: 'root', signal, check: () => {} }, request),
     step: (firstText: string, parent = signal) =>
       memory.beforeStep(agentId, [{ user: true, partCount: 1, firstText }], parent),
     open: (route: Workspace) => memory.opened(agentId, route),
@@ -122,18 +127,22 @@ describe('automatic memory admission', () => {
     let automatic = false
     let slowProbes = 0
     let intervene = false
-    const fixture = await setup([fast, slow], async (name) => {
-      if (name === 'fast' && intervene) {
-        if (reply instanceof SigilError) throw reply
-        return reply
-      }
-      // Defer the delivery probe, not either of the checks before the search.
-      if (name === 'slow' && automatic && ++slowProbes === 3) {
-        probing.resolve()
-        await resume.promise
-      }
-      return { directory: name, remote }
-    })
+    const fixture = await setup(
+      [fast, slow],
+      async (name) => {
+        if (name === 'fast' && intervene) {
+          if (reply instanceof SigilError) throw reply
+          return reply
+        }
+        // Defer the delivery probe, not either of the checks before the search.
+        if (name === 'slow' && automatic && ++slowProbes === 3) {
+          probing.resolve()
+          await resume.promise
+        }
+        return { directory: name, remote }
+      },
+      { agent: 'child' },
+    )
     try {
       await fixture.execute(fast, { action: 'retain', text: 'orchard fast reference' })
       await fixture.execute(slow, { action: 'retain', text: 'orchard slow reference' })
@@ -169,12 +178,16 @@ describe('automatic memory admission', () => {
     const resume = Promise.withResolvers<WorkspaceIdentityResult>()
     const identity = { directory: 'repo', remote }
     let hold = false
-    const fixture = await setup([repo], () => {
-      if (!hold) return identity
-      hold = false
-      probing.resolve()
-      return resume.promise
-    })
+    const fixture = await setup(
+      [repo],
+      () => {
+        if (!hold) return identity
+        hold = false
+        probing.resolve()
+        return resume.promise
+      },
+      { agent: 'child' },
+    )
     try {
       await fixture.execute(repo, { action: 'retain', text: 'orchard approved reference' })
       await fixture.execute(repo, { action: 'retain', text: 'vineyard withdrawn reference' })

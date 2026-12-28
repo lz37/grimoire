@@ -1,8 +1,11 @@
+import type { MemoryContextItem, MemoryEnhancement } from '#legendlore/common/memory'
+
 export interface RemoteScope {
   key: string
   signal: AbortSignal
+  enhancementSignal?: AbortSignal
   check: () => void
-  verify: () => Promise<void>
+  verify: (signal?: AbortSignal) => Promise<void>
   /** Synchronous durable claim check immediately before sending a mutation. */
   beforeWrite?: () => void
 }
@@ -19,6 +22,18 @@ export interface RemoteRecord {
   proof?: SourceVersion[]
 }
 export type RemoteReference = Pick<RemoteRecord, 'id' | 'revision' | 'kind' | 'sources'>
+
+export type RecallWithContext = {
+  query: string | undefined
+  limit: number
+  enhance: MemoryEnhancement
+  accept: (record: RemoteRecord) => boolean
+}
+
+export type RemoteContext = Pick<MemoryContextItem, 'kind' | 'text'> & {
+  /** Complete current fact evidence, including the originating source revisions. */
+  proof: readonly RemoteReference[]
+}
 
 type Fault = 'unavailable' | 'unknown' | 'contract' | 'rejected' | 'conflict' | 'not_found'
 

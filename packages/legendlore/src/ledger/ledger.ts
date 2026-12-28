@@ -86,8 +86,9 @@ export class Ledger {
     return {
       key: `lore-${this.#salt}-${digest}`,
       signal: ctx.signal,
+      enhancementSignal: ctx.enhancementSignal,
       check: () => ctx.check(),
-      verify: () => ctx.verify(),
+      verify: (signal) => ctx.verify(signal),
       ...(beforeWrite === undefined ? {} : { beforeWrite }),
     }
   }

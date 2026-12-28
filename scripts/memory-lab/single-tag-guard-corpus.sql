@@ -6,6 +6,9 @@ DO $$
 DECLARE
     first_bank text := 'guard-test-' || gen_random_uuid();
     second_bank text := 'guard-test-' || gen_random_uuid();
+    rawless_bank text := 'guard-rawless-' || gen_random_uuid();
+    rawless_doc text := 'guard-rawless-doc-' || gen_random_uuid();
+    rawless_chunk text := 'guard-rawless-chunk-' || gen_random_uuid();
     alpha uuid := gen_random_uuid();
     alpha2 uuid := gen_random_uuid();
     beta uuid := gen_random_uuid();
@@ -16,6 +19,12 @@ DECLARE
     rejected_by text;
 BEGIN
     INSERT INTO public.banks (bank_id) VALUES (first_bank), (second_bank);
+    INSERT INTO public.banks (bank_id, config)
+        VALUES (rawless_bank, '{"store_document_text": false, "recall_include_chunks": false}'::jsonb);
+    INSERT INTO public.documents (id, bank_id, original_text)
+        VALUES (rawless_doc, rawless_bank, '');
+    INSERT INTO public.chunks (chunk_id, document_id, bank_id, chunk_index, chunk_text)
+        VALUES (rawless_chunk, rawless_doc, rawless_bank, 0, '');
     INSERT INTO public.memory_units (id, bank_id, tags, text, event_date) VALUES
         (alpha, first_bank, ARRAY['alpha'], 'synthetic source A', now()),
         (alpha2, first_bank, ARRAY['alpha'], 'synthetic source B', now()),
@@ -93,6 +102,63 @@ BEGIN
         GET STACKED DIAGNOSTICS rejected_by = CONSTRAINT_NAME;
         IF rejected_by <> 'grimoire_lab_scope_immutable' THEN RAISE; END IF;
     END;
+
+    BEGIN
+        INSERT INTO public.documents (id, bank_id, original_text)
+            VALUES (rawless_doc || '-raw', rawless_bank, 'synthetic raw document');
+        RAISE EXCEPTION 'rawless guard accepted a raw document insert';
+    EXCEPTION WHEN check_violation THEN
+        GET STACKED DIAGNOSTICS rejected_by = CONSTRAINT_NAME;
+        IF rejected_by <> 'grimoire_lab_rawless_document' THEN RAISE; END IF;
+    END;
+    BEGIN
+        UPDATE public.documents SET original_text = 'synthetic raw document' WHERE id = rawless_doc;
+        RAISE EXCEPTION 'rawless guard accepted a raw document update';
+    EXCEPTION WHEN check_violation THEN
+        GET STACKED DIAGNOSTICS rejected_by = CONSTRAINT_NAME;
+        IF rejected_by <> 'grimoire_lab_rawless_document' THEN RAISE; END IF;
+    END;
+    BEGIN
+        INSERT INTO public.chunks (chunk_id, document_id, bank_id, chunk_index, chunk_text)
+            VALUES (rawless_chunk || '-raw', rawless_doc, rawless_bank, 1, 'synthetic raw chunk');
+        RAISE EXCEPTION 'rawless guard accepted a raw chunk insert';
+    EXCEPTION WHEN check_violation THEN
+        GET STACKED DIAGNOSTICS rejected_by = CONSTRAINT_NAME;
+        IF rejected_by <> 'grimoire_lab_rawless_chunk' THEN RAISE; END IF;
+    END;
+    BEGIN
+        UPDATE public.chunks SET chunk_text = 'synthetic raw chunk' WHERE chunk_id = rawless_chunk;
+        RAISE EXCEPTION 'rawless guard accepted a raw chunk update';
+    EXCEPTION WHEN check_violation THEN
+        GET STACKED DIAGNOSTICS rejected_by = CONSTRAINT_NAME;
+        IF rejected_by <> 'grimoire_lab_rawless_chunk' THEN RAISE; END IF;
+    END;
+    BEGIN
+        INSERT INTO public.banks (bank_id, config)
+            VALUES (rawless_bank || '-bad', '{"store_document_text": true}'::jsonb);
+        RAISE EXCEPTION 'rawless guard accepted raw bank configuration on insert';
+    EXCEPTION WHEN check_violation THEN
+        GET STACKED DIAGNOSTICS rejected_by = CONSTRAINT_NAME;
+        IF rejected_by <> 'grimoire_lab_rawless_config' THEN RAISE; END IF;
+    END;
+    BEGIN
+        UPDATE public.banks SET config = '{"HINDSIGHT_API_STORE_DOCUMENT_TEXT": true}'::jsonb
+            WHERE bank_id = rawless_bank;
+        RAISE EXCEPTION 'rawless guard accepted raw bank configuration on update';
+    EXCEPTION WHEN check_violation THEN
+        GET STACKED DIAGNOSTICS rejected_by = CONSTRAINT_NAME;
+        IF rejected_by <> 'grimoire_lab_rawless_config' THEN RAISE; END IF;
+    END;
+    BEGIN
+        UPDATE public.banks SET config = '{"recall_include_chunks": true}'::jsonb
+            WHERE bank_id = rawless_bank;
+        RAISE EXCEPTION 'rawless guard accepted raw chunk configuration on update';
+    EXCEPTION WHEN check_violation THEN
+        GET STACKED DIAGNOSTICS rejected_by = CONSTRAINT_NAME;
+        IF rejected_by <> 'grimoire_lab_rawless_config' THEN RAISE; END IF;
+    END;
+    UPDATE public.documents SET original_text = NULL WHERE id = rawless_doc;
+    UPDATE public.chunks SET chunk_text = '' WHERE chunk_id = rawless_chunk;
 
     BEGIN
         DELETE FROM public.memory_units WHERE id = alpha;

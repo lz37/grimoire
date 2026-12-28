@@ -1,8 +1,10 @@
 import { sdk } from '@vectorize-io/hindsight-client'
 
+import { MemoryError } from '#legendlore/common/errors'
 import { ProviderError } from '#legendlore/common/remote'
+import { configureBank } from '#legendlore/providers/hindsight/bank'
 import { pathSegment } from '#legendlore/providers/hindsight/config'
-import { configureHindsight } from '#legendlore/providers/hindsight/policy'
+import { synthesizeContext } from '#legendlore/providers/hindsight/context'
 import {
   REVISION_KEY,
   UUID,
@@ -22,20 +24,22 @@ import {
 import type { ListDocumentsResponse, ListMemoryUnitsResponse } from '@vectorize-io/hindsight-client'
 
 import type {
+  RecallWithContext,
+  RemoteContext,
   RemoteRecord,
   RemoteReference,
   RemoteScope,
   SourceVersion,
 } from '#legendlore/common/remote'
 import type { RemoteMemory } from '#legendlore/common/types'
+import type { BankContinuity, BankSession, OpenBank } from '#legendlore/providers/hindsight/bank'
 import type { HindsightConnection } from '#legendlore/providers/hindsight/config'
-import type { HindsightSession } from '#legendlore/providers/hindsight/policy'
 import type { ListedMemory, RankedMemory } from '#legendlore/providers/hindsight/provenance'
 
 type Status = 'processing' | 'ready' | 'no_facts' | 'failed' | 'unknown'
 const PAGE_SIZE = 100
 
-function scopedQuery(call: HindsightSession, limit: number, offset: number) {
+function scopedQuery(call: BankSession, limit: number, offset: number) {
   return { tags: [call.tag], tags_match: 'exact' as const, limit, offset }
 }
 
@@ -133,12 +137,10 @@ function isDetail(value: unknown): value is Record<string, unknown> {
 
 /** Only tagged bank operations and caller-owned operation receipts. */
 export class HindsightClient implements RemoteMemory {
-  readonly #open: ReturnType<typeof configureHindsight>
-  readonly #path: { bank_id: string }
+  readonly #open: OpenBank
 
-  constructor(options: HindsightConnection) {
-    this.#open = configureHindsight(options)
-    this.#path = { bank_id: options.bank }
+  constructor(options: HindsightConnection, continuity?: BankContinuity) {
+    this.#open = configureBank(options, continuity)
   }
 
   async retain(
@@ -149,10 +151,10 @@ export class HindsightClient implements RemoteMemory {
   ): Promise<{ operationId: string }> {
     if (!UUID.test(operationId))
       throw new ProviderError('rejected', 'Invalid Hindsight operation reference')
-    const call = await this.#open(scope)
+    const call = await this.#open(scope, true)
     const { data: receipt } = await sdk.retainMemories({
       ...call.write,
-      path: this.#path,
+      path: call.path,
       body: {
         async: true,
         operation_id: operationId,
@@ -169,7 +171,7 @@ export class HindsightClient implements RemoteMemory {
     })
     if (
       !receipt?.success ||
-      receipt.bank_id !== this.#path.bank_id ||
+      receipt.bank_id !== call.path.bank_id ||
       receipt.items_count !== 1 ||
       !receipt.async ||
       receipt.operation_id !== operationId
@@ -191,10 +193,11 @@ export class HindsightClient implements RemoteMemory {
     if (!UUID.test(operationId))
       throw new ProviderError('rejected', 'Invalid Hindsight operation reference')
     const call = await this.#open(scope)
+    if (!call.exists) return 'unknown'
     // This receipt is bound to the source in the local ledger. Do not include the task's raw payload.
     const { data: operation } = await sdk.getOperationStatus({
       ...call.read,
-      path: { ...this.#path, operation_id: operationId },
+      path: { ...call.path, operation_id: operationId },
     })
     if (operation?.operation_id !== operationId) {
       throw new ProviderError('contract', 'Hindsight did not return the expected operation')
@@ -235,23 +238,70 @@ export class HindsightClient implements RemoteMemory {
     limit: number,
     accept?: (record: RemoteRecord) => boolean,
   ): Promise<RemoteRecord[]> {
+    return this.#recall(await this.#open(scope), query, limit, accept)
+  }
+
+  async recallWithContext(
+    scope: RemoteScope,
+    request: RecallWithContext,
+  ): Promise<{ records: RemoteRecord[]; context?: RemoteContext[] }> {
     const call = await this.#open(scope)
+    const records = await this.#recall(call, request.query, request.limit, request.accept)
+    if (!call.isolated || !call.exists) return { records }
+    const signal =
+      scope.enhancementSignal === undefined
+        ? call.signal
+        : AbortSignal.any([call.signal, scope.enhancementSignal])
+    if (signal.aborted) return { records }
+    const enhancement = {
+      ...call,
+      read: { ...call.read, signal },
+      signal,
+    }
+    try {
+      await scope.verify(signal)
+      signal.throwIfAborted()
+      scope.check()
+      const context = await synthesizeContext(enhancement, request, {
+        verify: () => scope.verify(signal),
+        hasSource: async (source) => (await this.#findDocument(enhancement, source)) !== undefined,
+      })
+      signal.throwIfAborted()
+      if (context.length > 0) return { records, context }
+    } catch (error) {
+      scope.signal.throwIfAborted()
+      scope.check()
+      const timedOut =
+        signal.aborted &&
+        (error === signal.reason || (error instanceof MemoryError && error.code === 'cancelled'))
+      if (!(error instanceof ProviderError) && !timedOut) throw error
+    }
+    return { records }
+  }
+
+  async #recall(
+    call: BankSession,
+    query: string | undefined,
+    limit: number,
+    accept: ((record: RemoteRecord) => boolean) | undefined,
+  ): Promise<RemoteRecord[]> {
+    if (!call.exists) return []
     let ranks: Map<string, RankedMemory> | undefined
     if (query !== undefined) {
       const { data } = await sdk.recallMemories({
         ...call.read,
-        path: this.#path,
+        path: call.path,
         body: {
           query,
           types: call.observations ? undefined : ['world', 'experience'],
-          tags: [scope.key],
+          tags: [call.tag],
           tags_match: 'exact',
           prefer_observations: false,
           // 1.3.0 hydrates source_facts by bank/id. Prove them via the tagged list instead.
           include: { entities: null, chunks: null, source_facts: null },
         },
       })
-      ranks = rankedMemories(data, scope.key, call.observations)
+      ranks = rankedMemories(data, call.tag, call.observations)
       if (ranks.size === 0) return []
     }
     let needsObservationProof = call.observations && ranks === undefined
@@ -272,7 +322,7 @@ export class HindsightClient implements RemoteMemory {
         : PAGE_SIZE
     for await (const entries of this.#memoryPages(call, pageLimit)) {
       for (const entry of entries) {
-        const row = listedMemory(entry, scope.key, call.observations)
+        const row = listedMemory(entry, call.tag, call.observations)
         if (row === undefined || rows.has(row.id)) continue
         if (ranks === undefined) recent.push(row.id)
         else if (!ranks.has(row.id) && (row.kind === 'observation' || !needsObservationProof))
@@ -334,7 +384,7 @@ export class HindsightClient implements RemoteMemory {
     await this.#requireDocument(call, source)
     const { data: receipt } = await sdk.deleteDocument({
       ...call.write,
-      path: { ...this.#path, document_id: source.id },
+      path: { ...call.path, document_id: source.id },
     })
     if (
       !receipt?.success ||
@@ -371,7 +421,7 @@ export class HindsightClient implements RemoteMemory {
     }
     const { data: receipt } = await sdk.updateMemory({
       ...call.write,
-      path: { ...this.#path, memory_id: item.id },
+      path: { ...call.path, memory_id: item.id },
       body: change,
     })
     const returnedSource = sourceOf(receipt)
@@ -398,7 +448,7 @@ export class HindsightClient implements RemoteMemory {
   }
 
   async *#memoryPages(
-    call: HindsightSession,
+    call: BankSession,
     limit: number | ((offset: number) => number),
     documentId?: string,
     state: 'valid' | 'invalidated' = 'valid',
@@ -408,7 +458,7 @@ export class HindsightClient implements RemoteMemory {
       // oxlint-disable-next-line no-await-in-loop -- The returned page length determines the next offset and budget.
       const { data } = await sdk.listMemories({
         ...call.read,
-        path: this.#path,
+        path: call.path,
         query: {
           ...scopedQuery(call, size, offset),
           state,
@@ -423,20 +473,21 @@ export class HindsightClient implements RemoteMemory {
     }
   }
 
-  async #requireDocument(call: HindsightSession, source: SourceVersion): Promise<void> {
+  async #requireDocument(call: BankSession, source: SourceVersion): Promise<void> {
     if ((await this.#findDocument(call, source)) === undefined) {
       throw new ProviderError('not_found', 'Hindsight source is not present in this memory scope')
     }
   }
 
-  async #findDocument(call: HindsightSession, source: SourceVersion): Promise<number | undefined> {
+  async #findDocument(call: BankSession, source: SourceVersion): Promise<number | undefined> {
+    if (!call.exists) return undefined
     if (!pathSegment(source.id))
       throw new ProviderError('rejected', 'Invalid Hindsight document reference')
     const match = (items: ListDocumentsResponse['items']): number | undefined => {
       for (const row of items) {
         if (
           row?.id !== source.id ||
-          row.bank_id !== this.#path.bank_id ||
+          row.bank_id !== call.path.bank_id ||
           !exactTag(row.tags, call.tag) ||
           sourceRevision(row.document_metadata) !== source.revision
         )
@@ -453,7 +504,7 @@ export class HindsightClient implements RemoteMemory {
       // oxlint-disable-next-line no-await-in-loop -- Stop on a match; advance by the number of documents returned.
       const { data } = await sdk.listDocuments({
         ...call.read,
-        path: this.#path,
+        path: call.path,
         query: { ...scopedQuery(call, PAGE_SIZE, offset), q: source.id },
       })
       const { items, total } = page(data, PAGE_SIZE, offset)
@@ -469,7 +520,7 @@ export class HindsightClient implements RemoteMemory {
       // oxlint-disable-next-line no-await-in-loop -- The uncapped scan also advances by the actual page length.
       const { data } = await sdk.listDocuments({
         ...call.read,
-        path: this.#path,
+        path: call.path,
         query: scopedQuery(call, PAGE_SIZE, offset),
       })
       const { items, total } = page(data, PAGE_SIZE, offset)

@@ -8,13 +8,19 @@ import {
   rememberRemoteItems,
 } from '#legendlore/ledger/sqlite'
 
-import type { MemoryItem, MemoryResult } from '#legendlore/common/memory'
-import type { RemoteRecord, SourceVersion } from '#legendlore/common/remote'
+import type { MemoryEnhancement, MemoryItem } from '#legendlore/common/memory'
+import type { ProviderRecall } from '#legendlore/common/provider'
+import type {
+  RemoteContext,
+  RemoteRecord,
+  RemoteReference,
+  SourceVersion,
+} from '#legendlore/common/remote'
 import type { LegendContext } from '#legendlore/common/types'
 import type { Ledger } from '#legendlore/ledger/ledger'
 import type { RemoteItemRow } from '#legendlore/ledger/sqlite'
 
-function recordSources(record: RemoteRecord): SourceVersion[] {
+function recordSources(record: RemoteReference): SourceVersion[] {
   const sources: SourceVersion[] = []
   for (const source of record.sources) {
     if (typeof source.id === 'string' && typeof source.revision === 'string') {
@@ -24,7 +30,7 @@ function recordSources(record: RemoteRecord): SourceVersion[] {
   return sources
 }
 
-function recordProofs(record: RemoteRecord): SourceVersion[] {
+function recordProofs(record: RemoteReference & Pick<RemoteRecord, 'proof'>): SourceVersion[] {
   if (record.kind !== 'observation' || record.proof === undefined) return []
   const proofs: SourceVersion[] = []
   for (const proof of record.proof) {
@@ -40,16 +46,21 @@ export async function recall(
   ctx: LegendContext,
   query: string | undefined,
   limit: number,
-): Promise<MemoryResult> {
-  const records = await ledger
-    .remote()
-    .recall(ledger.remoteScope(ctx), query, limit, (record) =>
-      remoteRecordEligible(ledger, ctx.space, record),
-    )
+  enhance?: MemoryEnhancement,
+): Promise<ProviderRecall> {
+  const remote = ledger.remote()
+  const scope = ledger.remoteScope(ctx)
+  const accept = (record: RemoteRecord) => remoteRecordEligible(ledger, ctx.space, record)
+  const recalled: { records: RemoteRecord[]; context?: RemoteContext[] } =
+    enhance === undefined || remote.recallWithContext === undefined
+      ? { records: await remote.recall(scope, query, limit, accept) }
+      : await remote.recallWithContext(scope, { query, limit, enhance, accept })
   await ctx.verify()
   ctx.check()
-  const items = acceptRemoteRecall(ledger, ctx, records, query, limit)
-  const result: MemoryResult = { source: ledger.remoteName, items }
+  ctx.signal.throwIfAborted()
+  const items = acceptRemoteRecall(ledger, ctx, recalled.records, query, limit)
+  const result: ProviderRecall = { source: ledger.remoteName, items }
+  if (recalled.context !== undefined) result.grounding = recalled.context
   if (ledger.mode === 'dual') {
     const pending = countPendingRecords(ledger.db, ctx.space)
     if (pending > 0) result.note = `${pending} 条本机记录待同步`
@@ -147,19 +158,21 @@ function acceptRemoteRecall(
  * candidates do not consume the caller's limit, and it is rechecked after the
  * provider returns before metadata or results are accepted.
  */
-function remoteRecordEligible(ledger: Ledger, space: string, record: RemoteRecord): boolean {
+export function remoteRecordEligible(
+  ledger: Ledger,
+  space: string,
+  record: RemoteReference & Pick<RemoteRecord, 'proof'>,
+): boolean {
   if (record.kind !== 'fact' && record.kind !== 'observation') return false
-  const sources = recordSources(record)
-  if (sources.length === 0) return false
-  if (isItemInvalid(ledger.db, space, record.id, record.revision, sources)) return false
+  if (record.sources.length === 0) return false
+  if (isItemInvalid(ledger.db, space, record.id, record.revision, record.sources)) return false
   if (
-    recordProofs(record).some((proof) =>
-      isItemInvalid(ledger.db, space, proof.id, proof.revision, []),
-    )
+    record.kind === 'observation' &&
+    record.proof?.some((proof) => isItemInvalid(ledger.db, space, proof.id, proof.revision, []))
   ) {
     return false
   }
-  return remoteSourcesAllowed(ledger, space, sources)
+  return remoteSourcesAllowed(ledger, space, record.sources)
 }
 
 /**

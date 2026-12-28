@@ -1,4 +1,6 @@
 import type {
+  RecallWithContext,
+  RemoteContext,
   RemoteRecord,
   RemoteReference,
   RemoteScope,
@@ -30,8 +32,10 @@ export type LegendContext = {
   canWrite: boolean
   nodeId?: string
   signal: AbortSignal
+  /** An earlier deadline for optional automatic synthesis, never for ordinary recall. */
+  enhancementSignal?: AbortSignal
   check: () => void
-  verify: () => Promise<void>
+  verify: (signal?: AbortSignal) => Promise<void>
 }
 
 /** The store deployment mode. */
@@ -66,6 +70,10 @@ export interface RemoteMemory {
     limit: number,
     accept?: (record: RemoteRecord) => boolean,
   ): Promise<RemoteRecord[]>
+  recallWithContext?(
+    scope: RemoteScope,
+    request: RecallWithContext,
+  ): Promise<{ records: RemoteRecord[]; context?: RemoteContext[] }>
   retain(
     scope: RemoteScope,
     source: SourceVersion,

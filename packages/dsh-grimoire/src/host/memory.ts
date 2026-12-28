@@ -56,6 +56,9 @@ export const memoryConfig = strictObject(
     // Keep provider-owned keys untouched for the service to validate.
     options: z.any<Record<string, unknown>>(),
     autoRecall: z.boolean().default(true),
+    rootRecall: z.union([z.const('recall'), z.const('reflect')]).default('recall'),
+    childRecall: z.union([z.const('recall'), z.const('reflect')]).default('recall'),
+    mentalModels: z.boolean().default(false),
     fallback: z.boolean().default(true),
   },
   'memory',

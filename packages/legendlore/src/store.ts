@@ -1,4 +1,5 @@
 import { MemoryError } from '#legendlore/common/errors'
+import { remoteRecordEligible } from '#legendlore/facts/recall'
 import { assertWrite, requireText } from '#legendlore/ledger/mutation'
 import { readReceipt } from '#legendlore/ledger/receipts'
 import {
@@ -13,12 +14,14 @@ import { submitRecord } from '#legendlore/ledger/submission'
 import { isAvailability, translateError } from '#legendlore/ledger/transitions'
 
 import type {
+  MemoryContextItem,
   MemoryItem,
   MemoryRequest,
   MemoryResult,
   MemoryService,
 } from '#legendlore/common/memory'
 import type { Action, MemoryProvider, OriginalProvider } from '#legendlore/common/provider'
+import type { RemoteContext } from '#legendlore/common/remote'
 import type { LegendContext } from '#legendlore/common/types'
 import type { Ledger } from '#legendlore/ledger/ledger'
 
@@ -26,11 +29,17 @@ export class LegendLore implements MemoryService {
   readonly #ledger: Ledger
   readonly #primary: MemoryProvider
   readonly #fallback?: OriginalProvider
+  readonly #grounds = new WeakMap<
+    MemoryContextItem,
+    { space: string; proof: RemoteContext['proof'] }
+  >()
+  readonly requestTimeoutMs?: number
 
   constructor(primary: MemoryProvider, fallback?: OriginalProvider) {
     this.#ledger = primary.ledger
     this.#primary = primary
     this.#fallback = fallback
+    if (primary.requestTimeoutMs !== undefined) this.requestTimeoutMs = primary.requestTimeoutMs
   }
 
   get generation(): number {
@@ -71,6 +80,15 @@ export class LegendLore implements MemoryService {
     return true
   }
 
+  currentContext(space: string, item: MemoryContextItem): boolean {
+    const info = this.#grounds.get(item)
+    return (
+      !this.#ledger.closed &&
+      info?.space === space &&
+      info.proof.every((fact) => remoteRecordEligible(this.#ledger, space, fact))
+    )
+  }
+
   async execute(ctx: LegendContext, request: MemoryRequest): Promise<MemoryResult> {
     if (request.action === 'recall' && request.receipt !== undefined) {
       return this.status(ctx, request.receipt)
@@ -84,7 +102,12 @@ export class LegendLore implements MemoryService {
     ctx.check()
     if (ctx.signal.aborted) throw new MemoryError('cancelled', 'memory operation was cancelled')
     if (request.action !== 'recall') assertWrite(ctx)
-    if (ledger.client && ctx.canWrite && !(request.action === 'recall' && request.automatic)) {
+    if (
+      ledger.client &&
+      ctx.canWrite &&
+      (request.action !== 'recall' ||
+        (request.automatic !== true && this.#primary.recoverDuringRecall !== false))
+    ) {
       void ledger.replay.recoverOne(ctx).catch(() => undefined)
     }
     if (request.action === 'recall') return this.#recall(ctx, request)
@@ -135,7 +158,26 @@ export class LegendLore implements MemoryService {
       throw new MemoryError('scope_invalid', 'memory recall limit must be between 1 and 100')
     }
     try {
-      return await this.#primary.recall(ctx, query, limit)
+      const enhance = request.automatic === true ? request.enhance : undefined
+      const result = await this.#primary.recall(ctx, query, limit, enhance)
+      const grounding = result.grounding
+      if (grounding !== undefined) {
+        delete result.grounding
+        const context: MemoryContextItem[] = []
+        for (const { kind, text, proof } of grounding) {
+          if (proof.length === 0) continue
+          const evidence = proof.map(({ id, revision }) => Object.freeze({ id, revision }))
+          Object.freeze(evidence)
+          const item: MemoryContextItem = Object.freeze({ kind, text, evidence })
+          this.#grounds.set(item, { space: ctx.space, proof })
+          if (this.currentContext(ctx.space, item)) context.push(item)
+        }
+        if (context.length > 0) {
+          Object.freeze(context)
+          result.context = context
+        }
+      }
+      return result
     } catch (error) {
       if (ctx.signal.aborted) throw new MemoryError('cancelled', 'memory recall was cancelled')
       if (!this.#fallback || !isAvailability(error)) throw translateError(error)

@@ -1,6 +1,6 @@
 import { formatTarget } from '#arcanist/domain/target'
 
-import type { MemoryItem, MemoryResult } from 'legendlore'
+import type { MemoryContextItem, MemoryItem, MemoryResult } from 'legendlore'
 
 import type { MemoryBinding } from '#arcanist/ports/memory'
 
@@ -36,6 +36,25 @@ export interface Selection {
   readonly result: MemoryResult
   readonly check: () => void
   readonly verify: () => Promise<void>
+  /** Local provenance and freshness recheck for enhanced automatic context. */
+  readonly currentContext?: (item: MemoryContextItem) => boolean
+}
+
+export type AutoContextEnhancement = 'reflect' | 'mental_models'
+
+export interface AutoContextPolicy {
+  readonly reflect: boolean
+  readonly mentalModels: boolean
+}
+
+export interface ContextPlan {
+  readonly query: string | undefined
+  readonly routes: MemoryBinding[]
+  readonly limit: number
+  readonly bytes: number
+  readonly enhance?: AutoContextEnhancement
+  readonly admit: () => void
+  readonly retry: () => void
 }
 
 interface Candidate {
@@ -43,18 +62,16 @@ interface Candidate {
   readonly selection: Selection
 }
 
-function line({ item, selection }: Candidate, bytes: number): string | undefined {
-  const label = formatTarget(selection.route.target)
-  const warning = item.differentEnvironment ? ' (from another environment; verify here)' : ''
-  const prefix = `[${label}, ${item.time}, ${selection.result.source}]${warning} `
-  // Quote and escape boundaries, including embedded instructions and forged end tags.
-  const render = (text: string) =>
-    `${prefix}${JSON.stringify(text).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')}\n`
-  const text = item.text.slice(0, bytes)
-  if (text.length === item.text.length) {
-    const full = render(text)
-    if (Buffer.byteLength(full) <= bytes) return full
-  }
+interface ContextCandidate {
+  readonly item: MemoryContextItem
+  readonly selection: Selection
+}
+
+/** Quote and escape boundaries, including embedded instructions and forged end tags. */
+function quote(prefix: string, text: string, bytes: number): string | undefined {
+  const render = (value: string) =>
+    `${prefix}${JSON.stringify(value).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')}\n`
+  if (Buffer.byteLength(render(text)) <= bytes) return render(text)
   let low = 0
   let high = text.length
   while (low < high) {
@@ -65,6 +82,19 @@ function line({ item, selection }: Candidate, bytes: number): string | undefined
   if (low < 8) return undefined
   if (/[\uD800-\uDBFF]/u.test(text.charAt(low - 1))) low--
   return render(`${text.slice(0, low)}...`)
+}
+
+function line({ item, selection }: Candidate, bytes: number): string | undefined {
+  const label = formatTarget(selection.route.target)
+  const warning = item.differentEnvironment ? ' (from another environment; verify here)' : ''
+  const prefix = `[${label}, ${item.time}, ${selection.result.source}]${warning} `
+  return quote(prefix, item.text.slice(0, bytes), bytes)
+}
+
+function contextLine({ item, selection }: ContextCandidate, bytes: number): string | undefined {
+  const label = formatTarget(selection.route.target)
+  const origin = `${label}, ${item.kind} (possibly stale background), ${selection.result.source}`
+  return quote(`[${origin}] `, item.text.slice(0, bytes), bytes)
 }
 
 interface TaskExcerpt {
@@ -82,6 +112,7 @@ export class MemoryContext {
   #refresh = false
   #task?: TaskExcerpt
   #taskOrder = 0
+  #seenContext = new Set<string>()
 
   opened(binding: MemoryBinding): void {
     const name = formatTarget(binding.target)
@@ -91,6 +122,7 @@ export class MemoryContext {
 
   compacted(): void {
     this.seen.clear()
+    this.#seenContext.clear()
     this.#refresh = true
   }
 
@@ -98,7 +130,12 @@ export class MemoryContext {
     if (excerpt && excerpt.order > (this.#task?.order ?? 0)) this.#task = excerpt
   }
 
-  select(messages: Iterable<MemoryMessage>, child: boolean, candidates: () => MemoryBinding[]) {
+  select(
+    messages: Iterable<MemoryMessage>,
+    child: boolean,
+    candidates: () => MemoryBinding[],
+    policy: AutoContextPolicy = { reflect: false, mentalModels: false },
+  ): ContextPlan | undefined {
     const query = task(messages, child)
     const excerpt = query === undefined ? undefined : { query, order: ++this.#taskOrder }
     const first = this.#first && query !== undefined
@@ -107,19 +144,32 @@ export class MemoryContext {
     this.#refresh = false
     const search = query ?? this.#task?.query
     if ((first || refresh) && search !== undefined) {
-      const routes = candidates().filter(
-        (binding) =>
-          !refresh ||
-          !this.active.size ||
-          binding.target.kind === 'global' ||
-          this.active.has(formatTarget(binding.target)),
-      )
+      const allowed = candidates()
+      // The first valid task keeps its role scope even when a prior compaction also set refresh.
+      const routes = child
+        ? first
+          ? allowed
+          : allowed.filter(
+              (binding) =>
+                !refresh ||
+                !this.active.size ||
+                binding.target.kind === 'global' ||
+                this.active.has(formatTarget(binding.target)),
+            )
+        : first
+          ? allowed.filter((binding) => binding.target.kind === 'global')
+          : allowed.filter(
+              (binding) =>
+                binding.target.kind === 'global' ||
+                (refresh && this.active.has(formatTarget(binding.target))),
+            )
       // Keep simultaneous open events pending until their own recent-list delivery.
       return {
         query: search,
         routes,
         limit: child ? 3 : 10,
         bytes: child ? 1024 : 4096,
+        ...(policy.reflect ? { enhance: 'reflect' as const } : {}),
         admit: () => this.#admit(excerpt),
         retry: () => {
           this.#first ||= first
@@ -135,6 +185,7 @@ export class MemoryContext {
         routes: recent,
         limit: 5,
         bytes: 2048,
+        ...(policy.mentalModels ? { enhance: 'mental_models' as const } : {}),
         admit: () => this.#admit(excerpt),
         retry: () => {
           for (const route of recent) {
@@ -151,17 +202,59 @@ export class MemoryContext {
     let remaining = bytes - Buffer.byteLength(INTRO + END)
     let body = ''
     let count = 0
-    const ranked: Candidate[] = []
+    const ranked: (
+      | { readonly kind: 'item'; readonly item: MemoryItem; readonly selection: Selection }
+      | {
+          readonly kind: 'context'
+          readonly item: MemoryContextItem
+          readonly selection: Selection
+        }
+    )[] = []
     // Respect each space's search order without letting the first target fill every slot.
     for (let rank = 0; rank < limit; rank++) {
       for (const selection of selections) {
+        if (rank === 0) {
+          for (const item of selection.result.context ?? []) {
+            ranked.push({ kind: 'context', item, selection })
+          }
+        }
         const item = selection.result.items?.[rank]
-        if (item) ranked.push({ item, selection })
+        if (item) ranked.push({ kind: 'item', item, selection })
       }
     }
     for (const candidate of ranked) {
       if (count === limit || remaining <= 0) break
-      const { selection, item } = candidate
+      const { selection } = candidate
+      if (candidate.kind === 'context') {
+        const key = JSON.stringify([
+          selection.space,
+          candidate.item.kind,
+          candidate.item.text,
+          candidate.item.evidence,
+        ])
+        if (this.#seenContext.has(key)) continue
+        try {
+          selection.check()
+        } catch {
+          continue
+        }
+        let current = false
+        try {
+          current = selection.currentContext?.(candidate.item) === true
+        } catch {
+          current = false
+        }
+        if (!current) continue
+        const row = contextLine(candidate, remaining)
+        if (!row) continue
+        this.#seenContext.add(key)
+        this.active.add(formatTarget(selection.route.target))
+        body += row
+        remaining -= Buffer.byteLength(row)
+        count++
+        continue
+      }
+      const { item } = candidate
       const key = JSON.stringify([selection.space, item.id])
       if (this.seen.get(key) === item.revision) continue
       try {

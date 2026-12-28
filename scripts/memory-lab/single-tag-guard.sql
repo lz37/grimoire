@@ -9,7 +9,54 @@ END;
 $$;
 
 LOCK TABLE public.memory_units IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE public.documents, public.chunks, public.banks IN SHARE ROW EXCLUSIVE MODE;
 CREATE SCHEMA IF NOT EXISTS grimoire_lab_guard;
+
+-- Rawless storage is a database invariant, not a request or bank-config setting.
+-- Hindsight reserves a pending document with empty text before setting it to
+-- NULL. Neither state carries source text; even a transient nonempty value does.
+ALTER TABLE public.documents
+    DROP CONSTRAINT IF EXISTS grimoire_lab_rawless_document,
+    ADD CONSTRAINT grimoire_lab_rawless_document CHECK (original_text IS NULL OR original_text = '');
+ALTER TABLE public.chunks
+    DROP CONSTRAINT IF EXISTS grimoire_lab_rawless_chunk,
+    ADD CONSTRAINT grimoire_lab_rawless_chunk CHECK (chunk_text = '');
+
+CREATE OR REPLACE FUNCTION grimoire_lab_guard.assert_rawless_config(cfg jsonb) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+    entry record;
+    normalized text;
+BEGIN
+    IF cfg IS NULL OR jsonb_typeof(cfg) <> 'object' THEN
+        RAISE EXCEPTION 'rawless lab bank config must be a JSON object'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'grimoire_lab_rawless_config';
+    END IF;
+    FOR entry IN SELECT key, value FROM jsonb_each(cfg) LOOP
+        normalized := lower(regexp_replace(entry.key, '^HINDSIGHT_API_', '', 'i'));
+        IF normalized IN ('store_document_text', 'recall_include_chunks')
+           AND entry.value NOT IN ('false'::jsonb, 'null'::jsonb) THEN
+            RAISE EXCEPTION 'rawless lab banks cannot enable raw document or chunk storage'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'grimoire_lab_rawless_config';
+        END IF;
+    END LOOP;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION grimoire_lab_guard.check_bank_config() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    PERFORM grimoire_lab_guard.assert_rawless_config(NEW.config);
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS grimoire_lab_rawless_bank_config ON public.banks;
+CREATE TRIGGER grimoire_lab_rawless_bank_config
+    BEFORE INSERT OR UPDATE ON public.banks
+    FOR EACH ROW EXECUTE FUNCTION grimoire_lab_guard.check_bank_config();
+
+SELECT grimoire_lab_guard.assert_rawless_config(config) FROM public.banks;
 
 -- Validate preexisting rows on every startup, not merely on first install.
 ALTER TABLE public.memory_units

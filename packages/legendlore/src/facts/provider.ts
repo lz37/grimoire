@@ -4,8 +4,8 @@ import { forget } from '#legendlore/facts/forget'
 import { recall } from '#legendlore/facts/recall'
 import { retain } from '#legendlore/facts/retain'
 
-import type { MemoryResult } from '#legendlore/common/memory'
-import type { Action, MemoryProvider } from '#legendlore/common/provider'
+import type { MemoryEnhancement, MemoryResult } from '#legendlore/common/memory'
+import type { Action, MemoryProvider, ProviderRecall } from '#legendlore/common/provider'
 import type { LegendContext } from '#legendlore/common/types'
 import type { Ledger } from '#legendlore/ledger/ledger'
 
@@ -16,8 +16,13 @@ export class FactProvider implements MemoryProvider {
     this.ledger = ledger
   }
 
-  recall(ctx: LegendContext, query: string | undefined, limit: number): Promise<MemoryResult> {
-    return recall(this.ledger, ctx, query, limit)
+  recall(
+    ctx: LegendContext,
+    query: string | undefined,
+    limit: number,
+    enhance?: MemoryEnhancement,
+  ): Promise<ProviderRecall> {
+    return recall(this.ledger, ctx, query, limit, enhance)
   }
 
   retain(ctx: LegendContext, request: Action<'retain'>): Promise<MemoryResult> {
