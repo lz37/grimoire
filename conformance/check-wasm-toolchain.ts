@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 构建前校验：wasm-bindgen CLI 必须与 Cargo.lock 里的 crate 完全一致；CLI 只由 flake pin 提供。
+// 构建前校验：wasm-bindgen CLI 必须与 Cargo.lock 里的 crate 完全一致。
 
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
@@ -39,14 +39,13 @@ if (versions.length === 0) fail(`${lockPath} 没有 ${crateName} crate`)
 if (versions.length > 1) fail(`${lockPath} 含多个 ${crateName} 版本：${versions.join(', ')}`)
 const expected = versions[0]
 
+const setupHint =
+  process.platform === 'win32'
+    ? '运行 scripts/windows/setup.ps1，然后使用 scripts/windows/dev.ps1'
+    : '进入 nix develop/devenv 并检查 flake 提供的 wasm-bindgen-cli；不要手工 cargo install'
 const result = spawnSync(crateName, ['--version'], { encoding: 'utf8' })
 if (result.error) {
-  const missing = 'code' in result.error && result.error.code === 'ENOENT'
-  fail(`无法执行 ${crateName} --version：${result.error.message}`, [
-    missing
-      ? '进入 nix develop/devenv；不要手工 cargo install'
-      : '检查 flake 提供的 wasm-bindgen-cli',
-  ])
+  fail(`无法执行 ${crateName} --version：${result.error.message}`, [setupHint])
 }
 if (result.status !== 0) {
   fail(`${crateName} --version 退出码 ${String(result.status)}：${result.stderr.trim()}`)
@@ -57,9 +56,7 @@ const parsed = /^wasm-bindgen (\S+)$/.exec(output)
 if (parsed === null) fail(`无法解析 CLI 版本输出：${JSON.stringify(output)}`)
 const actual = parsed[1]
 if (actual !== expected) {
-  fail(`CLI ${actual} 与 Cargo.lock ${expected} 不一致`, [
-    '使用 flake pin 的 wasm-bindgen-cli，并让 WASM adapter 依赖同一 crate 版本',
-  ])
+  fail(`CLI ${actual} 与 Cargo.lock ${expected} 不一致`, [setupHint])
 }
 
 console.log(`${crateName} 工具链一致：CLI ${actual} = Cargo.lock ${expected}`)

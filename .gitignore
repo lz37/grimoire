@@ -4,11 +4,15 @@ proxmox-jobs.sqlite3*
 .dsh-dev
 private
 /target
+/lib/wasm/
 packages/*/lib
 packages/sigil/src/protocol.gen.ts
 packages/arcanist/src/contracts/generated/
 *.tsbuildinfo
 node_modules
+.vs/
+Thumbs.db
+[Dd]esktop.ini
 target.md
 !plan/target.md
 /e2e/.artifacts

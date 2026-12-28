@@ -6,6 +6,43 @@ Start with the [development rules](AGENTS.md) and the
 
 ## Set up a checkout
 
+### Windows x64 (native MSVC)
+
+Use a short local checkout path, for example `C:\src\grimoire`. Start with 64-bit PowerShell
+and [WinGet Configuration](https://learn.microsoft.com/windows/package-manager/winget/configure).
+Review [the machine configuration](.config/configuration.winget), [the Visual Studio components](.vsconfig)
+and [the setup scripts](scripts/windows/) before running them. The first command accepts the
+configuration prompt and can request elevation to install Git, PowerShell 7, Rustup and C++ Build
+Tools with the Windows SDK. Run it as the developer who will use the checkout.
+
+```powershell
+.\scripts\windows\setup.ps1
+.\scripts\windows\doctor.ps1
+.\scripts\windows\dev.ps1
+```
+
+If the machine prerequisites are already managed, use `setup.ps1 -SkipMachine`. Setup installs the
+Rust toolchain declared by the checkout, prepares the pinned Node, pnpm and wasm-bindgen CLI under
+`%LOCALAPPDATA%\Grimoire\toolchains`, and runs `pnpm install --frozen-lockfile`. Rerun it after a
+pin changes. The machine configuration selects components, not an immutable Windows image.
+
+On a slow connection, you can prefetch the Windows x64 Node ZIP and wasm-bindgen MSVC tarball into
+`%LOCALAPPDATA%\Grimoire\toolchains\downloads` under their original filenames. Setup still fetches
+and checks the upstream SHA-256 manifests. This is not an offline install.
+
+`doctor.ps1` checks the tools and compiles, links and runs a native probe. `dev.ps1` opens a child
+PowerShell in the checkout with the MSVC environment and a separate `.dsh-dev` home. To run a single
+command without opening a shell, try the protocol fixtures:
+
+```powershell
+.\scripts\windows\dev.ps1 cargo test --locked -p sigil-protocol --test fixtures
+```
+
+Neither daily command requires a machine install. This prepares native development, not a Windows
+Code Mode sandbox. Use Linux for the host isolation and shell bridge integration checks.
+
+### Nix development shell
+
 Review [.envrc](.envrc) and [flake.nix](flake.nix) before enabling the project's direnv environment.
 It prepares the Pkl cache, installs the project hooks and points `DSH_HOME` at `.dsh-dev` rather
 than a personal profile. Use a Linux host for Code Mode and shell bridge integration work; see

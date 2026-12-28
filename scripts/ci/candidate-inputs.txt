@@ -3,6 +3,8 @@
 # from these paths. Local archives, .env files, keys and runtime databases are
 # rejected even inside these paths. Add a path here (or pass --include PATH to
 # prepare-candidate.sh) when a new intentional candidate file lives elsewhere.
+.config/configuration.winget
+.vsconfig
 .github/workflows
 benchmark
 conformance
