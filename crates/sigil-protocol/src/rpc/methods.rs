@@ -87,6 +87,7 @@ methods! {
     METHOD_FS_DELETE_GUARDED => FsDeleteGuarded => "fs.delete_guarded" => "Remove an entry; regular files require a current observed version.",
     METHOD_SHELL_RUN => ShellRun => "shell.run" => "Run one command and collect its bounded output.",
     METHOD_SHELL_START => ShellStart => "shell.start" => "Start one command as a job and return its id.",
+    METHOD_SHELL_RELEASE => ShellRelease => "shell.release" => "Retire the calling Agent's foreground shell state on this link.",
     METHOD_COMMAND_REPLY => CommandReply => "command.reply" => "Deliver output and status to an invocation on this link.",
     METHOD_COMMAND_REVOKE => CommandRevoke => "command.revoke" => "Revoke a shell command channel on this link.",
     METHOD_JOB_LIST => JobList => "job.list" => "List one node's jobs.",

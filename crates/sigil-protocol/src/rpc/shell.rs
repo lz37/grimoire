@@ -7,6 +7,18 @@ use super::result::Facts;
 use super::shared::DEFAULT_RESULT_BYTES;
 use super::shared::ProgramData;
 
+/// The node supports link-owned foreground Bash state on Linux.
+pub const CAPABILITY_SHELL_SESSION: &str = "shell_session";
+
+/// Foreground Shell can seal a submission for recovery after a lost reply.
+pub const CAPABILITY_SHELL_RESULT_RECOVERY: &str = "shell_result_recovery";
+
+/// A command that depended on a lost foreground session was not started.
+pub const REASON_SHELL_STATE_LOST: &str = "shell_state_lost";
+
+/// A queued command could not cross into a replacement foreground shell.
+pub const REASON_SHELL_QUEUE_STALE: &str = "shell_queue_stale";
+
 /// Decode a present string parameter as `Some`, so only a genuinely missing
 /// field reaches `#[serde(default)]`; an explicit JSON `null` is rejected.
 fn deserialize_present_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -57,10 +69,9 @@ impl ShellKind {
   }
 }
 
-/// `shell.run` parameters. `workdir` is a target-native path unless
-/// `workspace` names a workspace, in which case it is relative to it. An
-/// omitted `workdir` is resolved on the executing node: `.` in a workspace,
-/// and the node's own default directory outside one.
+/// `shell.run` parameters. An explicit `workdir` is a target-native path,
+/// relative to the workspace root when `workspace` is named. Omission uses
+/// the retained directory when there is one, otherwise the target baseline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellRunParams {
   /// Shell family to run. Absent lets the node pick its own OS default
@@ -70,8 +81,8 @@ pub struct ShellRunParams {
   #[ts(optional)]
   pub shell: Option<ShellKind>,
   pub command: String,
-  /// Working directory, relative to `workspace` when one is named. Absent
-  /// asks the executing node to resolve its own safe default.
+  /// Directory to start this command in. Absent uses retained state or the
+  /// target baseline; the node must not silently continue after state loss.
   #[serde(
     default,
     deserialize_with = "deserialize_present_string",
@@ -79,7 +90,7 @@ pub struct ShellRunParams {
   )]
   #[ts(optional)]
   pub workdir: Option<String>,
-  /// Relative budget for the command itself, in milliseconds.
+  /// Remaining command budget, including node-side waiting, in milliseconds.
   pub timeout_ms: u64,
   /// Workspace `workdir` is relative to; absent keeps `workdir` absolute.
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,10 +107,43 @@ pub struct ShellRunParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub program_bytes: Option<u64>,
-  /// Optional command bridge, scoped to the lifetime of this shell.
+  /// Optional command bridge, scoped to this foreground command.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub commands: Option<ShellCommands>,
+  /// Run in isolation even if a session was supplied. Absent is false.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  #[ts(optional, as = "Option<_>")]
+  pub fresh: bool,
+  /// Opaque Agent incarnation, scoped to `Request.agent` on this link.
+  /// Absent keeps the original one-shot RPC. Send only to a capable node.
+  #[serde(
+    default,
+    deserialize_with = "deserialize_present_string",
+    skip_serializing_if = "Option::is_none"
+  )]
+  #[ts(optional)]
+  pub session: Option<String>,
+  /// Host-issued correlation for one foreground call, not a read address.
+  #[serde(
+    default,
+    deserialize_with = "deserialize_present_string",
+    skip_serializing_if = "Option::is_none"
+  )]
+  #[ts(optional)]
+  pub result_submission: Option<String>,
+}
+
+/// Effective foreground shell state. For a refused call this may also be
+/// carried as `error.data.session`, with the baseline directory after loss.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ShellState {
+  /// Absolute directory, in the executing node's path syntax.
+  pub workdir: String,
+  /// If present, why the previous directory, variables and functions were lost.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub reset: Option<String>,
 }
 
 /// `shell.run` result.
@@ -124,6 +168,17 @@ pub struct ShellRunResult {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub program: Option<ProgramData>,
+  /// Only present when the call used persistent shell state.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub session: Option<ShellState>,
+}
+
+/// `shell.release`: retire one incarnation of `Request.agent` on this link.
+/// This control does not accept another Agent's id and does not stop jobs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ShellReleaseParams {
+  pub session: String,
 }
 
 /// The tail of one shell result: one folded suffix per channel.

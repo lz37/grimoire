@@ -11,15 +11,17 @@ use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::TOOLCALL;
+use crate::TARGETCALL;
 use crate::schema::{NumberText, label, object_entries, types};
 
 /// Selected command metadata supplied by the host catalog.
 #[derive(Deserialize)]
 pub struct View {
   name: String,
-  layer: String,
-  target: String,
+  #[serde(default)]
+  layer: Option<String>,
+  #[serde(default)]
+  target: Option<String>,
   tool: String,
   description: String,
   #[serde(flatten)]
@@ -37,6 +39,9 @@ enum Route {
     method: String,
     aliases: [String; 1],
   },
+  Builtin {
+    family: String,
+  },
 }
 
 impl View {
@@ -48,10 +53,11 @@ impl View {
       } => vec![
         format!("{short} [options]"),
         format!("{full} [options]"),
-        format!("{TOOLCALL} {short} [options]"),
+        format!("{TARGETCALL} {short} [options]"),
         format!(
-          "{TOOLCALL} mcp {} {server} {} [options]",
-          self.layer, self.tool
+          "{TARGETCALL} mcp {} {server} {} [options]",
+          self.layer.as_deref().unwrap_or_default(),
+          self.tool
         ),
       ],
       Route::Lsp {
@@ -59,9 +65,20 @@ impl View {
         aliases: [alias],
       } => vec![
         format!("{alias} [options]"),
-        format!("{TOOLCALL} {alias} [options]"),
-        format!("{TOOLCALL} lsp {method} [options]"),
+        format!("{TARGETCALL} {alias} [options]"),
+        format!("{TARGETCALL} lsp {method} [options]"),
       ],
+      Route::Builtin { family } => {
+        let verb = &self.tool;
+        let mut usages = vec![format!("{TARGETCALL} {family} {verb} [options]")];
+        if let Some(target) = &self.target {
+          usages.push(format!(
+            "{TARGETCALL} {family} {verb} --layer {target} [options]"
+          ));
+        }
+        usages.push(format!("{TARGETCALL} help {family} {verb} [--json]"));
+        usages
+      }
     };
     for index in (1..usages.len()).rev() {
       if usages[..index].contains(&usages[index]) {
@@ -298,18 +315,38 @@ struct CommandHelp<'a> {
 impl Serialize for CommandHelp<'_> {
   fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
     let view = self.view;
-    let (kind, route_key, route_value, aliases): (&str, &str, &str, &[String]) = match &view.route {
-      Route::Mcp { server, aliases } => ("mcp", "server", server, aliases),
-      Route::Lsp { method, aliases } => ("lsp", "method", method, aliases),
-    };
-    let mut map = serializer.serialize_map(Some(11))?;
+    let mut map = serializer.serialize_map(Some(12))?;
     map.serialize_entry("name", &view.name)?;
-    map.serialize_entry("kind", kind)?;
-    map.serialize_entry("layer", &view.layer)?;
-    map.serialize_entry("target", &view.target)?;
-    map.serialize_entry(route_key, route_value)?;
-    map.serialize_entry("tool", &view.tool)?;
-    map.serialize_entry("aliases", aliases)?;
+    match &view.route {
+      Route::Mcp { server, aliases } => {
+        map.serialize_entry("kind", "mcp")?;
+        map.serialize_entry("layer", view.layer.as_deref().unwrap_or_default())?;
+        map.serialize_entry("target", view.target.as_deref().unwrap_or_default())?;
+        map.serialize_entry("server", server)?;
+        map.serialize_entry("tool", &view.tool)?;
+        map.serialize_entry("aliases", aliases)?;
+      }
+      Route::Lsp { method, aliases } => {
+        map.serialize_entry("kind", "lsp")?;
+        map.serialize_entry("layer", view.layer.as_deref().unwrap_or_default())?;
+        map.serialize_entry("target", view.target.as_deref().unwrap_or_default())?;
+        map.serialize_entry("method", method)?;
+        map.serialize_entry("tool", &view.tool)?;
+        map.serialize_entry("aliases", aliases)?;
+      }
+      Route::Builtin { family } => {
+        map.serialize_entry("kind", "builtin")?;
+        if let Some(layer) = &view.layer {
+          map.serialize_entry("layer", layer)?;
+        }
+        if let Some(target) = &view.target {
+          map.serialize_entry("target", target)?;
+        }
+        map.serialize_entry("family", family)?;
+        map.serialize_entry("tool", &view.tool)?;
+        map.serialize_entry("aliases", &[] as &[String])?;
+      }
+    }
     map.serialize_entry("usage", &self.usages)?;
     map.serialize_entry("description", &view.description)?;
     map.serialize_entry("arguments", &self.arguments)?;
@@ -354,8 +391,10 @@ pub fn command(view: &View, schema: &Value, json: bool) -> String {
     argument.write_text(&mut output);
   }
   output.push(b'\n');
-  let has_lsp_target = matches!(view.route, Route::Lsp { .. });
-  if has_boolean || has_array || has_object || has_lsp_target {
+  let builtin = matches!(view.route, Route::Builtin { .. });
+  let fixed_target = matches!(view.route, Route::Lsp { .. }) || (builtin && view.target.is_some());
+  let layer_selector = builtin && view.target.is_some();
+  if has_boolean || has_array || has_object || fixed_target || layer_selector {
     output.extend_from_slice(b"Notes:\n");
     for (enabled, note) in [
       (
@@ -370,7 +409,11 @@ pub fn command(view: &View, schema: &Value, json: bool) -> String {
         has_object,
         "Object values are JSON; nested fields may be passed as --name.field value.",
       ),
-      (has_lsp_target, "The target is fixed by the command route."),
+      (fixed_target, "The target is fixed by the command route."),
+      (
+        layer_selector,
+        "Pass --layer <target> immediately after the verb to select an authorized layer; target and layer are not business arguments.",
+      ),
     ] {
       if enabled {
         writeln!(output, "  {note}").unwrap();

@@ -51,5 +51,6 @@ pub fn read_results(
     results,
     total: total as u32,
     page: page.into(),
+    submissions: None,
   })
 }

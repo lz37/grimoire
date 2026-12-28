@@ -241,15 +241,14 @@ async fn attempt(
         // a task that lost its slot stays silent, so the request settles
         // exactly once whether the cancel or the work got there first.
         if let Some(stop) = dispatcher.cancel(&cancel.id) {
+          // Withdrawal is authoritative before the socket write; its backpressure
+          // must not let a queued shell start or a foreground command continue.
+          stop.stop();
           let response =
             WeavedToSigil::Response(Response::err(cancel.id.clone(), cancelled(&cancel.reason)));
           if let Some(end) = deliver(send_frame(&mut socket, response).await, ready)? {
             return Ok(end);
           }
-          // The answer is out; now stop the work. A command kills its
-          // whole process group on this signal and a file read returns
-          // at its next await point.
-          stop.stop();
         }
       }
     }

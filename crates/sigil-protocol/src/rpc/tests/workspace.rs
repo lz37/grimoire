@@ -125,6 +125,7 @@ fn workspace_payloads_report_services_and_states() {
   assert_eq!(
     to_json(WorkspaceListResult {
       workspaces: vec![info],
+      held: None,
     }),
     json!({
         "workspaces": [{
@@ -201,6 +202,9 @@ fn absent_workspace_keeps_the_m1_json_byte_for_byte() {
       max_bytes: None,
       program_bytes: None,
       commands: None,
+      fresh: false,
+      session: None,
+      result_submission: None,
     })
     .expect("serialises"),
     r#"{"shell":"bash","command":"ls","workdir":"/w","timeout_ms":1}"#
@@ -232,6 +236,9 @@ fn a_named_workspace_makes_paths_and_workdir_relative() {
       max_bytes: Some(65_536),
       program_bytes: None,
       commands: None,
+      fresh: false,
+      session: None,
+      result_submission: None,
     }),
     json!({
         "shell": "bash",
@@ -331,6 +338,7 @@ fn results_report_the_workspace_the_node_resolved() {
       version: "v1".to_string(),
       before: None,
       after: "hello\n".to_string(),
+      project_version: None,
       workspace: None,
       lsp: Vec::new(),
       format: None,

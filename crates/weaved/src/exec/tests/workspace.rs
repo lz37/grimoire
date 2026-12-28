@@ -81,6 +81,57 @@ fn workspace_list_returns_every_registered_fact_without_paging() {
 }
 
 #[test]
+fn workspace_list_reports_only_the_callers_leases() {
+  let backend = NodeBackend::new(Arc::new(Shells::detect()));
+  let watch = crate::observe::Watch::default();
+  for (agent, name) in [("root-one", "first"), ("root-two", "second")] {
+    let dir = temp_dir(name);
+    let opened = backend.execute(
+      &Request {
+        agent: Some(agent.to_string()),
+        ..request(
+          "open",
+          METHOD_WORKSPACE_OPEN,
+          serde_json::json!({ "path": dir, "name": name }),
+          5_000,
+        )
+      },
+      &watch,
+    );
+    assert!(matches!(opened, Terminal::Ok(_)), "open: {opened:?}");
+  }
+  let list = |agent: &str| {
+    let Terminal::Ok(value) = backend.execute(
+      &Request {
+        agent: Some(agent.to_string()),
+        ..request(
+          "list",
+          METHOD_WORKSPACE_LIST,
+          serde_json::json!({ "include_held": true }),
+          5_000,
+        )
+      },
+      &watch,
+    ) else {
+      panic!("list must succeed");
+    };
+    let listed: WorkspaceListResult = serde_json::from_value(value).expect("list shape");
+    assert_eq!(
+      listed
+        .workspaces
+        .iter()
+        .map(|row| row.name.as_str())
+        .collect::<Vec<_>>(),
+      ["first", "second"],
+    );
+    listed.held.expect("requested caller leases")
+  };
+  assert_eq!(list("root-one"), ["first"]);
+  assert_eq!(list("root-two"), ["second"]);
+  assert!(list("unrelated").is_empty());
+}
+
+#[test]
 fn workspace_status_reads_the_live_document_without_changing_fact_requests() {
   let dir = temp_dir("exec-workspace-status-page");
   let backend = NodeBackend::new(Arc::new(Shells::detect()));

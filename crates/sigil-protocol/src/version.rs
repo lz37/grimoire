@@ -11,6 +11,10 @@
 /// opt-in bounded program data on read, search, LSP and MCP answers. A
 /// version-`3` peer does not parse or enforce those fields, so it is refused at
 /// the handshake instead of being served a frame shape it cannot honour.
+/// Version `4` peers opt into persistent shells through `shell_session`:
+/// without the advertisement, `shell.run` retains its original one-shot shape.
+/// The additive `shell_result_recovery` capability opts into foreground result
+/// submissions; older peers continue to send and receive the original shapes.
 pub const PROTOCOL_VERSION: &str = "4";
 
 /// Exact WebSocket path served by the dsh plugin.

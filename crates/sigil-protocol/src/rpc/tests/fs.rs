@@ -412,6 +412,31 @@ fn preconditions_are_tagged_and_optional() {
 }
 
 #[test]
+fn resource_creation_has_its_own_guard_and_an_optional_project_proof() {
+  let guard = Precondition::ResourceAbsent { project: None };
+  assert_eq!(to_json(guard), json!({ "kind": "resource_absent" }));
+  let guard = Precondition::ResourceAbsent {
+    project: Some(FsResourceProject {
+      path: "/work/selected".to_string(),
+      version: "v1".to_string(),
+    }),
+  };
+  let wire = json!({
+    "kind": "resource_absent",
+    "project": { "path": "/work/selected", "version": "v1" },
+  });
+  assert_eq!(to_json(&guard), wire);
+  assert_eq!(serde_json::from_value::<Precondition>(wire).unwrap(), guard);
+  assert!(
+    serde_json::from_value::<Precondition>(json!({
+      "kind": "resource_absent",
+      "project": { "path": "/work/selected" },
+    }))
+    .is_err()
+  );
+}
+
+#[test]
 fn write_results_report_a_null_before_when_the_file_was_created() {
   assert_eq!(
     to_json(FsWriteResult {
@@ -420,6 +445,7 @@ fn write_results_report_a_null_before_when_the_file_was_created() {
       version: "v1".to_string(),
       before: None,
       after: "hello\n".to_string(),
+      project_version: None,
       workspace: None,
       lsp: Vec::new(),
       format: None,
@@ -439,6 +465,7 @@ fn write_results_report_a_null_before_when_the_file_was_created() {
       version: "v2".to_string(),
       before: Some("hi\n".to_string()),
       after: "hello\n".to_string(),
+      project_version: None,
       workspace: None,
       lsp: Vec::new(),
       format: None,
@@ -660,6 +687,7 @@ fn write_and_edit_carry_no_consent_field() {
     version: "v1".to_string(),
     before: None,
     after: "x\n".to_string(),
+    project_version: None,
     workspace: None,
     lsp: Vec::new(),
     format: None,

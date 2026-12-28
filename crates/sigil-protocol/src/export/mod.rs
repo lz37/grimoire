@@ -36,9 +36,9 @@ use crate::rpc::command::{
 use crate::rpc::fs::{
   DeleteFailure, DeleteGuard, DeletedEntry, DeletedKind, EntryKind, FsDeleteParams, FsDeleteResult,
   FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsImageTransform, FsListEntry,
-  FsListParams, FsListResult, FsReadParams, FsReadResult, FsStatParams, FsStatResult,
-  FsWriteParams, FsWriteResult, ImageMediaType, ListEntryKind, Precondition, ReadResolution,
-  WriteOperation,
+  FsListParams, FsListResult, FsReadParams, FsReadResult, FsResourceProject, FsStatParams,
+  FsStatResult, FsWriteParams, FsWriteResult, ImageMediaType, ListEntryKind, Precondition,
+  ReadResolution, WriteOperation,
 };
 use crate::rpc::job::{
   JobGetParams, JobInfo, JobKillOutcome, JobKillParams, JobKillResult, JobListParams,
@@ -63,8 +63,9 @@ use crate::rpc::mcp::{
 };
 use crate::rpc::methods::METHOD_SPECS;
 use crate::rpc::result::{
-  FactPart, FactPartKind, Facts, IncompleteReason, ResultInfo, ResultListParams, ResultListResult,
-  ResultReadParams, ResultReadResult, ResultReleaseParams, ResultReleaseResult,
+  FactPart, FactPartKind, Facts, IncompleteReason, MAX_RESULT_SUBMISSIONS, ResultInfo,
+  ResultListParams, ResultListResult, ResultReadParams, ResultReadResult, ResultReleaseParams,
+  ResultReleaseResult,
 };
 use crate::rpc::search::{
   GrepMode, SearchFileCount, SearchGlobParams, SearchGlobResult, SearchGrepParams,
@@ -80,7 +81,9 @@ use crate::rpc::shared::{
   ReadPage,
 };
 use crate::rpc::shell::{
-  ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
+  CAPABILITY_SHELL_RESULT_RECOVERY, CAPABILITY_SHELL_SESSION, REASON_SHELL_QUEUE_STALE,
+  REASON_SHELL_STATE_LOST, ShellKind, ShellReleaseParams, ShellRunParams, ShellRunResult,
+  ShellStartParams, ShellStartResult, ShellState, ShellTail,
 };
 use crate::rpc::workspace::{
   ConfigChange, ConfigChangeFamily, ConfigChangeKind, EnvironmentStatus, RequestBinding,
@@ -199,6 +202,14 @@ const CONSTANTS_AFTER_METHODS: &[Constant] = &[
   ),
   text("NOTIFY_COMMAND_CANCELLED", NOTIFY_COMMAND_CANCELLED),
   text("CAPABILITY_COMMAND_BRIDGE", CAPABILITY_COMMAND_BRIDGE),
+  text("CAPABILITY_SHELL_SESSION", CAPABILITY_SHELL_SESSION),
+  text(
+    "CAPABILITY_SHELL_RESULT_RECOVERY",
+    CAPABILITY_SHELL_RESULT_RECOVERY,
+  ),
+  number("MAX_RESULT_SUBMISSIONS", MAX_RESULT_SUBMISSIONS as u64),
+  text("REASON_SHELL_QUEUE_STALE", REASON_SHELL_QUEUE_STALE),
+  text("REASON_SHELL_STATE_LOST", REASON_SHELL_STATE_LOST),
   number("MAX_COMMAND_CLIENTS", MAX_COMMAND_CLIENTS as u64),
   number("MAX_PROGRAM_BYTES", MAX_PROGRAM_BYTES),
   documented(
@@ -497,6 +508,9 @@ fn precondition_variant_doc(discriminator: &str) -> Option<&'static str> {
   match discriminator {
     "absent" => Some("The path must not exist yet."),
     "version" => Some("The path must still be at exactly this version."),
+    "explicit_absent" => Some("Absent guard that publishes only explicit-version evidence."),
+    "explicit_version" => Some("Version guard that publishes only explicit-version evidence."),
+    "resource_absent" => Some("Internal create-only guard for Skill and Command resources."),
     "observed" => Some(
       "The path must still be at the version this connection last read it at; a path that \
              does not exist yet is created.",
@@ -620,10 +634,12 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<CommandCancelled>(out, cfg);
   push_type::<CommandRevokeParams>(out, cfg);
   push_type::<CommandReplyParams>(out, cfg);
+  push_type::<ShellState>(out, cfg);
   push_type::<ShellRunParams>(out, cfg);
   push_type::<ShellRunResult>(out, cfg);
   push_type::<ShellStartParams>(out, cfg);
   push_type::<ShellStartResult>(out, cfg);
+  push_type::<ShellReleaseParams>(out, cfg);
   push_type::<JobInfo>(out, cfg);
   push_type::<JobListParams>(out, cfg);
   push_type::<JobListView>(out, cfg);
@@ -751,6 +767,7 @@ fn push_declarations(out: &mut String, cfg: &Config) {
 
   // Unions of the payloads above.
   push_type::<WorkspaceEnvironment>(out, cfg);
+  push_type::<FsResourceProject>(out, cfg);
   push_precondition(out, cfg);
   push_type::<Response>(out, cfg);
   push_type::<SigilToWeaved>(out, cfg);

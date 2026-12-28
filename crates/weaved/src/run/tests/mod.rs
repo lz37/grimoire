@@ -252,9 +252,9 @@ impl Backend for SlowReads {
   fn stream(
     &self,
     task: StreamTask,
-    command_channel: Option<magehand::Channel>,
+    link: crate::shell::LinkContext,
   ) -> Option<futures_util::future::BoxFuture<'static, Terminal>> {
-    self.inner.stream(task, command_channel)
+    self.inner.stream(task, link)
   }
 
   fn surface(&self) -> crate::session::Surface {
@@ -439,6 +439,86 @@ async fn shell_run(
     )),
   )
   .await;
+}
+
+#[cfg(unix)]
+const SHELL_SUBMISSION: &str = "0123456789abcdef0123456789abcdef";
+
+#[cfg(unix)]
+async fn submitted_shell_run(
+  socket: &mut Server,
+  node_id: &str,
+  id: &str,
+  command: &str,
+  workdir: &str,
+  fresh: bool,
+) {
+  let mut request = request(
+    id,
+    METHOD_SHELL_RUN,
+    serde_json::json!({
+        "shell": "bash",
+        "command": command,
+        "workdir": workdir,
+        "timeout_ms": 60_000,
+        "fresh": fresh,
+        "result_submission": SHELL_SUBMISSION,
+    }),
+    65_000,
+  );
+  request.binding = Some(RequestBinding {
+    node_id: node_id.to_string(),
+    workspace: None,
+    registration: None,
+  });
+  send(socket, SigilToWeaved::Request(request)).await;
+}
+
+/// Exact matches do not depend on whether the result is in the selected page.
+#[cfg(unix)]
+async fn submitted_result(
+  socket: &mut Server,
+  node_id: &str,
+  id: &str,
+  agent: &str,
+) -> Option<sigil_protocol::rpc::result::ResultInfo> {
+  let mut request = request(
+    id,
+    METHOD_RESULT_LIST,
+    serde_json::json!({ "selector": ["1-1"], "submissions": [SHELL_SUBMISSION] }),
+    5_000,
+  );
+  request.agent = Some(agent.to_string());
+  request.binding = Some(RequestBinding {
+    node_id: node_id.to_string(),
+    workspace: None,
+    registration: None,
+  });
+  send(socket, SigilToWeaved::Request(request)).await;
+  match next_response(socket).await {
+    Response::Ok {
+      id: answered,
+      result,
+    } => {
+      assert_eq!(answered, id);
+      let listed: ResultListResult = serde_json::from_value(result).expect("result list");
+      listed.submissions?.remove(SHELL_SUBMISSION)
+    }
+    Response::Err { error, .. } => panic!("submission lookup failed: {error:?}"),
+  }
+}
+
+#[cfg(unix)]
+async fn retained_shell_output(socket: &mut Server, node_id: &str) -> ResultReadResult {
+  for attempt in 0..100 {
+    if let Some(retained) =
+      submitted_result(socket, node_id, &format!("result-{attempt}"), "agent-7f3").await
+    {
+      return read_result(socket, "output", &retained.id, serde_json::json!(["raw"])).await;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  panic!("the interrupted writer did not seal the submitted result");
 }
 
 /// The same call bound to a named workspace: `workdir` is relative to that

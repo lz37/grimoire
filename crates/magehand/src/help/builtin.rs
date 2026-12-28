@@ -3,13 +3,15 @@ use std::fmt::Write as _;
 use serde::Serialize;
 
 use super::json_document;
-use crate::TOOLCALL;
+use crate::{TARGETCALL, TARGETCALL_ALIASES};
 
 const MCP_USAGE: &str = "mcp <layer> <server> <tool> [options]";
 const LSP_USAGE: &str = "lsp <method> [options]";
 const LS_USAGE: &str = "ls [--json]";
+const FAMILY_USAGE: &str = "<family> <verb> [--layer <target>] [options]";
 const MCP_HELP: &str = "help mcp <layer> <server> <tool>";
 const LSP_HELP: &str = "help lsp <method>";
+const ALIASES: [&str; 2] = TARGETCALL_ALIASES;
 const INPUT_DESCRIPTION: &str = "Pass all arguments as one JSON object";
 const JSON_DESCRIPTION: &str = "Print structured results as JSON";
 const HELP_DESCRIPTION: &str = "Show this help";
@@ -20,7 +22,7 @@ struct ListedCommand {
   description: &'static str,
 }
 
-const COMMANDS: [ListedCommand; 4] = [
+const COMMANDS: [ListedCommand; 5] = [
   ListedCommand {
     name: "ls",
     description: "List available commands and their aliases",
@@ -36,6 +38,41 @@ const COMMANDS: [ListedCommand; 4] = [
   ListedCommand {
     name: "lsp",
     description: "Call an LSP tool by method name",
+  },
+  ListedCommand {
+    name: "<family> <verb>",
+    description: "Call a built-in family: result, memory, skill, command, job, node, or ws",
+  },
+];
+
+const FAMILIES: [ListedCommand; 7] = [
+  ListedCommand {
+    name: "result",
+    description: "List, read, and page results visible to the current Agent",
+  },
+  ListedCommand {
+    name: "memory",
+    description: "Recall memories, read receipts, and perform permitted maintenance",
+  },
+  ListedCommand {
+    name: "skill",
+    description: "Discover, read, and maintain Skill definitions",
+  },
+  ListedCommand {
+    name: "command",
+    description: "Discover, read, and maintain Command definitions",
+  },
+  ListedCommand {
+    name: "job",
+    description: "List, inspect, wait for, and stop jobs on authorized targets",
+  },
+  ListedCommand {
+    name: "node",
+    description: "List and inspect visible nodes",
+  },
+  ListedCommand {
+    name: "ws",
+    description: "List and inspect visible workspaces",
   },
 ];
 
@@ -76,12 +113,14 @@ struct BuiltinHelp<'a> {
   options: Option<&'static [GlobalOption]>,
   #[serde(skip_serializing_if = "Option::is_none")]
   layers: Option<[&'static str; 3]>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  aliases: Option<[&'static str; 2]>,
 }
 
 fn usage_forms(forms: &[&str]) -> Vec<String> {
   forms
     .iter()
-    .map(|form| format!("{TOOLCALL} {form}"))
+    .map(|form| format!("{TARGETCALL} {form}"))
     .collect()
 }
 
@@ -95,19 +134,20 @@ fn usage_text(usage: &[String]) -> String {
 
 fn main_help(json: bool) -> String {
   let description = format!(
-    "Run {TOOLCALL} MCP and LSP tools from a shell using the capability granted to this shell."
+    "Run {TARGETCALL} MCP, LSP, and built-in tools from a shell using the capability granted to this shell."
   );
-  let mut usage = usage_forms(&["<command> [options]", MCP_USAGE, LSP_USAGE]);
+  let mut usage = usage_forms(&["<command> [options]", MCP_USAGE, LSP_USAGE, FAMILY_USAGE]);
   if json {
-    usage.push(format!("{TOOLCALL} {LS_USAGE}"));
-    usage.push(format!("{TOOLCALL} help [command]"));
+    usage.push(format!("{TARGETCALL} {LS_USAGE}"));
+    usage.push(format!("{TARGETCALL} help [command]"));
     return json_document(&BuiltinHelp {
-      name: TOOLCALL,
+      name: TARGETCALL,
       description: &description,
       usage: &usage,
       commands: Some(&COMMANDS),
       options: Some(&OPTIONS),
       layers: None,
+      aliases: Some(ALIASES),
     });
   }
 
@@ -117,10 +157,16 @@ fn main_help(json: bool) -> String {
     writeln!(output, "  {}  {}", command.name, command.description).unwrap();
   }
   writeln!(output, "  <alias>  Call a listed command alias\n").unwrap();
-  writeln!(output, "Run '{TOOLCALL} ls' to list available aliases.").unwrap();
+  writeln!(output, "Run '{TARGETCALL} ls' to list available aliases.").unwrap();
   writeln!(
     output,
-    "Run '{TOOLCALL} help <command>' or '<command> --help' for a command's arguments.\n"
+    "Run '{TARGETCALL} help <command>' or '<command> --help' for a command's arguments."
+  )
+  .unwrap();
+  writeln!(
+    output,
+    "Aliases: {} and {} (same entry); \"$TARGETCALL_BIN\" selects this injected applet.\n",
+    ALIASES[0], ALIASES[1]
   )
   .unwrap();
   writeln!(output, "Options:").unwrap();
@@ -131,6 +177,11 @@ fn main_help(json: bool) -> String {
   )
   .unwrap();
   writeln!(output, "  -h, --help  {HELP_DESCRIPTION}\n").unwrap();
+  writeln!(output, "Built-in families:").unwrap();
+  for family in FAMILIES {
+    writeln!(output, "  {}  {}", family.name, family.description).unwrap();
+  }
+  output.push('\n');
   writeln!(
     output,
     "MCP aliases use 'mcp__<server>_<tool>' or 'mcp__<layer>__<server>_<tool>';"
@@ -138,7 +189,42 @@ fn main_help(json: bool) -> String {
   .unwrap();
   writeln!(
     output,
-    "short aliases resolve ws -> node -> global. Use '{TOOLCALL} mcp' for original names."
+    "short aliases resolve ws -> node -> global. Use '{TARGETCALL} mcp' for original names."
+  )
+  .unwrap();
+  writeln!(
+    output,
+    "Built-in calls use '{TARGETCALL} <family> <verb> [--layer <target>] [options]'."
+  )
+  .unwrap();
+  output
+}
+
+fn family_help(family: &ListedCommand, json: bool) -> String {
+  let form = format!("{} <verb> [--layer <target>] [options]", family.name);
+  let usage = vec![format!("{TARGETCALL} {form}")];
+  if json {
+    return json_document(&BuiltinHelp {
+      name: family.name,
+      description: family.description,
+      usage: &usage,
+      commands: None,
+      options: None,
+      layers: None,
+      aliases: None,
+    });
+  }
+  let mut output = usage_text(&usage);
+  output.push('\n');
+  writeln!(output, "{}", family.description).unwrap();
+  output.push_str(concat!(
+    "Pass --layer <target> immediately after <verb> to select an authorized layer\n",
+    "(global, ws:<workspace>, or node:<node>). Omit it to use the nearest authorized entry.\n",
+  ));
+  writeln!(
+    output,
+    "\nRun '{TARGETCALL} {} <verb> --help' for one verb's arguments.",
+    family.name
   )
   .unwrap();
   output
@@ -146,24 +232,39 @@ fn main_help(json: bool) -> String {
 
 /// Renders help for a resolved builtin topic. The empty topic selects main help.
 pub fn builtin(topic: &str, json: bool) -> String {
-  let (description, forms): (&str, &[&str]) = match topic {
-    "" => return main_help(json),
+  if topic.is_empty() {
+    return main_help(json);
+  }
+  if let Some(family) = FAMILIES.iter().find(|family| family.name == topic) {
+    return family_help(family, json);
+  }
+  let (description, forms): (&str, Vec<String>) = match topic {
     "ls" => (
       "List available command aliases with their descriptions.",
-      &[LS_USAGE],
+      vec![LS_USAGE.to_string()],
     ),
     "help" => (
       "Show help for a command or builtin topic.",
-      &["help [topic]", "help <alias>", MCP_HELP, LSP_HELP],
+      vec![
+        "help [topic]".to_string(),
+        "help <alias>".to_string(),
+        MCP_HELP.to_string(),
+        LSP_HELP.to_string(),
+        "help <family> <verb> [--layer <target>]".to_string(),
+      ],
     ),
     "mcp" => (
       "Call an MCP tool by fixed layer and original server/tool names.",
-      &[MCP_USAGE],
+      vec![MCP_USAGE.to_string()],
     ),
-    "lsp" => ("Call an LSP tool by method name.", &[LSP_USAGE]),
+    "lsp" => (
+      "Call an LSP tool by method name.",
+      vec![LSP_USAGE.to_string()],
+    ),
     _ => unreachable!("unknown builtin help topic: {topic}"),
   };
-  let mut usage = usage_forms(forms);
+  let refs = forms.iter().map(String::as_str).collect::<Vec<_>>();
+  let mut usage = usage_forms(&refs);
   if topic == "help" {
     usage.push("<alias> --help [--json]".into());
   }
@@ -175,6 +276,7 @@ pub fn builtin(topic: &str, json: bool) -> String {
       commands: None,
       options: None,
       layers: (topic == "mcp").then_some(["ws", "node", "global"]),
+      aliases: None,
     });
   }
 
@@ -186,8 +288,8 @@ pub fn builtin(topic: &str, json: bool) -> String {
       output.push_str("The short listing is one alias per line: <name>  <description>.\n");
     }
     "help" => output.push_str(concat!(
-      "Show main help, builtin topic help (ls, help, mcp, lsp), or one command's\n",
-      "schema-derived help. Add --json for a structured document.\n",
+      "Show main help, builtin topic help (ls, help, mcp, lsp, or a family), or one\n",
+      "command's schema-derived help. Add --json for a structured document.\n",
     )),
     "mcp" | "lsp" => {
       let (text, lookup) = if topic == "mcp" {
@@ -202,8 +304,8 @@ pub fn builtin(topic: &str, json: bool) -> String {
         )
       };
       output.push_str(text);
-      writeln!(output, "\nRun '{TOOLCALL} ls' to discover aliases; run").unwrap();
-      writeln!(output, "'{TOOLCALL} {lookup}' for one tool's arguments.").unwrap();
+      writeln!(output, "\nRun '{TARGETCALL} ls' to discover aliases; run").unwrap();
+      writeln!(output, "'{TARGETCALL} {lookup}' for one tool's arguments.").unwrap();
     }
     _ => unreachable!(),
   }

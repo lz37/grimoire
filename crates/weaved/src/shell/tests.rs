@@ -22,9 +22,12 @@ fn notices() -> Arc<Notices> {
 fn unbridged(task: StreamTask) -> Invocation {
   Invocation {
     task,
-    channel: None,
+    link: LinkContext::default(),
   }
 }
+
+#[cfg(target_os = "linux")]
+mod resident;
 
 fn with_bash(path: Option<&Path>) -> ShellConfig {
   ShellConfig {

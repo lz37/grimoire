@@ -82,7 +82,7 @@ async fn opening_reading_and_running_commands_never_start_a_server() {
         out: mpsc::channel(8).0,
         stop: StopSignal::new(),
       },
-      None,
+      shell::LinkContext::default(),
     )
     .expect("shell.run streams")
     .await;

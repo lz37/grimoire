@@ -146,6 +146,23 @@ fn precondition_variants_keep_their_wire_tag_fields_and_names() {
       }),
       vec!["kind", "version"],
     ),
+    (
+      "PreconditionExplicitAbsent",
+      to_json(Precondition::ExplicitAbsent),
+      vec!["kind"],
+    ),
+    (
+      "PreconditionExplicitVersion",
+      to_json(Precondition::ExplicitVersion {
+        version: "v1".to_string(),
+      }),
+      vec!["kind", "version"],
+    ),
+    (
+      "PreconditionResourceAbsent",
+      to_json(Precondition::ResourceAbsent { project: None }),
+      vec!["kind", "project"],
+    ),
   ];
   for (alias, json, expected_fields) in cases {
     let tag = json["kind"]
@@ -181,7 +198,8 @@ fn precondition_variants_keep_their_wire_tag_fields_and_names() {
   }
   assert_eq!(
     declaration(&module, "Precondition"),
-    "type Precondition = PreconditionAbsent | PreconditionVersion | PreconditionObserved"
+    "type Precondition = PreconditionAbsent | PreconditionVersion | PreconditionObserved | \
+     PreconditionExplicitAbsent | PreconditionExplicitVersion | PreconditionResourceAbsent"
   );
   // The declared shapes are what serde accepts, tag included.
   for value in [

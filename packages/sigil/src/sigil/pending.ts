@@ -1,12 +1,20 @@
 import { SigilError } from '#sigil/errors'
-import { METHOD_COMMAND_REPLY, METHOD_COMMAND_REVOKE } from '#sigil/protocol.gen'
+import {
+  METHOD_COMMAND_REPLY,
+  METHOD_COMMAND_REVOKE,
+  METHOD_SHELL_RELEASE,
+} from '#sigil/protocol.gen'
 
 import type { ProtocolError } from '#sigil/protocol.gen'
 import type { RequestEvent } from '#sigil/sigil/frame'
 
-/** Command control traffic must still flow when shells are waiting for it. */
+/** Replies and teardown must still flow when foreground requests fill the work slots. */
 export function isCommandControl(method: string): boolean {
-  return method === METHOD_COMMAND_REPLY || method === METHOD_COMMAND_REVOKE
+  return (
+    method === METHOD_COMMAND_REPLY ||
+    method === METHOD_COMMAND_REVOKE ||
+    method === METHOD_SHELL_RELEASE
+  )
 }
 
 /** Why a request stopped waiting locally, as the `cancel` reason. */

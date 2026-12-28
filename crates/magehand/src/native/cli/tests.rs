@@ -9,7 +9,7 @@ fn args(items: &[&str]) -> Vec<String> {
 }
 
 fn read_strings(items: &[&str]) -> Vec<String> {
-  normalize("toolcall", args(items)).unwrap()
+  normalize("targetcall", args(items)).unwrap()
 }
 
 fn temp_input(contents: &str) -> (std::path::PathBuf, String) {
@@ -30,7 +30,7 @@ fn expands_business_file_markers_and_explicit_json_input() {
     marker.clone(),
   ];
   assert_eq!(
-    normalize("toolcall", bare).unwrap(),
+    normalize("targetcall", bare).unwrap(),
     args(&["lsp", "request", "--json", "-j", "{}"])
   );
   let explicit = vec![
@@ -40,13 +40,29 @@ fn expands_business_file_markers_and_explicit_json_input() {
     marker.clone(),
   ];
   assert_eq!(
-    normalize("toolcall", explicit).unwrap(),
+    normalize("targetcall", explicit).unwrap(),
     args(&["lsp", "request", "-j", "{}"])
   );
   assert_eq!(
-    normalize("lsp_request", vec!["--json".to_string(), marker]).unwrap(),
+    normalize("lsp_request", vec!["--json".to_string(), marker.clone()]).unwrap(),
     args(&["--json", "-j", "{}"])
   );
+  for alias in ["targetcall", "__targetcall", "tgtcl"] {
+    assert_eq!(
+      normalize(
+        alias,
+        vec![
+          "memory".to_string(),
+          "recall".to_string(),
+          "--layer".to_string(),
+          "ws:proj".to_string(),
+          marker.clone(),
+        ],
+      )
+      .unwrap(),
+      args(&["memory", "recall", "--layer", "ws:proj", "-j", "{}"])
+    );
+  }
   std::fs::remove_file(path).unwrap();
 }
 
@@ -80,6 +96,14 @@ fn keeps_route_operands_and_ignored_operands_untouched() {
     &["lsp", "request", "--path", "x", "@missing-after-named"][..],
     &["lsp", "request", "-j", "{}", "@missing-after-input"][..],
     &["lsp", "request", "-j", "{}", "-j", "@missing-repeat"][..],
+    &["memory", "recall", "--path", "@missing-option-value"][..],
+    &[
+      "memory",
+      "recall",
+      "--json",
+      "--layer",
+      "@missing-late-layer",
+    ][..],
   ] {
     assert_eq!(read_strings(items), args(items));
   }
@@ -93,8 +117,10 @@ fn malformed_routes_and_builtin_topics_do_not_read_paths() {
     &["help", "ls", "extra", "@missing-help"][..],
     &["--bogus", "@missing-unknown"][..],
     &["--json", "--help", "@missing-main-help"][..],
+    &["memory", "recall", "--help", "@missing-entry-help"][..],
+    &["memory", "--help", "@missing-family-help"][..],
   ] {
     let original = args(items);
-    assert_eq!(normalize("toolcall", original.clone()).unwrap(), original);
+    assert_eq!(normalize("targetcall", original.clone()).unwrap(), original);
   }
 }

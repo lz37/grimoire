@@ -1,4 +1,4 @@
-//! The shared `toolcall` grammar, native shell bridge, and host WASM binding.
+//! The shared `targetcall` grammar, native shell bridge, and host WASM binding.
 //! Native applets resolve local inputs; the host supplies the authorized catalog.
 
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -19,6 +19,11 @@ pub use native::maybe_run;
 #[cfg(not(any(unix, target_arch = "wasm32")))]
 pub use native::unsupported_error;
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{Channel, Link, MageHand, supported};
+pub use native::{Channel, Injection, Link, MageHand, supported};
 
-pub const TOOLCALL: &str = "toolcall";
+pub const TARGETCALL: &str = "targetcall";
+pub const TARGETCALL_ALIASES: [&str; 2] = ["__targetcall", "tgtcl"];
+pub const TARGETCALL_BIN_ENV: &str = "TARGETCALL_BIN";
+pub const TARGETCALL_SOCKET_ENV: &str = "TARGETCALL_SOCKET";
+pub const BUILTIN_FAMILIES: [&str; 7] =
+  ["result", "memory", "skill", "command", "job", "node", "ws"];

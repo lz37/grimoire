@@ -3,13 +3,14 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// The node supports process-owned command channels in its shells.
-pub const CAPABILITY_COMMAND_BRIDGE: &str = "command_bridge";
+/// The node supports injecting `targetcall` and its fixed applets into shells.
+/// A legacy `command_bridge` advertisement does not promise these entry points.
+pub const CAPABILITY_COMMAND_BRIDGE: &str = "targetcall";
 
 /// Most local command clients one link admits concurrently.
 pub const MAX_COMMAND_CLIENTS: usize = 64;
 
-/// Command aliases to expose for one shell. The `toolcall` entry is implicit.
+/// Dynamic aliases to expose for one command. The fixed `targetcall` entries are implicit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ShellCommands {
   /// Opaque host id, never passed to the shell process.

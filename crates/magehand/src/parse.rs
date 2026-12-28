@@ -3,7 +3,7 @@
 use serde_json::{Map, Value};
 
 use crate::route::{Token, token};
-use crate::schema::{object_entries, scalar, types, validate};
+use crate::schema::{Mode, object_entries, scalar, types, validate};
 
 #[derive(Debug, serde::Serialize)]
 pub struct Parsed {
@@ -92,11 +92,15 @@ impl<'a> Flag<'a> {
 }
 
 const FIXED_TARGET: &str = "argument 'target' is fixed by the command route";
+const RESERVED_LAYER: &str = "argument 'layer' is reserved by the command route";
 
-fn resolve<'a>(schema: &'a Value, key: &'a str, lsp: bool) -> Result<(Flag<'a>, bool), String> {
+fn resolve<'a>(schema: &'a Value, key: &'a str, mode: Mode) -> Result<(Flag<'a>, bool), String> {
   let lookup = |name: &'a str| {
-    if lsp && (name == "target" || name.starts_with("target.")) {
+    if mode.fixed_target() && (name == "target" || name.starts_with("target.")) {
       return Err(FIXED_TARGET.to_owned());
+    }
+    if mode.builtin() && (name == "layer" || name.starts_with("layer.")) {
+      return Err(RESERVED_LAYER.to_owned());
     }
     Ok(Flag::resolve(schema, name))
   };
@@ -150,7 +154,7 @@ fn json_object(raw: &str) -> Result<Value, String> {
   }
 }
 
-pub fn parse(args: &[String], schema: &Value, lsp: bool) -> Result<Parsed, String> {
+pub fn parse(args: &[String], schema: &Value, mode: Mode) -> Result<Parsed, String> {
   let mut json = false;
   let mut input = None;
   let mut named = Map::new();
@@ -184,7 +188,7 @@ pub fn parse(args: &[String], schema: &Value, lsp: bool) -> Result<Parsed, Strin
         if key.is_empty() {
           return Err("invalid empty option name".to_owned());
         }
-        let (flag, negated) = resolve(schema, key, lsp)?;
+        let (flag, negated) = resolve(schema, key, mode)?;
         let value = if negated {
           if flag.array {
             return Err(format!("--{key} is not valid for an array"));
@@ -218,10 +222,13 @@ pub fn parse(args: &[String], schema: &Value, lsp: bool) -> Result<Parsed, Strin
     }
   }
   let input = input.unwrap_or(Value::Object(named));
-  if lsp && input.get("target").is_some() {
+  if mode.fixed_target() && input.get("target").is_some() {
     return Err(FIXED_TARGET.to_owned());
   }
-  validate(schema, &input, lsp)?;
+  if mode.builtin() && input.get("layer").is_some() {
+    return Err(RESERVED_LAYER.to_owned());
+  }
+  validate(schema, &input, mode.fixed_target())?;
   Ok(Parsed {
     help: false,
     json,

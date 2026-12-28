@@ -67,6 +67,7 @@ fn nullable_fields_are_not_optional() {
     version: "v1".to_string(),
     before: None,
     after: "hello\n".to_string(),
+    project_version: None,
     workspace: None,
     lsp: Vec::new(),
     format: None,
@@ -238,9 +239,16 @@ fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
     ("ShellRunParams", "workdir"),
     ("ShellRunParams", "program_bytes"),
     ("ShellRunParams", "commands"),
+    ("ShellRunParams", "fresh"),
+    ("ShellRunParams", "session"),
+    ("ShellRunParams", "result_submission"),
+    ("ResultListParams", "submissions"),
+    ("ResultListResult", "submissions"),
     ("ShellStartParams", "workdir"),
     ("ShellStartParams", "commands"),
     ("ShellRunResult", "program"),
+    ("ShellRunResult", "session"),
+    ("ShellState", "reset"),
     ("SearchGlobParams", "path"),
     ("SearchGlobParams", "program_bytes"),
     ("SearchGlobResult", "program"),
@@ -326,10 +334,16 @@ fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
       max_bytes: None,
       program_bytes: None,
       commands: None,
+      fresh: false,
+      session: None,
+      result_submission: None,
     },
     "workdir",
     "program_bytes",
-    "commands"
+    "commands",
+    "fresh",
+    "session",
+    "result_submission"
   );
   assert_omitted!(
     ShellStartParams {
@@ -354,8 +368,17 @@ fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
       id: None,
       facts: Facts::default(),
       program: None,
+      session: None,
     },
-    "program"
+    "program",
+    "session"
+  );
+  assert_omitted!(
+    ShellState {
+      workdir: "/work".to_string(),
+      reset: None,
+    },
+    "reset"
   );
   assert_omitted!(
     SearchGlobParams {
@@ -634,6 +657,9 @@ fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
       channel: "channel-1".to_string(),
       names: vec!["lookup".to_string()],
     }),
+    fresh: true,
+    session: None,
+    result_submission: Some("0123456789abcdef0123456789abcdef".to_string()),
   });
   assert_eq!(
     opted["commands"],
@@ -641,4 +667,9 @@ fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
   );
   assert_eq!(opted["workdir"], "/work");
   assert_eq!(opted["program_bytes"], 65_536);
+  assert_eq!(opted["fresh"], true);
+  assert_eq!(
+    opted["result_submission"],
+    "0123456789abcdef0123456789abcdef"
+  );
 }

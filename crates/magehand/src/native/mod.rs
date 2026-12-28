@@ -1,7 +1,20 @@
 //! MageHand's shell command bridge is link-local. The untrusted CLI only sees
 //! its own listener and never the host's channel id, agent, or credentials.
 
+use std::path::PathBuf;
+
 use sigil_protocol::error::ProtocolError;
+
+/// The per-call paths injected into one shell process and its children.
+#[derive(Debug, Clone)]
+pub struct Injection {
+  /// Temporary bin directory appended to PATH.
+  pub bin_dir: PathBuf,
+  /// Absolute path of the canonical `targetcall` applet (`$TARGETCALL_BIN`).
+  pub executable: PathBuf,
+  /// Bridge socket path (`$TARGETCALL_SOCKET`).
+  pub socket: PathBuf,
+}
 
 #[cfg(unix)]
 mod cli;
@@ -17,11 +30,11 @@ pub use link::{Channel, Link};
 #[cfg(unix)]
 pub use unix::{MageHand, supported};
 #[cfg(unix)]
-const SOCKET_ENV: &str = "TOOLCALL_SOCKET";
+const SOCKET_ENV: &str = crate::TARGETCALL_SOCKET_ENV;
 #[cfg(unix)]
-const TOOLCALL_BIN_ENV: &str = "TOOLCALL_BIN";
+const BIN_ENV: &str = crate::TARGETCALL_BIN_ENV;
 #[cfg(unix)]
-const TEMP_PREFIX: &str = "toolcall-";
+const TEMP_PREFIX: &str = "targetcall-";
 #[cfg(unix)]
 const BIN_DIR: &str = "bin";
 
@@ -56,7 +69,7 @@ mod unsupported {
   use sigil_protocol::rpc::command::{CommandReplyParams, CommandRevokeParams, ShellCommands};
   use tokio::sync::mpsc;
 
-  use super::{ProtocolError, unavailable};
+  use super::{Injection, ProtocolError, unavailable};
 
   #[derive(Clone, Debug)]
   pub struct Link;
@@ -102,7 +115,15 @@ mod unsupported {
       match self.0 {}
     }
 
+    pub fn injection(&self) -> Injection {
+      match self.0 {}
+    }
+
     pub fn activate(self, _child: &dyn ChildWrapper) -> Channel {
+      self.0
+    }
+
+    pub fn activate_session(self, _session: i32) -> Channel {
       self.0
     }
   }

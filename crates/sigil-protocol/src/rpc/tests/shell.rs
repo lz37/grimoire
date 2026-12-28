@@ -12,6 +12,9 @@ fn shell_shapes_carry_a_tail_facts_and_an_optional_id() {
       max_bytes: None,
       program_bytes: None,
       commands: None,
+      fresh: false,
+      session: None,
+      result_submission: None,
     }),
     json!({
         "shell": "bash",
@@ -39,6 +42,7 @@ fn shell_shapes_carry_a_tail_facts_and_an_optional_id() {
       ..Facts::default()
     },
     program: None,
+    session: None,
   });
   assert_eq!(small["resolved_as"], json!("bash"));
   assert_eq!(small["tail"], json!({ "stdout": "done\n", "stderr": "" }));
@@ -74,6 +78,7 @@ fn shell_shapes_carry_a_tail_facts_and_an_optional_id() {
       ..Facts::default()
     },
     program: None,
+    session: None,
   });
   assert_eq!(large["id"], json!("3-1k"));
   assert_eq!(large["facts"]["incomplete_reason"], json!("ceiling"));
@@ -93,6 +98,9 @@ fn an_omitted_shell_is_absent_from_the_wire_and_decodes_as_none() {
     max_bytes: None,
     program_bytes: None,
     commands: None,
+    fresh: false,
+    session: None,
+    result_submission: None,
   };
   assert_eq!(
     to_json(omitted.clone()),
@@ -165,6 +173,9 @@ fn shell_program_bytes_and_program_are_optional_wire_fields() {
     max_bytes: None,
     program_bytes: Some(65_536),
     commands: None,
+    fresh: false,
+    session: None,
+    result_submission: None,
   };
   assert_eq!(
     to_json(params.clone()),
@@ -200,10 +211,35 @@ fn shell_program_bytes_and_program_are_optional_wire_fields() {
         "exit_code": 0,
         "signal": null,
     }))),
+    session: None,
   });
   assert_eq!(complete["program"]["status"], json!("complete"));
   assert_eq!(complete["program"]["value"]["stdout"], json!("out\r\n"));
   let partial = to_json(ProgramData::partial(json!({}), "non_utf8"));
   assert_eq!(partial["status"], json!("partial"));
   assert_eq!(partial["reason"], json!("non_utf8"));
+}
+
+#[test]
+fn session_and_fresh_are_explicit_opt_ins() {
+  let request = json!({"command": "pwd", "timeout_ms": 1, "session": "incarnation"});
+  let run: ShellRunParams = serde_json::from_value(request.clone()).expect("session run");
+  assert_eq!(run.session.as_deref(), Some("incarnation"));
+  assert!(!run.fresh);
+  assert_eq!(to_json(run), request);
+
+  let request = json!({"command": "pwd", "timeout_ms": 1, "fresh": true});
+  let run: ShellRunParams = serde_json::from_value(request.clone()).expect("fresh run");
+  assert!(run.fresh);
+  assert!(run.session.is_none());
+  assert_eq!(to_json(run), request);
+
+  for invalid in [
+    json!({"command": "pwd", "timeout_ms": 1, "fresh": null}),
+    json!({"command": "pwd", "timeout_ms": 1, "session": null}),
+    json!({"command": "pwd", "timeout_ms": 1, "session": 7}),
+    json!({"command": "pwd", "timeout_ms": 1, "result_submission": null}),
+  ] {
+    assert!(serde_json::from_value::<ShellRunParams>(invalid).is_err());
+  }
 }

@@ -52,7 +52,8 @@ use crate::rpc::search::{
 };
 use crate::rpc::shared::{ProgramData, ProgramStatus, ReadPage};
 use crate::rpc::shell::{
-  ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
+  ShellKind, ShellReleaseParams, ShellRunParams, ShellRunResult, ShellStartParams,
+  ShellStartResult, ShellState, ShellTail,
 };
 use crate::rpc::workspace::{
   RequestBinding, WorkspaceCloseParams, WorkspaceIdentityResult, WorkspaceInfo, WorkspaceLifecycle,
@@ -225,6 +226,9 @@ const DEDICATED_TEST_DECLARATIONS: &[&str] = &[
   "PreconditionAbsent",
   "PreconditionVersion",
   "PreconditionObserved",
+  "PreconditionExplicitAbsent",
+  "PreconditionExplicitVersion",
+  "PreconditionResourceAbsent",
   "Precondition",
   "FsImageTransformRect",
   "FsImageTransformScale",

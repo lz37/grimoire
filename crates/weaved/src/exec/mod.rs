@@ -39,6 +39,7 @@ use sigil_protocol::rpc::result::{
   ResultReleaseResult,
 };
 use sigil_protocol::rpc::shared::{REASON_INVALID_PARAMS, REASON_TASK_FAILED};
+use sigil_protocol::rpc::shell::CAPABILITY_SHELL_RESULT_RECOVERY;
 use sigil_protocol::rpc::workspace::{
   WorkspaceInfo, WorkspaceListParams, WorkspaceListResult, WorkspaceNameParams,
   WorkspaceOpenParams, WorkspaceStatusParams, WorkspaceStatusResult, WorkspaceStatusView,
@@ -74,7 +75,7 @@ use crate::{fs, search};
 /// answered by a job table that outlives a single link. `mcp` says the `mcp.*`
 /// family is answered, which is a promise about the methods and not about any
 /// workspace having started a server.
-pub const CAPABILITIES: [&str; 8] = [
+pub const CAPABILITIES: [&str; 9] = [
   "fs",
   "image",
   "job",
@@ -82,6 +83,7 @@ pub const CAPABILITIES: [&str; 8] = [
   "mcp",
   "search",
   "shell",
+  CAPABILITY_SHELL_RESULT_RECOVERY,
   "workspace",
 ];
 
@@ -101,6 +103,24 @@ pub(crate) fn node_binding_mismatch() -> ProtocolError {
     "request binding names a different node identity",
   )
   .with_data(serde_json::json!({ "reason": REASON_STALE_NODE }))
+}
+
+/// A submission requires an authenticated Agent and an exact execution binding.
+pub(crate) fn has_submission_owner(request: &Request, workspace: Option<&str>) -> bool {
+  request
+    .agent
+    .as_deref()
+    .is_some_and(|agent| !agent.is_empty())
+    && request.binding.as_ref().is_some_and(|binding| {
+      binding.workspace.as_deref() == workspace
+        && match workspace {
+          Some(_) => binding
+            .registration
+            .as_deref()
+            .is_some_and(|registration| !registration.is_empty()),
+          None => binding.registration.is_none(),
+        }
+    })
 }
 
 /// The workspace registration a request's binding pins, after checking that a

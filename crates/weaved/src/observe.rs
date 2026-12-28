@@ -164,9 +164,9 @@ impl Watch {
     self.insert(path, version, Instant::now(), false);
   }
 
-  /// Record that a complete program read observed `path` at `version`.
+  /// Record a complete program read or a scoped mutation's resulting version.
   ///
-  /// This proof confirms only an explicit `Version`; it never satisfies an
+  /// This proof confirms only an explicit version; it never satisfies an
   /// `Observed` write.
   pub fn record_program(&self, path: &Path, version: &str) {
     self.insert(path, version, Instant::now(), true);

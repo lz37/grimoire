@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::{effective, label, scalar, types, validate};
+use super::{Mode, effective, label, scalar, types, validate};
 
 #[test]
 fn scalar_respects_union_order_and_missing_schema() {
@@ -110,7 +110,7 @@ fn effective_lsp_schema_keeps_nested_target_as_business_input() {
     },
     "required": ["target", "config"]
   });
-  effective(&mut schema, true);
+  effective(&mut schema, Mode::Lsp);
   assert_eq!(
     schema,
     json!({
@@ -122,4 +122,36 @@ fn effective_lsp_schema_keeps_nested_target_as_business_input() {
       "required": ["config"]
     })
   );
+}
+
+#[test]
+fn effective_builtin_schema_also_reserves_layer() {
+  let mut schema = json!({
+    "properties": {
+      "first": {},
+      "target": {"type": "string"},
+      "layer": {"type": "string"},
+      "nested": {"properties": {"layer": {"type": "string"}}}
+    },
+    "required": ["target", "layer", "nested"]
+  });
+  effective(&mut schema, Mode::Builtin);
+  assert_eq!(
+    schema,
+    json!({
+      "properties": {
+        "first": {},
+        "nested": {"properties": {"layer": {"type": "string"}}}
+      },
+      "required": ["nested"]
+    })
+  );
+}
+
+#[test]
+fn parses_route_mode_values() {
+  assert_eq!(Mode::from_u32(0).unwrap(), Mode::Open);
+  assert_eq!(Mode::from_u32(1).unwrap(), Mode::Lsp);
+  assert_eq!(Mode::from_u32(2).unwrap(), Mode::Builtin);
+  assert!(Mode::from_u32(3).is_err());
 }

@@ -1,0 +1,19 @@
+{
+  "type": "response",
+  "id": "01JBQ6Z3K8V7Q2N4M5X6P7R8S9",
+  "ok": true,
+  "result": {
+    "resolved_as": "bash",
+    "tail": { "stdout": "/work/proj/src\n", "stderr": "" },
+    "facts": {
+      "bytes_seen": 15,
+      "bytes_kept": 15,
+      "total_lines": 1,
+      "head_dropped": false,
+      "partial_first_line": false,
+      "source_complete": true,
+      "exit_code": 0
+    },
+    "session": { "workdir": "/work/proj/src", "reset": "workspace environment changed" }
+  }
+}

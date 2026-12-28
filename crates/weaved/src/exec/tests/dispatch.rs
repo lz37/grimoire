@@ -32,7 +32,7 @@ async fn ping_succeeds_and_unknown_methods_are_upstream_errors() {
         stop: StopSignal::new(),
         watch: crate::observe::Watch::new(),
       },
-      None,
+      shell::LinkContext::default(),
     )
     .expect("an unknown method is answered, not owned by execute");
   let Terminal::Err(error) = streamed.await else {

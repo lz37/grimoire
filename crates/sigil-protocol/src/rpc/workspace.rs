@@ -356,11 +356,19 @@ pub struct WorkspaceNameParams {
 /// The internal RPC returns every registered workspace as neutral facts; the
 /// host owns the model's Markdown page, so there is no selector here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct WorkspaceListParams {}
+pub struct WorkspaceListParams {
+  /// Include only the leases held by the request's own agent.
+  #[serde(default)]
+  pub include_held: bool,
+}
 
 /// `workspace.list` result: every registered workspace. `open`, `close`,
 /// `reload` and `status` all answer with a single [`WorkspaceInfo`] instead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct WorkspaceListResult {
   pub workspaces: Vec<WorkspaceInfo>,
+  /// Workspace names leased by the request's agent in the same snapshot.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub held: Option<Vec<String>>,
 }

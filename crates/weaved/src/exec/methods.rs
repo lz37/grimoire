@@ -30,6 +30,7 @@ macro_rules! classes {
         pub enum Class {
             CommandReply,
             CommandRevoke,
+            ShellRelease,
             Inline(InlineMethod),
             Stream(StreamMethod),
         }
@@ -41,6 +42,7 @@ macro_rules! classes {
                 match method {
                     Method::CommandReply => Class::CommandReply,
                     Method::CommandRevoke => Class::CommandRevoke,
+                    Method::ShellRelease => Class::ShellRelease,
                     $(Method::$inline => Class::Inline(InlineMethod::$inline),)*
                     $(Method::$stream => Class::Stream(StreamMethod::$stream),)*
                 }

@@ -1,5 +1,5 @@
-//! `shell.run` and `shell.start`: one fresh shell per call, streamed back to the
-//! sigil, or handed to the node's job table.
+//! Foreground shells keep link-local Agent state on capable Linux nodes.
+//! One-shot invocations and registered jobs keep separate process lifetimes.
 //!
 //! Four rules shape this module:
 //!
@@ -36,6 +36,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
@@ -53,7 +54,8 @@ use sigil_protocol::rpc::job::{JobKillParams, JobStatus};
 use sigil_protocol::rpc::result::Facts;
 use sigil_protocol::rpc::shared::{DEFAULT_RESULT_BYTES, REASON_INVALID_PARAMS};
 use sigil_protocol::rpc::shell::{
-  ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellTail,
+  ShellKind, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult, ShellState,
+  ShellTail,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
@@ -67,12 +69,16 @@ use crate::exec::{
 use crate::fs;
 use crate::job::{Job, JobManager};
 use crate::notices::Notices;
-use crate::stream::{Channel, EndReason, Stream, StreamStore, Tail, Verdict, valid_budget};
+use crate::stream::{
+  Channel, EndReason, ResultOwner, Stream, StreamStore, Tail, Verdict, valid_budget,
+};
 use crate::workspace::Registry;
 
 mod cwd;
 mod plan;
 mod program;
+#[cfg(target_os = "linux")]
+pub(crate) mod resident;
 
 pub use cwd::NodeCwd;
 use program::ProgramCapture;
@@ -175,6 +181,11 @@ impl Shells {
     }
   }
 
+  #[cfg(target_os = "linux")]
+  pub(crate) fn supports_resident(&self) -> bool {
+    resident::supported(self)
+  }
+
   /// The node-scoped default directory policy shared with search.
   pub fn node_cwd(&self) -> &NodeCwd {
     &self.node_cwd
@@ -241,10 +252,29 @@ pub const fn platform_default() -> ShellKind {
   }
 }
 
-/// A shell request owns its channel reservation from dispatch until launch or refusal.
+/// Link-owned authority and the clocks captured when the node received a call.
+pub(crate) struct LinkContext {
+  pub(crate) channel: Option<CommandChannel>,
+  #[cfg(target_os = "linux")]
+  pub(crate) sessions: Arc<resident::Sessions>,
+  pub(crate) received: Instant,
+}
+
+#[cfg(test)]
+impl Default for LinkContext {
+  fn default() -> Self {
+    Self {
+      channel: None,
+      #[cfg(target_os = "linux")]
+      sessions: Arc::default(),
+      received: Instant::now(),
+    }
+  }
+}
+
 pub(crate) struct Invocation {
   pub task: StreamTask,
-  pub channel: Option<CommandChannel>,
+  pub link: LinkContext,
 }
 
 /// `shell.run` as the dispatcher's streaming half.
@@ -292,7 +322,7 @@ pub(crate) fn start_job(
 }
 
 async fn background(
-  Invocation { task, channel }: Invocation,
+  Invocation { task, link }: Invocation,
   shells: &Shells,
   workspaces: &Registry,
   jobs: &JobManager,
@@ -347,7 +377,7 @@ async fn background(
     &workdir,
     &environment,
     commands,
-    channel,
+    link.channel,
   ) {
     Ok(prepared) => prepared,
     Err(error) => return Terminal::Err(error),
@@ -648,28 +678,72 @@ where
 }
 
 async fn start(
-  Invocation { task, channel }: Invocation,
+  invocation: Invocation,
   shells: &Shells,
   workspaces: &Registry,
   streams: &Arc<StreamStore>,
   global_shell: bool,
 ) -> Terminal {
-  let StreamTask { request, stop, .. } = task;
-  let params: ShellRunParams = match decode(&request) {
+  let request = &invocation.task.request;
+  let params: ShellRunParams = match decode(request) {
     Ok(params) => params,
     Err(error) => return Terminal::Err(error),
   };
+  if let Some(submission) = params.result_submission.as_deref()
+    && (!sigil_protocol::rpc::result::valid_result_submission(submission)
+      || !crate::exec::has_submission_owner(request, params.workspace.as_deref()))
+  {
+    return Terminal::Err(ProtocolError::new(
+      ErrorCode::BadFrame,
+      "a result submission requires a valid identifier and a bound Agent",
+    ));
+  }
+  let budget = RunBudget {
+    started: invocation.link.received,
+    command: Duration::from_millis(params.timeout_ms.max(1)),
+    deadline: Duration::from_millis(invocation.task.request.deadline_ms),
+  };
+  #[cfg(target_os = "linux")]
+  if (params.fresh || params.session.is_some())
+    && params.shell.unwrap_or_else(platform_default) == ShellKind::Bash
+    && shells.supports_resident()
+  {
+    return resident::run(
+      invocation,
+      params,
+      shells,
+      workspaces,
+      streams,
+      global_shell,
+      budget,
+    )
+    .await;
+  }
+  let Invocation { task, link } = invocation;
+  let StreamTask { request, stop, .. } = task;
   let ShellRunParams {
     shell: requested_shell,
     command: command_text,
     workdir: requested_workdir,
-    timeout_ms,
     workspace: requested_workspace,
     max_bytes: requested_max_bytes,
     program_bytes,
     commands,
+    result_submission,
+    ..
   } = params;
-  let started = Instant::now();
+  // The resident path admits work at its queue boundary. One-shot calls have
+  // no queue, and hold the ordinary workspace guard through process cleanup.
+  let _admitted = if let Some(name) = requested_workspace.as_deref() {
+    match crate::exec::bound_registration(&request, name)
+      .and_then(|binding| workspaces.begin_work_for(name, binding))
+    {
+      Ok(admission) => admission,
+      Err(error) => return Terminal::Err(error),
+    }
+  } else {
+    None
+  };
   let launch = match plan::resolve(
     &request,
     requested_shell,
@@ -700,13 +774,13 @@ async fn start(
     &workdir,
     &environment,
     commands,
-    channel,
+    link.channel,
   ) {
     Ok(prepared) => prepared,
     Err(error) => return Terminal::Err(error),
   };
-  if stop.is_stopped() {
-    return Terminal::Err(cancelled("cancelled"));
+  if let Some(end) = budget.expired(&stop) {
+    return Terminal::Err(end.refusal(budget));
   }
   let child = match command.spawn() {
     Ok(child) => child,
@@ -716,39 +790,11 @@ async fn start(
   let mut tree = Tree::new(&*child);
   let channel = bridge.map(|bridge| bridge.activate(&*child));
 
-  // A foreground result starts in memory: it only becomes a file if it crosses
-  // its inline budget, and then it is the same file `result.read` pages.
-  let stream = Stream::foreground(Arc::clone(streams), Some(owner.key()), max_bytes);
-  let capture = program_bytes.map(ProgramCapture::new);
+  let output = Foreground::new(streams, owner, max_bytes, program_bytes, result_submission);
   let stdout = child.stdout().take().expect("stdout is piped");
   let stderr = child.stderr().take().expect("stderr is piped");
-  // The ceiling is reported by the stream and acted on here: only the owner of
-  // the process can end it.
-  let (ceiling, mut reached) = watch::channel(false);
-  let lost_pipe = Arc::new(std::sync::atomic::AtomicBool::new(false));
-  let reader_flag = Arc::clone(&lost_pipe);
-  let mut pumps = Pumps {
-    stdout: tokio::spawn(pump(
-      stdout,
-      Arc::clone(&stream),
-      Channel::Stdout,
-      ceiling.clone(),
-      Arc::clone(&lost_pipe),
-      capture.clone(),
-    )),
-    stderr: tokio::spawn(pump(
-      stderr,
-      Arc::clone(&stream),
-      Channel::Stderr,
-      ceiling,
-      lost_pipe,
-      capture.clone(),
-    )),
-  };
-
-  let budget = Duration::from_millis(timeout_ms.max(1));
-  let deadline = Duration::from_millis(request.deadline_ms);
-  let end = wait_for(&mut *child, &stop, budget, deadline, &mut reached).await;
+  let mut pumped = output.pump(stdout, stderr);
+  let end = wait_for(&mut *child, &stop, budget, &mut pumped.ceiling).await;
   drop(channel);
 
   match &end {
@@ -765,90 +811,190 @@ async fn start(
     }
   }
   child.disarm();
-  // Every byte must be folded before the terminal frame, so the readers are
-  // drained here rather than left to race the response.
-  let drained = pumps.drain().await;
-  let clean = drained && !reader_flag.load(std::sync::atomic::Ordering::Relaxed);
+  let clean = pumped.drain().await;
+  output.answer(shell, end, clean, budget, None, stop.is_stopped())
+}
 
-  let reason = match &end {
-    // A command that exited on its own still produced an incomplete result when
-    // a pipe could not be read or was still open after the drain grace.
-    End::Exit(Ok(_)) if clean => EndReason::SourceEnd,
-    End::Ceiling => EndReason::Ceiling,
-    _ => EndReason::Disconnect,
-  };
-  let mut facts = stream.finish(reason);
-  if !stream.closed() {
-    // The command ran, but its result could not be stored or sealed. Keep the
-    // primary termination facts, publish no usable address, and never repeat it.
-    return Terminal::Err(result_unavailable_after_execution(&end, budget, deadline));
+#[derive(Clone, Copy)]
+struct RunBudget {
+  started: Instant,
+  command: Duration,
+  deadline: Duration,
+}
+
+impl RunBudget {
+  fn expired(self, stop: &StopSignal) -> Option<End> {
+    let elapsed = self.started.elapsed();
+    if stop.is_stopped() {
+      Some(End::Stopped)
+    } else if elapsed >= self.deadline && self.deadline <= self.command {
+      Some(End::Deadline)
+    } else if elapsed >= self.command {
+      Some(End::CommandTimeout)
+    } else {
+      None
+    }
   }
-  facts.duration_ms = Some(started.elapsed().as_millis() as u64);
-  match end {
-    End::Exit(Ok(status)) => {
+
+  fn remaining(self, budget: Duration) -> Duration {
+    budget.saturating_sub(self.started.elapsed())
+  }
+
+  #[cfg(target_os = "linux")]
+  async fn interrupt(
+    self,
+    stop: &StopSignal,
+    revoked: &tokio_util::sync::CancellationToken,
+  ) -> End {
+    if let Some(end) = self.expired(stop) {
+      return end;
+    }
+    tokio::select! {
+      biased;
+      () = stop.stopped() => End::Stopped,
+      () = revoked.cancelled() => End::Stopped,
+      () = tokio::time::sleep(self.remaining(self.deadline)), if self.deadline <= self.command => End::Deadline,
+      () = tokio::time::sleep(self.remaining(self.command)) => End::CommandTimeout,
+    }
+  }
+}
+
+/// Both foreground execution paths use the same result owner, folding, raw
+/// capture, truncation and error receipts.
+struct Foreground {
+  stream: Arc<Stream>,
+  capture: Option<Arc<ProgramCapture>>,
+}
+
+impl Foreground {
+  fn new(
+    streams: &Arc<StreamStore>,
+    owner: ResultOwner,
+    limit: u64,
+    raw: Option<u64>,
+    submission: Option<String>,
+  ) -> Self {
+    Self {
+      stream: Stream::foreground_submitted(
+        Arc::clone(streams),
+        Some(owner.key()),
+        limit,
+        submission,
+      ),
+      capture: raw.map(ProgramCapture::new),
+    }
+  }
+
+  fn pump(
+    &self,
+    stdout: impl AsyncRead + Send + Unpin + 'static,
+    stderr: impl AsyncRead + Send + Unpin + 'static,
+  ) -> Pumped {
+    let (hit, ceiling) = watch::channel(false);
+    let lost = Arc::new(AtomicBool::new(false));
+    let pumps = Pumps {
+      stdout: tokio::spawn(pump(
+        stdout,
+        Arc::clone(&self.stream),
+        Channel::Stdout,
+        hit.clone(),
+        Arc::clone(&lost),
+        self.capture.clone(),
+      )),
+      stderr: tokio::spawn(pump(
+        stderr,
+        Arc::clone(&self.stream),
+        Channel::Stderr,
+        hit,
+        Arc::clone(&lost),
+        self.capture.clone(),
+      )),
+    };
+    Pumped {
+      pumps,
+      ceiling,
+      lost,
+    }
+  }
+
+  fn answer(
+    &self,
+    shell: ShellKind,
+    end: End,
+    clean: bool,
+    budget: RunBudget,
+    session: Option<ShellState>,
+    withdrawn: bool,
+  ) -> Terminal {
+    let reason = match &end {
+      End::Exit(Ok(_)) if clean => EndReason::SourceEnd,
+      End::Ceiling => EndReason::Ceiling,
+      _ => EndReason::Disconnect,
+    };
+    let stream = &self.stream;
+    let mut facts = if withdrawn || matches!(&end, End::Stopped | End::Deadline) {
+      stream.finish_retained(reason)
+    } else {
+      stream.finish(reason)
+    };
+    if !stream.closed() {
+      return Terminal::Err(with_session(
+        result_unavailable_after_execution(&end, budget.command, budget.deadline),
+        session,
+      ));
+    }
+    facts.duration_ms = Some(budget.started.elapsed().as_millis() as u64);
+    if let End::Exit(Ok(status)) = end {
       facts.exit_code = status.code();
       facts.signal = signal_name(&status);
-      let program = capture
-        .as_ref()
-        .map(|capture| capture.finish(facts.exit_code, facts.signal.clone(), clean));
+      let program = self.capture.as_ref().map(|capture| {
+        capture.finish(
+          facts.exit_code,
+          facts.signal.clone(),
+          clean,
+          session.as_ref(),
+        )
+      });
       let Tail {
         stdout,
         stderr,
         body: _,
       } = stream.tail();
-      Terminal::Ok(json!(ShellRunResult {
+      return Terminal::Ok(json!(ShellRunResult {
         resolved_as: shell,
         tail: ShellTail { stdout, stderr },
         id: stream.id(),
         facts,
         program,
-      }))
+        session,
+      }));
     }
-    End::Exit(Err(error)) => Terminal::Err(
-      ProtocolError::new(
-        ErrorCode::UpstreamError,
-        format!("cannot wait for the command: {error}"),
-      )
-      .with_data(with_output(
-        json!({ "reason": REASON_WAIT_FAILED }),
-        &stream,
-        &facts,
-      )),
-    ),
-    End::CommandTimeout => Terminal::Err(
-      ProtocolError::new(
-        ErrorCode::Timeout,
-        format!("command exceeded its {timeout_ms} ms budget"),
-      )
-      .with_data(with_output(
-        json!({ "reason": REASON_COMMAND_TIMEOUT, "timeout_ms": budget.as_millis() as u64 }),
-        &stream,
-        &facts,
-      )),
-    ),
-    End::Deadline => {
-      let mut error = deadline_error(deadline);
-      error.data = Some(with_output(
-        error.data.take().unwrap_or_else(|| json!({})),
-        &stream,
-        &facts,
-      ));
-      Terminal::Err(error)
-    }
-    // The loop already answered `cancelled`; this value is dropped.
-    End::Stopped => Terminal::Err(cancelled("cancelled")),
-    // The command was cancelled because its output crossed the stop threshold.
-    End::Ceiling => Terminal::Err(
-      ProtocolError::new(
-        ErrorCode::UpstreamError,
-        "output too large: the command was stopped".to_string(),
-      )
-      .with_data(with_output(
-        json!({ "reason": REASON_OUTPUT_TOO_LARGE }),
-        &stream,
-        &facts,
-      )),
-    ),
+    let mut error = end.refusal(budget);
+    error.data = Some(with_output(
+      error.data.take().unwrap_or_else(|| json!({})),
+      stream,
+      &facts,
+    ));
+    Terminal::Err(with_session(error, session))
+  }
+}
+
+fn with_session(mut error: ProtocolError, session: Option<ShellState>) -> ProtocolError {
+  if let Some(session) = session {
+    error.data.get_or_insert_with(|| json!({}))["session"] = json!(session);
+  }
+  error
+}
+
+struct Pumped {
+  pumps: Pumps,
+  ceiling: watch::Receiver<bool>,
+  lost: Arc<AtomicBool>,
+}
+
+impl Pumped {
+  async fn drain(mut self) -> bool {
+    self.pumps.drain().await && !self.lost.load(Ordering::Relaxed)
   }
 }
 
@@ -864,21 +1010,53 @@ enum End {
   Stopped,
   /// The output crossed the stop threshold, so the command was ended.
   Ceiling,
+  #[cfg(target_os = "linux")]
+  Directory(PathBuf),
+}
+
+impl End {
+  fn refusal(self, budget: RunBudget) -> ProtocolError {
+    match self {
+      End::Exit(Ok(_)) => unreachable!("a process exit is a result, not a refusal"),
+      End::Exit(Err(error)) => ProtocolError::upstream(
+        REASON_WAIT_FAILED,
+        format!("cannot wait for the command: {error}"),
+      ),
+      End::CommandTimeout => {
+        let timeout_ms = budget.command.as_millis() as u64;
+        ProtocolError::new(
+          ErrorCode::Timeout,
+          format!("command exceeded its {timeout_ms} ms budget"),
+        )
+        .with_data(json!({"reason": REASON_COMMAND_TIMEOUT, "timeout_ms": timeout_ms}))
+      }
+      End::Deadline => deadline_error(budget.deadline),
+      End::Stopped => cancelled("cancelled"),
+      End::Ceiling => ProtocolError::upstream(
+        REASON_OUTPUT_TOO_LARGE,
+        "output too large: the command was stopped",
+      ),
+      #[cfg(target_os = "linux")]
+      End::Directory(path) => fs::path::invalid(
+        format!("cannot enter shell workdir: {}", path.display()),
+        json!({"reason": "workdir_unavailable", "path": fs::path::display(&path)}),
+      ),
+    }
+  }
 }
 
 async fn wait_for(
   child: &mut dyn ChildWrapper,
   stop: &StopSignal,
-  budget: Duration,
-  deadline: Duration,
+  budget: RunBudget,
   ceiling: &mut watch::Receiver<bool>,
 ) -> End {
   tokio::select! {
       biased;
       () = stop.stopped() => End::Stopped,
-      () = tokio::time::sleep(deadline) => End::Deadline,
+      () = tokio::time::sleep(budget.remaining(budget.deadline)), if budget.deadline <= budget.command => End::Deadline,
       Ok(_) = ceiling.wait_for(|hit| *hit) => End::Ceiling,
-      () = tokio::time::sleep(budget) => End::CommandTimeout,
+      () = tokio::time::sleep(budget.remaining(budget.command)) => End::CommandTimeout,
       status = wait_leader(child) => End::Exit(status),
   }
 }
@@ -908,6 +1086,13 @@ impl Pumps {
       return false;
     }
     true
+  }
+}
+
+impl Drop for Pumps {
+  fn drop(&mut self) {
+    self.stdout.abort();
+    self.stderr.abort();
   }
 }
 
@@ -1020,6 +1205,11 @@ fn result_unavailable_after_execution(
           "code": "cancelled",
           "reason": "cancelled",
       }),
+    ),
+    #[cfg(target_os = "linux")]
+    End::Directory(path) => (
+      format!("could not enter {}", path.display()),
+      json!({ "code": "path_invalid", "reason": "workdir_unavailable" }),
     ),
   };
   ProtocolError::new(

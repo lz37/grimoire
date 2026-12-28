@@ -124,7 +124,7 @@ export interface LinkRequestOptions {
   readonly signal?: AbortSignal
   /** Receives each `event` frame for this request, in arrival order. */
   readonly onEvent?: (event: RequestEvent) => void
-  /** Audit label: which agent issued the call. Never changes node behavior. */
+  /** Agent identity for attributed requests, leases and foreground shell ownership. */
   readonly agent?: string
   /** Audit label: which session issued the call. Never changes node behavior. */
   readonly session?: string
@@ -190,6 +190,16 @@ export class SigilLink {
   /** Registry identity of the admitted node, once the handshake completed. */
   get nodeId(): string | undefined {
     return this.#nodeId
+  }
+
+  /** Admission generation, distinct even when the same node reconnects. */
+  get generation(): number | undefined {
+    return this.#generation
+  }
+
+  /** Whether this authenticated connection advertised an opt-in feature. */
+  supports(capability: string): boolean {
+    return this.#phase === 'ready' && this.#identity?.capabilities.includes(capability) === true
   }
 
   /** Requests currently awaiting a terminal event. */

@@ -435,14 +435,13 @@ async fn a_cancel_settles_a_command_once_and_kills_the_tree() {
 
   let server = tokio::spawn(async move {
     let mut socket = handshake(&listener, &node_id).await;
-    shell_run(
+    submitted_shell_run(
       &mut socket,
+      &node_id,
       "sh7",
-      "bash",
       "printf started; touch ready; sh -c 'sleep 0.7; echo late > late.txt' & sleep 30",
       &workdir,
-      60_000,
-      65_000,
+      false,
     )
     .await;
 
@@ -492,6 +491,19 @@ async fn a_cancel_settles_a_command_once_and_kills_the_tree() {
       other => panic!("unexpected frame {other:?}"),
     }
     quiet(&mut socket, 300).await;
+
+    let page = retained_shell_output(&mut socket, &node_id).await;
+    assert!(page.closed);
+    assert_eq!(page.text, "started");
+    assert_eq!(
+      page.facts.incomplete_reason,
+      Some(IncompleteReason::Disconnect)
+    );
+    assert!(
+      submitted_result(&mut socket, &node_id, "sibling", "another-agent")
+        .await
+        .is_none()
+    );
 
     tokio::time::sleep(Duration::from_millis(900)).await;
     close(&mut socket).await;

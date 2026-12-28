@@ -4,6 +4,7 @@
 use serde_json::Value;
 use wasm_bindgen::prelude::wasm_bindgen;
 
+use crate::schema::Mode;
 use crate::{help, parse, route, schema};
 
 #[wasm_bindgen]
@@ -23,16 +24,17 @@ impl CommandLine {
     serde_json::to_string(&plan).map_err(|e| e.to_string())
   }
 
-  pub fn parse(&self, offset: usize, lsp: bool, schema: &str) -> Result<String, String> {
+  pub fn parse(&self, offset: usize, mode: u32, schema: &str) -> Result<String, String> {
     let args = self.args.get(offset..).ok_or("invalid command offset")?;
-    let parsed = parse::parse(args, &effective(schema, lsp)?, lsp)?;
+    let mode = Mode::from_u32(mode)?;
+    let parsed = parse::parse(args, &effective(schema, mode)?, mode)?;
     serde_json::to_string(&parsed).map_err(|e| e.to_string())
   }
 }
 
-fn effective(raw: &str, lsp: bool) -> Result<Value, String> {
+fn effective(raw: &str, mode: Mode) -> Result<Value, String> {
   let mut value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-  schema::effective(&mut value, lsp);
+  schema::effective(&mut value, mode);
   Ok(value)
 }
 
@@ -47,7 +49,8 @@ pub fn builtin_help(topic: &str, json: bool) -> String {
 }
 
 #[wasm_bindgen]
-pub fn command_help(view: &str, schema: &str, lsp: bool, json: bool) -> Result<String, String> {
+pub fn command_help(view: &str, schema: &str, mode: u32, json: bool) -> Result<String, String> {
   let view = serde_json::from_str(view).map_err(|e| e.to_string())?;
-  Ok(help::command(&view, &effective(schema, lsp)?, json))
+  let mode = Mode::from_u32(mode)?;
+  Ok(help::command(&view, &effective(schema, mode)?, json))
 }

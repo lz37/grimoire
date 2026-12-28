@@ -116,7 +116,7 @@ async fn streamed(backend: &NodeBackend, request: Request) -> Terminal {
         stop: StopSignal::new(),
         watch: crate::observe::Watch::new(),
       },
-      None,
+      shell::LinkContext::default(),
     )
     .expect("a streaming method")
     .await

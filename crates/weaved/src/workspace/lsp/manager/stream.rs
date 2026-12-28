@@ -498,7 +498,7 @@ async fn accept(
         })),
       );
     }
-    let access = &binding.environment;
+    let access = binding.environment.as_ref();
     if let Some(name) = requested.as_deref().filter(|name| *name != "*") {
       binding.lsp.retain(|entry| entry.name != name);
       if let Some(entry) = servers.iter().find(|entry| entry.name == name) {

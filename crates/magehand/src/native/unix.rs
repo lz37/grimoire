@@ -16,10 +16,10 @@ use tokio::task::JoinSet;
 
 use super::link::{Scope, closed};
 use super::{
-  BIN_DIR, Channel, Invocation, MAX_INVOCATION_BYTES, Output, SOCKET_ENV, TEMP_PREFIX,
-  TOOLCALL_BIN_ENV, unavailable,
+  BIN_DIR, BIN_ENV, Channel, Injection, Invocation, MAX_INVOCATION_BYTES, Output, SOCKET_ENV,
+  TEMP_PREFIX, unavailable,
 };
-use crate::TOOLCALL;
+use crate::{TARGETCALL, TARGETCALL_ALIASES};
 
 const MAX_SHELL_CLIENTS: usize = 16;
 
@@ -64,17 +64,22 @@ impl MageHand {
     if channel.is_closed() {
       return Ok(None);
     }
-    let mut accepted = HashSet::with_capacity(commands.names.len() + 1);
+    let mut accepted = HashSet::with_capacity(commands.names.len() + 3);
     for name in commands.names {
-      if !valid_name(&name) || name == TOOLCALL || name == daemon_name {
+      if !valid_name(&name) || name == daemon_name {
         return Err(ProtocolError::upstream(
           REASON_INVALID_PARAMS,
           format!("invalid shell command alias: {name:?}"),
         ));
       }
+      // A dynamic shortcut that collides with a fixed entry is still callable
+      // by its exact route; the fixed applet name wins in the bin directory.
       accepted.insert(name);
     }
-    accepted.insert(TOOLCALL.to_string());
+    accepted.insert(TARGETCALL.to_string());
+    for alias in TARGETCALL_ALIASES {
+      accepted.insert(alias.to_string());
+    }
     match Self::bind(channel, accepted, path) {
       Ok(bridge) => Ok(Some(bridge)),
       Err(error) => {
@@ -87,6 +92,15 @@ impl MageHand {
   }
 
   fn bind(channel: Channel, names: HashSet<String>, path: &str) -> io::Result<Self> {
+    #[cfg(target_os = "linux")]
+    let executable = {
+      // Resolve the running daemon's image at applet launch, not the caller's
+      // image or an installation path that may now hold a different version.
+      let executable = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
+      fs::metadata(&executable)?;
+      executable
+    };
+    #[cfg(not(target_os = "linux"))]
     let executable = env::current_exe()?;
     let dir = TempDir::new()?;
     let bin = dir.bin();
@@ -95,7 +109,7 @@ impl MageHand {
       symlink(&executable, bin.join(name))?;
     }
     let listener = UnixListener::bind(dir.socket())?;
-    // An existing `toolcall` wins on PATH; TOOLCALL_BIN selects this applet.
+    // Existing PATH commands win; TARGETCALL_BIN selects this injected applet.
     let path = env::join_paths(env::split_paths(path).chain(std::iter::once(bin)))
       .map_err(io::Error::other)?;
     Ok(Self {
@@ -110,19 +124,35 @@ impl MageHand {
   }
 
   pub fn configure(&self, command: &mut tokio::process::Command) {
+    let injection = self.injection();
     command
       .env("PATH", &self.path)
-      .env(TOOLCALL_BIN_ENV, self.broker.dir.bin().join(TOOLCALL))
-      .env(SOCKET_ENV, self.broker.dir.socket());
+      .env(BIN_ENV, injection.executable)
+      .env(SOCKET_ENV, injection.socket);
+  }
+
+  /// The paths and executable injected for one shell call.
+  pub fn injection(&self) -> Injection {
+    let bin_dir = self.broker.dir.bin();
+    Injection {
+      executable: bin_dir.join(TARGETCALL),
+      socket: self.broker.dir.socket(),
+      bin_dir,
+    }
   }
 
   pub fn activate(self, child: &dyn ChildWrapper) -> Channel {
-    let Self {
-      channel, broker, ..
-    } = self;
     // ProcessSession sets the pid as the new session id before exec. Unlike a
     // process group in the daemon's session, other children cannot join it.
     let session = child.id().expect("shell pid before waiting") as libc::pid_t;
+    self.activate_session(session)
+  }
+
+  /// Bind the broker to an already-created session leader.
+  pub fn activate_session(self, session: libc::pid_t) -> Channel {
+    let Self {
+      channel, broker, ..
+    } = self;
     let scope = channel.scope();
     tokio::spawn(async move {
       broker.serve(&scope, session).await;

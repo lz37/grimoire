@@ -1,3 +1,7 @@
+use std::collections::BTreeMap;
+
+use sigil_protocol::rpc::result::{MAX_RESULT_SUBMISSIONS, valid_result_submission};
+
 use super::*;
 
 /// The single terminal outcome of one request.
@@ -31,7 +35,7 @@ pub trait Backend: Send + Sync {
   fn stream(
     &self,
     task: StreamTask,
-    _command_channel: Option<magehand::Channel>,
+    _link: shell::LinkContext,
   ) -> Option<BoxFuture<'static, Terminal>> {
     let _ = task;
     None
@@ -150,6 +154,7 @@ pub struct NodeBackend {
   /// Every result this process wrote, one JSONL file each.
   pub(super) streams: Arc<StreamStore>,
   pub(super) shells: Arc<Shells>,
+  pub(super) agents_root: Option<std::path::PathBuf>,
   /// One job table for the whole process. A new link reuses it, so a job started
   /// before a reconnect is still listed, readable and killable afterwards.
   pub(super) jobs: Arc<JobManager>,
@@ -246,6 +251,7 @@ impl NodeBackend {
     Self {
       streams,
       shells,
+      agents_root: crate::paths::agents_root(),
       jobs: Arc::new(JobManager::new()),
       workspaces,
       lsp: Arc::new(LspRuntime::with_notices(Arc::clone(&notices))),
@@ -335,7 +341,7 @@ impl NodeBackend {
     display: &str,
     text: &str,
     wants_format: bool,
-    allow_lsp: bool,
+    explicit_version: Option<&str>,
     budget: Duration,
     watch: &Watch,
     ordered: &fs::mutate::Exclusive,
@@ -343,14 +349,10 @@ impl NodeBackend {
     let mut settled = Settled {
       text: text.to_string(),
       version: None,
-      receipts: if allow_lsp {
-        self.synced(workspace, display, text, ordered)
-      } else {
-        Vec::new()
-      },
+      receipts: self.synced(workspace, display, text, ordered),
       format: None,
     };
-    if !wants_format || !allow_lsp {
+    if !wants_format {
       return settled;
     }
     let Some(workspace) = workspace else {
@@ -384,7 +386,11 @@ impl NodeBackend {
       let params = FsWriteParams {
         path: display.to_string(),
         content: outcome.text,
-        precondition: None,
+        precondition: explicit_version.map(|version| {
+          sigil_protocol::rpc::fs::Precondition::ExplicitVersion {
+            version: version.to_string(),
+          }
+        }),
         workspace: None,
         format: None,
       };
@@ -505,15 +511,14 @@ impl NodeBackend {
   ///
   /// The internal RPC carries complete neutral facts: the host merges them and
   /// lays out the model's page, so this call neither slices nor truncates.
-  pub(super) fn decorated_list(&self) -> WorkspaceListResult {
+  pub(super) fn decorated_list(&self, caller: Option<&str>) -> WorkspaceListResult {
+    let WorkspaceListResult { workspaces, held } = self.workspaces.list_for(caller);
     WorkspaceListResult {
-      workspaces: self
-        .workspaces
-        .list()
-        .workspaces
+      workspaces: workspaces
         .into_iter()
         .map(|info| self.decorate(info))
         .collect(),
+      held,
     }
   }
 }
@@ -600,6 +605,17 @@ impl NodeBackend {
       Ok(params) => params,
       Err(error) => return Terminal::Err(error),
     };
+    let requested = params.submissions.as_deref().unwrap_or_default();
+    if !requested.is_empty()
+      && (requested.len() > MAX_RESULT_SUBMISSIONS
+        || requested.iter().any(|id| !valid_result_submission(id))
+        || !has_submission_owner(request, params.workspace.as_deref()))
+    {
+      return Terminal::Err(ProtocolError::new(
+        ErrorCode::BadFrame,
+        "result submissions require bounded identifiers and a bound Agent",
+      ));
+    }
     let owner = match self.result_owner(request, params.workspace.as_deref()) {
       Ok(owner) => owner,
       Err(error) => return Terminal::Err(error),
@@ -616,19 +632,32 @@ impl NodeBackend {
       },
       None => Vec::new(),
     };
-    let items: Vec<ResultInfo> = results
+    let mut submissions = BTreeMap::new();
+    let items = results
       .into_iter()
-      .map(|file| ResultInfo {
-        id: file.id,
-        bytes: file.bytes,
-        lines: file.lines,
-        created_s: file.created_s,
-        last_read_s: file.modified_ms / 1000,
-        closed: file.closed,
+      .map(|file| {
+        let item = ResultInfo {
+          id: file.id,
+          bytes: file.bytes,
+          lines: file.lines,
+          created_s: file.created_s,
+          last_read_s: file.modified_ms / 1000,
+          closed: file.closed,
+        };
+        if let Some(submission) = file.submission
+          && requested.contains(&submission)
+        {
+          submissions.insert(submission, item.clone());
+        }
+        item
       })
       .collect();
     encode(
       vfs_render::results::read_results(items, params.selector.as_deref().unwrap_or_default())
+        .map(|mut page| {
+          page.submissions = (!submissions.is_empty()).then_some(submissions);
+          page
+        })
         .map_err(|error| error.protocol(&RESULT_LIST.action)),
     )
   }

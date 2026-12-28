@@ -34,7 +34,7 @@ use tokio_tungstenite::{WebSocketStream, accept_async};
 
 const WEAVED: &str = env!("CARGO_BIN_EXE_weaved");
 const DEADLINE: Duration = Duration::from_secs(5);
-const SOCKET_ENV: &str = "TOOLCALL_SOCKET";
+const SOCKET_ENV: &str = "TARGETCALL_SOCKET";
 const ALIAS: &str = "\u{5de5}\u{5177}";
 
 #[tokio::test]
@@ -97,8 +97,8 @@ impl Node {
     fs::create_dir(&long_temp).unwrap();
     let bin = root.0.join("bin");
     fs::create_dir(&bin).unwrap();
-    let system = bin.join("toolcall");
-    fs::write(&system, "printf 'system-toolcall\\n'\n").unwrap();
+    let system = bin.join("targetcall");
+    fs::write(&system, "printf 'system-targetcall\\n'\n").unwrap();
     fs::set_permissions(system, fs::Permissions::from_mode(0o700)).unwrap();
     symlink(WEAVED, bin.join("weaved-dev")).unwrap();
     // Keep unrelated executables, including any legacy CLI, off the test PATH.
@@ -297,25 +297,27 @@ impl Peer {
 }
 
 #[tokio::test]
-async fn routes_parallel_cli_inputs_without_shadowing_system_toolcall() {
+async fn routes_parallel_cli_inputs_without_shadowing_system_targetcall() {
   let node = Node::spawn().await;
   let mut peer = node.link().await;
   fs::write(node.root.0.join("request.json"), "{\"file\":true}\n").unwrap();
   let command = format!(
     r#"
-    toolcall
+    targetcall
     test -z "${{COMMAND_TEST_SECRET+x}}" || exit 90
+    test -z "${{TOOLCALL_BIN+x}}" || exit 93
+    test -z "${{TOOLCALL_SOCKET+x}}" || exit 94
     weaved-dev --version >/dev/null || exit 91
     if command -v grim >/dev/null; then exit 92; fi
-    printf '%s' "$TOOLCALL_SOCKET" > endpoint
-    "$TOOLCALL_BIN" lsp request --json @request.json > first &
+    printf '%s' "$TARGETCALL_SOCKET" > endpoint
+    "$TARGETCALL_BIN" lsp request --json @request.json > first &
     a=$!
     printf '%s' '{{"pipe":true}}' | {ALIAS} --json -j - > second &
     b=$!
     wait "$a"; code_a=$?
     wait "$b"; code_b=$?
-    PATH="${{TOOLCALL_BIN%/*}}" toolcall lsp request --path @literal
-    "$TOOLCALL_BIN" --json mcp global server @tool --help
+    PATH="${{TARGETCALL_BIN%/*}}" targetcall lsp request --path @literal
+    "$TARGETCALL_BIN" --json mcp global server @tool --help
     cat first second
     printf '%s:%s\n' "$code_a" "$code_b"
   "#
@@ -335,12 +337,12 @@ async fn routes_parallel_cli_inputs_without_shadowing_system_toolcall() {
   let two: CommandRequest = peer.notice(NOTIFY_COMMAND_REQUEST).await;
   assert_eq!(one.id, "0");
   assert_eq!(two.id, "1");
-  let (file, stdin) = if one.command == "toolcall" {
+  let (file, stdin) = if one.command == "targetcall" {
     (&one, &two)
   } else {
     (&two, &one)
   };
-  assert_eq!(file.command, "toolcall");
+  assert_eq!(file.command, "targetcall");
   assert_eq!(
     file.args,
     ["lsp", "request", "--json", "-j", "{\"file\":true}\n"]
@@ -352,7 +354,7 @@ async fn routes_parallel_cli_inputs_without_shadowing_system_toolcall() {
   let applet = std::path::Path::new(&socket)
     .parent()
     .unwrap()
-    .join("bin/toolcall");
+    .join("bin/targetcall");
   let foreign = timeout(
     DEADLINE,
     Command::new(applet)
@@ -373,24 +375,24 @@ async fn routes_parallel_cli_inputs_without_shadowing_system_toolcall() {
     (
       &two,
       "second",
-      if two.command == "toolcall" {
+      if two.command == "targetcall" {
         "file\n"
       } else {
         "pipe\n"
       },
       "",
-      if two.command == "toolcall" { 0 } else { 7 },
+      if two.command == "targetcall" { 0 } else { 7 },
     ),
     (
       &one,
       "first",
-      if one.command == "toolcall" {
+      if one.command == "targetcall" {
         "file\n"
       } else {
         "pipe\n"
       },
       "",
-      if one.command == "toolcall" { 0 } else { 7 },
+      if one.command == "targetcall" { 0 } else { 7 },
     ),
   ] {
     assert!(
@@ -420,7 +422,7 @@ async fn routes_parallel_cli_inputs_without_shadowing_system_toolcall() {
   let data = result.program.unwrap().value.unwrap();
   assert_eq!(
     data["stdout"],
-    "system-toolcall\nliteral\nfile\npipe\n0:7\n"
+    "system-targetcall\nliteral\nfile\npipe\n0:7\n"
   );
   assert_eq!(data["stderr"], "diagnostic\n");
   let close: CommandChannelClosed = peer.notice(NOTIFY_COMMAND_CHANNEL_CLOSED).await;
@@ -663,5 +665,256 @@ async fn reconnect_does_not_resume_a_background_commands_channel() {
     .request("kill", METHOD_JOB_KILL, json!({ "id": job }))
     .await;
   assert_eq!(peer.ok("kill").await["outcome"], "cancellation-requested");
+  node.stop(peer).await;
+}
+
+fn write_shadow(node: &Node, name: &str, output: &str) {
+  let path = node.root.0.join("bin").join(name);
+  fs::write(&path, format!("printf '{output}\\n'\n")).unwrap();
+  fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+async fn answer_request(peer: &mut Peer, id: &str, command: &str, path: &str, stdout: &str) {
+  let request: CommandRequest = peer.notice(NOTIFY_COMMAND_REQUEST).await;
+  assert_eq!(request.command, command);
+  assert_eq!(request.args, ["lsp", "request", "--path", path]);
+  assert!(matches!(
+    peer.reply(id, &request, stdout, "", 0).await,
+    Response::Ok { .. }
+  ));
+}
+
+#[tokio::test]
+async fn fixed_aliases_and_absolute_path_each_route_one_request() {
+  let node = Node::spawn().await;
+  fs::remove_file(node.root.0.join("bin/targetcall")).unwrap();
+  let mut peer = node.link().await;
+  let command = r#"
+    targetcall lsp request --path one
+    __targetcall lsp request --path two
+    tgtcl lsp request --path three
+    "$TARGETCALL_BIN" lsp request --path four
+    __targetcall lsp request --path fail; printf 'fail:%s\n' "$?"
+  "#;
+  peer
+    .request(
+      "shell",
+      METHOD_SHELL_RUN,
+      json!({
+        "shell": "bash", "workdir": node.root.0, "command": command, "timeout_ms": 6000,
+        "program_bytes": 4096,
+        "commands": { "channel": "fixed-entries", "names": [] },
+      }),
+    )
+    .await;
+  for (command, path, status) in [
+    ("targetcall", "one", 0),
+    ("__targetcall", "two", 0),
+    ("tgtcl", "three", 0),
+    ("targetcall", "four", 0),
+    ("__targetcall", "fail", 7),
+  ] {
+    let request: CommandRequest = peer.notice(NOTIFY_COMMAND_REQUEST).await;
+    assert_eq!(request.command, command);
+    assert_eq!(request.args, ["lsp", "request", "--path", path]);
+    let stdout = if status == 0 {
+      format!("{path}\n")
+    } else {
+      String::new()
+    };
+    let stderr = if status == 0 { "" } else { "failure\n" };
+    assert!(matches!(
+      peer
+        .reply(&format!("reply-{path}"), &request, &stdout, stderr, status)
+        .await,
+      Response::Ok { .. }
+    ));
+  }
+  let result: ShellRunResult = serde_json::from_value(peer.ok("shell").await).unwrap();
+  let data = result.program.unwrap().value.unwrap();
+  assert_eq!(data["stdout"], "one\ntwo\nthree\nfour\nfail:7\n");
+  assert_eq!(data["stderr"], "failure\n");
+  node.stop(peer).await;
+}
+
+#[tokio::test]
+async fn fixed_entries_follow_path_precedence_and_absolute_path_bypasses_shadows() {
+  let node = Node::spawn().await;
+  let mut peer = node.link().await;
+
+  // Only the main name is shadowed; the two aliases and absolute path work.
+  peer
+    .request(
+      "shell",
+      METHOD_SHELL_RUN,
+      json!({
+        "shell": "bash", "workdir": node.root.0, "timeout_ms": 6000,
+        "command": r#"
+          printf 'main:'; targetcall
+          printf 'alias:'; __targetcall lsp request --path one
+          printf 'short:'; tgtcl lsp request --path two
+          printf 'bin:'; "$TARGETCALL_BIN" lsp request --path three
+        "#,
+        "program_bytes": 4096,
+        "commands": { "channel": "conflict-main", "names": [] },
+      }),
+    )
+    .await;
+  answer_request(&mut peer, "c1-a", "__targetcall", "one", "one\n").await;
+  answer_request(&mut peer, "c1-b", "tgtcl", "two", "two\n").await;
+  answer_request(&mut peer, "c1-c", "targetcall", "three", "three\n").await;
+  let result: ShellRunResult = serde_json::from_value(peer.ok("shell").await).unwrap();
+  assert_eq!(
+    result.program.unwrap().value.unwrap()["stdout"],
+    "main:system-targetcall\nalias:one\nshort:two\nbin:three\n"
+  );
+
+  // Main and one alias are shadowed; the remaining alias and absolute path work.
+  write_shadow(&node, "tgtcl", "system-tgtcl");
+  peer
+    .request(
+      "shell",
+      METHOD_SHELL_RUN,
+      json!({
+        "shell": "bash", "workdir": node.root.0, "timeout_ms": 6000,
+        "command": r#"
+          printf 'main:'; targetcall
+          printf 'short:'; tgtcl
+          printf 'alias:'; __targetcall lsp request --path four
+          printf 'bin:'; "$TARGETCALL_BIN" lsp request --path five
+        "#,
+        "program_bytes": 4096,
+        "commands": { "channel": "conflict-two", "names": [] },
+      }),
+    )
+    .await;
+  answer_request(&mut peer, "c2-a", "__targetcall", "four", "four\n").await;
+  answer_request(&mut peer, "c2-b", "targetcall", "five", "five\n").await;
+  let result: ShellRunResult = serde_json::from_value(peer.ok("shell").await).unwrap();
+  assert_eq!(
+    result.program.unwrap().value.unwrap()["stdout"],
+    "main:system-targetcall\nshort:system-tgtcl\nalias:four\nbin:five\n"
+  );
+
+  // All three names are shadowed; the absolute path still reaches the bridge.
+  write_shadow(&node, "__targetcall", "system-alias");
+  peer
+    .request(
+      "shell",
+      METHOD_SHELL_RUN,
+      json!({
+        "shell": "bash", "workdir": node.root.0, "timeout_ms": 6000,
+        "command": r#"
+          printf 'main:'; targetcall
+          printf 'alias:'; __targetcall
+          printf 'short:'; tgtcl
+          printf 'bin:'; "$TARGETCALL_BIN" lsp request --path six
+        "#,
+        "program_bytes": 4096,
+        "commands": { "channel": "conflict-all", "names": [] },
+      }),
+    )
+    .await;
+  answer_request(&mut peer, "c3-a", "targetcall", "six", "six\n").await;
+  let result: ShellRunResult = serde_json::from_value(peer.ok("shell").await).unwrap();
+  assert_eq!(
+    result.program.unwrap().value.unwrap()["stdout"],
+    "main:system-targetcall\nalias:system-alias\nshort:system-tgtcl\nbin:six\n"
+  );
+  node.stop(peer).await;
+}
+
+#[tokio::test]
+async fn shell_function_path_and_cwd_changes_do_not_replace_fixed_entries() {
+  let node = Node::spawn().await;
+  let mut peer = node.link().await;
+  let command = r#"
+    targetcall() { printf 'function:%s\n' "$*"; }
+    mkdir -p sub
+    cd sub
+    printf 'fn:'; targetcall lsp request --path fn
+    printf 'bin:'; "$TARGETCALL_BIN" lsp request --path cwd
+    unset -f targetcall
+    PATH="${TARGETCALL_BIN%/*}:$PATH"
+    printf 'path:'; targetcall lsp request --path rebuilt
+  "#;
+  peer
+    .request(
+      "shell",
+      METHOD_SHELL_RUN,
+      json!({
+        "shell": "bash", "workdir": node.root.0, "command": command, "timeout_ms": 6000,
+        "program_bytes": 4096,
+        "commands": { "channel": "later-round", "names": [] },
+      }),
+    )
+    .await;
+  answer_request(&mut peer, "later-cwd", "targetcall", "cwd", "cwd\n").await;
+  answer_request(
+    &mut peer,
+    "later-path",
+    "targetcall",
+    "rebuilt",
+    "rebuilt\n",
+  )
+  .await;
+  let result: ShellRunResult = serde_json::from_value(peer.ok("shell").await).unwrap();
+  assert_eq!(
+    result.program.unwrap().value.unwrap()["stdout"],
+    "fn:function:lsp request --path fn\nbin:cwd\npath:rebuilt\n"
+  );
+  node.stop(peer).await;
+}
+
+#[tokio::test]
+async fn each_foreground_call_gets_a_fresh_injection() {
+  let node = Node::spawn().await;
+  fs::remove_file(node.root.0.join("bin/targetcall")).unwrap();
+  let mut peer = node.link().await;
+  for (channel, marker, path) in [
+    ("fresh-one", "first-socket", "one"),
+    ("fresh-two", "second-socket", "two"),
+  ] {
+    peer
+      .request(
+        "shell",
+        METHOD_SHELL_RUN,
+        json!({
+          "shell": "bash", "workdir": node.root.0, "timeout_ms": 6000,
+          "command": format!(
+            "printf '%s' \"$TARGETCALL_SOCKET\" > {marker}; targetcall lsp request --path {path}"
+          ),
+          "program_bytes": 4096,
+          "commands": { "channel": channel, "names": [] },
+        }),
+      )
+      .await;
+    answer_request(
+      &mut peer,
+      &format!("reply-{path}"),
+      "targetcall",
+      path,
+      &format!("{path}\n"),
+    )
+    .await;
+    let result: ShellRunResult = serde_json::from_value(peer.ok("shell").await).unwrap();
+    assert_eq!(
+      result.program.unwrap().value.unwrap()["stdout"],
+      format!("{path}\n")
+    );
+    if channel == "fresh-one" {
+      let first = fs::read_to_string(node.root.0.join(marker)).unwrap();
+      timeout(DEADLINE, async {
+        while std::path::Path::new(&first).exists() {
+          sleep(Duration::from_millis(5)).await;
+        }
+      })
+      .await
+      .expect("the finished foreground call's injection is removed");
+    }
+  }
+  let first = fs::read_to_string(node.root.0.join("first-socket")).unwrap();
+  let second = fs::read_to_string(node.root.0.join("second-socket")).unwrap();
+  assert_ne!(first, second);
   node.stop(peer).await;
 }

@@ -1,6 +1,9 @@
-use magehand::{Channel, Link};
+use std::time::Instant;
+
+use magehand::Link;
 use sigil_protocol::rpc::methods::{
-  METHOD_COMMAND_REPLY, METHOD_COMMAND_REVOKE, METHOD_SHELL_RUN, METHOD_SHELL_START,
+  METHOD_COMMAND_REPLY, METHOD_COMMAND_REVOKE, METHOD_SHELL_RELEASE, METHOD_SHELL_RUN,
+  METHOD_SHELL_START,
 };
 
 use super::backend::*;
@@ -32,10 +35,13 @@ pub struct Dispatcher {
   backend: Arc<dyn Backend>,
   slots: Arc<Slots>,
   tasks: JoinSet<()>,
+  foreground: JoinSet<()>,
   /// What this link has read. One dispatcher is one connection, so this is
   /// dropped when the link is, and a reconnect starts with nothing observed.
   watch: Arc<Watch>,
   commands: Link,
+  #[cfg(target_os = "linux")]
+  shells: Arc<shell::resident::Sessions>,
 }
 
 impl Dispatcher {
@@ -46,17 +52,22 @@ impl Dispatcher {
   ) -> Self {
     Self {
       commands: Link::new(out.clone()),
+      #[cfg(target_os = "linux")]
+      shells: Arc::default(),
       out,
       backend,
       slots: Arc::new(Mutex::new(HashMap::new())),
       tasks: JoinSet::new(),
+      foreground: JoinSet::new(),
       watch,
     }
   }
 
   /// Run one request in the background.
   pub fn spawn(&mut self, request: Request) {
+    let received = Instant::now();
     while self.tasks.try_join_next().is_some() {}
+    while self.foreground.try_join_next().is_some() {}
     let stop = StopSignal::new();
     lock(&self.slots).insert(request.id.clone(), stop.clone());
     let out = self.out.clone();
@@ -73,6 +84,17 @@ impl Dispatcher {
     }
     if request.method == METHOD_COMMAND_REVOKE {
       let terminal = command_terminal(&request, |params| self.commands.revoke(params));
+      self
+        .tasks
+        .spawn(async move { respond(request.id, terminal, &slots, &out).await });
+      return;
+    }
+    if request.method == METHOD_SHELL_RELEASE {
+      // Retire on the link loop, before a later request can lease this id.
+      #[cfg(target_os = "linux")]
+      let terminal = self.shells.release(&request);
+      #[cfg(not(target_os = "linux"))]
+      let terminal = Terminal::Err(methods::unknown(&request.method));
       self
         .tasks
         .spawn(async move { respond(request.id, terminal, &slots, &out).await });
@@ -106,8 +128,19 @@ impl Dispatcher {
     };
     let backend = Arc::clone(&self.backend);
     let watch = Arc::clone(&self.watch);
-    self.tasks.spawn(async move {
-      run(request, backend, out, slots, stop, watch, commands).await;
+    let link = shell::LinkContext {
+      channel: commands,
+      #[cfg(target_os = "linux")]
+      sessions: Arc::clone(&self.shells),
+      received,
+    };
+    let tasks = if request.method == METHOD_SHELL_RUN {
+      &mut self.foreground
+    } else {
+      &mut self.tasks
+    };
+    tasks.spawn(async move {
+      run(request, backend, out, slots, stop, watch, link).await;
     });
   }
 
@@ -125,6 +158,8 @@ impl Dispatcher {
   /// a tree search would otherwise keep walking a tree nobody can receive an
   /// answer about; the latch is what ends it at its next entry.
   pub fn abort_all(&mut self) {
+    #[cfg(target_os = "linux")]
+    self.shells.close();
     {
       let slots = lock(&self.slots);
       for stop in slots.values() {
@@ -132,6 +167,9 @@ impl Dispatcher {
       }
     }
     self.tasks.abort_all();
+    // A foreground shell stops on the latch, then drains and seals its output
+    // under the original owner. It has no authority to outlive the link.
+    self.foreground.detach_all();
     lock(&self.slots).clear();
   }
 }
@@ -168,7 +206,7 @@ async fn run(
   slots: Arc<Slots>,
   stop: StopSignal,
   watch: Arc<Watch>,
-  commands: Option<Channel>,
+  link: shell::LinkContext,
 ) {
   let id = request.id.clone();
   let deadline = Duration::from_millis(request.deadline_ms);
@@ -196,7 +234,7 @@ async fn run(
       stop: stop.clone(),
       watch: Arc::clone(&watch),
     },
-    commands,
+    link,
   );
   let terminal = match streaming {
     // A streaming backend owns its events, its deadline and its cleanup: the

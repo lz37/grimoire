@@ -45,6 +45,10 @@ fn main() -> ExitCode {
   if let Some(status) = magehand::maybe_run(env!("CARGO_PKG_NAME")) {
     return status;
   }
+  #[cfg(all(target_os = "linux", not(test)))]
+  if let Some(status) = shell::resident::maybe_run() {
+    return status;
+  }
   match cli::parse(std::env::args_os().skip(1)) {
     Ok(cli::Command::Help) => {
       print!("{}", cli::USAGE);

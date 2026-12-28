@@ -9,6 +9,7 @@ import {
   HEARTBEAT_PING_INTERVAL_MS,
   HEARTBEAT_PONG_TIMEOUT_MS,
   METHOD_NODE_PING,
+  METHOD_SHELL_RUN,
   METHOD_WORKSPACE_IDENTITY,
   NOTIFY_MCP_IDLE_STOPPED,
   PROTOCOL_VERSION,
@@ -24,6 +25,7 @@ import {
 import { decodeNodeMessage } from '#sigil/sigil/frame'
 import { evaluateHello } from '#sigil/sigil/handshake'
 
+import type { ShellRunParams, ShellRunResult } from '#sigil/protocol.gen'
 import type { NodeFrame } from '#sigil/sigil/frame'
 
 const FIXTURE_ROOT = fileURLToPath(
@@ -142,6 +144,27 @@ const NODE_CASES: readonly NodeCase[] = [
     direction: 'weaved_to_sigil',
     verify: (frame) => {
       expect(frame).toEqual({ type: 'response', id: REQUEST_ID, ok: true, result: {} })
+    },
+  },
+  {
+    file: 'response_shell_session.json',
+    direction: 'weaved_to_sigil',
+    verify: (frame) => {
+      const result: ShellRunResult = {
+        resolved_as: 'bash',
+        tail: { stdout: '/work/proj/src\n', stderr: '' },
+        facts: {
+          bytes_seen: 15,
+          bytes_kept: 15,
+          total_lines: 1,
+          head_dropped: false,
+          partial_first_line: false,
+          source_complete: true,
+          exit_code: 0,
+        },
+        session: { workdir: '/work/proj/src', reset: 'workspace environment changed' },
+      }
+      expect(frame).toEqual({ type: 'response', id: REQUEST_ID, ok: true, result })
     },
   },
   {
@@ -267,6 +290,29 @@ const SIGIL_CASES: readonly SigilCase[] = [
         method: METHOD_NODE_PING,
         params: {},
         deadline_ms: 5000,
+      })
+    },
+  },
+  {
+    file: 'request_shell_session.json',
+    direction: 'sigil_to_weaved',
+    type: 'request',
+    verify: (value) => {
+      const params: ShellRunParams = {
+        command: 'pwd',
+        workdir: 'src',
+        timeout_ms: 250,
+        workspace: 'proj',
+        session: 'incarnation-1',
+      }
+      expect(value).toEqual({
+        type: 'request',
+        id: REQUEST_ID,
+        method: METHOD_SHELL_RUN,
+        params,
+        agent: 'agent-7f3',
+        deadline_ms: 5250,
+        binding: { node_id: NODE_ID, workspace: 'proj', registration: 'registration-1' },
       })
     },
   },

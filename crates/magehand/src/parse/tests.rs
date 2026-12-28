@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 
 use super::parse;
+use crate::schema::Mode;
 
 fn args(items: &[&str]) -> Vec<String> {
   items.iter().map(|item| (*item).to_string()).collect()
@@ -56,7 +57,7 @@ fn parses_typed_flags_arrays_nested_fields_and_last_value_wins() {
       "2",
     ]),
     &lsp_schema(),
-    true,
+    Mode::Lsp,
   )
   .unwrap();
   assert!(!parsed.help);
@@ -78,7 +79,7 @@ fn parses_boolean_forms_inline_values_and_string_looking_values() {
   let parsed = parse(
     &args(&["--path=42", "--line=5", "--apply=false"]),
     &lsp_schema(),
-    true,
+    Mode::Lsp,
   )
   .unwrap();
   assert_eq!(
@@ -89,7 +90,7 @@ fn parses_boolean_forms_inline_values_and_string_looking_values() {
   let parsed = parse(
     &args(&["--path", "true", "--apply", "true"]),
     &lsp_schema(),
-    true,
+    Mode::Lsp,
   )
   .unwrap();
   assert_eq!(parsed.input, json!({ "path": "true", "apply": true }));
@@ -97,7 +98,7 @@ fn parses_boolean_forms_inline_values_and_string_looking_values() {
   let parsed = parse(
     &args(&["--path", "a", "--apply", "--json"]),
     &lsp_schema(),
-    true,
+    Mode::Lsp,
   )
   .unwrap();
   assert!(parsed.json);
@@ -106,7 +107,7 @@ fn parses_boolean_forms_inline_values_and_string_looking_values() {
   let err = parse(
     &args(&["--path", "a", "--apply", "maybe"]),
     &lsp_schema(),
-    true,
+    Mode::Lsp,
   )
   .unwrap_err();
   assert_eq!(
@@ -129,7 +130,7 @@ fn array_values_fall_back_to_one_item_and_missing_item_schema_keeps_raw_text() {
       "2",
     ]),
     &lsp_schema(),
-    false,
+    Mode::Open,
   )
   .unwrap();
   assert_eq!(
@@ -140,7 +141,7 @@ fn array_values_fall_back_to_one_item_and_missing_item_schema_keeps_raw_text() {
   let parsed = parse(
     &args(&["--path", "a", "--selector", "[]"]),
     &lsp_schema(),
-    true,
+    Mode::Lsp,
   )
   .unwrap();
   assert_eq!(parsed.input, json!({ "path": "a", "selector": [] }));
@@ -158,7 +159,7 @@ fn merges_and_rejects_scalar_nested_containers() {
       "fast",
     ]),
     &lsp_schema(),
-    true,
+    Mode::Lsp,
   )
   .unwrap();
   assert_eq!(
@@ -171,7 +172,7 @@ fn merges_and_rejects_scalar_nested_containers() {
   let err = parse(
     &args(&["--path", "a", "--config", "plain", "--config.mode", "fast"]),
     &schema,
-    true,
+    Mode::Lsp,
   )
   .unwrap_err();
   assert_eq!(
@@ -182,12 +183,12 @@ fn merges_and_rejects_scalar_nested_containers() {
 
 #[test]
 fn help_returns_empty_input_before_validation_and_reads_trailing_json() {
-  let parsed = parse(&args(&["--help"]), &lsp_schema(), true).unwrap();
+  let parsed = parse(&args(&["--help"]), &lsp_schema(), Mode::Lsp).unwrap();
   assert!(parsed.help);
   assert!(!parsed.json);
   assert_eq!(parsed.input, json!({}));
 
-  let parsed = parse(&args(&["--help", "--json"]), &lsp_schema(), true).unwrap();
+  let parsed = parse(&args(&["--help", "--json"]), &lsp_schema(), Mode::Lsp).unwrap();
   assert!(parsed.help);
   assert!(parsed.json);
   assert_eq!(parsed.input, json!({}));
@@ -195,7 +196,7 @@ fn help_returns_empty_input_before_validation_and_reads_trailing_json() {
   let parsed = parse(
     &args(&["--path", "a", "--help", "--json"]),
     &lsp_schema(),
-    true,
+    Mode::Lsp,
   )
   .unwrap();
   assert!(parsed.help);
@@ -205,7 +206,7 @@ fn help_returns_empty_input_before_validation_and_reads_trailing_json() {
   let parsed = parse(
     &args(&["-j", r#"{"path":"a"}"#, "--help"]),
     &lsp_schema(),
-    true,
+    Mode::Lsp,
   )
   .unwrap();
   assert!(parsed.help);
@@ -213,8 +214,11 @@ fn help_returns_empty_input_before_validation_and_reads_trailing_json() {
   // A later --help must not mask the original option error. The JS catalog
   // tests the host's declaration order in the diagnostic.
   let schema = lsp_schema();
-  let err = parse(&args(&["--bogus", "--help"]), &schema, true).unwrap_err();
-  assert_eq!(err, parse(&args(&["--bogus"]), &schema, true).unwrap_err());
+  let err = parse(&args(&["--bogus", "--help"]), &schema, Mode::Lsp).unwrap_err();
+  assert_eq!(
+    err,
+    parse(&args(&["--bogus"]), &schema, Mode::Lsp).unwrap_err()
+  );
 }
 
 #[test]
@@ -222,7 +226,7 @@ fn json_input_accepts_one_object_and_rejects_bad_values() {
   let parsed = parse(
     &args(&["-j", "{\n  \"path\": \"a.ts\",\n  \"line\": 2\n}", "--json"]),
     &lsp_schema(),
-    true,
+    Mode::Lsp,
   )
   .unwrap();
   assert!(parsed.json);
@@ -236,14 +240,14 @@ fn json_input_accepts_one_object_and_rejects_bad_values() {
     vec!["-j", "\"text\""],
     vec!["-j", "{}", "-j", "{}"],
   ] {
-    let err = parse(&args(&bad), &lsp_schema(), true).unwrap_err();
+    let err = parse(&args(&bad), &lsp_schema(), Mode::Lsp).unwrap_err();
     assert!(err.contains("-j"), "unexpected error for {bad:?}: {err}");
   }
 
   let err = parse(
     &args(&["--path", "a", "-j", r#"{"path":"b"}"#]),
     &lsp_schema(),
-    true,
+    Mode::Lsp,
   )
   .unwrap_err();
   assert_eq!(err, "-j cannot be combined with named arguments");
@@ -251,7 +255,7 @@ fn json_input_accepts_one_object_and_rejects_bad_values() {
   let err = parse(
     &args(&["-j", r#"{"path":"b"}"#, "--path", "a"]),
     &lsp_schema(),
-    true,
+    Mode::Lsp,
   )
   .unwrap_err();
   assert_eq!(err, "-j cannot be combined with named arguments");
@@ -267,7 +271,7 @@ fn lsp_target_is_fixed_for_flags_and_json_but_allowed_for_mcp() {
     vec!["--path", "a", "--no-target.foo"],
     vec!["-j", r#"{"path":"a","target":"global"}"#],
   ] {
-    let err = parse(&args(&bad), &lsp_schema(), true).unwrap_err();
+    let err = parse(&args(&bad), &lsp_schema(), Mode::Lsp).unwrap_err();
     assert_eq!(
       err, "argument 'target' is fixed by the command route",
       "unexpected error for {bad:?}"
@@ -277,7 +281,7 @@ fn lsp_target_is_fixed_for_flags_and_json_but_allowed_for_mcp() {
   let parsed = parse(
     &args(&["-j", r#"{"target":"global","query":"x"}"#]),
     &open_schema(),
-    false,
+    Mode::Open,
   )
   .unwrap();
   assert_eq!(parsed.input, json!({ "target": "global", "query": "x" }));
@@ -285,13 +289,13 @@ fn lsp_target_is_fixed_for_flags_and_json_but_allowed_for_mcp() {
 
 #[test]
 fn json_input_is_not_modified_by_defaults_and_keeps_proto_keys() {
-  let parsed = parse(&args(&["--path", "a"]), &lsp_schema(), true).unwrap();
+  let parsed = parse(&args(&["--path", "a"]), &lsp_schema(), Mode::Lsp).unwrap();
   assert_eq!(parsed.input, json!({ "path": "a" }));
 
   let parsed = parse(
     &args(&["-j", r#"{"__proto__":{"polluted":true},"query":"x"}"#]),
     &open_schema(),
-    false,
+    Mode::Open,
   )
   .unwrap();
   assert_eq!(
@@ -303,45 +307,82 @@ fn json_input_is_not_modified_by_defaults_and_keeps_proto_keys() {
 
 #[test]
 fn rejects_unknown_options_positionals_empty_names_and_bad_values() {
-  let err = parse(&args(&["--bogus"]), &open_schema(), false).unwrap_err();
+  let err = parse(&args(&["--bogus"]), &open_schema(), Mode::Open).unwrap_err();
   assert_eq!(err, "unknown argument '--bogus'; allowed arguments: (none)");
 
   assert_eq!(
-    parse(&args(&["-x"]), &lsp_schema(), true).unwrap_err(),
+    parse(&args(&["-x"]), &lsp_schema(), Mode::Lsp).unwrap_err(),
     "unknown option '-x'"
   );
   assert_eq!(
-    parse(&args(&["extra"]), &lsp_schema(), true).unwrap_err(),
+    parse(&args(&["extra"]), &lsp_schema(), Mode::Lsp).unwrap_err(),
     "unexpected argument 'extra'; arguments are named (--name value) or -j <json>"
   );
   assert_eq!(
-    parse(&args(&["--"]), &lsp_schema(), true).unwrap_err(),
+    parse(&args(&["--"]), &lsp_schema(), Mode::Lsp).unwrap_err(),
     "unexpected positional argument after --; use named arguments"
   );
   assert_eq!(
-    parse(&args(&["--path"]), &lsp_schema(), true).unwrap_err(),
+    parse(&args(&["--path"]), &lsp_schema(), Mode::Lsp).unwrap_err(),
     "--path expects a value"
   );
   assert_eq!(
-    parse(&args(&["--=x"]), &lsp_schema(), true).unwrap_err(),
+    parse(&args(&["--=x"]), &lsp_schema(), Mode::Lsp).unwrap_err(),
     "invalid empty option name"
   );
   assert_eq!(
     parse(
       &args(&["--path", "a", "--no-apply=true"]),
       &lsp_schema(),
-      true
+      Mode::Lsp
     )
     .unwrap_err(),
     "--no-apply does not take a value"
   );
-  let err = parse(&args(&["--no-path"]), &lsp_schema(), true).unwrap_err();
+  let err = parse(&args(&["--no-path"]), &lsp_schema(), Mode::Lsp).unwrap_err();
   assert!(err.starts_with("unknown argument '--no-path'"));
   let err = parse(
     &args(&["--path", "a", "--apply=maybe"]),
     &lsp_schema(),
-    true,
+    Mode::Lsp,
   )
   .unwrap_err();
   assert!(err.starts_with("--apply expects boolean"));
+}
+
+#[test]
+fn builtin_mode_fixes_target_and_reserves_layer() {
+  for bad in [
+    vec!["--path", "a", "--target", "global"],
+    vec!["--path", "a", "--target=node:dev"],
+    vec!["--path", "a", "--no-target"],
+    vec!["--path", "a", "--target.foo", "x"],
+    vec!["-j", r#"{"path":"a","target":"global"}"#],
+  ] {
+    let err = parse(&args(&bad), &lsp_schema(), Mode::Builtin).unwrap_err();
+    assert_eq!(
+      err, "argument 'target' is fixed by the command route",
+      "unexpected error for {bad:?}"
+    );
+  }
+  for bad in [
+    vec!["--path", "a", "--layer", "global"],
+    vec!["--path", "a", "--layer=ws:proj"],
+    vec!["--path", "a", "--no-layer"],
+    vec!["--path", "a", "--layer.name", "x"],
+    vec!["-j", r#"{"path":"a","layer":"global"}"#],
+  ] {
+    let err = parse(&args(&bad), &lsp_schema(), Mode::Builtin).unwrap_err();
+    assert_eq!(
+      err, "argument 'layer' is reserved by the command route",
+      "unexpected error for {bad:?}"
+    );
+  }
+  let parsed = parse(
+    &args(&["--path", "a", "--line", "2"]),
+    &lsp_schema(),
+    Mode::Builtin,
+  )
+  .unwrap();
+  assert_eq!(parsed.input, json!({ "path": "a", "line": 2 }));
 }

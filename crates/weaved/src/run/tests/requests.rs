@@ -392,6 +392,7 @@ fn a_control_char_heavy_shell_receipt_keeps_its_id_facts_and_tail() {
       ..Facts::default()
     },
     program: Some(ProgramData::complete(serde_json::Value::String(controls))),
+    session: None,
   };
   let frame = WeavedToSigil::Response(Response::ok(
     "sh1",

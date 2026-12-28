@@ -13,7 +13,16 @@ async fn hello_advertises_the_shells_and_capabilities_that_exist() {
     let WeavedToSigil::Hello(hello) = next_frame(&mut socket).await else {
       panic!("hello must be the first frame");
     };
-    for capability in ["fs", "image", "job", "lsp", "search", "shell", "workspace"] {
+    for capability in [
+      "fs",
+      "image",
+      "job",
+      "lsp",
+      "search",
+      "shell",
+      sigil_protocol::rpc::shell::CAPABILITY_SHELL_RESULT_RECOVERY,
+      "workspace",
+    ] {
       assert!(
         hello
           .capabilities

@@ -44,3 +44,55 @@ fn renders_falsy_defaults_and_const_instead_of_enum() {
   assert_eq!(doc["arguments"]["mode"]["enum"], json!([null]));
   assert!(doc["arguments"]["tags"].get("default").is_none());
 }
+
+#[test]
+fn renders_builtin_help_with_layer_selector_and_structure() {
+  let view = serde_json::from_value(json!({
+    "name": "memory recall",
+    "kind": "builtin",
+    "layer": "ws",
+    "target": "ws:proj",
+    "family": "memory",
+    "tool": "recall",
+    "aliases": [],
+    "description": "Recall memories."
+  }))
+  .unwrap();
+  let schema = json!({
+    "properties": {"query": {"type": "string", "description": "Search query"}},
+    "required": ["query"]
+  });
+  let text = command(&view, &schema, false);
+  assert!(text.contains("targetcall memory recall [options]"));
+  assert!(text.contains("targetcall memory recall --layer ws:proj [options]"));
+  assert!(text.contains("targetcall help memory recall [--json]"));
+  assert!(text.contains("--query <string>  (required)  Search query"));
+  assert!(text.contains("The target is fixed by the command route."));
+  assert!(text.contains("Pass --layer <target> immediately after the verb"));
+
+  let doc: Value = serde_json::from_str(&command(&view, &schema, true)).unwrap();
+  assert_eq!(doc["name"], "memory recall");
+  assert_eq!(doc["kind"], "builtin");
+  assert_eq!(doc["family"], "memory");
+  assert_eq!(doc["layer"], "ws");
+  assert_eq!(doc["target"], "ws:proj");
+  assert_eq!(doc["tool"], "recall");
+  assert_eq!(doc["aliases"], json!([]));
+
+  let targetless = serde_json::from_value(json!({
+    "name": "result read",
+    "kind": "builtin",
+    "family": "result",
+    "tool": "read",
+    "aliases": [],
+    "description": "Read a result."
+  }))
+  .unwrap();
+  let text = command(&targetless, &schema, false);
+  assert!(text.contains("targetcall result read [options]"));
+  assert!(!text.contains("--layer ws:proj"));
+  let doc: Value = serde_json::from_str(&command(&targetless, &schema, true)).unwrap();
+  assert_eq!(doc["kind"], "builtin");
+  assert!(doc.get("layer").is_none());
+  assert!(doc.get("target").is_none());
+}

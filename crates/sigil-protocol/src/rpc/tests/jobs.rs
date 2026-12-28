@@ -231,6 +231,7 @@ fn result_shapes_carry_a_page_its_facts_and_a_continuation() {
       truncated: false,
       next_selector: None,
     },
+    submissions: None,
   });
   assert_eq!(
     listing,

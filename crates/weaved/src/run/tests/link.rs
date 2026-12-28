@@ -151,14 +151,13 @@ async fn a_dropped_link_kills_the_running_command() {
 
   let server = tokio::spawn(async move {
     let mut socket = handshake(&listener, &node_id).await;
-    shell_run(
+    submitted_shell_run(
       &mut socket,
+      &node_id,
       "sh9",
-      "bash",
       "printf started; touch ready; sh -c 'sleep 0.7; echo late > late.txt' & sleep 30",
       &workdir,
-      60_000,
-      65_000,
+      true,
     )
     .await;
     // Wait for the command to be demonstrably running, then vanish without a
@@ -170,10 +169,31 @@ async fn a_dropped_link_kills_the_running_command() {
       tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(ready.exists(), "the command started before the link died");
+    drop(socket);
+
+    let mut next = handshake(&listener, &node_id).await;
+    let page = retained_shell_output(&mut next, &node_id).await;
+    assert!(page.closed);
+    assert_eq!(page.text, "started");
+    assert_eq!(
+      page.facts.incomplete_reason,
+      Some(IncompleteReason::Disconnect)
+    );
+    assert!(
+      submitted_result(&mut next, &node_id, "sibling", "another-agent")
+        .await
+        .is_none()
+    );
+    close(&mut next).await;
   });
 
-  let end = drive(&config_for(address)).await;
-  assert!(end.reconnects(), "a lost link is not terminal: {end:?}");
+  let config = config_for(address);
+  let node = node_for(&config);
+  let state = temp_dir("run-shell-reconnect");
+  tokio::time::timeout(Duration::from_secs(30), run(&config, &node, &state))
+    .await
+    .expect("the reconnect must happen, not hang")
+    .expect("the link ends cleanly");
   server.await.expect("server task");
 
   // The aborted request took its whole process group with it.

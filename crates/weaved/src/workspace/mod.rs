@@ -60,7 +60,8 @@ pub mod environment;
 mod identity;
 pub mod lsp;
 pub mod mcp;
-
+#[cfg(target_os = "linux")]
+mod shell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -69,6 +70,8 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use std::time::Duration;
 
 use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
+pub(crate) use shell::{ShellSource, ShellTarget, stale_shell_turn};
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::frame::Request;
 use sigil_protocol::node::{NODE_NAME_REGEX, validate_node_name};
@@ -395,7 +398,9 @@ struct Workspace {
   lsp: Vec<LspServer>,
   mcp: Vec<McpServer>,
   /// Environment every child started here inherits.
-  environment: Environment,
+  environment: Arc<Environment>,
+  #[cfg(target_os = "linux")]
+  shell_epochs: shell::ShellEpochs,
   /// Whether this registration accepts work, and who holds it.
   state: WorkspaceState,
   /// In-flight operations admitted against this registration.
@@ -436,7 +441,7 @@ impl Workspace {
       registration: self.registration,
       root: self.path.clone(),
       servers: self.mcp.clone(),
-      environment: self.environment.clone(),
+      environment: self.environment.as_ref().clone(),
     }
   }
 }
@@ -644,7 +649,9 @@ impl Registry {
       registration_token,
       lsp: services.lsp,
       mcp: services.mcp,
-      environment,
+      environment: Arc::new(environment),
+      #[cfg(target_os = "linux")]
+      shell_epochs: shell::ShellEpochs::default(),
       state: WorkspaceState::Open {
         holders: BTreeSet::from([agent.to_string()]),
       },
@@ -865,6 +872,8 @@ impl Registry {
     name: &str,
     closers: &mut BTreeMap<(String, u64), Arc<CloseJob>>,
   ) -> CloseAdmission {
+    #[cfg(target_os = "linux")]
+    workspace.shell_epochs.close();
     if let Some(watches) = self.watches.get() {
       watches.remove(name, &workspace.path);
     }
@@ -968,7 +977,12 @@ impl Registry {
     }
     workspace.lsp = services.lsp;
     workspace.mcp = services.mcp;
-    workspace.environment = environment;
+    let environment_changed = *workspace.environment != environment;
+    #[cfg(target_os = "linux")]
+    workspace.shell_epochs.reload(environment_changed);
+    if environment_changed {
+      workspace.environment = Arc::new(environment);
+    }
     // A reload is a new generation: the processes started from the previous
     // configuration belong to an identity that no longer describes the
     // workspace, so a later stop of the old one cannot end the new one's.
@@ -1078,13 +1092,26 @@ impl Registry {
 
   /// Every workspace, ordered by name.
   pub fn list(&self) -> WorkspaceListResult {
+    self.list_for(None)
+  }
+
+  /// List and optionally identify the caller's holders under the same read lock.
+  pub fn list_for(&self, caller: Option<&str>) -> WorkspaceListResult {
     let guard = self.read();
-    WorkspaceListResult {
-      workspaces: guard
-        .iter()
-        .map(|(name, workspace)| workspace.info(name))
-        .collect(),
-    }
+    let mut held = caller.map(|_| Vec::new());
+    let workspaces = guard
+      .iter()
+      .map(|(name, workspace)| {
+        if let (Some(caller), Some(held), WorkspaceState::Open { holders }) =
+          (caller, &mut held, &workspace.state)
+          && holders.contains(caller)
+        {
+          held.push(name.clone());
+        }
+        workspace.info(name)
+      })
+      .collect();
+    WorkspaceListResult { workspaces, held }
   }
 
   /// The target-native path `raw` names inside workspace `name`.
@@ -1184,7 +1211,7 @@ impl Registry {
   pub fn environment(&self, name: &str) -> Result<Environment, ProtocolError> {
     let guard = self.read();
     let workspace = guard.get(name).ok_or_else(|| unknown(name, &guard))?;
-    Ok(workspace.environment.clone())
+    Ok(workspace.environment.as_ref().clone())
   }
 
   /// The deepest registered workspace containing `candidate`, with its
@@ -1195,7 +1222,7 @@ impl Registry {
       .iter()
       .filter(|(_, workspace)| path::contains(Path::new(&workspace.display), candidate))
       .max_by_key(|(_, workspace)| workspace.path.components().count())
-      .map(|(name, workspace)| (name.clone(), workspace.environment.clone()))
+      .map(|(name, workspace)| (name.clone(), workspace.environment.as_ref().clone()))
   }
 
   /// The identity of one workspace's current registration.

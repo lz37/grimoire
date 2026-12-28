@@ -1,5 +1,18 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+
+/// Maximum number of foreground submissions requested in one metadata lookup.
+pub const MAX_RESULT_SUBMISSIONS: usize = 64;
+
+/// Submission IDs are host-generated, hyphenless UUIDs, never result addresses.
+pub fn valid_result_submission(id: &str) -> bool {
+  id.len() == 32
+    && id
+      .bytes()
+      .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 
 /// Why a result is not the whole of what its producer wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -204,6 +217,10 @@ pub struct ResultListParams {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub selector: Option<Vec<String>>,
+  /// Exact, caller-owned foreground submissions to reconcile alongside the page.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub submissions: Option<Vec<String>>,
 }
 
 /// `result.list` result, in result identity order.
@@ -214,6 +231,10 @@ pub struct ResultListResult {
   #[serde(default)]
   pub total: u32,
   pub page: super::shared::ReadPage,
+  /// Matches for requested submissions only, independent of the page selection.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub submissions: Option<BTreeMap<String, ResultInfo>>,
 }
 
 /// `result.release` parameters: the result to delete.

@@ -120,21 +120,20 @@ fn shell_environment(
     return workspaces.environment(name);
   }
   if !global_shell {
-    return Err(
-      ProtocolError::new(
-        ErrorCode::ShellUnavailable,
-        "shell execution outside a workspace is disabled on this node",
-      )
-      .with_data(json!({
-          "reason": REASON_GLOBAL_SHELL_DISABLED,
-          "path": fs::path::display(workdir),
-      })),
-    );
+    return Err(global_disabled(Some(&fs::path::display(workdir))));
   }
   if let Some((_, environment)) = workspaces.environment_for_path(workdir) {
     return Ok(environment);
   }
   Ok(Environment::skipped())
+}
+
+pub(super) fn global_disabled(workdir: Option<&str>) -> ProtocolError {
+  ProtocolError::new(
+    ErrorCode::ShellUnavailable,
+    "shell execution outside a workspace is disabled on this node",
+  )
+  .with_data(json!({ "reason": REASON_GLOBAL_SHELL_DISABLED, "path": workdir }))
 }
 
 /// Pick the family a request runs — the one it named or the node's own default

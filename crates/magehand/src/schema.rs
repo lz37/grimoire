@@ -7,6 +7,36 @@ pub(crate) use js::{NumberText, object_entries};
 use serde_json::{Map, Number, Value};
 pub use validation::validate;
 
+/// How a route fixes its business input schema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+  /// Ordinary command: the schema is supplied unchanged.
+  Open,
+  /// LSP route: the target is fixed by the route.
+  Lsp,
+  /// Builtin family route: target and layer are fixed by the route.
+  Builtin,
+}
+
+impl Mode {
+  pub fn from_u32(value: u32) -> Result<Self, String> {
+    match value {
+      0 => Ok(Self::Open),
+      1 => Ok(Self::Lsp),
+      2 => Ok(Self::Builtin),
+      _ => Err(format!("invalid parse mode: {value}")),
+    }
+  }
+
+  pub fn fixed_target(self) -> bool {
+    !matches!(self, Self::Open)
+  }
+
+  pub fn builtin(self) -> bool {
+    matches!(self, Self::Builtin)
+  }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -169,16 +199,17 @@ fn type_label(schema: &Map<String, Value>, info: &TypeInfo<'_>) -> String {
   text
 }
 
-/// LSP's top-level `target` is selected by the route, not a business argument.
-pub fn effective(schema: &mut Value, lsp: bool) {
-  if !lsp {
+/// Fixed targets (and layers for builtins) are route state, not business input.
+pub fn effective(schema: &mut Value, mode: Mode) {
+  if !mode.fixed_target() {
     return;
   }
+  let blocked = |name: &str| name == "target" || (mode.builtin() && name == "layer");
   if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-    properties.retain(|name, _| name != "target");
+    properties.retain(|name, _| !blocked(name));
   }
   if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
-    required.retain(|name| name.as_str() != Some("target"));
+    required.retain(|name| !name.as_str().is_some_and(blocked));
   }
 }
 

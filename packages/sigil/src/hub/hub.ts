@@ -40,7 +40,7 @@ export interface SigilRequestOptions {
   readonly signal?: AbortSignal
   /** Streaming fragments for this request. */
   readonly onEvent?: LinkRequestOptions['onEvent']
-  /** Audit label: which agent issued the call. */
+  /** Agent identity for attributed requests, leases and foreground shell ownership. */
   readonly agent?: string
   /** Audit label: which session issued the call. */
   readonly session?: string

@@ -6,10 +6,12 @@
 //! Truncation is reported as `limit`; non-UTF-8 text is never replaced and is
 //! reported as `partial`/`non_utf8` with the unreadable channel null.
 
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use sigil_protocol::rpc::shared::{MAX_PROGRAM_BYTES, ProgramData};
+use sigil_protocol::rpc::shell::ShellState;
 
 use crate::stream::Channel;
 
@@ -65,15 +67,16 @@ impl ProgramCapture {
     exit_code: Option<i32>,
     signal: Option<String>,
     complete: bool,
+    session: Option<&ShellState>,
   ) -> ProgramData {
     let state = std::mem::take(&mut *self.lock());
-    if state.exceeded {
+    if state.exceeded || session.is_some_and(|session| !session_fits(session, state.remaining)) {
       return ProgramData::limit();
     }
     let stdout = String::from_utf8(state.stdout);
     let stderr = String::from_utf8(state.stderr);
     let valid = stdout.is_ok() && stderr.is_ok();
-    let value = match (stdout, stderr) {
+    let mut value = match (stdout, stderr) {
       (Ok(stdout), Ok(stderr)) => json!({
           "stdout": stdout,
           "stderr": stderr,
@@ -87,6 +90,9 @@ impl ProgramCapture {
           "signal": signal,
       }),
     };
+    if let Some(session) = session {
+      value["session"] = json!(session);
+    }
     if !valid {
       ProgramData::partial(value, "non_utf8")
     } else if !complete {
@@ -102,4 +108,25 @@ impl ProgramCapture {
       .lock()
       .unwrap_or_else(|poisoned| poisoned.into_inner())
   }
+}
+
+fn session_fits(session: &ShellState, remaining: usize) -> bool {
+  struct Room(usize);
+  impl Write for Room {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+      self.0 = self
+        .0
+        .checked_sub(bytes.len())
+        .ok_or(io::ErrorKind::WriteZero)?;
+      Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+      Ok(())
+    }
+  }
+
+  remaining
+    .checked_sub(b",\"session\":".len())
+    .is_some_and(|room| serde_json::to_writer(Room(room), session).is_ok())
 }

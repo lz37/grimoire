@@ -89,19 +89,38 @@ impl Backend for NodeBackend {
       // that already landed.
       InlineMethod::FsWrite => encode(decode::<FsWriteParams>(request).and_then(|mut params| {
         let explicit = params.workspace.clone();
-        params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
-        let model_root = model_root(&self.workspaces, explicit.as_deref())?;
         let wants_format = params.format == Some(true);
+        let explicit_only = params
+          .precondition
+          .as_ref()
+          .is_some_and(sigil_protocol::rpc::fs::Precondition::explicit_only);
         let budget = Duration::from_millis(request.deadline_ms);
         let ordered = fs::mutate::exclusive();
-        let mut result = fs::mutate::write_ordered(&params, watch, &ordered)?;
+        let (mut result, model_root) = if matches!(
+          params.precondition,
+          Some(sigil_protocol::rpc::fs::Precondition::ResourceAbsent { .. })
+        ) {
+          let root = self.resource_write_root(request, explicit.as_deref())?;
+          let result = fs::mutate::create_resource_ordered(
+            params,
+            root.as_deref(),
+            self.agents_root.as_deref(),
+            watch,
+            &ordered,
+          )?;
+          (result, root)
+        } else {
+          params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+          let root = model_root(&self.workspaces, explicit.as_deref())?;
+          (fs::mutate::write_ordered(&params, watch, &ordered)?, root)
+        };
         result.workspace = associated(explicit, &self.workspaces, &result.path);
         let settled = self.settle(
           result.workspace.as_deref(),
           &result.path,
           &result.after,
           wants_format,
-          true,
+          explicit_only.then_some(result.version.as_str()),
           budget,
           watch,
           &ordered,
@@ -120,6 +139,10 @@ impl Backend for NodeBackend {
         params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
         let model_root = model_root(&self.workspaces, explicit.as_deref())?;
         let wants_format = params.format == Some(true);
+        let explicit_only = params
+          .precondition
+          .as_ref()
+          .is_some_and(sigil_protocol::rpc::fs::Precondition::explicit_only);
         let budget = Duration::from_millis(request.deadline_ms);
         let ordered = fs::mutate::exclusive();
         let mut result = fs::mutate::edit_ordered(&params, watch, &ordered)?;
@@ -129,7 +152,7 @@ impl Backend for NodeBackend {
           &result.path,
           &result.after,
           wants_format,
-          true,
+          explicit_only.then_some(result.version.as_str()),
           budget,
           watch,
           &ordered,
@@ -214,9 +237,13 @@ impl Backend for NodeBackend {
           self.workspaces.observe_identity(&params.name, expected)
         }))
       }
-      InlineMethod::WorkspaceList => {
-        encode(decode::<WorkspaceListParams>(request).map(|_params| self.decorated_list()))
-      }
+      InlineMethod::WorkspaceList => encode(decode::<WorkspaceListParams>(request).map(|params| {
+        self.decorated_list(
+          params
+            .include_held
+            .then(|| crate::workspace::caller_agent(request)),
+        )
+      })),
       InlineMethod::JobList => {
         encode(decode::<JobListParams>(request).and_then(|params| self.job_list(params)))
       }
@@ -237,7 +264,7 @@ impl Backend for NodeBackend {
   fn stream(
     &self,
     task: StreamTask,
-    command_channel: Option<magehand::Channel>,
+    link: shell::LinkContext,
   ) -> Option<BoxFuture<'static, Terminal>> {
     let Some(method) = Method::parse(&task.request.method) else {
       let error = methods::unknown(&task.request.method);
@@ -248,10 +275,7 @@ impl Backend for NodeBackend {
     };
     match method {
       StreamMethod::ShellRun => Some(shell::run(
-        shell::Invocation {
-          task,
-          channel: command_channel,
-        },
+        shell::Invocation { task, link },
         Arc::clone(&self.shells),
         Arc::clone(&self.workspaces),
         Arc::clone(&self.streams),
@@ -355,10 +379,7 @@ impl Backend for NodeBackend {
       // A background job is spawned and registered inside this short future;
       // its output is not part of this request, so no events are sent.
       StreamMethod::ShellStart => Some(shell::start_job(
-        shell::Invocation {
-          task,
-          channel: command_channel,
-        },
+        shell::Invocation { task, link },
         Arc::clone(&self.shells),
         Arc::clone(&self.workspaces),
         Arc::clone(&self.jobs),
@@ -449,6 +470,11 @@ impl Backend for NodeBackend {
   }
 
   fn admit(&self, request: &Request) -> Result<Option<crate::workspace::WorkGuard>, ProtocolError> {
+    // A queued shell is not active workspace work. Its own path acquires
+    // the guard and rechecks the bound registration when it can start.
+    if request.method == sigil_protocol::rpc::methods::METHOD_SHELL_RUN {
+      return Ok(None);
+    }
     match crate::workspace::scoped(request) {
       Some(name) => {
         let expected = bound_registration(request, name)?;
@@ -459,12 +485,19 @@ impl Backend for NodeBackend {
   }
 
   fn surface(&self) -> Surface {
+    let capabilities = CAPABILITIES
+      .iter()
+      .map(|capability| (*capability).to_string());
+    #[cfg(target_os = "linux")]
+    let capabilities = capabilities.chain(
+      self
+        .shells
+        .supports_resident()
+        .then(|| sigil_protocol::rpc::shell::CAPABILITY_SHELL_SESSION.to_string()),
+    );
     Surface {
       shells: self.shells.info(),
-      capabilities: CAPABILITIES
-        .iter()
-        .map(|capability| (*capability).to_string())
-        .collect(),
+      capabilities: capabilities.collect(),
     }
   }
 
@@ -508,6 +541,42 @@ impl Backend for NodeBackend {
 
   fn drain_notices(&self) -> Vec<Ready> {
     self.notices.ready(std::time::Instant::now())
+  }
+}
+
+impl NodeBackend {
+  fn resource_write_root(
+    &self,
+    request: &Request,
+    workspace: Option<&str>,
+  ) -> Result<Option<std::path::PathBuf>, ProtocolError> {
+    let binding = request.binding.as_ref().ok_or_else(|| {
+      fs::invalid_param(
+        "fs.write",
+        "precondition",
+        "resource creation requires a bound target",
+      )
+    })?;
+    match workspace {
+      Some(name) => {
+        let registration = binding
+          .registration
+          .as_deref()
+          .filter(|_| binding.workspace.as_deref() == Some(name))
+          .ok_or_else(|| workspace::stale_binding(name))?;
+        // Recheck the registration after waiting for the mutation slot, even
+        // though normal workspace admission has already guarded against close.
+        self.workspaces.result_root(name, Some(registration))
+      }
+      None if binding.workspace.is_some() || binding.registration.is_some() => {
+        Err(fs::invalid_param(
+          "fs.write",
+          "precondition",
+          "node resource creation has a workspace binding",
+        ))
+      }
+      None => Ok(None),
+    }
   }
 }
 

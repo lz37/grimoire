@@ -43,6 +43,9 @@ use sigil_protocol::rpc::fs::{
 use super::{invalid_param, not_a_file, not_utf8, path};
 use crate::observe::{Observation, Watch, not_observed, watch_expired};
 
+mod resource;
+pub(crate) use resource::create_ordered as create_resource_ordered;
+
 /// How far a chain of dangling symlinks is followed before it is called a loop.
 const MAX_SYMLINK_DEPTH: u32 = 32;
 
@@ -118,13 +121,14 @@ pub(crate) fn write_ordered(
   // What this write produced is now what this connection knows about the file, so
   // a following write needs no re-read: the entry names bytes this connection put
   // there itself.
-  watch.record(&target.path, &version);
+  record_mutation(watch, &target.path, &version, params.precondition.as_ref());
   Ok(FsWriteResult {
     path: display,
     operation,
     version,
     before,
     after,
+    project_version: None,
     // The caller that owns the workspace registry fills these in, and the
     // caller that holds the mutation slot also owns the formatting pass.
     workspace: None,
@@ -149,6 +153,16 @@ pub(crate) fn edit_ordered(
 ) -> Result<FsEditResult, ProtocolError> {
   // Request defects, never filesystem outcomes, and all of them are checked
   // before the path is even looked at.
+  if matches!(
+    params.precondition,
+    Some(Precondition::ResourceAbsent { .. })
+  ) {
+    return Err(invalid_param(
+      "fs.edit",
+      "precondition",
+      "resource_absent requires scoped resource creation",
+    ));
+  }
   if params.old_string.is_empty() {
     return Err(invalid_param("fs.edit", "old_string", "must not be empty"));
   }
@@ -196,7 +210,7 @@ pub(crate) fn edit_ordered(
   };
 
   let version = replace(&target, after.as_bytes(), &guard)?;
-  watch.record(&target.path, &version);
+  record_mutation(watch, &target.path, &version, params.precondition.as_ref());
   Ok(FsEditResult {
     path: display,
     version,
@@ -209,6 +223,14 @@ pub(crate) fn edit_ordered(
     lsp: Vec::new(),
     format: None,
   })
+}
+
+fn record_mutation(watch: &Watch, path: &Path, version: &str, declared: Option<&Precondition>) {
+  if declared.is_some_and(Precondition::explicit_only) {
+    watch.record_program(path, version);
+  } else {
+    watch.record(path, version);
+  }
 }
 
 /// The precondition one mutation runs under, after this connection's readings are
@@ -237,7 +259,12 @@ fn binding(
     });
   };
   match declared {
-    Precondition::Absent => Ok(Bound {
+    Precondition::ResourceAbsent { .. } => Err(invalid_param(
+      if creating { "fs.write" } else { "fs.edit" },
+      "precondition",
+      "resource_absent requires scoped resource creation",
+    )),
+    Precondition::Absent | Precondition::ExplicitAbsent => Ok(Bound {
       precondition: Some(Precondition::Absent),
       confirm: None,
     }),
@@ -254,7 +281,7 @@ fn binding(
       }),
       Observation::Never => Err(not_observed(&target.path)),
     },
-    Precondition::Version { version } => Ok(Bound {
+    Precondition::Version { version } | Precondition::ExplicitVersion { version } => Ok(Bound {
       precondition: Some(Precondition::Version {
         version: version.clone(),
       }),
@@ -424,15 +451,14 @@ impl Guard {
       None => Self::None,
       Some(Precondition::Absent) => Self::Absent,
       Some(Precondition::Version { version }) => Self::Version(version.clone()),
-      // `Observed` is resolved into a version (or a create) by [`binding`]
-      // before a guard exists; reaching this arm would silently drop the
-      // caller's precondition, so it is a programming error, not a case.
-      Some(Precondition::Observed) => {
-        debug_assert!(
-          false,
-          "Observed must be resolved by binding() before Guard::of"
-        );
-        Self::None
+      // The ordinary mutation binding resolves or rejects these before a guard exists.
+      Some(
+        Precondition::Observed
+        | Precondition::ExplicitAbsent
+        | Precondition::ExplicitVersion { .. }
+        | Precondition::ResourceAbsent { .. },
+      ) => {
+        unreachable!("unresolved precondition reached Guard::of")
       }
     }
   }

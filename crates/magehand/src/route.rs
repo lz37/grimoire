@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 
-use crate::TOOLCALL;
+use crate::{BUILTIN_FAMILIES, TARGETCALL, TARGETCALL_ALIASES};
 
 /// One argv token, classified without knowing the selected command's schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,18 +80,31 @@ pub enum Plan<'a> {
     help: bool,
     offset: usize,
   },
+  Entry {
+    family: &'a str,
+    verb: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layer: Option<&'a str>,
+    json: bool,
+    help: bool,
+    offset: usize,
+  },
 }
 
 fn program_name(program: &str) -> &str {
   let base = program.rsplit_once('/').map_or(program, |(_, base)| base);
-  if base.is_empty() { TOOLCALL } else { base }
+  if base.is_empty() { TARGETCALL } else { base }
+}
+
+fn is_fixed_entry(name: &str) -> bool {
+  name == TARGETCALL || TARGETCALL_ALIASES.contains(&name)
 }
 
 /// Remote multicall aliases are portable single-component command names.
 pub fn is_unix_alias(name: &str) -> bool {
   let mut bytes = name.bytes();
   name.len() <= 255
-    && name != TOOLCALL
+    && !is_fixed_entry(name)
     && bytes
       .next()
       .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
@@ -102,7 +115,7 @@ pub fn is_unix_alias(name: &str) -> bool {
 /// layer, and tool lookup for the caller.
 pub fn plan<'a>(program: &'a str, args: &'a [String]) -> Result<Plan<'a>, String> {
   let program = program_name(program);
-  if program != TOOLCALL {
+  if !is_fixed_entry(program) {
     return Ok(Plan::Alias {
       name: program,
       json: false,
@@ -141,6 +154,7 @@ pub fn plan<'a>(program: &'a str, args: &'a [String]) -> Result<Plan<'a>, String
     "ls" => plan_ls(args, index + 1, json),
     "help" => plan_help(args, index + 1, json),
     "mcp" | "lsp" => plan_explicit(first, args, index + 1, json),
+    _ if BUILTIN_FAMILIES.contains(&first) => plan_family(first, args, index + 1, json),
     _ if is_unix_alias(first) => Ok(Plan::Alias {
       name: first,
       json,
@@ -148,8 +162,90 @@ pub fn plan<'a>(program: &'a str, args: &'a [String]) -> Result<Plan<'a>, String
       offset: index + 1,
     }),
     _ => Err(format!(
-      "unknown command '{first}'; run 'toolcall help' for usage"
+      "unknown command '{first}'; run '{TARGETCALL} help' for usage"
     )),
+  }
+}
+
+fn plan_family<'a>(
+  family: &'a str,
+  args: &'a [String],
+  start: usize,
+  mut json: bool,
+) -> Result<Plan<'a>, String> {
+  let mut offset = start;
+  let verb = loop {
+    let raw = args
+      .get(offset)
+      .ok_or_else(|| format!("{family} expects <verb>"))?
+      .as_str();
+    offset += 1;
+    match token(raw) {
+      Token::Json => json = true,
+      Token::Help => {
+        return Ok(Plan::Builtin {
+          topic: family,
+          json: json || args[offset..].iter().any(|arg| arg == "--json"),
+          help: true,
+          offset: args.len(),
+        });
+      }
+      _ if raw.starts_with('-') => {
+        return Err(format!(
+          "{family} expects <verb> before options; got '{raw}'"
+        ));
+      }
+      _ => break raw,
+    }
+  };
+  let layer = match args.get(offset).map(|arg| (arg.as_str(), token(arg))) {
+    Some((
+      raw,
+      Token::Flag {
+        key: "layer",
+        inline,
+      },
+    )) => {
+      let value = if let Some(value) = inline {
+        offset += 1;
+        value
+      } else {
+        offset += 1;
+        let value = args
+          .get(offset)
+          .ok_or("--layer expects a target: global, ws:<workspace>, or node:<node>")?
+          .as_str();
+        offset += 1;
+        value
+      };
+      Some(validate_layer(value, raw)?)
+    }
+    _ => None,
+  };
+  Ok(Plan::Entry {
+    family,
+    verb,
+    layer,
+    json,
+    help: false,
+    offset,
+  })
+}
+
+fn validate_layer<'a>(value: &'a str, raw: &str) -> Result<&'a str, String> {
+  let valid = value == "global"
+    || value
+      .strip_prefix("ws:")
+      .is_some_and(|name| !name.is_empty())
+    || value
+      .strip_prefix("node:")
+      .is_some_and(|name| !name.is_empty());
+  if valid {
+    Ok(value)
+  } else {
+    Err(format!(
+      "invalid --layer target '{value}' in '{raw}'; expected global, ws:<workspace>, or node:<node>"
+    ))
   }
 }
 
@@ -162,7 +258,7 @@ fn plan_ls<'a>(args: &'a [String], start: usize, leading_json: bool) -> Result<P
       Token::Help => help = true,
       _ => {
         return Err(format!(
-          "ls: unexpected argument '{arg}'; usage: toolcall ls [--json]"
+          "ls: unexpected argument '{arg}'; usage: {TARGETCALL} ls [--json]"
         ));
       }
     }
@@ -185,21 +281,51 @@ fn plan_ls<'a>(args: &'a [String], start: usize, leading_json: bool) -> Result<P
 
 fn plan_help<'a>(args: &'a [String], start: usize, leading_json: bool) -> Result<Plan<'a>, String> {
   let mut json = leading_json;
+  let mut layer: Option<&'a str> = None;
   // Keep at most one excess operand for the diagnostic, even for very long argv.
   let mut operands = [""; 5];
   let mut count = 0;
-  for arg in &args[start..] {
+  let mut index = start;
+  while let Some(arg) = args.get(index) {
     match token(arg) {
-      Token::Json => json = true,
-      Token::Help => {}
+      Token::Json => {
+        json = true;
+        index += 1;
+      }
+      Token::Help => index += 1,
+      Token::Flag {
+        key: "layer",
+        inline,
+      } => {
+        let raw = arg.as_str();
+        let value = if let Some(value) = inline {
+          index += 1;
+          value
+        } else {
+          index += 1;
+          let value = args
+            .get(index)
+            .ok_or("--layer expects a target: global, ws:<workspace>, or node:<node>")?;
+          index += 1;
+          value.as_str()
+        };
+        if layer.is_some() {
+          return Err("--layer may be given only once".to_string());
+        }
+        layer = Some(validate_layer(value, raw)?);
+      }
       _ if count == operands.len() => break,
       _ => {
         operands[count] = arg;
         count += 1;
+        index += 1;
       }
     }
   }
   let Some((topic, rest)) = operands[..count].split_first() else {
+    if layer.is_some() {
+      return Err("--layer is only valid for a builtin family".to_string());
+    }
     return Ok(Plan::Builtin {
       topic: "",
       json,
@@ -208,6 +334,41 @@ fn plan_help<'a>(args: &'a [String], start: usize, leading_json: bool) -> Result
     });
   };
   let topic = *topic;
+
+  if BUILTIN_FAMILIES.contains(&topic) {
+    return match rest {
+      [] => {
+        if layer.is_some() {
+          return Err("--layer requires a <family> <verb>".to_string());
+        }
+        Ok(Plan::Builtin {
+          topic,
+          json,
+          help: true,
+          offset: args.len(),
+        })
+      }
+      [verb] => {
+        if verb.starts_with('-') {
+          return Err(format!(
+            "{topic} expects <verb> before options; got '{verb}'"
+          ));
+        }
+        Ok(Plan::Entry {
+          family: topic,
+          verb,
+          layer,
+          json,
+          help: true,
+          offset: args.len(),
+        })
+      }
+      _ => Err(format!("help {topic} expects <verb>")),
+    };
+  }
+  if layer.is_some() {
+    return Err(format!("--layer is not valid for 'help {topic}'"));
+  }
 
   if topic == "mcp" && !rest.is_empty() {
     if rest.len() != 3 {
@@ -236,7 +397,7 @@ fn plan_help<'a>(args: &'a [String], start: usize, leading_json: bool) -> Result
   if matches!(topic, "ls" | "help" | "mcp" | "lsp") {
     if let Some(extra) = rest.first() {
       return Err(format!(
-        "unexpected argument '{extra}' for 'toolcall help {topic}'"
+        "unexpected argument '{extra}' for '{TARGETCALL} help {topic}'"
       ));
     }
     return Ok(Plan::Builtin {
@@ -335,6 +496,11 @@ pub fn input_marker<'a>(program: &str, args: &'a [String]) -> Option<InputMarker
       ..
     }
     | Plan::Lsp {
+      offset,
+      help: false,
+      ..
+    }
+    | Plan::Entry {
       offset,
       help: false,
       ..

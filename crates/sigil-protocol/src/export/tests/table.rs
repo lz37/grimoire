@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::rpc::methods::METHOD_NODE_PING;
 
@@ -232,6 +234,13 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample(
+      "FsResourceProject",
+      FsResourceProject {
+        path: "/home/dev/proj".to_string(),
+        version: "v1".to_string(),
+      },
+    ),
+    sample(
       "FsWriteParams",
       FsWriteParams {
         path: "/home/dev/proj/src/a.ts".to_string(),
@@ -266,6 +275,7 @@ pub(super) fn samples() -> Vec<Sample> {
         version: "v2".to_string(),
         before: Some("hi\n".to_string()),
         after: "hello\n".to_string(),
+        project_version: None,
         workspace: None,
         lsp: vec![LspSync {
           server: "rust-analyzer".to_string(),
@@ -377,7 +387,7 @@ pub(super) fn samples() -> Vec<Sample> {
       CommandRequest {
         channel: "channel-1".to_string(),
         id: "1".to_string(),
-        command: "toolcall".to_string(),
+        command: "targetcall".to_string(),
         args: vec!["ls".to_string()],
         stdin: Some("{}".to_string()),
       },
@@ -426,6 +436,9 @@ pub(super) fn samples() -> Vec<Sample> {
           channel: "channel-1".to_string(),
           names: vec!["lookup".to_string()],
         }),
+        fresh: true,
+        session: Some("agent-incarnation".to_string()),
+        result_submission: Some("0123456789abcdef0123456789abcdef".to_string()),
       },
     ),
     sample(
@@ -463,6 +476,19 @@ pub(super) fn samples() -> Vec<Sample> {
       },
     ),
     sample(
+      "ShellState",
+      ShellState {
+        workdir: "/home/dev/proj".to_string(),
+        reset: Some("workspace environment changed".to_string()),
+      },
+    ),
+    sample(
+      "ShellReleaseParams",
+      ShellReleaseParams {
+        session: "agent-incarnation".to_string(),
+      },
+    ),
+    sample(
       "ShellRunResult",
       ShellRunResult {
         resolved_as: ShellKind::Bash,
@@ -484,6 +510,10 @@ pub(super) fn samples() -> Vec<Sample> {
           "stdout": "done\n",
           "stderr": "",
         }))),
+        session: Some(ShellState {
+          workdir: "/home/dev/proj".to_string(),
+          reset: None,
+        }),
       },
     ),
     sample(
@@ -600,6 +630,7 @@ pub(super) fn samples() -> Vec<Sample> {
       ResultListParams {
         workspace: Some("proj".into()),
         selector: Some(vec!["1-10".into()]),
+        submissions: Some(vec!["0123456789abcdef0123456789abcdef".into()]),
       },
     ),
     sample(
@@ -615,6 +646,17 @@ pub(super) fn samples() -> Vec<Sample> {
         }],
         total: 1,
         page: page("1:| Result | Status | Lines | Bytes |"),
+        submissions: Some(BTreeMap::from([(
+          "0123456789abcdef0123456789abcdef".into(),
+          ResultInfo {
+            id: "3-1k".into(),
+            bytes: 4096,
+            lines: 42,
+            created_s: 1_762_761_600,
+            last_read_s: 1_762_761_660,
+            closed: true,
+          },
+        )])),
       },
     ),
     sample(
@@ -763,6 +805,7 @@ pub(super) fn samples() -> Vec<Sample> {
       "WorkspaceListResult",
       WorkspaceListResult {
         workspaces: vec![workspace_info()],
+        held: Some(vec!["proj".to_string()]),
       },
     ),
     sample(

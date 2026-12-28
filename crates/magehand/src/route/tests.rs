@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use super::{Plan, Token, plan, token};
+use super::{Plan, Token, is_unix_alias, plan, token};
 
 fn args(items: &[&str]) -> Vec<String> {
   items.iter().map(|item| (*item).to_string()).collect()
@@ -14,23 +14,23 @@ fn classifies_option_tokens() {
   assert_eq!(token("-j"), Token::Input);
   assert_eq!(token("--"), Token::Stop);
   assert_eq!(
-    token("--path"),
+    token("--file"),
     Token::Flag {
-      key: "path",
+      key: "file",
       inline: None,
     }
   );
   assert_eq!(
-    token("--path=@file"),
+    token("--file=x"),
     Token::Flag {
-      key: "path",
-      inline: Some("@file"),
+      key: "file",
+      inline: Some("x"),
     }
   );
   assert_eq!(
-    token("--config.mode=a=b"),
+    token("--file=a=b"),
     Token::Flag {
-      key: "config.mode",
+      key: "file",
       inline: Some("a=b"),
     }
   );
@@ -42,9 +42,9 @@ fn classifies_option_tokens() {
     }
   );
   assert_eq!(
-    token("---"),
+    token("--a-b"),
     Token::Flag {
-      key: "-",
+      key: "a-b",
       inline: None,
     }
   );
@@ -74,7 +74,7 @@ fn routes_aliases_and_mcp_lsp_operands() {
   );
   assert_eq!(
     plan(
-      "toolcall",
+      "targetcall",
       &args(&["--json", "mcp__github_search", "--query", "x"])
     )
     .unwrap(),
@@ -87,7 +87,7 @@ fn routes_aliases_and_mcp_lsp_operands() {
   );
   assert_eq!(
     plan(
-      "toolcall",
+      "targetcall",
       &args(&["mcp", "global", "server", "@tool", "extra"])
     )
     .unwrap(),
@@ -101,7 +101,11 @@ fn routes_aliases_and_mcp_lsp_operands() {
     }
   );
   assert_eq!(
-    plan("toolcall", &args(&["lsp", "request", "--path", "@literal"])).unwrap(),
+    plan(
+      "targetcall",
+      &args(&["lsp", "request", "--path", "@literal"])
+    )
+    .unwrap(),
     Plan::Lsp {
       method: "request",
       json: false,
@@ -111,7 +115,7 @@ fn routes_aliases_and_mcp_lsp_operands() {
   );
   assert_eq!(
     plan(
-      "toolcall",
+      "targetcall",
       &args(&["mcp", "--json", "ws", "s", "t", "--help"])
     )
     .unwrap(),
@@ -127,9 +131,189 @@ fn routes_aliases_and_mcp_lsp_operands() {
 }
 
 #[test]
+fn routes_fixed_aliases_identically_as_targetcall() {
+  for program in ["targetcall", "__targetcall", "tgtcl"] {
+    assert_eq!(
+      plan(program, &args(&["ls", "--json"])).unwrap(),
+      Plan::List {
+        json: true,
+        help: false,
+        offset: 1,
+      }
+    );
+    assert_eq!(
+      plan(program, &args(&["--json", "lsp", "request"])).unwrap(),
+      Plan::Lsp {
+        method: "request",
+        json: true,
+        help: false,
+        offset: 3,
+      }
+    );
+    assert_eq!(
+      plan(program, &args(&["memory", "recall", "--layer", "global"])).unwrap(),
+      Plan::Entry {
+        family: "memory",
+        verb: "recall",
+        layer: Some("global"),
+        json: false,
+        help: false,
+        offset: 4,
+      }
+    );
+  }
+  assert_eq!(
+    plan("/tmp/bin/tgtcl", &args(&["ls"])).unwrap(),
+    Plan::List {
+      json: false,
+      help: false,
+      offset: 1,
+    }
+  );
+  for name in ["targetcall", "__targetcall", "tgtcl"] {
+    assert!(!is_unix_alias(name), "{name} is a fixed entry");
+    assert_eq!(
+      plan("targetcall", &args(&[name])).unwrap_err(),
+      format!("unknown command '{name}'; run 'targetcall help' for usage")
+    );
+  }
+  assert!(is_unix_alias("mcp__tg_t"));
+}
+
+#[test]
+fn routes_builtin_family_verbs_and_layer_selector() {
+  assert_eq!(
+    plan("targetcall", &args(&["memory", "recall", "--path", "x"])).unwrap(),
+    Plan::Entry {
+      family: "memory",
+      verb: "recall",
+      layer: None,
+      json: false,
+      help: false,
+      offset: 2,
+    }
+  );
+  assert_eq!(
+    plan(
+      "targetcall",
+      &args(&["--json", "ws", "info", "--layer", "ws:proj", "--query", "x"])
+    )
+    .unwrap(),
+    Plan::Entry {
+      family: "ws",
+      verb: "info",
+      layer: Some("ws:proj"),
+      json: true,
+      help: false,
+      offset: 5,
+    }
+  );
+  assert_eq!(
+    plan(
+      "__targetcall",
+      &args(&["node", "info", "--layer=node:dev", "--path", "@x"])
+    )
+    .unwrap(),
+    Plan::Entry {
+      family: "node",
+      verb: "info",
+      layer: Some("node:dev"),
+      json: false,
+      help: false,
+      offset: 3,
+    }
+  );
+  assert_eq!(
+    plan("tgtcl", &args(&["result", "read", "@file"])).unwrap(),
+    Plan::Entry {
+      family: "result",
+      verb: "read",
+      layer: None,
+      json: false,
+      help: false,
+      offset: 2,
+    }
+  );
+  // The reserved selector only counts immediately after the verb; a later
+  // `--layer` is ordinary business argv for the schema parser to reject.
+  assert_eq!(
+    plan(
+      "targetcall",
+      &args(&["memory", "recall", "--json", "--layer", "global"])
+    )
+    .unwrap(),
+    Plan::Entry {
+      family: "memory",
+      verb: "recall",
+      layer: None,
+      json: false,
+      help: false,
+      offset: 2,
+    }
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["memory", "recall", "--help"])).unwrap(),
+    Plan::Entry {
+      family: "memory",
+      verb: "recall",
+      layer: None,
+      json: false,
+      help: false,
+      offset: 2,
+    }
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["memory", "--help", "--json"])).unwrap(),
+    Plan::Builtin {
+      topic: "memory",
+      json: true,
+      help: true,
+      offset: 3,
+    }
+  );
+  assert_eq!(
+    plan(
+      "targetcall",
+      &args(&["help", "memory", "recall", "--layer", "ws:a", "--json"])
+    )
+    .unwrap(),
+    Plan::Entry {
+      family: "memory",
+      verb: "recall",
+      layer: Some("ws:a"),
+      json: true,
+      help: true,
+      offset: 6,
+    }
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["help", "memory"])).unwrap(),
+    Plan::Builtin {
+      topic: "memory",
+      json: false,
+      help: true,
+      offset: 2,
+    }
+  );
+  for family in ["result", "memory", "skill", "command", "job", "node", "ws"] {
+    assert_eq!(
+      plan("targetcall", &args(&[family, "list"])).unwrap(),
+      Plan::Entry {
+        family,
+        verb: "list",
+        layer: None,
+        json: false,
+        help: false,
+        offset: 2,
+      }
+    );
+  }
+}
+
+#[test]
 fn routes_ls_and_help_topics_with_json() {
   assert_eq!(
-    plan("toolcall", &args(&["--json", "ls", "--help"])).unwrap(),
+    plan("targetcall", &args(&["--json", "ls", "--help"])).unwrap(),
     Plan::Builtin {
       topic: "ls",
       json: true,
@@ -138,7 +322,7 @@ fn routes_ls_and_help_topics_with_json() {
     }
   );
   assert_eq!(
-    plan("toolcall", &args(&["ls", "--json"])).unwrap(),
+    plan("targetcall", &args(&["ls", "--json"])).unwrap(),
     Plan::List {
       json: true,
       help: false,
@@ -146,7 +330,7 @@ fn routes_ls_and_help_topics_with_json() {
     }
   );
   assert_eq!(
-    plan("toolcall", &args(&["help", "--json", "--help"])).unwrap(),
+    plan("targetcall", &args(&["help", "--json", "--help"])).unwrap(),
     Plan::Builtin {
       topic: "",
       json: true,
@@ -155,7 +339,7 @@ fn routes_ls_and_help_topics_with_json() {
     }
   );
   assert_eq!(
-    plan("toolcall", &args(&["help", "mcp", "--json"])).unwrap(),
+    plan("targetcall", &args(&["help", "mcp", "--json"])).unwrap(),
     Plan::Builtin {
       topic: "mcp",
       json: true,
@@ -164,7 +348,7 @@ fn routes_ls_and_help_topics_with_json() {
     }
   );
   assert_eq!(
-    plan("toolcall", &args(&["--help", "--json"])).unwrap(),
+    plan("targetcall", &args(&["--help", "--json"])).unwrap(),
     Plan::Builtin {
       topic: "",
       json: true,
@@ -174,7 +358,7 @@ fn routes_ls_and_help_topics_with_json() {
   );
   assert_eq!(
     plan(
-      "toolcall",
+      "targetcall",
       &args(&["help", "mcp", "ws", "s", "t", "--help", "--json"])
     )
     .unwrap(),
@@ -188,7 +372,7 @@ fn routes_ls_and_help_topics_with_json() {
     }
   );
   assert_eq!(
-    plan("toolcall", &args(&["help", "mcp__x", "--json"])).unwrap(),
+    plan("targetcall", &args(&["help", "mcp__x", "--json"])).unwrap(),
     Plan::Alias {
       name: "mcp__x",
       json: true,
@@ -201,55 +385,79 @@ fn routes_ls_and_help_topics_with_json() {
 #[test]
 fn reports_route_level_usage_errors() {
   assert_eq!(
-    plan("toolcall", &args(&["ls", "foo"])).unwrap_err(),
-    "ls: unexpected argument 'foo'; usage: toolcall ls [--json]"
+    plan("targetcall", &args(&["ls", "foo"])).unwrap_err(),
+    "ls: unexpected argument 'foo'; usage: targetcall ls [--json]"
   );
   assert_eq!(
-    plan("toolcall", &args(&["mcp", "global", "--file"])).unwrap_err(),
+    plan("targetcall", &args(&["mcp", "global", "--file"])).unwrap_err(),
     "mcp expects <layer> <server> <tool> before options; got '--file'"
   );
   assert_eq!(
-    plan("toolcall", &args(&["mcp", "global", "server"])).unwrap_err(),
+    plan("targetcall", &args(&["mcp", "global", "server"])).unwrap_err(),
     "mcp expects <layer> <server> <tool>"
   );
   assert_eq!(
-    plan("toolcall", &args(&["lsp", "-"])).unwrap_err(),
+    plan("targetcall", &args(&["lsp", "-"])).unwrap_err(),
     "lsp expects <method> before options; got '-'"
   );
   assert_eq!(
-    plan("toolcall", &args(&["lsp"])).unwrap_err(),
+    plan("targetcall", &args(&["lsp"])).unwrap_err(),
     "lsp expects <method>"
   );
   assert_eq!(
-    plan("toolcall", &args(&["help", "mcp", "ws", "s"])).unwrap_err(),
+    plan("targetcall", &args(&["memory"])).unwrap_err(),
+    "memory expects <verb>"
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["memory", "--bogus"])).unwrap_err(),
+    "memory expects <verb> before options; got '--bogus'"
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["memory", "recall", "--layer", "bad"])).unwrap_err(),
+    "invalid --layer target 'bad' in '--layer'; expected global, ws:<workspace>, or node:<node>"
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["memory", "recall", "--layer"])).unwrap_err(),
+    "--layer expects a target: global, ws:<workspace>, or node:<node>"
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["help", "memory", "recall", "extra"])).unwrap_err(),
+    "help memory expects <verb>"
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["help", "ls", "--layer", "global"])).unwrap_err(),
+    "--layer is not valid for 'help ls'"
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["help", "mcp", "ws", "s"])).unwrap_err(),
     "help mcp expects <layer> <server> <tool>"
   );
   assert_eq!(
-    plan("toolcall", &args(&["help", "lsp", "a", "b"])).unwrap_err(),
+    plan("targetcall", &args(&["help", "lsp", "a", "b"])).unwrap_err(),
     "help lsp expects <method>"
   );
   assert_eq!(
-    plan("toolcall", &args(&["help", "ls", "extra"])).unwrap_err(),
-    "unexpected argument 'extra' for 'toolcall help ls'"
+    plan("targetcall", &args(&["help", "ls", "extra"])).unwrap_err(),
+    "unexpected argument 'extra' for 'targetcall help ls'"
   );
   assert_eq!(
-    plan("toolcall", &args(&["help", "alias", "extra"])).unwrap_err(),
+    plan("targetcall", &args(&["help", "alias", "extra"])).unwrap_err(),
     "unexpected argument 'extra' after 'alias'"
   );
   assert_eq!(
-    plan("toolcall", &args(&["--bogus"])).unwrap_err(),
-    "unknown command '--bogus'; run 'toolcall help' for usage"
+    plan("targetcall", &args(&["--bogus"])).unwrap_err(),
+    "unknown command '--bogus'; run 'targetcall help' for usage"
   );
   assert_eq!(
-    plan("toolcall", &args(&["toolcall"])).unwrap_err(),
-    "unknown command 'toolcall'; run 'toolcall help' for usage"
+    plan("targetcall", &args(&["targetcall"])).unwrap_err(),
+    "unknown command 'targetcall'; run 'targetcall help' for usage"
   );
 }
 
 #[test]
 fn serializes_planned_shapes() {
   let argv = args(&["--json", "lsp_hover"]);
-  let alias = plan("toolcall", &argv).unwrap();
+  let alias = plan("targetcall", &argv).unwrap();
   assert_eq!(
     serde_json::to_value(alias).unwrap(),
     json!({
@@ -261,7 +469,7 @@ fn serializes_planned_shapes() {
     })
   );
   let argv = args(&["mcp", "ws", "s", "t"]);
-  let mcp = plan("toolcall", &argv).unwrap();
+  let mcp = plan("targetcall", &argv).unwrap();
   assert_eq!(
     serde_json::to_value(mcp).unwrap(),
     json!({
@@ -272,6 +480,33 @@ fn serializes_planned_shapes() {
       "json": false,
       "help": false,
       "offset": 4
+    })
+  );
+  let argv = args(&["memory", "recall", "--layer", "ws:proj", "-j", "{}"]);
+  let entry = plan("tgtcl", &argv).unwrap();
+  assert_eq!(
+    serde_json::to_value(entry).unwrap(),
+    json!({
+      "kind": "entry",
+      "family": "memory",
+      "verb": "recall",
+      "layer": "ws:proj",
+      "json": false,
+      "help": false,
+      "offset": 4
+    })
+  );
+  let argv = args(&["result", "read"]);
+  let entry = plan("__targetcall", &argv).unwrap();
+  assert_eq!(
+    serde_json::to_value(entry).unwrap(),
+    json!({
+      "kind": "entry",
+      "family": "result",
+      "verb": "read",
+      "json": false,
+      "help": false,
+      "offset": 2
     })
   );
 }

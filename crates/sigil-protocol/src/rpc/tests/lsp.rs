@@ -10,6 +10,7 @@ fn write_and_edit_receipts_list_every_server_that_took_the_version() {
       version: "v2".to_string(),
       before: Some("hi\n".to_string()),
       after: "hello\n".to_string(),
+      project_version: None,
       workspace: Some("proj".to_string()),
       lsp: Vec::new(),
       format: None,
@@ -134,6 +135,7 @@ fn formatting_is_an_optional_request_and_an_optional_report() {
       version: "v2".to_string(),
       before: Some("let x=1\n".to_string()),
       after: "let x = 1\n".to_string(),
+      project_version: None,
       workspace: Some("proj".to_string()),
       lsp: Vec::new(),
       format: Some(LspFormat {

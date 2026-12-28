@@ -3,6 +3,7 @@ import { sign } from 'node:crypto'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
+  CAPABILITY_SHELL_SESSION,
   CLOSE_NAME_CONFLICT,
   CLOSE_REPLACED,
   CLOSE_UNAUTHORIZED,
@@ -10,6 +11,7 @@ import {
   METHOD_FS_READ,
   METHOD_FS_STAT,
   METHOD_NODE_PING,
+  METHOD_SHELL_RELEASE,
   METHOD_SHELL_RUN,
   NOTIFY_COMMAND_CANCELLED,
   NOTIFY_COMMAND_CHANNEL_CLOSED,
@@ -100,10 +102,15 @@ describe('node link over a real socket', () => {
   it('replaces a live link for the same node_id with 4003 and keeps the replacement online', async () => {
     const keys = keypair()
     const sigil = await serving({ pingIntervalMs: 1000, pongTimeoutMs: 5000 }, trust('alpha', keys))
-    const first = connect({ url: sigil.url, keys, answer: () => {} })
+    const first = connect({
+      url: sigil.url,
+      keys,
+      answer: () => {},
+      capabilities: [CAPABILITY_SHELL_SESSION],
+    })
     await first.welcome
     const replaced = sigil.links.get('node-1')
-    expect(replaced).toBeDefined()
+    expect(replaced?.supports(CAPABILITY_SHELL_SESSION)).toBe(true)
     // A request the old link is still waiting for must not survive the takeover.
     const abandoned = expect(replaced!.ping(30_000)).rejects.toMatchObject({
       code: 'node_offline',
@@ -119,8 +126,12 @@ describe('node link over a real socket', () => {
     // could still mutate the registry, this is the instant it would happen.
     await waitFor(() => sigil.acceptedCount() === 1)
     expect(sigil.registry.findByName('alpha')?.status).toBe('online')
-    expect(sigil.links.get('node-1')).not.toBe(replaced)
-    expect(sigil.links.get('node-1')?.nodeId).toBe('node-1')
+    const live = sigil.links.get('node-1')
+    expect(live).not.toBe(replaced)
+    expect(live?.nodeId).toBe('node-1')
+    expect(live?.generation).not.toBe(replaced?.generation)
+    expect(live?.supports(CAPABILITY_SHELL_SESSION)).toBe(false)
+    expect(replaced?.supports(CAPABILITY_SHELL_SESSION)).toBe(false)
 
     // The replacement is the live link: the next ping goes to the new socket.
     await expect(sigil.links.get('node-1')!.ping(1000)).resolves.toBeUndefined()
@@ -273,19 +284,33 @@ describe('node link over a real socket', () => {
     node.send({ type: 'response', id: received.id, ok: true, result: {} })
     await expect(reply).resolves.toEqual({})
 
+    const release = link.request(
+      METHOD_SHELL_RELEASE,
+      { session: 'incarnation' },
+      {
+        agent: 'owner',
+        deadlineMs: 5000,
+      },
+    )
+    await waitFor(() => node.requests.some((request) => request.method === METHOD_SHELL_RELEASE))
+    const retired = node.requests.find((request) => request.method === METHOD_SHELL_RELEASE)!
+    expect(retired).toMatchObject({ agent: 'owner', params: { session: 'incarnation' } })
+    node.send({ type: 'response', id: retired.id, ok: true, result: {} })
+    await expect(release).resolves.toEqual({})
+
     // Dropping the link fails every accepted request; none of them were replayed.
     node.close()
     await waitFor(() => link.pendingCount === 0)
     for (const outcome of await Promise.all(inFlight)) {
       expect(outcome).toMatchObject({ code: 'node_offline', delivery: 'sent' })
     }
-    expect(node.requests).toHaveLength(MAX_IN_FLIGHT_REQUESTS + 1)
+    expect(node.requests).toHaveLength(MAX_IN_FLIGHT_REQUESTS + 2)
   })
 })
 
 describe('shell command notices', () => {
   it('decodes invocations and closes without granting a malformed invocation', () => {
-    const data = { channel: 'shell-1', id: '2', command: 'toolcall', args: ['mcp', '--help'] }
+    const data = { channel: 'shell-1', id: '2', command: 'targetcall', args: ['mcp', '--help'] }
     expect(decodeCommandNotice({ type: 'notify', kind: NOTIFY_COMMAND_REQUEST, data })).toEqual({
       kind: NOTIFY_COMMAND_REQUEST,
       data,

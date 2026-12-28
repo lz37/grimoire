@@ -13,7 +13,8 @@ use sigil_protocol::frame::{
 };
 use sigil_protocol::keys::{decode_lower_hex, encode_lower_hex};
 use sigil_protocol::nonce::{AuthSignature, Nonce};
-use sigil_protocol::rpc::methods::{METHOD_NODE_PING, METHOD_WORKSPACE_IDENTITY};
+use sigil_protocol::rpc::methods::{METHOD_NODE_PING, METHOD_SHELL_RUN, METHOD_WORKSPACE_IDENTITY};
+use sigil_protocol::rpc::shell::{ShellRunParams, ShellRunResult};
 use sigil_protocol::rpc::workspace::{WorkspaceIdentityResult, WorkspaceNameParams};
 use sigil_protocol::version::{PROTOCOL_VERSION, is_compatible_version};
 
@@ -23,6 +24,8 @@ const AUTH: &str = include_str!("../fixtures/valid/auth.json");
 const WELCOME: &str = include_str!("../fixtures/valid/welcome.json");
 const REQUEST: &str = include_str!("../fixtures/valid/request.json");
 const REQUEST_MINIMAL: &str = include_str!("../fixtures/valid/request_minimal.json");
+const REQUEST_SHELL_SESSION: &str = include_str!("../fixtures/valid/request_shell_session.json");
+const RESPONSE_SHELL_SESSION: &str = include_str!("../fixtures/valid/response_shell_session.json");
 const REQUEST_WORKSPACE_IDENTITY: &str =
   include_str!("../fixtures/valid/request_workspace_identity.json");
 const RESPONSE_OK: &str = include_str!("../fixtures/valid/response_ok.json");
@@ -180,6 +183,35 @@ fn request_fixtures_cover_optional_audit_labels() {
   assert_eq!(request.agent, None);
   assert_eq!(request.session, None);
   assert_eq!(request.deadline_ms, 5_000);
+}
+
+#[test]
+fn shell_session_fixtures_name_a_bound_agent_and_report_reset_state() {
+  let frame: SigilToWeaved = serde_json::from_str(REQUEST_SHELL_SESSION).expect("request parses");
+  let SigilToWeaved::Request(request) = frame else {
+    panic!("expected a request frame");
+  };
+  assert_eq!(request.method, METHOD_SHELL_RUN);
+  assert_eq!(request.agent.as_deref(), Some("agent-7f3"));
+  let binding = request.binding.expect("workspace identity is bound");
+  assert_eq!(binding.registration.as_deref(), Some("registration-1"));
+  let params: ShellRunParams = serde_json::from_value(request.params).expect("shell params parse");
+  assert_eq!(params.workdir.as_deref(), Some("src"));
+  assert_eq!(params.session.as_deref(), Some("incarnation-1"));
+  assert!(!params.fresh);
+
+  let frame: WeavedToSigil = serde_json::from_str(RESPONSE_SHELL_SESSION).expect("response parses");
+  let WeavedToSigil::Response(Response::Ok { result, .. }) = frame else {
+    panic!("expected a success response");
+  };
+  let result: ShellRunResult = serde_json::from_value(result).expect("shell result parses");
+  assert_eq!(result.tail.stdout, "/work/proj/src\n");
+  let session = result.session.expect("shell retained state");
+  assert_eq!(session.workdir, "/work/proj/src");
+  assert_eq!(
+    session.reset.as_deref(),
+    Some("workspace environment changed")
+  );
 }
 
 #[test]
@@ -471,6 +503,16 @@ const SHARED_FIXTURES: &[Fixture] = &[
   Fixture {
     path: "valid/request_minimal.json",
     direction: Direction::SigilToWeaved,
+    accepts: true,
+  },
+  Fixture {
+    path: "valid/request_shell_session.json",
+    direction: Direction::SigilToWeaved,
+    accepts: true,
+  },
+  Fixture {
+    path: "valid/response_shell_session.json",
+    direction: Direction::WeavedToSigil,
     accepts: true,
   },
   Fixture {

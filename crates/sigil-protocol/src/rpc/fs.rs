@@ -243,6 +243,15 @@ pub struct FsReadResult {
   pub program: Option<ProgramData>,
 }
 
+/// The existing directory selected for a node-scoped project resource write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsResourceProject {
+  /// Canonical, absolute project directory (not its `.agents` child).
+  pub path: String,
+  /// The directory version returned by `fs.stat` when it was selected.
+  pub version: String,
+}
+
 /// A condition a write or edit must satisfy before it is applied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -263,6 +272,32 @@ pub enum Precondition {
   /// again". A path that does not exist yet needs no observation: `Observed` then
   /// creates the file, and fails as `already_exists` if something appears first.
   Observed,
+  /// An absent guard whose result only confirms an explicit version.
+  ExplicitAbsent,
+  /// A version guard whose result only confirms an explicit version.
+  ExplicitVersion { version: String },
+  /// Internal `fs.write` create-only guard for Skill and Command resources.
+  ///
+  /// The node may create missing parents only inside the bound workspace or
+  /// node `.agents` hierarchy. A node-scoped project selection pins a different
+  /// existing project directory and likewise starts creation at its `.agents`.
+  /// Existing entries (including dangling links) are conflicts, and no path
+  /// component may redirect the write through a symlink.
+  ResourceAbsent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    project: Option<FsResourceProject>,
+  },
+}
+
+impl Precondition {
+  /// Keep scoped editor and program receipts out of ordinary `Observed` writes.
+  pub fn explicit_only(&self) -> bool {
+    matches!(
+      self,
+      Self::ExplicitAbsent | Self::ExplicitVersion { .. } | Self::ResourceAbsent { .. }
+    )
+  }
 }
 
 /// `fs.write` parameters. The whole file is replaced.
@@ -322,6 +357,10 @@ pub struct FsWriteResult {
   pub before: Option<String>,
   /// Final contents: what was written, or the formatter's result on top of it.
   pub after: String,
+  /// The held project directory's new version after initializing `.agents`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub project_version: Option<String>,
   /// Workspace the node associated with this path, when any.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
