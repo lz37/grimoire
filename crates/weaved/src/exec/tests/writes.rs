@@ -343,13 +343,17 @@ async fn resource_and_program_mutations_cannot_authorize_an_unobserved_write() {
     let edit = request(
       "explicit-edit",
       METHOD_FS_EDIT,
-      serde_json::json!({ "path": path, "old_string": "updated", "new_string": "edited", "precondition": { "kind": "explicit_version", "version": updated.version } }),
+      serde_json::json!({
+        "path": path,
+        "old_string": "updated",
+        "new_string": "edited",
+        "replace_all": false,
+        "precondition": { "kind": "explicit_version", "version": updated.version },
+      }),
       5_000,
     );
-    assert!(matches!(
-      dispatched(&mut dispatcher, &mut answers, edit).await,
-      Response::Ok { .. }
-    ));
+    let edited = dispatched(&mut dispatcher, &mut answers, edit).await;
+    assert!(matches!(edited, Response::Ok { .. }), "{edited:?}");
     let Response::Err { error, .. } = dispatched(&mut dispatcher, &mut answers, observed()).await
     else {
       panic!("a scoped update is not an ordinary read");
