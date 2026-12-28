@@ -48,7 +48,7 @@ function openLedger(directory: string, options: HindsightConnection, fallback: b
             observed.add(bankId)
           },
         }
-  const ledger = new Ledger(directory, {
+  const ledger: Ledger = new Ledger(directory, {
     name: HindsightProvider.id,
     // Keep the legacy domain byte-for-byte; independent banks never see its work queue.
     namespace: isolated
