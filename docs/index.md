@@ -4,6 +4,8 @@ Grimoire runs shell, search, language servers and background jobs on nodes. Node
 
 The tool surface is installed by the `grimoire` agent preset; the `standard` preset is unchanged. See [Grimoire mode](modes.md) for the host/mode split and the profile sample.
 
+In Grimoire's Web composer, use `/skill:review` to bring in instructions or `/cmd:review` to expand a task template. Select the source when a name appears more than once. The selection tells the Agent where the text came from, not where to run the task. [Grimoire mode](modes.md) covers private directories, references and workspace registration.
+
 Every call that runs work addresses its target with one `target` string; `job_ls` takes a list of targets, `subagent` takes the child's own `default_target`, and `read` alone also accepts the read-only resource target `result`. Nothing is assembled, parsed, or percent-decoded on the way: the model copies values out of one result into the next call.
 
 ## Targets

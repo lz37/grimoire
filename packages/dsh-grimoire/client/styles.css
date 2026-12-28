@@ -1,0 +1,168 @@
+.grimoire-explorer {
+  box-sizing: border-box;
+  inline-size: 100%;
+  block-size: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 12px;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-base);
+  font: var(--dsw-font-xs-13);
+}
+
+.grimoire-explorer h2,
+.grimoire-explorer h3,
+.grimoire-explorer p {
+  margin: 0 0 7px;
+}
+
+.grimoire-explorer section + section {
+  margin-top: 12px;
+}
+.grimoire-explorer h2 {
+  font-size: 1.05em;
+}
+.grimoire-explorer h3 {
+  font-size: 1em;
+}
+.grimoire-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+.grimoire-wrap {
+  flex-wrap: wrap;
+}
+.grimoire-muted {
+  color: var(--dsw-alias-label-secondary);
+}
+.grimoire-path {
+  overflow-wrap: anywhere;
+}
+.grimoire-field {
+  display: grid;
+  gap: 5px;
+  margin: 8px 0;
+}
+
+.grimoire-explorer button,
+.grimoire-launcher,
+.grimoire-explorer input:not([type='checkbox']),
+.grimoire-explorer textarea {
+  box-sizing: border-box;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-1);
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 6px;
+  font: inherit;
+  min-block-size: 28px;
+  min-inline-size: 0;
+  padding: 3px 7px;
+}
+
+.grimoire-explorer textarea {
+  inline-size: 100%;
+  resize: vertical;
+}
+.grimoire-explorer button:hover:not(:disabled),
+.grimoire-launcher:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.grimoire-explorer :is(button, input, textarea):focus-visible,
+.grimoire-launcher:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
+}
+
+.grimoire-explorer button:disabled {
+  color: var(--dsw-alias-label-dimmed);
+}
+.grimoire-explorer [role='alert'] {
+  color: var(--dsw-alias-state-error-primary);
+  overflow-wrap: anywhere;
+}
+
+.grimoire-roots,
+.grimoire-branch,
+.grimoire-definitions {
+  list-style: none;
+  padding: 0;
+  margin: 5px 0;
+}
+
+.grimoire-branch {
+  margin-inline-start: 8px;
+  padding-inline-start: 6px;
+  border-inline-start: 1px solid var(--dsw-alias-border-l3);
+}
+
+.grimoire-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-block-size: 31px;
+}
+.grimoire-tree-row input {
+  flex: none;
+}
+.grimoire-tree-row .grimoire-item-name {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  text-align: start;
+  padding: 3px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.grimoire-tree-row [draggable='true'] {
+  cursor: grab;
+}
+.grimoire-tree-row .grimoire-icon-button {
+  flex: none;
+}
+.grimoire-state {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 0.86em;
+}
+.grimoire-actions {
+  margin-block: 3px 6px;
+  margin-inline-start: 14px;
+}
+.grimoire-workspace {
+  display: grid;
+  gap: 4px;
+  padding: 6px 0;
+}
+.grimoire-workspace pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+.grimoire-definitions li,
+.grimoire-callout {
+  padding: 7px;
+  margin-block: 7px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 6px;
+}
+
+/* This is drawn by the existing composer overlay slot, not by global drag handlers. */
+.grimoire-path-drop {
+  position: absolute;
+  z-index: 3;
+  inset-inline: 0;
+  inset-block-start: 0;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  min-block-size: 62px;
+  padding: 8px;
+  border: 2px dashed var(--dsw-alias-state-business-primary);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xs-13);
+}

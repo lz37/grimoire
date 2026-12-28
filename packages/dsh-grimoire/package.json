@@ -22,6 +22,7 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./client": "./lib/client.js",
     "./mode": {
       "types": "./lib/mode.d.ts",
       "default": "./lib/mode.js"
@@ -30,7 +31,7 @@
   "scripts": {
     "prebuild": "node ../../conformance/build-wasm.ts result-core",
     "build": "tsc -p tsconfig.build.json && node scripts/build.ts",
-    "typecheck": "pnpm build && tsc -p tsconfig.json",
+    "typecheck": "pnpm build && tsc -p tsconfig.json && tsc -p client/tsconfig.json",
     "pretest": "pnpm --filter 'dsh-grimoire...' run build",
     "test": "vitest run"
   },
@@ -91,6 +92,9 @@
     "dsh": "0.4.0-rc.1"
   },
   "dsh": {
+    "client": {
+      "platform": "web"
+    },
     "bundle": {
       "patch": "./cordis.patch.yml"
     }

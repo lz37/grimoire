@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { chmod, copyFile, mkdir, readdir, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -14,6 +14,7 @@ import type { BuildOptions } from 'esbuild'
 const PACKAGE_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const SRC_DIRECTORY = path.join(PACKAGE_ROOT, 'src')
 const OUT_DIRECTORY = path.relative(PACKAGE_ROOT, path.join(PACKAGE_ROOT, 'lib'))
+const CLIENT_ONLY = process.argv.includes('--client-only')
 
 const TYPE_DECLARATION = /\.d\.ts$/
 
@@ -22,53 +23,65 @@ function isRuntimeSource(entry: Dirent): boolean {
   return entry.isFile() && entry.name.endsWith('.ts') && !TYPE_DECLARATION.test(entry.name)
 }
 
-const sources = await readdir(SRC_DIRECTORY, { recursive: true, withFileTypes: true })
-
-/**
- * The one module that must be bundled rather than transpiled alone.
- *
- * The LSP hints preset table is JSON imported with `with { type: 'json' }`. The
- * per-file pass keeps imports as written, so a JSON import would need the asset
- * next to the emitted module; bundling this single entry lets esbuild's JSON loader
- * inline the table, and the emitted plugin reads no data file at runtime.
- */
-const BUNDLED_SOURCE = path.join('src', 'lsp-hints', 'defaults-content.ts')
-
-const entryPoints: string[] = sources
-  .filter(isRuntimeSource)
-  .map((entry) => path.relative(PACKAGE_ROOT, path.join(entry.parentPath, entry.name)))
-  .filter((entry) => entry !== BUNDLED_SOURCE)
-  .sort()
-
-if (entryPoints.length === 0) {
-  throw new Error(`No runtime sources found in ${SRC_DIRECTORY}`)
-}
-
 const options: BuildOptions = {
   absWorkingDir: PACKAGE_ROOT,
-  entryPoints,
-  outdir: OUT_DIRECTORY,
-  outbase: path.relative(PACKAGE_ROOT, SRC_DIRECTORY),
-  bundle: false,
-  format: 'esm',
-  platform: 'node',
   target: 'es2023',
   charset: 'utf8',
   sourcemap: true,
   logLevel: 'info',
 }
 
-await build(options)
+async function buildHost(): Promise<void> {
+  const sources = await readdir(SRC_DIRECTORY, { recursive: true, withFileTypes: true })
+  // The LSP hints preset table imports JSON. Bundle it so the emitted module
+  // keeps its usual path without requiring the data file at runtime.
+  const bundledSource = path.join('src', 'lsp-hints', 'defaults-content.ts')
+  const entryPoints = sources
+    .filter(isRuntimeSource)
+    .map((entry) => path.relative(PACKAGE_ROOT, path.join(entry.parentPath, entry.name)))
+    .filter((entry) => entry !== bundledSource)
+    .sort()
+  if (entryPoints.length === 0) throw new Error(`No runtime sources found in ${SRC_DIRECTORY}`)
 
-// The bundled data module keeps its `src/...` path under `lib/`, so its importers
-// see the same layout the per-file pass produces.
+  const hostOptions: BuildOptions = { ...options, format: 'esm', platform: 'node' }
+  await build({
+    ...hostOptions,
+    entryPoints,
+    outdir: OUT_DIRECTORY,
+    outbase: path.relative(PACKAGE_ROOT, SRC_DIRECTORY),
+    bundle: false,
+  })
+  await build({
+    ...hostOptions,
+    entryPoints: [bundledSource],
+    outfile: path.join(OUT_DIRECTORY, 'lsp-hints', 'defaults-content.js'),
+    bundle: true,
+  })
+}
+
+if (!CLIENT_ONLY) await buildHost()
+
+// The dsh ModuleLoader supplies the shared browser runtime through `require`
+// and owns the lifetime of each plugin stylesheet alongside its factory.
+const clientStyles = await readFile(path.join(PACKAGE_ROOT, 'client', 'styles.css'), 'utf8')
 await build({
   ...options,
-  entryPoints: [BUNDLED_SOURCE],
-  outfile: path.join(OUT_DIRECTORY, 'lsp-hints', 'defaults-content.js'),
-  outdir: undefined,
-  outbase: undefined,
+  entryPoints: ['client/index.ts'],
+  outfile: path.join(OUT_DIRECTORY, 'client.js'),
   bundle: true,
+  format: 'cjs',
+  platform: 'browser',
+  // The internal imports map's types condition points to source, including the
+  // shared contract, so --client-only does not depend on any old host output.
+  conditions: ['types'],
+  jsx: 'automatic',
+  external: ['react', 'zod'],
+  banner: {
+    js: 'window.__ModuleLoader__.load({ id: "dsh-grimoire", factory(require) {\nconst module = { exports: {} };',
+  },
+  footer: {
+    js: `return module.exports;\n}, meta: () => ({ stylesheets: { 'styles.css': { text: () => ${JSON.stringify(clientStyles)} } } }) });`,
+  },
 })
 
 /**
@@ -77,17 +90,24 @@ await build({
  * it without an environment override; a source checkout still uses the cargo
  * debug path directly.
  */
-if (process.platform === 'linux') {
+if (!CLIENT_ONLY && process.platform === 'linux') {
   const repository = path.resolve(PACKAGE_ROOT, '..', '..')
-  const built = spawnSync('cargo', ['build', '--locked', '-p', 'familiar-kernel'], {
-    cwd: repository,
-    env: process.env,
-    stdio: 'inherit',
-  })
-  if (built.error) throw built.error
-  if (built.status !== 0)
-    throw new Error(`cargo build --locked -p familiar-kernel failed with status ${built.status}`)
-  const source = path.join(repository, 'target', 'debug', 'familiar-kernel')
+  const supplied = process.env.GRIMOIRE_BUILD_KERNEL
+  if (supplied !== undefined && !path.isAbsolute(supplied)) {
+    throw new Error('GRIMOIRE_BUILD_KERNEL must be an absolute executable path')
+  }
+  if (supplied === undefined) {
+    const built = spawnSync('cargo', ['build', '--locked', '-p', 'familiar-kernel'], {
+      cwd: repository,
+      env: process.env,
+      stdio: 'inherit',
+    })
+    if (built.error) throw built.error
+    if (built.status !== 0) {
+      throw new Error(`cargo build --locked -p familiar-kernel failed with status ${built.status}`)
+    }
+  }
+  const source = supplied ?? path.join(repository, 'target', 'debug', 'familiar-kernel')
   const destination = path.join(PACKAGE_ROOT, 'lib', 'kernel', 'familiar-kernel')
   const libraries = inspectLibraries(source, process.env.PATH ?? '')
   if (!libraries.ok) throw new Error(libraries.reason)

@@ -31,6 +31,43 @@ therefore uses a dedicated single-mode headless profile
 That proves the tool path, not Web preset isolation; `docs/mode-acceptance.md`
 records the separate Web check.
 
+## Using resources in Web
+
+Choose **Grimoire** in a session you manage. Browse a node directory without opening a
+workspace, or select an existing workspace or Global. Use the directory menu to save a
+bookmark, inspect definitions, attach a reference or open a workspace. A bookmark is not
+an active lease. Opening a workspace does not make it the default; set that separately.
+When a service check fails after registration, inspect the workspace's status rather
+than repeating the open. A second session holding the workspace can prevent closing it.
+
+From the composer, choose an entry by **type and source**, or name the source explicitly:
+
+```text
+/skill:review inspect the new parser
+/skill ws:frontend review compare it with ws:backend
+/skill node:dev --from "/work/other project" review check the manifest
+/cmd global review "two words" src/main.rs
+```
+
+A Skill supplies instructions alongside your request. A Command supplies a text template,
+not a shell program. In the last example `$1` is `two words`, `$2` is `src/main.rs`,
+`$ARGUMENTS` keeps the original quotes, and `$$` stands for a literal dollar sign.
+Numbered fields use the entire number (`$10` is argument ten); missing fields expand to
+empty text. Substitution runs once. No command substitution or second slash command runs.
+Built-in commands remain native. An ambiguous, stale or unavailable selection is not
+replaced by another definition with the same name.
+
+For an unregistered directory, use its definition alone to leave the project inactive,
+or explicitly open it and use the returned workspace. A reference carries only its
+location and kind, not the file's contents or an access grant. Drag files or directories
+into the composer or use the menu. Remove unwanted references before sending. The Agent
+still needs its own permissions to read them. Edits require the version you opened;
+reload and reconcile a conflict instead of overwriting someone else's edits.
+
+User workspace changes reach the current Root on its next step. They do not start a turn
+in an idle session. A waiting Agent may resume to inspect a change; that does not mean a
+job or child has finished. Standard sessions do not receive these changes.
+
 ## Entries
 
 | entry               | plane  | owns                                                                                                    |
