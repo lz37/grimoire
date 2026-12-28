@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   bwrapArguments,
+  findExecutable,
   inspectLibraries,
   kernelBinaryCandidates,
   MAX_MESSAGE_BYTES,
@@ -95,8 +96,11 @@ describe('Kernel isolation platform', () => {
 
   it('isolates the filesystem, environment and network from reachable host resources', async () => {
     const { command } = resolved(64 * 1024 * 1024)
-    const bash = realpathSync('/bin/bash')
-    const libs = inspectLibraries(bash, process.env.PATH ?? '')
+    // Resolve the probe and ldd from the same toolchain, not the host's /bin.
+    const searchPath = process.env.PATH ?? ''
+    const bash = findExecutable('bash', searchPath)
+    if (bash === undefined) throw new Error('bash is required for the isolation probe')
+    const libs = inspectLibraries(bash, searchPath)
     if (!libs.ok) throw new Error(libs.reason)
     const root = mkdtempSync(path.join(tmpdir(), 'kernel-probe-'))
     const file = path.join(root, 'readable')

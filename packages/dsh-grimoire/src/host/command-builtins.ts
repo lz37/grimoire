@@ -174,7 +174,7 @@ async function oneRow(
 ): Promise<Produced> {
   if (target === undefined) return { value: { [key]: [], total: 0 }, text: `No visible ${key}.` }
   const answer = await query()
-  const next = nextSelector(answer.value)
+  const next = publishedSelector(answer.value)
   return {
     ...answer,
     value: {
@@ -226,7 +226,7 @@ export function invokeBuiltin(
   return call.execute(adapter, target, input)
 }
 
-function nextSelector(value: Json): readonly string[] | undefined {
+function publishedSelector(value: Json): readonly string[] | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
   const { page } = value
   const next =
@@ -239,7 +239,7 @@ function nextSelector(value: Json): readonly string[] | undefined {
 
 /** Render a continuation from the producer's metadata, not arbitrary output text. */
 export function builtinContinuation(entry: CommandEntry, args: Input, value: Json): string {
-  const selector = nextSelector(value)
+  const selector = publishedSelector(value)
   if (selector === undefined) return ''
   return `\nnext command: ${replayBuiltin(entry, { ...args, selector })}`
 }
