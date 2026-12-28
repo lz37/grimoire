@@ -3,21 +3,14 @@ inputs: {
   system,
   ...
 }: let
-  dsh = import ./dsh.nix inputs.deepseek-harness.packages.${system};
-  # JS 工具链的版本只写在 package.json。
-  manifest = builtins.fromJSON (builtins.readFile ../package.json);
-  pnpmVersion = manifest.devEngines.packageManager.version;
-  nodeVersion = manifest.engines.node;
-  cargoManifest = builtins.fromTOML (builtins.readFile ../Cargo.toml);
-  wasmBindgenVersion = pkgs.lib.removePrefix "=" cargoManifest.workspace.dependencies.wasm-bindgen;
-
-  # Reuse the locked nixpkgs when it already supplies the declared release.
-  # Otherwise ask multiverse for that exact version, never the nearest one.
-  pinned = package: version:
-    if package.version == version
-    then package
-    else inputs.nixpkgs-multiverse.multiverse.${system}.version package.pname version;
-  node = pinned pkgs."nodejs-slim_${pkgs.lib.versions.major nodeVersion}" nodeVersion;
+  inherit
+    (import ./toolchain.nix inputs {inherit pkgs system;})
+    dsh
+    node
+    pnpm
+    rustToolchainFile
+    wasmBindgen
+    ;
 in {
   devenv.shells.${
     if system == "x86_64-linux"
@@ -87,7 +80,7 @@ in {
       ])
       ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.bubblewrap
       ++ [
-        (pinned pkgs.wasm-bindgen-cli wasmBindgenVersion)
+        wasmBindgen
         dsh
       ];
 
@@ -102,7 +95,7 @@ in {
         nodejs.enable = true;
         pnpm = {
           enable = true;
-          package = pinned pkgs.pnpm pnpmVersion;
+          package = pnpm;
         };
       };
       nix = {
@@ -111,7 +104,7 @@ in {
       };
       rust = {
         enable = true;
-        toolchainFile = ../rust-toolchain.toml;
+        toolchainFile = rustToolchainFile;
       };
     };
 

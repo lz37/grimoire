@@ -38,7 +38,11 @@
     ];
   };
 
-  outputs = inputs @ {flake-parts, ...}:
+  outputs = inputs @ {
+    flake-parts,
+    self,
+    ...
+  }:
     flake-parts.lib.mkFlake {inherit inputs;} {
       imports = [
         inputs.devenv.flakeModule
@@ -50,6 +54,33 @@
         "aarch64-darwin"
       ];
 
-      perSystem = import ./nix/devshells.nix inputs;
+      flake.nixosModules.weaved = {
+        lib,
+        pkgs,
+        ...
+      }: let
+        system = pkgs.stdenv.hostPlatform.system;
+      in {
+        imports = [./nix/service.nix];
+        services.weaved.package = lib.mkIf (system == "x86_64-linux") (
+          lib.mkDefault self.packages.${system}.weaved
+        );
+      };
+
+      perSystem = {
+        lib,
+        pkgs,
+        system,
+        ...
+      }: {
+        imports = [(import ./nix/devshells.nix inputs)];
+        packages = lib.optionalAttrs (system == "x86_64-linux") (
+          import ./nix/packages.nix inputs {inherit pkgs system;}
+        );
+        checks = lib.optionalAttrs (system == "x86_64-linux") (
+          (import ./nix/tests.nix {inherit pkgs self;})
+          // (import ./nix/ci.nix {inherit pkgs self;})
+        );
+      };
     };
 }

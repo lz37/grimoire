@@ -115,6 +115,98 @@ A node has two filesystem roots, and weaved writes only one of them:
 - A config that still carries `node_id`, `public_key`, or `private_key` is read as a compatibility input: the first start moves those into `identity.toml`, prints one warning, and later starts ignore them without overwriting the existing identity.
 - `weaved init` writes only the state directory and prints a config skeleton on stdout; it never writes the config, so an unwritable config path is reported without failing identity creation.
 
+## NixOS service
+
+The flake's `nixosModules.weaved` exposes `services.weaved`, off by default. It runs one node
+instance as an explicit non-root account and passes `--config` and `--state-dir` to the
+matching `packages.x86_64-linux.weaved` package. The module does not generate `weaved.toml` or
+copy its schema: the full runtime configuration below stays an operator-owned file on the
+target machine, outside the Nix store, and the node identity is created in the state directory
+on first start. The controller package, OCI image and their standalone installation,
+configuration and cleanup steps are in the [deployment guide](deployment.md).
+
+```nix
+services.weaved = {
+  enable = true;
+  # Runtime file owned by the operator; write it on the machine, not in Nix.
+  configFile = "/etc/weaved/weaved.toml";
+  stateDir = "/var/lib/weaved"; # 0700, owned by the service account
+  # Optional: project tools on the node's PATH.
+  path = [ pkgs.git pkgs.jq ];
+  # Optional: makes direnv runnable; weaved.toml still enables it explicitly.
+  direnv = pkgs.direnv;
+};
+```
+
+Options:
+
+- `package` defaults to the flake's matching `weaved` build. Importing the plain `nix/service.nix`
+  module without the flake requires setting it.
+- `user` (default `weaved`) and `group` (default `weaved`) name the account and group the node
+  runs as; root is refused. With the default `createUser = true` the module declares system
+  accounts. To run as an existing development account, set `user = "dev"; group = "users";
+  createUser = false;` and its real `home`. That account's permissions bound everything the
+  node's tools and shells can touch; it is not process isolation from the rest of that
+  account's files.
+- `home` defaults to `stateDir` and is exported as `HOME`. Weaved only trusts a HOME owned by
+  the execution user, so an existing account's `home` must be its actual home directory.
+- `stateDir` holds `identity.toml` (`0600` in a `0700` directory) and stored results. The module
+  creates it with mode 0700 owned by the service account. Do not delete it to "reset" a node:
+  a new state directory issues a new key and therefore a new node.
+- `configFile` is the absolute runtime path of `weaved.toml`. It is read-only to the node and
+  must not be in the Nix store. The node never writes it.
+- `shell` (default `pkgs.bashInteractive`) sets the service's `SHELL` and puts Bash on its
+  PATH; `path` lists additional packages on that PATH (inherited by node shell commands), and
+  `direnv` is an optional package added to it. The `[shells]` section in `weaved.toml` still
+  selects executable absolute paths on the node, independent of PATH. Point `[shells] bash` at
+  an absolute path that exists on the node, such as the configured store path from
+  `services.weaved.shell` or `/run/current-system/sw/bin/bash` when the default NixOS Bash is
+  installed. A missing or non-executable configured shell is advertised as unavailable by
+  weaved, never silently replaced. `[environment] direnv = true` is required before a node runs
+  direnv; without the package on PATH the open reports `environment_unsupported`.
+
+A minimal runtime `weaved.toml` for a service node (write it before the first start):
+
+```toml
+name = "build-box"
+sigil = "wss://controller.example/sigil"
+description = "NixOS build machine"
+global_shell = true
+
+[shells]
+bash = "/run/current-system/sw/bin/bash"
+sh = "/run/current-system/sw/bin/sh"
+```
+
+Keep an operator-written config readable (for example mode `0444`, owner root); the service
+account only needs read access. Do not put `node_id`, `public_key`, or `private_key` in the Nix
+configuration or store. To inspect the node's public key without starting the service, run
+`weaved init --sigil <url> --name <name> --state-dir <stateDir>` as the service account and save
+the printed skeleton, or simply start the service and read the key from its log.
+
+### Pairing and diagnostics
+
+1. Start the node: `systemctl start weaved` (or `systemctl restart weaved` after editing the
+   runtime config). On first start it creates `<stateDir>/identity.toml` (`0600`) and logs the
+   public key: `journalctl -u weaved | grep 'public key'`.
+2. Add that exact `ed25519:...` key and an alias to the controller's trusted list (for example
+   the `config.trusted` entries of `dsh-grimoire`, in the form `- name: build-box` / `key:
+   "ed25519:..."`; see the [deployment guide](deployment.md) for the controller patch file and
+   volumes). Restart the controller or apply the trust change; a node is never trusted
+   automatically and an unknown key is refused at the handshake.
+3. Confirm the node shows online in `node_ls`/the controller UI and open its workspace to verify
+   access. If the key is unknown or wrong, the handshake is refused as `unauthorized` (4001) and
+   weaved stops instead of retrying a refused key; fix the controller's trusted entry and start
+   the service again.
+4. Diagnose with `systemctl status weaved`, `journalctl -u weaved`, and the config/state
+   permissions. An invalid config, a missing config file, an identity that cannot be written or
+   a state directory that is not writable makes the unit fail and stop (`ActiveState=failed`)
+   rather than appear healthy. The node reconnects internally for network loss; it does not
+   replace its identity or silently use another directory.
+
+To stop a node, `systemctl stop weaved`. Removing `stateDir` is destructive: it discards the
+node identity and stored results, so the controller must trust the new key again.
+
 ## Connection lifecycle
 
 - One weaved process binds one node identity. A reconnect with the same `node_id` replaces the old connection.

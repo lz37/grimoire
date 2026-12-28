@@ -239,6 +239,8 @@ Field-validation failures are schema errors raised before the call, not `path_in
 
 ## Pages
 
+- [Installation](deployment.md) — a NixOS node and the controller image, pairing, state and recovery.
+- [Delivery checks](development/ci.md) — local verification and the manual release checklist.
 - `docs/nodes.md` — `node_ls`, `node_info`, node metadata and descriptions, configuration, identity, deployment.
 - `docs/workspaces.md` — `ws_open`/`ws_close`/`ws_ls`/`ws_stat`, leases, services, the `open` context push, MCP.
 - `docs/files.md` — `read` (files and stored results), `write`, `edit`, `delete`, images, path shapes.

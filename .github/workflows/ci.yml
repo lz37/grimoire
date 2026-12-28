@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  LITELLM_BASE_URL: ''
+  LITELLM_API_KEY: ''
+  OPENAI_API_KEY: ''
+  OPENAI_BASE_URL: ''
+  ANTHROPIC_API_KEY: ''
+  ANTHROPIC_BASE_URL: ''
+  DEEPSEEK_API_KEY: ''
+  E2E_MEMORY_LIVE_URL: ''
+  E2E_MEMORY_LIVE_MODEL: ''
+  BENCH_MEMORY_HINDSIGHT_API_KEY: ''
+  HINDSIGHT_API_KEY: ''
+
+jobs:
+  workspace:
+    name: Offline workspace checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out candidate without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          determinate: false
+          diagnostic-endpoint: ''
+          summarize: false
+          extra-conf: |
+            accept-flake-config = true
+            experimental-features = nix-command flakes
+      - name: Verify locks, generated boundaries, plugin, node and tests
+        run: bash scripts/ci/with-devshell.sh bash scripts/ci/verify-workspace.sh
+
+  packages:
+    name: Nix packages, artifacts and static CI checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out candidate without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          determinate: false
+          diagnostic-endpoint: ''
+          summarize: false
+          extra-conf: |
+            accept-flake-config = true
+            experimental-features = nix-command flakes
+      - name: Evaluate flake, build package outputs and check artifacts
+        run: bash scripts/ci/verify-nix.sh
