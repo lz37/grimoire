@@ -121,10 +121,11 @@ and is deliberately not part of ordinary pull-request checks.
 The hosted workflows exercise offline checks and static package/image metadata only. Some
 acceptance paths require additional local capabilities:
 
-- **Linux user namespaces / bubblewrap:** the workspace tests include Code Mode kernel isolation
-  tests that run the real `familiar-kernel` under `bwrap`. They require working unprivileged user
-  namespaces. If a runner cannot create them, the tests fail rather than silently skipping; use a
-  Linux runner with that capability.
+- **Linux user namespaces / bubblewrap:** the Code Mode kernel and benchmark repair tests require
+  unprivileged user namespaces. On GitHub-hosted Ubuntu runners, workspace verification uses
+  `sudo apparmor_parser` to allow `userns` for the devshell's exact `bwrap` executable until the
+  runner is discarded. It does not change the system-wide restriction. Local and self-hosted
+  runners must provide this capability themselves; the tests fail rather than skip isolation.
 - **KVM / NixOS VM:** `checks.x86_64-linux.weaved-vm` (backed by
   `nix/tests/weaved-service.nix`) requires `/dev/kvm`. GitHub-hosted pull-request runners do not
   expose KVM, so this check is not part of `ci.yml`. Run

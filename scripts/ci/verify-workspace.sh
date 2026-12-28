@@ -9,12 +9,29 @@ unset LITELLM_BASE_URL LITELLM_API_KEY DEEPSEEK_API_KEY OPENAI_API_KEY OPENAI_BA
   ANTHROPIC_API_KEY ANTHROPIC_BASE_URL E2E_MEMORY_LIVE_URL E2E_MEMORY_LIVE_MODEL \
   BENCH_MEMORY_HINDSIGHT_API_KEY HINDSIGHT_API_KEY CACHIX_AUTH_TOKEN NPM_TOKEN GITHUB_TOKEN GH_TOKEN
 
-for tool in pnpm cargo node wasm-bindgen pkl; do
+for tool in pnpm cargo node wasm-bindgen pkl bwrap; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "missing $tool; run through 'bash scripts/ci/with-devshell.sh bash scripts/ci/verify-workspace.sh' or inside the Nix devshell" >&2
     exit 1
   fi
 done
+
+# Ubuntu's path-based user namespace policy does not cover the Nix store.
+# Load a job-local profile for the devshell's bwrap, not a system-wide sysctl.
+if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+  bwrap=$(realpath -e -- "$(command -v bwrap)")
+  if [[ ! $bwrap =~ ^/nix/store/[a-z0-9]{32}-bubblewrap-[0-9a-zA-Z.+_-]+/bin/bwrap$ ]]; then
+    echo "expected the Nix bubblewrap binary, got $bwrap" >&2
+    exit 1
+  fi
+  echo "[ci] allow isolated user namespaces for $bwrap"
+  sudo -n /usr/sbin/apparmor_parser -a <<EOF
+abi <abi/4.0>,
+profile grimoire-ci-bwrap $bwrap flags=(unconfined) {
+  userns,
+}
+EOF
+fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/grimoire-ci-workspace.XXXXXX")
 cleanup() {
