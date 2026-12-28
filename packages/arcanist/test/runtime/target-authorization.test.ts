@@ -285,6 +285,9 @@ describe('production target authorization', () => {
     )
     expect(opened.isError).toBeUndefined()
 
+    // Shell dispatch subtracts preparation time from the command budget.
+    using clock = vi.spyOn(performance, 'now')
+    clock.mockReturnValue(0)
     for (const target of ['node:alpha', 'ws:repo']) {
       const shell = await call('shell', { target, command: 'true' }, 'agent')
       expect(shell.isError, target).toBeUndefined()

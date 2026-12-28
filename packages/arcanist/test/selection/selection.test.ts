@@ -343,6 +343,7 @@ describe('selector grammar', () => {
       'mcp.resource.text',
       'mcp.resources',
       'mcp.tool_describe',
+      'memory.recall',
       'node.info',
       'node.list',
       'read.directory',
