@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
+import { MemoryObservationStore } from '#arcanist/ports/types'
+import { ProgramBudget } from '#arcanist/runtime/budget'
 import { fsSource } from '#arcanist/sources/fs'
 
 import { makeRpc, scope } from './protocol-fixtures.js'
+
+import type { CallContext } from '#arcanist/tools/spec'
 
 describe('fs source wire shape', () => {
   it('crosses the selector, never a window or a page budget', async () => {
@@ -37,6 +41,50 @@ describe('fs source wire shape', () => {
     const params = request.mock.calls.at(-1)?.[2] as Record<string, unknown>
     expect(Object.keys(params).sort()).toEqual(['path', 'selector', 'workspace'])
   })
+
+  it.each([
+    { target: 'node:dev', path: '/home/dev/.agents/commands/new.md', place: { node: 'dev' } },
+    { target: 'ws:proj', path: '.agents/commands/new.md', place: scope },
+  ])(
+    'only creates parents for a guarded resource write on $target',
+    async ({ target, path, place }) => {
+      const { port, request } = makeRpc(() => ({ path, version: 'new-file' }))
+      const observations = new MemoryObservationStore()
+      const budget = new ProgramBudget({
+        maxCalls: 4,
+        maxBytes: 4096,
+        perAgent: 1,
+        perNode: 1,
+        perService: 1,
+      })
+      const call: CallContext = {
+        agentId: 'writer',
+        signal: new AbortController().signal,
+        log: () => {},
+        bridge: {
+          budget,
+          checkOrigin: () => {},
+          files: { observations, origin: { target }, version: null, createParents: true },
+        },
+      }
+      try {
+        await fsSource(port, undefined, observations, call).write(place, path, 'initial')
+        expect(observations.get(place, path)).toBe('new-file')
+        expect(request.mock.calls.at(-1)?.[2]).toMatchObject({
+          path,
+          precondition: { kind: 'resource_absent' },
+        })
+
+        await fsSource(port).write(place, path, 'ordinary')
+        expect(request.mock.calls.at(-1)?.[2]).toMatchObject({
+          path,
+          precondition: { kind: 'observed' },
+        })
+      } finally {
+        budget.close()
+      }
+    },
+  )
 
   it('omits an unset search root so the node resolves the default', async () => {
     const page = { text: '', first_line: 1, last_line: 0, total_lines: 0, truncated: false }

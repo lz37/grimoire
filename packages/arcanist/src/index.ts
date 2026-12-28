@@ -69,10 +69,30 @@ export type { JsonSchema, JsonSchemaObject } from '#arcanist/tools/schema'
 export {
   GLOBAL_AGENTS_PATH,
   GLOBAL_BODY_MAX_BYTES,
+  GLOBAL_COMMANDS_PREFIX,
+  GLOBAL_COMMAND_SUFFIX,
+  GLOBAL_REMOVE_MAX_KEYS,
   GLOBAL_ROOT,
+  GLOBAL_SKILLS_PREFIX,
+  GLOBAL_SKILL_FILE,
   globalBodyRefusal,
+  globalCommandPath,
+  globalDefinitionPath,
+  globalDirectoryPath,
   globalFilePath,
+  globalRemovalCovers,
+  globalRemovalFile,
+  globalRemovalTarget,
+  globalResolveReference,
+  globalSkillManifestPath,
+  isGlobalCommandName,
+  isGlobalDirectoryPath,
+  isGlobalSkillName,
 } from '#arcanist/domain/global'
+export type { GlobalDefinition, GlobalRemovalTarget } from '#arcanist/domain/global'
+export * from '#arcanist/browse'
+export * from '#arcanist/resources/index'
+export { inspectBridgeJob } from '#arcanist/program/job-info'
 export { ActivationLedger } from '#arcanist/runtime/activation'
 export type { ActivationLedgerView, SettledActivation } from '#arcanist/runtime/activation'
 export { startDelegation } from '#arcanist/runtime/delegation'

@@ -6,12 +6,12 @@ Four tools: `read`, `write`, `edit`, and `delete`. Every filesystem call runs on
 
 ## Targets and paths
 
-| Target           | `path` must be                                                                                                                                                                  |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ws:<workspace>` | Relative to that workspace root.                                                                                                                                                |
-| `node:<node>`    | Absolute.                                                                                                                                                                       |
-| `global`         | A path in the global virtual layer: `.` is the root, `AGENTS.md` and `skills/<name>/SKILL.md` are files.                                                                        |
-| `result`         | `read` only: exact `.` lists this Agent's visible stored results; otherwise a system-issued opaque 32-character lowercase hexadecimal logical result ID. Not a filesystem path. |
+| Target           | `path` must be                                                                                                                                                                                                                              |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ws:<workspace>` | Relative to that workspace root.                                                                                                                                                                                                            |
+| `node:<node>`    | Absolute.                                                                                                                                                                                                                                   |
+| `global`         | A path in the global virtual layer: `.` is the root; `AGENTS.md`, `commands/<name>.md`, `skills/<name>/SKILL.md`, and skill attachments under `skills/<name>/...` are files; directories are `commands`, `skills`, and `skills/<name>/...`. |
+| `result`         | `read` only: exact `.` lists this Agent's visible stored results; otherwise a system-issued opaque 32-character lowercase hexadecimal logical result ID. Not a filesystem path.                                                             |
 
 ```json
 { "target": "node:dev", "path": "/home/dev/proj/src/a.ts" }
@@ -30,6 +30,23 @@ Four tools: `read`, `write`, `edit`, and `delete`. Every filesystem call runs on
 `result` is a read-only resource target, not an execution location. It cannot be set as a default, and `shell`, MCP, LSP, `glob`, `grep`, writes, edits, deletes, workspace tools, and job control refuse it before dispatch. Explicit `target: "result"` neither reads nor changes this Agent's default and does not require `global` permission. A same-named file under a normal file target reads normally; the target, not the path spelling, decides whether this is a file read or a result read.
 
 The core checks the shape only. The node canonicalizes the path and decides the target filesystem's own rules: case sensitivity, drive letters, UNC paths, symlinks. An absolute path is recognized in POSIX form (`/`, `//`) and Windows form (`\\`, `C:\`).
+
+### The global layer
+
+The global layer is a virtual text filesystem on the host storage domain, not a host directory. Its paths are relative and use the lowercase resource alphabet (letters, digits, `.`, `_`, `-`; `.` and `..` are not names); absolute spellings, traversal, backslashes, NULs, and unknown path shapes are refused.
+
+| Path                     | What it is                                           |
+| ------------------------ | ---------------------------------------------------- |
+| `AGENTS.md`              | The global rules file.                               |
+| `commands/<name>.md`     | One user command template.                           |
+| `skills/<name>/SKILL.md` | One skill's manifest and discovery entry.            |
+| `skills/<name>/...`      | That skill's attachments, references, and templates. |
+
+- `read`, `write`, `edit`, and `delete` work on those paths and in `target('global').fs`. Reading a virtual directory (`commands`, `skills`, `skills/<name>`, or a nested attachment directory) lists the stored files below it with their full virtual paths, paged with the same selector and continuation rules as other listings; a path that names a file is not a directory, and an empty directory renders `No entries.`.
+- A single file body is capped at 64 KiB (`path_invalid`, `data.reason: "body_too_large"`); already-stored oversized bodies stay readable. A skill directory may hold at most 32 files including its manifest and attachments, so every skill remains removable by the normal group-delete rule.
+- `delete` of `AGENTS.md`, one command, or one skill attachment removes only that file. `delete` of `skills/<name>` removes the whole skill directory (manifest and attachments) in one atomic unit; more than 32 stored members is refused with `path_invalid`, `data.reason: "too_many_entries"`, and nothing is removed. `skills/<name>/SKILL.md` is not removable on its own: the skill must be removed through its directory so the group guard cannot be bypassed.
+- Direct `delete` keeps the ordinary unguarded rule, but validates the target and member count before removing any member. In Code Mode, `fs.rm` requires a complete observation of a file before removing it; removing a skill requires observations of its manifest and every current attachment, with unchanged versions. A changed, newly added, or unobserved member refuses the whole deletion with `precondition_failed` (`stale_version` or `not_observed`) and leaves every member in place. A successful removal forgets the recorded versions of every removed path.
+- The layer is text only: it has no image, shell, search, LSP, or job surface, and stored execution results remain addressed through `target: "result"`.
 
 ## read
 
@@ -211,6 +228,7 @@ The guard is checked on disk immediately before the rename, so a change that lan
 - With `recursive`, the node plans the whole tree before removing anything. A tree over 10 000 entries is refused as `path_invalid` with `data.reason: "too_many_entries"` and nothing is removed.
 - A removal that fails part-way reports the survivors in `failed` as `{ path, reason }` instead of aborting; `deleted` lists what is gone, deepest first, each as `{ path, kind, bytes? }`. `count` always equals `deleted.length`.
 - Deleting does not take a version or a precondition: there is nothing left to compare against. A missing path is `path_invalid` with `data.reason: "not_found"`.
+- On `target: "global"`, delete follows the whole-skill unit and Code Mode observation rules described in [The global layer](#the-global-layer): deleting a skill directory is atomic, refuses more than 32 members or any changed/unobserved member before removing anything, and cannot be redirected by deleting its `SKILL.md`.
 
 ## Images
 
@@ -253,5 +271,5 @@ When the deployment enables format-on-write, a `write` or `edit` inside a worksp
 - The default page is 2000 folded lines at 240 graphemes; an explicit selector is served whole. A page never has a byte budget, and a file far larger than any transport frame is still readable as a small range.
 - `write` replaces the whole file; `edit` is a literal replacement, not a regex or a patch.
 - `delete` removes one entry, or one tree when `recursive` is true, capped at 10 000 entries.
-- Global files are text only; the global target has no image, shell, search, LSP, or job surface.
+- Global files are text only; the global target has no image, shell, search, LSP, or job surface. Global single-file writes are capped at 64 KiB; a skill directory is capped at 32 files and whole-skill deletion refuses anything larger before removing a member.
 - The `result` target is a read-only resource target, not a filesystem target: it supports listing and page reads only, never image tokens, writes, search, execution, or file observations.

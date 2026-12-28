@@ -11,6 +11,7 @@ import {
 } from 'sigil'
 
 import { CoreError } from '#arcanist/domain/errors'
+import { GLOBAL_BODY_MAX_BYTES } from '#arcanist/domain/global'
 import { MemoryObservationStore } from '#arcanist/ports/types'
 import { programFs } from '#arcanist/program/context'
 import { imageProduced } from '#arcanist/render/image'
@@ -21,7 +22,7 @@ import { assertSelector } from '#arcanist/selection/schema'
 import { programVersion } from '#arcanist/sources/program-version'
 import { programOf, withProgram } from '#arcanist/tools/produced'
 
-import type { FsDeleteResult, FsWriteResult } from 'sigil'
+import type { FsDeleteResult, FsWriteParams, FsWriteResult } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
@@ -208,10 +209,10 @@ function mutationPrecondition(
   scope: Scope,
   path: string,
   call: CallContext | undefined,
-): Precondition {
+): Exclude<NonNullable<FsWriteParams['precondition']>, { kind: 'resource_absent' }> {
   const version = programVersion(observations, scope, path, call)
   if (version === undefined) return preconditionFor(observations, scope, path)
-  return version === null ? { kind: 'absent' } : { kind: 'version', version }
+  return version === null ? { kind: 'explicit_absent' } : { kind: 'explicit_version', version }
 }
 
 /**
@@ -235,6 +236,7 @@ export function fsSource(
   call?: CallContext,
 ): FsSource {
   const sdk = programFs(call)
+  const resourceFiles = call?.bridge?.files
   return {
     async read(scope, path, window: Window): Promise<Produced> {
       if (window.mode === 'img') {
@@ -269,6 +271,8 @@ export function fsSource(
         sdk?.read ??
         (await rpc.request<StatResult>(scope.node, METHOD_FS_STAT, scopeParams(scope, path))).kind
       if (kind === 'directory') {
+        if (resourceFiles !== undefined)
+          throw new CoreError('path_invalid', `${path} is a directory, not a definition file`)
         assertSelector(READ_CAPABILITIES['read.directory'], window.selector)
         const list = await rpc.request<ListResult>(scope.node, METHOD_FS_LIST, {
           ...scopeParams(scope, path),
@@ -286,13 +290,17 @@ export function fsSource(
       const page = await rpc.request<ReadResult>(scope.node, METHOD_FS_READ, {
         ...scopeParams(scope, path),
         ...(window.selector === undefined ? {} : { selector: window.selector }),
+        ...(resourceFiles === undefined ? {} : { program_bytes: GLOBAL_BODY_MAX_BYTES }),
       })
       return withProgram(page, (display, program) => {
         // A program read establishes the observation only when the node's full
         // program value came back complete. A limited or absent program value
         // leaves any earlier observation untouched, so a paged display version
         // never authorizes a later mutation.
-        if (call?.program === undefined || program?.status === 'complete') {
+        if (
+          (call?.program === undefined && resourceFiles === undefined) ||
+          program?.status === 'complete'
+        ) {
           recordVersion(observations, scope, path, display.path, display.version)
         }
         const next = continuation(display, 'read', {
@@ -304,11 +312,16 @@ export function fsSource(
     },
 
     async write(scope, path, content) {
+      const precondition = mutationPrecondition(observations, scope, path, call)
       const result = await rpc.request<FsWriteResult>(scope.node, METHOD_FS_WRITE, {
-        ...scopeParams(scope, path),
+        ...scopeParams(scope, undefined),
+        path,
         content,
-        precondition: mutationPrecondition(observations, scope, path, call),
-      })
+        precondition:
+          resourceFiles?.createParents === true && precondition.kind === 'explicit_absent'
+            ? { kind: 'resource_absent' }
+            : precondition,
+      } satisfies FsWriteParams)
       // The answer's version is what the next mutation must name, so the map
       // follows every successful write without a second read.
       recordVersion(observations, scope, path, result.path, result.version)
@@ -341,9 +354,13 @@ export function fsSource(
     },
 
     async delete(scope, path, recursive) {
-      const removal = sdk?.removal
+      const removal = sdk?.removal ?? resourceFiles?.removal
       const expected =
-        removal === undefined ? undefined : programVersion(observations, scope, path, call)
+        resourceFiles !== undefined
+          ? removal?.versionFor(path)
+          : removal === undefined
+            ? undefined
+            : programVersion(observations, scope, path, call)
       const descendants = recursive ? removal?.descendants() : undefined
       const result = await rpc.request<FsDeleteResult>(
         scope.node,
@@ -363,6 +380,13 @@ export function fsSource(
       )
       recordDeleted(observations, scope, path, result)
       const produced = textProduced(result, `deleted ${result.count} entries under ${result.path}`)
+      if (resourceFiles !== undefined && result.failed.length > 0) {
+        return {
+          ...produced,
+          isError: true,
+          text: `${produced.text}; ${result.failed.length} entries could not be removed`,
+        }
+      }
       if (sdk === undefined) return produced
       const data = programOf(result, call?.program?.maxBytes)
       const program =

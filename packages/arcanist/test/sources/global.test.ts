@@ -45,7 +45,11 @@ function memoryStore(initial: Record<string, { body: string; updatedAt: number }
       })),
     read: async (file) => {
       const row = rows.get(file)
-      if (row === undefined) throw new CoreError('upstream_error', `no ${file}`)
+      if (row === undefined) {
+        throw new CoreError('path_invalid', `global file ${file} is not stored`, {
+          reason: 'not_found',
+        })
+      }
       return { body: row.body, updatedAt: row.updatedAt }
     },
     write: async (file, body, expected) => {
@@ -66,8 +70,35 @@ function memoryStore(initial: Record<string, { body: string; updatedAt: number }
       rows.set(file, { body, updatedAt })
       return { updatedAt }
     },
-    delete: async (file) => {
-      rows.delete(file)
+    delete: async (file, guard) => {
+      const isSkill = file.startsWith('skills/') && file.split('/').length === 2
+      const keys = isSkill
+        ? [...rows.keys()].filter((key) => key.startsWith(`${file}/`))
+        : rows.has(file)
+          ? [file]
+          : []
+      if (guard !== undefined) {
+        for (const [key, expected] of Object.entries(guard.versions)) {
+          const inTarget = isSkill ? key.startsWith(`${file}/`) : key === file
+          if (!inTarget) continue
+          const row = rows.get(key)
+          if (row === undefined || String(row.updatedAt) !== expected) {
+            throw new CoreError('precondition_failed', `${key} changed`, {
+              reason: 'stale_version',
+              path: key,
+            })
+          }
+        }
+        for (const key of keys) {
+          if (!Object.hasOwn(guard.versions, key)) {
+            throw new CoreError('precondition_failed', `read ${key} before removing it`, {
+              reason: 'not_observed',
+              path: key,
+            })
+          }
+        }
+      }
+      for (const key of keys) rows.delete(key)
     },
   }
   return { store, rows, writes }
@@ -459,6 +490,114 @@ describe('global program mutations', () => {
   })
 })
 
+describe('global commands, attachments, and directories', () => {
+  it('writes, reads, edits, lists, and deletes commands and skill attachments', async () => {
+    const { store, rows } = memoryStore({
+      'AGENTS.md': { body: 'rules', updatedAt: 1 },
+      'skills/report/SKILL.md': { body: 'manifest', updatedAt: 2 },
+      'skills/report/references/guide.md': { body: 'guide', updatedAt: 3 },
+      'skills/report-extra/SKILL.md': { body: 'other', updatedAt: 4 },
+    })
+    const source = globalSource(store)
+    await source.write('commands/review.md', 'do $ARGUMENTS')
+    await source.write('skills/report/templates/out.md', 'template')
+
+    const root = await source.list()
+    expect(root.value).toMatchObject({
+      path: '.',
+      total: 6,
+      files: [
+        { file: 'AGENTS.md' },
+        { file: 'commands/review.md' },
+        { file: 'skills/report-extra/SKILL.md' },
+        { file: 'skills/report/SKILL.md' },
+        { file: 'skills/report/references/guide.md' },
+        { file: 'skills/report/templates/out.md' },
+      ],
+    })
+    const commands = await source.list('commands')
+    expect(commands.value).toMatchObject({
+      path: 'commands',
+      total: 1,
+      files: [{ file: 'commands/review.md' }],
+    })
+    const skill = await source.list('skills/report')
+    expect(skill.value).toMatchObject({
+      path: 'skills/report',
+      total: 3,
+      files: [
+        { file: 'skills/report/SKILL.md' },
+        { file: 'skills/report/references/guide.md' },
+        { file: 'skills/report/templates/out.md' },
+      ],
+    })
+    const nested = await source.read('skills/report/references')
+    expect(nested.value).toMatchObject({
+      path: 'skills/report/references',
+      total: 1,
+      files: [{ file: 'skills/report/references/guide.md' }],
+    })
+    await expect(source.list('skills/report/references/guide.md')).rejects.toMatchObject({
+      code: 'path_invalid',
+      data: { reason: 'not_a_directory' },
+    })
+    const empty = await source.list('skills/report/references/missing')
+    expect(empty.value).toMatchObject({ path: 'skills/report/references/missing', total: 0 })
+    expect(empty.text).toContain('No entries.')
+
+    const viaRead = await source.read('skills/report', ['3-3'])
+    expect(viaRead.value).toMatchObject({
+      path: 'skills/report',
+      total: 3,
+      files: [{ file: 'skills/report/SKILL.md' }],
+    })
+
+    await source.edit('skills/report/references/guide.md', {
+      oldString: 'guide',
+      newString: 'updated guide',
+      replaceAll: false,
+    })
+    expect(rows.get('skills/report/references/guide.md')?.body).toBe('updated guide')
+    await source.delete('skills/report/references/guide.md')
+    expect(rows.has('skills/report/references/guide.md')).toBe(false)
+    expect(rows.has('skills/report/SKILL.md')).toBe(true)
+    await source.delete('commands/review.md')
+    expect(rows.has('commands/review.md')).toBe(false)
+    expect(rows.has('skills/report-extra/SKILL.md')).toBe(true)
+
+    await expect(source.read('commands/review.md')).rejects.toBeDefined()
+    await expect(source.list('AGENTS.md')).rejects.toMatchObject({
+      code: 'path_invalid',
+      data: { reason: 'not_a_directory' },
+    })
+  })
+
+  it('refuses a new skill file past the 32-file budget but allows overwrites', async () => {
+    const entries = Array.from({ length: GLOBAL_REMOVE_MAX_KEYS }, (_, index) => ({
+      file: `skills/report/part${String(index)}.md`,
+      bytes: 1,
+      updatedAt: 1,
+    }))
+    const write = vi.fn(async () => ({ updatedAt: 2 }))
+    const source = globalSource({
+      list: async () => entries,
+      read: async () => ({ body: '', updatedAt: 1 }),
+      write,
+      delete: async () => {},
+    })
+
+    await expect(source.write('skills/report/extra.md', 'x')).rejects.toMatchObject({
+      code: 'path_invalid',
+      data: { reason: 'too_many_entries' },
+    })
+    expect(write).not.toHaveBeenCalled()
+    await expect(source.write('skills/report/part0.md', 'updated')).resolves.toMatchObject({
+      value: { file: 'skills/report/part0.md', updatedAt: 2 },
+    })
+    expect(write).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('global policy', () => {
   it('refuses illegal file and removal paths before storage mutates', async () => {
     const list = vi.fn(async () => [])
@@ -577,60 +716,147 @@ describe('global policy', () => {
     expect(rows.has('skills/other/SKILL.md')).toBe(true)
   })
 
-  it('guards a program skill removal with the manifest path only', async () => {
-    const seen: string[] = []
-    const store: GlobalStorePort = {
-      list: async () => [],
-      read: async () => ({ body: 'old', updatedAt: 5 }),
-      write: async () => ({ updatedAt: 5 }),
-      delete: async (file, proofFor) => {
-        seen.push(file)
-        expect(proofFor?.(file)).toBe('5')
-      },
-    }
+  it('guards a program skill removal with every current member and unchanged versions', async () => {
+    const manifest = 'skills/report/SKILL.md'
+    const guide = 'skills/report/references/guide.md'
+    const { store, rows } = memoryStore({
+      [manifest]: { body: 'old report', updatedAt: 5 },
+      [guide]: { body: 'guide', updatedAt: 6 },
+      'skills/report-extra/SKILL.md': { body: 'sibling prefix', updatedAt: 8 },
+    })
     const observations = new MemoryObservationStore()
-    const program: ProgramOptions = {
-      maxBytes: 1024,
-      [PROGRAM_FS]: {
-        observations,
-        removal: {
-          versionFor: (path: string) => (path === 'skills/report/SKILL.md' ? '5' : undefined),
-          descendants: () => undefined,
+    const run = (
+      versions: Record<string, string>,
+      descendants: Record<string, string> = versions,
+    ) => {
+      const program: ProgramOptions = {
+        maxBytes: 1024,
+        [PROGRAM_FS]: {
+          observations,
+          removal: {
+            versionFor: (path: string) => versions[path],
+            descendants: () => descendants,
+          },
         },
-      },
+      }
+      return globalSource(store, {
+        agentId: 'agent-a',
+        signal: new AbortController().signal,
+        log: () => {},
+        program,
+      })
     }
-    const source = globalSource(store, {
-      agentId: 'agent-a',
-      signal: new AbortController().signal,
-      log: () => {},
-      program,
+
+    await expect(run({}).delete('skills/report')).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'not_observed', path: manifest },
+    })
+    await expect(run({ [manifest]: '5' }).delete('skills/report')).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'not_observed', path: guide },
+    })
+    await expect(
+      run({ [manifest]: '5', [guide]: '4' }).delete('skills/report'),
+    ).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version', path: guide },
+    })
+    await expect(
+      run(
+        { [manifest]: '5', [guide]: '6' },
+        { [manifest]: '5', [guide]: '6', 'skills/report/references/old.md': '7' },
+      ).delete('skills/report'),
+    ).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version', path: 'skills/report/references/old.md' },
+    })
+    expect(rows.has(manifest)).toBe(true)
+    expect(rows.has(guide)).toBe(true)
+
+    await expect(
+      run({ [manifest]: '5', [guide]: '6' }).delete('skills/report'),
+    ).resolves.toMatchObject({
+      value: { file: 'skills/report', deleted: true },
+    })
+    expect(rows.has(manifest)).toBe(false)
+    expect(rows.has(guide)).toBe(false)
+    expect(rows.has('skills/report-extra/SKILL.md')).toBe(true)
+  })
+
+  it('requires an observed version to remove one command or attachment', async () => {
+    const { store, rows } = memoryStore({
+      'commands/review.md': { body: 'review', updatedAt: 3 },
+      'skills/report/references/guide.md': { body: 'guide', updatedAt: 4 },
+    })
+    const observations = new MemoryObservationStore()
+    const run = (versions: Record<string, string>) => {
+      const program: ProgramOptions = {
+        maxBytes: 1024,
+        [PROGRAM_FS]: {
+          observations,
+          removal: {
+            versionFor: (path: string) => versions[path],
+            descendants: () => versions,
+          },
+        },
+      }
+      return globalSource(store, {
+        agentId: 'agent-a',
+        signal: new AbortController().signal,
+        log: () => {},
+        program,
+      })
+    }
+
+    await expect(run({}).delete('commands/review.md')).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'not_observed', path: 'commands/review.md' },
+    })
+    await expect(
+      run({ 'commands/review.md': '3' }).delete('commands/review.md'),
+    ).resolves.toMatchObject({ value: { file: 'commands/review.md', deleted: true } })
+    expect(rows.has('commands/review.md')).toBe(false)
+    expect(rows.has('skills/report/references/guide.md')).toBe(true)
+  })
+
+  it('refuses deleting a nested attachment directory as a file target', async () => {
+    const entries = [
+      { file: 'skills/report/SKILL.md', bytes: 1, updatedAt: 5 },
+      { file: 'skills/report/references/guide.md', bytes: 1, updatedAt: 6 },
+    ]
+    const remove = vi.fn(async () => {})
+    const source = globalSource({
+      list: async () => entries,
+      read: async () => ({ body: '', updatedAt: 1 }),
+      write: async () => ({ updatedAt: 1 }),
+      delete: remove,
+    })
+
+    await expect(source.delete('skills/report/references')).rejects.toMatchObject({
+      code: 'path_invalid',
+      data: { reason: 'not_found' },
+    })
+    expect(remove).not.toHaveBeenCalled()
+  })
+
+  it('delegates one direct skill removal to storage and keeps same-prefix siblings', async () => {
+    const entries = [
+      { file: 'skills/report/SKILL.md', bytes: 1, updatedAt: 5 },
+      { file: 'skills/report/references/guide.md', bytes: 1, updatedAt: 6 },
+      { file: 'skills/report-extra/SKILL.md', bytes: 1, updatedAt: 8 },
+    ]
+    const remove = vi.fn(async () => {})
+    const source = globalSource({
+      list: async () => entries,
+      read: async () => ({ body: '', updatedAt: 1 }),
+      write: async () => ({ updatedAt: 1 }),
+      delete: remove,
     })
 
     await expect(source.delete('skills/report')).resolves.toMatchObject({
       value: { file: 'skills/report', deleted: true },
     })
-    expect(seen).toEqual(['skills/report/SKILL.md'])
-
-    const unobservedProgram: ProgramOptions = {
-      maxBytes: 1024,
-      [PROGRAM_FS]: {
-        observations,
-        removal: {
-          versionFor: () => undefined,
-          descendants: () => undefined,
-        },
-      },
-    }
-    const unobserved = globalSource(store, {
-      agentId: 'agent-a',
-      signal: new AbortController().signal,
-      log: () => {},
-      program: unobservedProgram,
-    })
-    await expect(unobserved.delete('skills/report')).rejects.toMatchObject({
-      code: 'precondition_failed',
-      data: { reason: 'not_observed', path: 'skills/report/SKILL.md' },
-    })
-    expect(seen).toEqual(['skills/report/SKILL.md', 'skills/report/SKILL.md'])
+    expect(remove).toHaveBeenCalledTimes(1)
+    expect(remove).toHaveBeenCalledWith('skills/report')
   })
 })

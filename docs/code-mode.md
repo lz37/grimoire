@@ -37,10 +37,10 @@ Each receiver is derived from the active Pkl tool contracts; there is no second 
 - `readFile({ path })` returns the full UTF-8 text as a string, without display formatting or paging;
 - `readdir({ path })` returns directory entries as data;
 - `writeFile({ path, content })` creates or replaces a file under the target's path and observation rules;
-- `rm({ path, recursive? })` removes one entry; `recursive` is not available on `global`;
+- `rm({ path, recursive? })` removes one entry; `recursive` is not available on `global` (removing `skills/<name>` removes the whole skill directory);
 - `glob` and `grep` are available on `node` and `ws` and return raw data without `selector`.
 
-Before replacing or deleting a file, read its current contents with `fs.readFile` in the same Kernel. For recursive removal this applies to each file in the tree; for a global skill, read `skills/<name>/SKILL.md` before removing `skills/<name>`. If an observation expires or the file changes, read it again and reconsider the edit. A page from a stored result is not a file observation.
+Before replacing or deleting a file, read its current contents with `fs.readFile` in the same Kernel. For recursive removal this applies to each file in the tree; for a global skill, read `skills/<name>/SKILL.md` and every current attachment under `skills/<name>/` before removing `skills/<name>` (`fs.rm` refuses a changed, added, or unobserved member without deleting any file). If an observation expires or the file changes, read it again and reconsider the edit. A page from a stored result is not a file observation.
 
 Execution methods keep the tool's own name and take one object of business arguments, with the top-level `target` and display `selector` removed. Nested business fields are untouched. For example:
 

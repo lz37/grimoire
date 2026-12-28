@@ -391,7 +391,11 @@ export const HOST_WORKSPACE_CLOSE_TIMEOUT_MS = 30_000
 export const WORKSPACE_CLOSE_DEADLINE_HEADROOM_MS = 5_000
 
 /** One workspace row, mapped onto the model-facing summary. */
-export function summaryOf(node: string, info: WorkspaceInfo): WorkspaceSummary {
+export function summaryOf(
+  node: string,
+  info: WorkspaceInfo,
+  leases?: { readonly held?: ReadonlySet<string> },
+): WorkspaceSummary {
   return {
     node,
     name: info.name,
@@ -401,6 +405,9 @@ export function summaryOf(node: string, info: WorkspaceInfo): WorkspaceSummary {
     // reading, not a missing identity.
     lifecycle: String(info.lifecycle ?? 'open'),
     holderCount: info.holder_count ?? 0,
+    ...(leases === undefined
+      ? {}
+      : { registration: info.registration, heldByCaller: leases.held?.has(info.name) }),
     mcp: info.mcp.map((service) => service.server),
     lsp: info.lsp.map((service) => service.server),
   }
@@ -448,6 +455,7 @@ export class Bindings {
   async list(
     node?: string,
     permitNode?: (node: string) => boolean,
+    { includeHeld = false } = {},
   ): Promise<readonly WorkspaceSummary[]> {
     const metas =
       node === undefined
@@ -465,7 +473,7 @@ export class Bindings {
       const answer = await this.#rpc.request<WorkspaceListResult>(
         meta.name,
         METHOD_WORKSPACE_LIST,
-        {},
+        includeHeld ? { include_held: true } : {},
         { mirror: false },
       )
       // Recheck after the await as well: never mirror or return a replaced node.
@@ -478,7 +486,10 @@ export class Bindings {
           this.#catalog.replace(meta.name, meta.nodeId, workspaces)
         }
       }
-      for (const info of workspaces) rows.push(summaryOf(meta.name, info))
+      const leases = includeHeld
+        ? { held: answer.held === undefined ? undefined : new Set(answer.held) }
+        : undefined
+      for (const info of workspaces) rows.push(summaryOf(meta.name, info, leases))
     }
     return rows
   }

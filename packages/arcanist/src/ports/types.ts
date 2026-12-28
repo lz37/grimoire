@@ -231,6 +231,7 @@ export interface BindingPort extends Bindings {
   list(
     node?: NodeName,
     permitNode?: (node: string) => boolean,
+    options?: { readonly includeHeld?: boolean },
   ): Promise<readonly WorkspaceSummary[]>
   bind(
     node: NodeName,
@@ -242,7 +243,7 @@ export interface BindingPort extends Bindings {
   unbind(node: NodeName, name: string, options: WorkspaceCloseOptions): Promise<WorkspaceSummary>
 }
 
-/** One workspace alias as the model sees it. */
+/** Facts for one workspace. The model projection does not expose binding or caller identity. */
 export interface WorkspaceSummary {
   readonly node: NodeName
   readonly name: string
@@ -252,6 +253,9 @@ export interface WorkspaceSummary {
   readonly lifecycle: string
   /** Agents currently holding a lease; zero once the registration is closing. */
   readonly holderCount: number
+  /** Host facts from an opt-in list, not part of the model-facing summary. */
+  readonly registration?: string
+  readonly heldByCaller?: boolean
   readonly mcp?: readonly string[]
   readonly lsp?: readonly string[]
 }
@@ -294,6 +298,7 @@ export interface GlobalEntry {
 
 /** The global layer, backed by the storage domain. */
 export interface GlobalStorePort {
+  /** Every valid stored global file, sorted by virtual path. */
   list(): Promise<readonly GlobalEntry[]>
   read(file: string): Promise<{ readonly body: string; readonly updatedAt: number }>
   write(
@@ -301,8 +306,18 @@ export interface GlobalStorePort {
     body: string,
     expected?: string | null,
   ): Promise<{ readonly updatedAt: number }>
-  /** A guarded removal asks for a version of the storage key it would remove. */
-  delete(file: string, proofFor?: (key: string) => string): Promise<void>
+  /**
+   * Remove one removal unit: a file path or a whole skill directory.
+   *
+   * A guarded removal supplies the exact membership and version expected for
+   * every concrete stored key. Storage compares both directions inside its
+   * serialized removal: a disappeared member is stale, an unexpected present
+   * member is not observed, and neither case deletes any member.
+   */
+  delete(
+    file: string,
+    guard?: { readonly versions: Readonly<Record<string, string>> },
+  ): Promise<void>
 }
 
 /** Time, injected so tests do not sleep. */

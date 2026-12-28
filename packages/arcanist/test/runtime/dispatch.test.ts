@@ -676,8 +676,14 @@ describe('target program SDK', () => {
         }
         return (file = { body, updatedAt: (file?.updatedAt ?? 0) + 1 })
       },
-      async delete(path, proofFor) {
-        const expected = proofFor?.(path)
+      async delete(path, guard) {
+        const expected = guard?.versions[path]
+        if (guard !== undefined && expected === undefined) {
+          throw new CoreError('precondition_failed', 'file not observed', {
+            reason: 'not_observed',
+            path,
+          })
+        }
         if (expected !== undefined && expected !== String(file?.updatedAt)) {
           throw new CoreError('precondition_failed', 'file changed', { reason: 'stale_version' })
         }
@@ -792,7 +798,7 @@ describe('dispatch B4 authority around the budget queue', () => {
         workspace: 'repo',
         path: 'fresh.txt',
         content: 'old-default',
-        precondition: { kind: 'absent' },
+        precondition: { kind: 'explicit_absent' },
       })
       expect(writes[1]).toMatchObject({
         node: 'beta',
@@ -803,7 +809,7 @@ describe('dispatch B4 authority around the budget queue', () => {
         workspace: 'other',
         path: 'fresh.txt',
         content: 'new-default',
-        precondition: { kind: 'absent' },
+        precondition: { kind: 'explicit_absent' },
       })
 
       const snapshot = budget.snapshot()
@@ -933,7 +939,7 @@ describe('dispatch B4 authority around the budget queue', () => {
         workspace: 'repo',
         path: 'rebind.txt',
         content: 'fresh',
-        precondition: { kind: 'absent' },
+        precondition: { kind: 'explicit_absent' },
       })
       snapshot = budget.snapshot()
       expect(snapshot.calls).toBe(3)
@@ -1006,7 +1012,7 @@ describe('dispatch B4 authority around the budget queue', () => {
         workspace: 'repo',
         path: 'node.txt',
         content: 'fresh',
-        precondition: { kind: 'absent' },
+        precondition: { kind: 'explicit_absent' },
       })
       snapshot = budget.snapshot()
       expect(snapshot.calls).toBe(3)

@@ -4,14 +4,14 @@ import type { Scope } from '#arcanist/domain/scope'
 import type { ObservationStore } from '#arcanist/ports/types'
 import type { CallContext } from '#arcanist/tools/spec'
 
-/** A program must name its own last observed revision. Null requests a guarded create. */
+/** Use the admitted resource or program revision. Null requests a guarded create. */
 export function programVersion(
   observations: ObservationStore,
   scope: Scope,
   path: string,
   call?: CallContext,
 ): string | null | undefined {
-  if (call?.program === undefined) return undefined
+  if (call?.program === undefined) return call?.bridge?.files?.version
   const version = call.program.version
   const last = observations.get(scope, path)
   if (version === undefined || (version !== null && last === undefined)) {

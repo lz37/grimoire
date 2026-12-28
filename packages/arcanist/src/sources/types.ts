@@ -96,6 +96,7 @@ export interface ShellInput {
    */
   readonly description?: string
   readonly runInBackground?: boolean
+  readonly fresh?: boolean
   readonly timeoutMs: number
   readonly maxBytes?: number
 }
@@ -265,13 +266,13 @@ export interface LspSource {
 export interface GlobalSource {
   /** List one virtual directory; `.` or an absent prefix lists the root. */
   list(prefix?: string, selector?: readonly string[]): Promise<Produced>
-  /** Read one stored file (`AGENTS.md` or a skill manifest). */
+  /** Read one stored file: rules, a command, a manifest, or a skill attachment. */
   read(file: string, selector?: readonly string[]): Promise<Produced>
-  /** Write one stored file (`AGENTS.md` or a skill manifest). */
+  /** Write one stored file: rules, a command, a manifest, or a skill attachment. */
   write(file: string, body: string): Promise<Produced>
-  /** Edit one stored file (`AGENTS.md` or a skill manifest). */
+  /** Edit one stored file: rules, a command, a manifest, or a skill attachment. */
   edit(file: string, op: EditOp): Promise<Produced>
-  /** Delete one removal unit: the rules file or a whole skill directory. */
+  /** Delete one removal unit: a file, a command, an attachment, or a whole skill. */
   delete(file: string): Promise<Produced>
 }
 
@@ -330,6 +331,7 @@ export interface JobViewResult {
 export interface JobSource {
   list(scope: Scope, binding?: RequestBinding): Promise<readonly JobInfo[]>
   view(input: JobViewInput, binding?: RequestBinding): Promise<JobViewResult>
+  get(input: JobKillInput, binding?: RequestBinding): Promise<Produced>
   kill(input: JobKillInput, binding?: RequestBinding): Promise<Produced>
 }
 

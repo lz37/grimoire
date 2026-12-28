@@ -657,7 +657,7 @@ describe('program observations and mutations', () => {
       'next',
     )
     expect(paramsOf(request, 'fs.write')).toMatchObject({
-      precondition: { kind: 'version', version: 'v1' },
+      precondition: { kind: 'explicit_version', version: 'v1' },
     })
   })
 
@@ -684,7 +684,7 @@ describe('program observations and mutations', () => {
     await source(undefined).read(scope, 'a.ts', { mode: 'text' })
     await source('v1').write(scope, 'a.ts', 'next')
     expect(paramsOf(request, 'fs.write')).toMatchObject({
-      precondition: { kind: 'version', version: 'v1' },
+      precondition: { kind: 'explicit_version', version: 'v1' },
     })
     expect(store.get(scope, 'a.ts')).toBe('v2')
 
@@ -721,7 +721,7 @@ describe('program observations and mutations', () => {
     await created.write(scope, 'new.ts', 'fresh')
     expect(request.mock.calls.findLast(([, method]) => method === 'fs.write')?.[2]).toMatchObject({
       path: 'new.ts',
-      precondition: { kind: 'absent' },
+      precondition: { kind: 'explicit_absent' },
     })
     const existing = new MemoryObservationStore()
     existing.record(scope, 'a.ts', 'v2')
@@ -734,7 +734,7 @@ describe('program observations and mutations', () => {
     await source(null, removed).write(scope, 'gone.ts', 'again')
     expect(request.mock.calls.findLast(([, method]) => method === 'fs.write')?.[2]).toMatchObject({
       path: 'gone.ts',
-      precondition: { kind: 'absent' },
+      precondition: { kind: 'explicit_absent' },
     })
   })
 

@@ -1,4 +1,4 @@
-import { GLOBAL_AGENTS_PATH, GLOBAL_BODY_MAX_BYTES } from 'arcanist'
+import { GLOBAL_AGENTS_PATH, GLOBAL_BODY_MAX_BYTES, GLOBAL_REMOVE_MAX_KEYS } from 'arcanist'
 import { SigilError } from 'sigil'
 import { describe, expect, it, vi } from 'vitest'
 
@@ -23,6 +23,13 @@ function tableOf(records: Map<string, unknown>): GlobalTableLike {
       records.set(key, value)
     },
     delete: async (key) => records.delete(key),
+    deleteMany: async (keys) => {
+      let count = 0
+      for (const key of new Set(keys)) {
+        if (records.delete(key)) count += 1
+      }
+      return count
+    },
   }
 }
 
@@ -111,6 +118,19 @@ describe('memory global store', () => {
     expect(Number(written.version)).toBeGreaterThan(5)
     expect(await store.remove(GLOBAL_AGENTS_PATH)).toBe(true)
     expect(await store.remove(GLOBAL_AGENTS_PATH)).toBe(false)
+  })
+
+  it('stores commands and nested skill attachments', async () => {
+    const store = new MemoryGlobalStore()
+    const command = await store.write('commands/review.md', 'review $ARGUMENTS')
+    const attachment = await store.write('skills/report/references/guide.md', 'guide')
+    expect(await store.list('')).toEqual([
+      { path: 'commands/review.md', bytes: 17, version: command.version },
+      { path: 'skills/report/references/guide.md', bytes: 5, version: attachment.version },
+    ])
+    expect(await store.read('skills/report/references/guide.md')).toEqual(attachment)
+    expect(await store.removeUnit('commands/review.md')).toBeUndefined()
+    expect(await store.read('commands/review.md')).toBeUndefined()
   })
 })
 
@@ -404,6 +424,269 @@ describe('global version guards', () => {
   })
 })
 
+describe('global skill groups', () => {
+  it('keeps the skill budget on writes and checks it atomically on removal', async () => {
+    const freshStores: readonly [string, () => GlobalStore][] = [
+      ['memory', () => new MemoryGlobalStore()],
+      ['domain', () => new DomainGlobalStore(tableOf(new Map()))],
+    ]
+    for (const [name, makeStore] of freshStores) {
+      const store = makeStore()
+      for (let index = 0; index < GLOBAL_REMOVE_MAX_KEYS; index += 1) {
+        await store.write(`skills/report/part${String(index)}.md`, 'x')
+      }
+      const extra = await failureOf(store.write('skills/report/extra.md', 'y'))
+      expect(extra, name).toMatchObject({
+        code: 'path_invalid',
+        data: { reason: 'too_many_entries' },
+      })
+      const overwrite = await store.write('skills/report/part0.md', 'updated')
+      expect(overwrite.body, name).toBe('updated')
+      expect((await store.list('skills/report/')).length, name).toBe(GLOBAL_REMOVE_MAX_KEYS)
+    }
+  })
+
+  it('removes a whole skill atomically and refuses changed or missing evidence without partial deletion', async () => {
+    const freshStores: readonly [string, () => GlobalStore][] = [
+      [
+        'memory',
+        () =>
+          new MemoryGlobalStore([
+            { path: 'skills/report/SKILL.md', body: 'report', updatedAt: 5 },
+            { path: 'skills/report/references/guide.md', body: 'guide', updatedAt: 6 },
+            { path: 'skills/report-extra/SKILL.md', body: 'sibling', updatedAt: 8 },
+          ]),
+      ],
+      [
+        'domain',
+        () =>
+          new DomainGlobalStore(
+            tableOf(
+              new Map<string, unknown>([
+                ['skills/report/SKILL.md', { body: 'report', updatedAt: 5 }],
+                ['skills/report/references/guide.md', { body: 'guide', updatedAt: 6 }],
+                ['skills/report-extra/SKILL.md', { body: 'sibling', updatedAt: 8 }],
+              ]),
+            ),
+          ),
+      ],
+    ]
+    for (const [name, makeStore] of freshStores) {
+      const store = makeStore()
+      const missing = await failureOf(
+        store.removeUnit('skills/report', {
+          versions: { 'skills/report/SKILL.md': '5' },
+        }),
+      )
+      expect(missing, name).toMatchObject({
+        code: 'precondition_failed',
+        data: { reason: 'not_observed', path: 'skills/report/references/guide.md' },
+      })
+      expect((await store.list('skills/report/')).length, name).toBe(2)
+
+      const stale = await failureOf(
+        store.removeUnit('skills/report', {
+          versions: {
+            'skills/report/SKILL.md': '5',
+            'skills/report/references/guide.md': '4',
+          },
+        }),
+      )
+      expect(stale, name).toMatchObject({
+        code: 'precondition_failed',
+        data: { reason: 'stale_version' },
+      })
+      expect((await store.list('skills/report/')).length, name).toBe(2)
+
+      const directManifest = await failureOf(store.removeUnit('skills/report/SKILL.md'))
+      expect(directManifest, name).toMatchObject({ code: 'path_invalid' })
+      expect((await store.list('skills/report/')).length, name).toBe(2)
+
+      await store.removeUnit('skills/report', {
+        versions: {
+          'skills/report/SKILL.md': '5',
+          'skills/report/references/guide.md': '6',
+        },
+      })
+      expect(await store.list('skills/report/'), name).toEqual([])
+      expect(await store.list('skills/'), name).toEqual([
+        { path: 'skills/report-extra/SKILL.md', bytes: 7, version: '8' },
+      ])
+    }
+  })
+
+  it('rejects disappeared and unexpected members before one atomic batch delete', async () => {
+    const manifest = 'skills/report/SKILL.md'
+    const guide = 'skills/report/references/guide.md'
+    const extra = 'skills/report/templates/extra.md'
+    const records = new Map<string, unknown>([
+      [manifest, { body: 'report', updatedAt: 5 }],
+      [guide, { body: 'guide', updatedAt: 6 }],
+    ])
+    const deleteOne = vi.fn(async (key: string) => records.delete(key))
+    const deleteMany = vi.fn(async (keys: readonly string[]) => {
+      let count = 0
+      for (const key of new Set(keys)) {
+        if (records.delete(key)) count += 1
+      }
+      return count
+    })
+    const table: GlobalTableLike = {
+      get: (key) => records.get(key),
+      entries: () => records.entries(),
+      put: async (key, value) => {
+        records.set(key, value)
+      },
+      delete: deleteOne,
+      deleteMany,
+    }
+    const store = new DomainGlobalStore(table)
+
+    records.delete(guide)
+    const disappeared = await failureOf(
+      store.removeUnit('skills/report', {
+        versions: { [manifest]: '5', [guide]: '6' },
+      }),
+    )
+    expect(disappeared).toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version' },
+    })
+    expect(deleteMany).not.toHaveBeenCalled()
+    expect(records.has(manifest)).toBe(true)
+
+    records.set(guide, { body: 'guide', updatedAt: 6 })
+    records.set(extra, { body: 'extra', updatedAt: 7 })
+    const unexpected = await failureOf(
+      store.removeUnit('skills/report', {
+        versions: { [manifest]: '5', [guide]: '6' },
+      }),
+    )
+    expect(unexpected).toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'not_observed', path: extra },
+    })
+    expect(deleteMany).not.toHaveBeenCalled()
+    expect(records.has(manifest)).toBe(true)
+    expect(records.has(guide)).toBe(true)
+    expect(records.has(extra)).toBe(true)
+
+    await store.removeUnit('skills/report', {
+      versions: { [manifest]: '5', [guide]: '6', [extra]: '7' },
+    })
+    expect(deleteMany).toHaveBeenCalledTimes(1)
+    expect([...(deleteMany.mock.calls[0]?.[0] ?? [])].toSorted()).toEqual(
+      [manifest, guide, extra].toSorted(),
+    )
+    expect(deleteOne).not.toHaveBeenCalled()
+    expect(records.size).toBe(0)
+  })
+
+  it('leaves every member in place when the pinned batch delete fails', async () => {
+    const manifest = 'skills/report/SKILL.md'
+    const guide = 'skills/report/references/guide.md'
+    const records = new Map<string, unknown>([
+      [manifest, { body: 'report', updatedAt: 5 }],
+      [guide, { body: 'guide', updatedAt: 6 }],
+    ])
+    const deleteOne = vi.fn(async (key: string) => records.delete(key))
+    const store = new DomainGlobalStore({
+      get: (key) => records.get(key),
+      entries: () => records.entries(),
+      put: async (key, value) => {
+        records.set(key, value)
+      },
+      delete: deleteOne,
+      deleteMany: async () => {
+        throw new Error('batch rejected')
+      },
+    })
+    await expect(
+      store.removeUnit('skills/report', {
+        versions: { [manifest]: '5', [guide]: '6' },
+      }),
+    ).rejects.toThrow('batch rejected')
+    expect(deleteOne).not.toHaveBeenCalled()
+    expect(records.has(manifest)).toBe(true)
+    expect(records.has(guide)).toBe(true)
+  })
+
+  it('detects a disappeared expected member in the memory store too', async () => {
+    const manifest = 'skills/report/SKILL.md'
+    const guide = 'skills/report/references/guide.md'
+    const store = new MemoryGlobalStore([
+      { path: manifest, body: 'report', updatedAt: 5 },
+      { path: guide, body: 'guide', updatedAt: 6 },
+    ])
+    await store.remove(guide)
+    const failure = await failureOf(
+      store.removeUnit('skills/report', {
+        versions: { [manifest]: '5', [guide]: '6' },
+      }),
+    )
+    expect(failure).toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version' },
+    })
+    expect(await store.list('skills/report/')).toEqual([{ path: manifest, bytes: 6, version: '5' }])
+  })
+
+  it('refuses an over-budget stored skill without deleting any member', async () => {
+    const seeds = Array.from({ length: GLOBAL_REMOVE_MAX_KEYS + 1 }, (_, index) => ({
+      path: `skills/report/part${String(index)}.md`,
+      body: 'x',
+      updatedAt: index + 1,
+    }))
+    const memory = new MemoryGlobalStore(seeds)
+    const memoryFailure = await failureOf(memory.removeUnit('skills/report'))
+    expect(memoryFailure).toMatchObject({
+      code: 'path_invalid',
+      data: { reason: 'too_many_entries' },
+    })
+    expect((await memory.list('skills/report/')).length).toBe(GLOBAL_REMOVE_MAX_KEYS + 1)
+
+    const domain = new DomainGlobalStore(
+      tableOf(
+        new Map<string, unknown>(
+          seeds.map((seed) => [seed.path, { body: seed.body, updatedAt: seed.updatedAt }]),
+        ),
+      ),
+    )
+    const domainFailure = await failureOf(domain.removeUnit('skills/report'))
+    expect(domainFailure).toMatchObject({
+      code: 'path_invalid',
+      data: { reason: 'too_many_entries' },
+    })
+    expect((await domain.list('skills/report/')).length).toBe(GLOBAL_REMOVE_MAX_KEYS + 1)
+  })
+
+  it('serializes a guarded group removal after a queued write and keeps every member on refusal', async () => {
+    const records = new Map<string, unknown>([
+      ['skills/report/SKILL.md', { body: 'report', updatedAt: 5 }],
+      ['skills/report/references/guide.md', { body: 'guide', updatedAt: 6 }],
+    ])
+    const table = tableOf(records)
+    const writer = new DomainGlobalStore(table)
+    const remover = new DomainGlobalStore(table)
+    const written = writer.write('skills/report/references/guide.md', 'changed', '6')
+    const removal = failureOf(
+      remover.removeUnit('skills/report', {
+        versions: {
+          'skills/report/SKILL.md': '5',
+          'skills/report/references/guide.md': '6',
+        },
+      }),
+    )
+    await written
+    expect(await removal).toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version' },
+    })
+    expect(records.get('skills/report/SKILL.md')).toEqual({ body: 'report', updatedAt: 5 })
+    expect(records.get('skills/report/references/guide.md')).toMatchObject({ body: 'changed' })
+  })
+})
+
 describe('ensureStorageDomains', () => {
   it('opens the domain with the contracted spec and closes only what it opened', async () => {
     const opened: { name: string; layout?: string; tables: string[] }[] = []
@@ -530,27 +813,46 @@ describe('global port', () => {
       data: { reason: 'stale_version' },
     })
 
-    let seen: string | undefined
-    await port.delete(GLOBAL_AGENTS_PATH, (file) => {
-      seen = file
-      return String(written.updatedAt)
+    await port.delete(GLOBAL_AGENTS_PATH, {
+      versions: { [GLOBAL_AGENTS_PATH]: String(written.updatedAt) },
     })
-    expect(seen).toBe(GLOBAL_AGENTS_PATH)
     await expect(port.read(GLOBAL_AGENTS_PATH)).rejects.toMatchObject({
       code: 'path_invalid',
       data: { reason: 'not_found' },
     })
   })
 
-  it('removes a stored skill manifest through the core port', async () => {
+  it('removes a whole skill directory through the core port and refuses its manifest directly', async () => {
     const records = new Map<string, unknown>([
       ['skills/report/SKILL.md', { body: 'old report', updatedAt: 5 }],
+      ['skills/report/references/guide.md', { body: 'guide', updatedAt: 6 }],
       ['skills/other/SKILL.md', { body: 'other', updatedAt: 7 }],
     ])
     const port = storageGlobalPort(contextWith(tableOf(records)))
 
-    await port.delete('skills/report/SKILL.md')
+    await expect(port.delete('skills/report/SKILL.md')).rejects.toMatchObject({
+      code: 'path_invalid',
+    })
+    expect(records.has('skills/report/SKILL.md')).toBe(true)
+
+    await port.delete('skills/report')
     expect(records.has('skills/report/SKILL.md')).toBe(false)
+    expect(records.has('skills/report/references/guide.md')).toBe(false)
     expect(records.get('skills/other/SKILL.md')).toEqual({ body: 'other', updatedAt: 7 })
+  })
+
+  it('removes one command or attachment through the core port without touching the manifest', async () => {
+    const records = new Map<string, unknown>([
+      ['commands/review.md', { body: 'review', updatedAt: 3 }],
+      ['skills/report/SKILL.md', { body: 'report', updatedAt: 5 }],
+      ['skills/report/references/guide.md', { body: 'guide', updatedAt: 6 }],
+    ])
+    const port = storageGlobalPort(contextWith(tableOf(records)))
+
+    await port.delete('commands/review.md')
+    await port.delete('skills/report/references/guide.md')
+    expect(records.has('commands/review.md')).toBe(false)
+    expect(records.has('skills/report/references/guide.md')).toBe(false)
+    expect(records.get('skills/report/SKILL.md')).toEqual({ body: 'report', updatedAt: 5 })
   })
 })

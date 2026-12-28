@@ -3,7 +3,8 @@ import type { AgentAccess } from '#arcanist/domain/access'
 import type { Target } from '#arcanist/domain/target'
 import type { CodeModeInput } from '#arcanist/operations/code-mode'
 import type { MemoryPort } from '#arcanist/ports/memory'
-import type { BindingPort, Metrics } from '#arcanist/ports/types'
+import type { BindingPort, Metrics, ObservationStore } from '#arcanist/ports/types'
+import type { FileRemovalEvidence } from '#arcanist/program/context'
 import type { AdviceSeam } from '#arcanist/runtime/advice'
 import type { ProgramBudget } from '#arcanist/runtime/budget'
 import type { Dispatch } from '#arcanist/runtime/dispatch'
@@ -42,6 +43,20 @@ export function agentIdentity(agentId: string): string | undefined {
 }
 
 export interface CallContext {
+  /** A live command channel needs a dispatch fence even when it requests display output. */
+  readonly bridge?: {
+    readonly budget: ProgramBudget
+    readonly checkOrigin: () => void
+    /** Definition access owns its evidence, not the direct or SDK file surfaces. */
+    readonly files?: {
+      readonly observations: ObservationStore
+      readonly origin: Origin
+      readonly version?: string | null
+      /** Only a checked resource address may initialize its missing parent hierarchy. */
+      readonly createParents?: true
+      readonly removal?: FileRemovalEvidence
+    }
+  }
   /** Host-only. No model argument or MCP payload can opt into this branch. */
   readonly program?: {
     readonly maxBytes: number
@@ -52,7 +67,19 @@ export interface CallContext {
     /** Check the originating shell as well as the called resource after waiting. */
     readonly checkOrigin?: () => void
   }
+  /** Recheck the host's captured authority before queued work can dispatch. */
+  readonly checkOrigin?: () => void
+  /** Host-only receipt of the actual registration, independent of later status reads. */
+  readonly onWorkspaceOpen?: (binding: {
+    readonly node: string
+    readonly nodeId: string
+    readonly workspace: string
+    readonly root: string
+    readonly registration: string
+  }) => void
   readonly agentId: string
+  /** Trusted host identity, distinct from the reusable Agent id. */
+  readonly agentInstance?: object
   readonly signal: AbortSignal
   readonly deadlineMs?: number
   readonly log: (message: string) => void

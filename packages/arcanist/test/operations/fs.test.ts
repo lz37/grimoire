@@ -114,6 +114,32 @@ describe('flat filesystem operations', () => {
     expect(read).not.toHaveBeenCalled()
   })
 
+  it('routes global virtual directories to list and file-shaped paths to read', async () => {
+    const list = vi.fn(async () => ok)
+    const read = vi.fn(async () => ok)
+    const base = makeContext()
+    const ctx = {
+      ...base,
+      target: { kind: 'global' as const },
+      global: { ...base.global, list, read },
+    }
+
+    await fsRead({ path: 'commands' }, ctx)
+    await fsRead({ path: 'skills/report' }, ctx)
+    expect(list).toHaveBeenNthCalledWith(1, 'commands', undefined)
+    expect(list).toHaveBeenNthCalledWith(2, 'skills/report', undefined)
+    await fsRead({ path: 'skills/report/references/guide.md' }, ctx)
+    await fsRead({ path: 'skills/report/references' }, ctx)
+    await fsRead({ path: 'AGENTS.md' }, ctx)
+    expect(read).toHaveBeenNthCalledWith(1, 'skills/report/references/guide.md', undefined)
+    expect(read).toHaveBeenNthCalledWith(2, 'skills/report/references', undefined)
+    expect(read).toHaveBeenNthCalledWith(3, 'AGENTS.md', undefined)
+    await expect(fsDelete({ path: 'skills/report', recursive: true }, ctx)).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { reason: 'invalid_params', field: 'recursive' },
+    })
+  })
+
   it('forwards glob and grep selectors and count mode', async () => {
     const glob = vi.fn(async () => ok)
     const grep = vi.fn(async () => ok)

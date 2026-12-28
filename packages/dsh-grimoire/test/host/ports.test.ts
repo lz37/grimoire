@@ -61,6 +61,13 @@ function contextWithGlobal(records: Map<string, unknown>): Context {
       records.set(key, value)
     },
     delete: async (key: string) => records.delete(key),
+    deleteMany: async (keys: readonly string[]) => {
+      let count = 0
+      for (const key of new Set(keys)) {
+        if (records.delete(key)) count += 1
+      }
+      return count
+    },
   }
   return {
     get: (service: string) =>
@@ -118,6 +125,65 @@ describe('global deletion', () => {
     })
     expect(records.has(manifest)).toBe(false)
     expect(records.get('skills/other/SKILL.md')).toEqual({ body: 'other', updatedAt: 7 })
+  })
+
+  it('refuses a skill removal with a changed or added attachment and keeps every member', async () => {
+    const manifest = 'skills/report/SKILL.md'
+    const guide = 'skills/report/references/guide.md'
+    const added = 'skills/report/templates/new.md'
+    const records = new Map<string, unknown>([
+      [manifest, { body: 'report', updatedAt: 5 }],
+      [guide, { body: 'guide', updatedAt: 6 }],
+      ['skills/report-extra/SKILL.md', { body: 'sibling', updatedAt: 8 }],
+    ])
+    const { hub } = hubOf(async () => ({ agent: 'agent-1', workspaces: [] }))
+    const releases = createAgentWorkspaceReleaser({ hub, log: () => {} })
+    const ports = portsOf(hub, releases, contextWithGlobal(records))
+    const access = new MemoryAgentAccessStore()
+    access.registerRoot('agent-1')
+    const session = new ProgramSession(createArcanist({ ...ports, access }))
+    const call = {
+      agentId: 'agent-1',
+      signal: new AbortController().signal,
+      log: () => {},
+      program: { maxBytes: 4_096 },
+    }
+    const run = (method: string, path: string) =>
+      session
+        .invoke(call, { handle: 1, target: 'global', method, args: { path } })
+        .then(programValue)
+
+    await expect(run('fs.readFile', manifest)).resolves.toBe('report')
+    await expect(run('fs.readFile', guide)).resolves.toBe('guide')
+    expect(await ports.global.write(added, 'new')).toMatchObject({ updatedAt: expect.any(Number) })
+    await expect(run('fs.rm', 'skills/report')).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'not_observed', path: added },
+    })
+    expect(records.has(manifest)).toBe(true)
+    expect(records.has(guide)).toBe(true)
+    expect(records.has(added)).toBe(true)
+
+    await ports.global.delete(added)
+    await ports.global.write(guide, 'changed', '6')
+    await expect(run('fs.rm', 'skills/report')).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_version', path: guide },
+    })
+    expect(records.has(manifest)).toBe(true)
+    expect(records.has(guide)).toBe(true)
+
+    await expect(run('fs.readFile', guide)).resolves.toBe('changed')
+    await expect(run('fs.rm', 'skills/report')).resolves.toEqual({
+      file: 'skills/report',
+      deleted: true,
+    })
+    expect(records.has(manifest)).toBe(false)
+    expect(records.has(guide)).toBe(false)
+    expect(records.get('skills/report-extra/SKILL.md')).toEqual({
+      body: 'sibling',
+      updatedAt: 8,
+    })
   })
 
   it('removes a skill directory’s real key so a guarded create can follow', async () => {

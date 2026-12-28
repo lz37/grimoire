@@ -132,7 +132,7 @@ describe('job.list', () => {
     const ctx = context({
       access: { permissions: { deny: [], allow: [{ kind: 'node', node: 'dev' }] } },
       node: nodes(['dev', 'prod']),
-      job: { list, view: seen, kill: vi.fn() },
+      job: { list, view: seen, get: vi.fn(), kill: vi.fn() },
     })
 
     const produced = await jobList({}, ctx)
@@ -152,7 +152,10 @@ describe('job.list', () => {
 
   it('renders a node view with no jobs as one line', async () => {
     const seen = vi.fn<JobSource['view']>(async () => view([], 'No jobs.'))
-    const ctx = context({ node: nodes(['dev']), job: { list: vi.fn(), view: seen, kill: vi.fn() } })
+    const ctx = context({
+      node: nodes(['dev']),
+      job: { list: vi.fn(), view: seen, get: vi.fn(), kill: vi.fn() },
+    })
 
     const produced = await jobList({}, ctx)
 
@@ -182,7 +185,10 @@ describe('job.list', () => {
         next_selector: ['folded:10-'],
       }),
     )
-    const ctx = context({ node: nodes(['dev']), job: { list: vi.fn(), view: seen, kill: vi.fn() } })
+    const ctx = context({
+      node: nodes(['dev']),
+      job: { list: vi.fn(), view: seen, get: vi.fn(), kill: vi.fn() },
+    })
 
     const produced = await jobList({ selector: ['folded:7-9'] }, ctx)
 
@@ -221,7 +227,10 @@ describe('job.list', () => {
     const seen = vi.fn<JobSource['view']>(async (input) =>
       view([job('j-linux_box')], `| ${input.target} | j-linux_box | running |`),
     )
-    const ctx = context({ node: nodes([]), job: { list: vi.fn(), view: seen, kill: vi.fn() } })
+    const ctx = context({
+      node: nodes([]),
+      job: { list: vi.fn(), view: seen, get: vi.fn(), kill: vi.fn() },
+    })
 
     const produced = await jobList({ targets: ['node:linux_box'] }, ctx)
 
@@ -240,7 +249,7 @@ describe('job.list', () => {
     const ctx = context({
       node: nodes([]),
       bindings,
-      job: { list: vi.fn(), view: seen, kill: vi.fn() },
+      job: { list: vi.fn(), view: seen, get: vi.fn(), kill: vi.fn() },
     })
 
     const produced = await jobList({ targets: ['ws:proj', 'node:dev'] }, ctx)
@@ -257,7 +266,7 @@ describe('job.list', () => {
     const ctx = context({
       node: nodes([]),
       bindings,
-      job: { list: vi.fn(), view: seen, kill: vi.fn() },
+      job: { list: vi.fn(), view: seen, get: vi.fn(), kill: vi.fn() },
     })
 
     const produced = await jobList({ targets: ['ws:proj'] }, ctx)
@@ -270,7 +279,10 @@ describe('job.list', () => {
   it('refuses an explicitly empty targets list', async () => {
     const list = vi.fn<JobSource['list']>(async () => [])
     const seen = vi.fn<JobSource['view']>(async () => view([], 'No jobs.'))
-    const ctx = context({ node: nodes(['dev']), job: { list, view: seen, kill: vi.fn() } })
+    const ctx = context({
+      node: nodes(['dev']),
+      job: { list, view: seen, get: vi.fn(), kill: vi.fn() },
+    })
 
     await expect(jobList({ targets: [] }, ctx)).rejects.toMatchObject({
       code: 'bad_frame',
@@ -286,7 +298,7 @@ describe('job.list', () => {
     const ctx = context({
       access: { permissions: { deny: [], allow: [{ kind: 'node', node: 'dev' }] } },
       node: nodes([]),
-      job: { list, view: seen, kill: vi.fn() },
+      job: { list, view: seen, get: vi.fn(), kill: vi.fn() },
     })
 
     await expect(jobList({ targets: ['node:prod'] }, ctx)).rejects.toMatchObject({
@@ -307,7 +319,10 @@ describe('job.list', () => {
         4,
       ),
     )
-    const ctx = context({ node: nodes(['dev']), job: { list: vi.fn(), view: seen, kill: vi.fn() } })
+    const ctx = context({
+      node: nodes(['dev']),
+      job: { list: vi.fn(), view: seen, get: vi.fn(), kill: vi.fn() },
+    })
 
     const first = await jobList({ selector: ['3-3'] }, ctx)
     const second = await jobList({ selector: ['4-4'] }, ctx)
@@ -319,7 +334,7 @@ describe('job.list', () => {
   it('renders zero visible targets as the empty document without asking a node', async () => {
     const list = vi.fn<JobSource['list']>(async () => [])
     const seen = vi.fn<JobSource['view']>(async () => view([], 'No jobs.'))
-    const ctx = context({ node: nodes([]), job: { list, view: seen, kill: vi.fn() } })
+    const ctx = context({ node: nodes([]), job: { list, view: seen, get: vi.fn(), kill: vi.fn() } })
 
     const produced = await jobList({}, ctx)
 
@@ -346,7 +361,7 @@ describe('job.list', () => {
       scope.node === 'zeta' ? [job('a')] : [job('z')],
     )
     const seen = vi.fn<JobSource['view']>(async () => view([], 'unused'))
-    const ctx = context({ node: nodes([]), job: { list, view: seen, kill: vi.fn() } })
+    const ctx = context({ node: nodes([]), job: { list, view: seen, get: vi.fn(), kill: vi.fn() } })
 
     const produced = await jobList({ targets: ['node:zeta', 'node:alpha'] }, ctx)
 
@@ -373,7 +388,10 @@ describe('job.list', () => {
           })
         : view([job('j3')], 'second page', { first_line: 4, total_lines: 4 }),
     )
-    const ctx = context({ node: nodes([]), job: { list: vi.fn(), view: seen, kill: vi.fn() } })
+    const ctx = context({
+      node: nodes([]),
+      job: { list: vi.fn(), view: seen, get: vi.fn(), kill: vi.fn() },
+    })
 
     const first = await jobList({ targets: ['node:dev'] }, ctx)
 
@@ -397,7 +415,10 @@ describe('job.list', () => {
     const seen = vi.fn<JobSource['view']>(async () => {
       throw new CoreError('upstream_error', 'link down')
     })
-    const ctx = context({ node: nodes(['dev']), job: { list: vi.fn(), view: seen, kill: vi.fn() } })
+    const ctx = context({
+      node: nodes(['dev']),
+      job: { list: vi.fn(), view: seen, get: vi.fn(), kill: vi.fn() },
+    })
 
     const produced = await jobList({}, ctx)
 
@@ -416,7 +437,10 @@ describe('job.list', () => {
       return [job('j-dev')]
     })
     const seen = vi.fn<JobSource['view']>(async () => view([], 'unused'))
-    const ctx = context({ node: nodes(['dev', 'prod']), job: { list, view: seen, kill: vi.fn() } })
+    const ctx = context({
+      node: nodes(['dev', 'prod']),
+      job: { list, view: seen, get: vi.fn(), kill: vi.fn() },
+    })
 
     const produced = await jobList({}, ctx)
 
@@ -435,7 +459,10 @@ describe('job.list', () => {
     const list = vi.fn<JobSource['list']>(async (scope) =>
       scope.node === 'dev' ? [job('j1', { description })] : [],
     )
-    const ctx = context({ node: nodes([]), job: { list, view: vi.fn(), kill: vi.fn() } })
+    const ctx = context({
+      node: nodes([]),
+      job: { list, view: vi.fn(), get: vi.fn(), kill: vi.fn() },
+    })
 
     const first = await jobList(
       { targets: ['node:dev', 'node:prod'], selector: ['folded:1-3'] },
@@ -456,7 +483,10 @@ describe('job.list', () => {
     const seen = vi.fn<JobSource['view']>(async () =>
       view([job('j1', { description: 'build it' })], '| j1 | build it |'),
     )
-    const ctx = context({ node: nodes(['dev']), job: { list: vi.fn(), view: seen, kill: vi.fn() } })
+    const ctx = context({
+      node: nodes(['dev']),
+      job: { list: vi.fn(), view: seen, get: vi.fn(), kill: vi.fn() },
+    })
 
     const produced = await jobList({}, ctx)
 
@@ -474,7 +504,7 @@ describe('job.kill', () => {
   it('kills by node and id, leaving the workspace out of the input', async () => {
     const kill = vi.fn<JobSource['kill']>(async () => killed)
     const ctx: OperationContext = {
-      ...makeContext({ job: { list: vi.fn(), view: vi.fn(), kill }, bindings }),
+      ...makeContext({ job: { list: vi.fn(), view: vi.fn(), get: vi.fn(), kill }, bindings }),
       target: workspaceResolvedTarget,
     }
 
@@ -489,7 +519,7 @@ describe('job.kill', () => {
   it('kills on a node target with the same input shape', async () => {
     const kill = vi.fn<JobSource['kill']>(async () => killed)
     const ctx: OperationContext = {
-      ...makeContext({ job: { list: vi.fn(), view: vi.fn(), kill } }),
+      ...makeContext({ job: { list: vi.fn(), view: vi.fn(), get: vi.fn(), kill } }),
       target: nodeResolvedTarget,
     }
 
@@ -505,7 +535,7 @@ describe('job.kill', () => {
     }
     const kill = vi.fn<JobSource['kill']>(async () => finished)
     const ctx: OperationContext = {
-      ...makeContext({ job: { list: vi.fn(), view: vi.fn(), kill } }),
+      ...makeContext({ job: { list: vi.fn(), view: vi.fn(), get: vi.fn(), kill } }),
       target: nodeResolvedTarget,
     }
 
@@ -516,7 +546,7 @@ describe('job.kill', () => {
   it('refuses the global target: jobs live on a node', async () => {
     const kill = vi.fn<JobSource['kill']>(async () => killed)
     const ctx: OperationContext = {
-      ...makeContext({ job: { list: vi.fn(), view: vi.fn(), kill } }),
+      ...makeContext({ job: { list: vi.fn(), view: vi.fn(), get: vi.fn(), kill } }),
       target: globalResolvedTarget,
     }
 

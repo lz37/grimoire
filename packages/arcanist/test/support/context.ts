@@ -93,6 +93,7 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
           truncated: false,
         },
       }),
+      get: unused,
       kill: unused,
     },
     wait: unusedWait,

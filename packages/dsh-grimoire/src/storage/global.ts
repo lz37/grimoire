@@ -1,4 +1,13 @@
-import { GLOBAL_BODY_MAX_BYTES, GLOBAL_ROOT, globalBodyRefusal, globalFilePath } from 'arcanist'
+import {
+  GLOBAL_BODY_MAX_BYTES,
+  GLOBAL_REMOVE_MAX_KEYS,
+  GLOBAL_ROOT,
+  GLOBAL_SKILLS_PREFIX,
+  globalBodyRefusal,
+  globalFilePath,
+  globalRemovalCovers,
+  globalRemovalTarget,
+} from 'arcanist'
 import { SigilError } from 'sigil'
 import { z } from 'zod'
 
@@ -6,6 +15,17 @@ import { fail } from '#dsh-grimoire/errors'
 
 import type { GlobalStorePort } from 'arcanist'
 import type { ZodType } from 'zod'
+
+type RemovalTarget =
+  | { readonly kind: 'file'; readonly path: string }
+  | {
+      readonly kind: 'skill'
+      readonly name: string
+      readonly prefix: string
+      readonly manifest: string
+    }
+
+export type RemovalGuard = { readonly versions: Readonly<Record<string, string>> }
 
 /**
  * The unit-name rule every storage medium enforces.
@@ -103,6 +123,18 @@ export interface GlobalStore {
    * @returns whether the key existed.
    */
   remove(path: string, expected?: string): Promise<boolean>
+  /**
+   * Remove one removal unit: a file path or a whole skill directory.
+   *
+   * A skill removal validates its member count and the complete expected
+   * membership and versions in both directions before committing one atomic
+   * batch, under the store's serialization, so a refused removal never leaves a
+   * partial skill behind. Without a guard the removal is unguarded, matching
+   * ordinary direct calls.
+   * @param path - a removable virtual address.
+   * @param guard - expected concrete member versions when guarded.
+   */
+  removeUnit(path: string, guard?: RemovalGuard): Promise<void>
 }
 
 /** The record shape the domain stores: the body and its write stamp. */
@@ -123,6 +155,8 @@ export interface GlobalTableLike {
   put(key: string, value: GlobalRecord): Promise<void>
   /** Delete one record durably; false when it was already absent. */
   delete(key: string): Promise<boolean>
+  /** Delete several records durably in one atomic table batch. */
+  deleteMany(keys: readonly string[]): Promise<number>
 }
 
 /** One domain spec, as `defineDomain` validates and `descriptorOf` projects it. */
@@ -158,7 +192,8 @@ function isGlobalTable(value: unknown): value is GlobalTableLike {
   return (
     isRecordObject(value) &&
     typeof value['get'] === 'function' &&
-    typeof value['entries'] === 'function'
+    typeof value['entries'] === 'function' &&
+    typeof value['deleteMany'] === 'function'
   )
 }
 
@@ -249,8 +284,8 @@ export function storageGlobalPort(ctx: unknown): GlobalStorePort {
       const written = await store().write(file, body, expected)
       return { updatedAt: Number(written.version) }
     },
-    async delete(file, proofFor) {
-      await store().remove(file, proofFor?.(file))
+    async delete(file, guard) {
+      await store().removeUnit(file, guard)
     },
   }
 }
@@ -306,6 +341,7 @@ export type WriteRefusal =
       readonly operation: 'write' | 'seed' | 'remove'
     }
   | { readonly kind: 'body_too_large'; readonly path: string; readonly bytes: number }
+  | { readonly kind: 'too_many_entries'; readonly path: string; readonly entries: number }
   | { readonly kind: 'unreadable_record'; readonly path: string }
   | { readonly kind: 'already_exists'; readonly path: string }
   | { readonly kind: 'stale_version'; readonly path: string; readonly expected: string }
@@ -459,6 +495,12 @@ export function refuseWrite(refusal: WriteRefusal): never {
           },
         },
       )
+    case 'too_many_entries':
+      throw new SigilError(
+        'path_invalid',
+        `${GLOBAL_ROOT}/${refusal.path} would exceed the ${GLOBAL_REMOVE_MAX_KEYS}-file skill budget (${refusal.entries} files already stored)`,
+        { data: { reason: 'too_many_entries' } },
+      )
     case 'unreadable_record':
       fail(
         'upstream_error',
@@ -587,6 +629,36 @@ function rememberFloor(table: GlobalTableLike, key: string, updatedAt: number): 
   if (updatedAt > (floors.get(key) ?? 0)) floors.set(key, updatedAt)
 }
 
+function skillPrefixOf(path: string): string | undefined {
+  if (!path.startsWith(GLOBAL_SKILLS_PREFIX)) return undefined
+  const rest = path.slice(GLOBAL_SKILLS_PREFIX.length)
+  const name = rest.split('/')[0]
+  return name === undefined ? undefined : `${GLOBAL_SKILLS_PREFIX}${name}/`
+}
+
+function refusalForTooMany(path: string, entries: number): WriteRefusal {
+  return { kind: 'too_many_entries', path, entries }
+}
+
+function removalMembers(
+  entries: Iterable<readonly [string, unknown]>,
+  target: RemovalTarget,
+): Array<readonly [string, unknown]> {
+  const members: Array<readonly [string, unknown]> = []
+  for (const entry of entries) {
+    const [key, value] = entry
+    if (globalFilePath(key) === undefined || !globalRemovalCovers(target, key)) continue
+    members.push([key, value])
+  }
+  return members
+}
+
+function notObservedRemoval(path: string): SigilError {
+  return new SigilError('precondition_failed', `read ${path} before removing it`, {
+    data: { reason: 'not_observed', path },
+  })
+}
+
 /**
  * The global layer over an already-open `grimoire_files` table.
  *
@@ -630,6 +702,18 @@ export class DomainGlobalStore implements GlobalStore {
         now: Date.now,
       })
       if (!plan.ok) refuseWrite(plan.error)
+      const prefix = skillPrefixOf(plan.value.key)
+      if (prefix !== undefined && this.#table.get(plan.value.key) === undefined) {
+        const count = removalMembers(this.#table.entries(), {
+          kind: 'skill',
+          name: prefix,
+          prefix,
+          manifest: `${prefix}SKILL.md`,
+        }).length
+        if (count >= GLOBAL_REMOVE_MAX_KEYS) {
+          refuseWrite(refusalForTooMany(plan.value.key, count))
+        }
+      }
       await this.#table.put(plan.value.key, plan.value.record)
       rememberFloor(this.#table, plan.value.key, plan.value.record.updatedAt)
       return toGlobalFile(plan.value.record)
@@ -647,6 +731,54 @@ export class DomainGlobalStore implements GlobalStore {
       const removed = await this.#table.delete(key)
       if (removed && record !== undefined) rememberFloor(this.#table, key, record.updatedAt)
       return removed
+    })
+  }
+
+  async removeUnit(path: string, guard?: RemovalGuard): Promise<void> {
+    const target = globalRemovalTarget(path)
+    if (target === undefined) refuseWrite({ kind: 'path_invalid', path, operation: 'remove' })
+    if (target.kind === 'file') {
+      if (guard === undefined) {
+        await this.remove(target.path)
+        return
+      }
+      const expected = guard.versions[target.path]
+      if (expected === undefined) throw notObservedRemoval(target.path)
+      await this.remove(target.path, expected)
+      return
+    }
+    await serializeOnTable(this.#table, async () => {
+      const members = removalMembers(this.#table.entries(), target)
+      if (members.length > GLOBAL_REMOVE_MAX_KEYS) {
+        throw new SigilError(
+          'path_invalid',
+          `skill ${target.name} has ${members.length} files, above the ${GLOBAL_REMOVE_MAX_KEYS}-file removal budget`,
+          { data: { reason: 'too_many_entries' } },
+        )
+      }
+      if (guard !== undefined) {
+        const present = new Map(members)
+        for (const [key, expected] of Object.entries(guard.versions)) {
+          if (globalFilePath(key) === undefined || !globalRemovalCovers(target, key)) continue
+          const raw = present.get(key)
+          if (raw === undefined) {
+            refuseWrite({ kind: 'stale_version', path: key, expected })
+          }
+          const record = globalRecord(raw)
+          if (record === undefined || String(record.updatedAt) !== expected) {
+            refuseWrite({ kind: 'stale_version', path: key, expected })
+          }
+        }
+        for (const [key] of members) {
+          if (!Object.hasOwn(guard.versions, key)) throw notObservedRemoval(key)
+        }
+      }
+      if (members.length === 0) return
+      await this.#table.deleteMany(members.map(([key]) => key))
+      for (const [key, raw] of members) {
+        const record = globalRecord(raw)
+        if (record !== undefined) rememberFloor(this.#table, key, record.updatedAt)
+      }
     })
   }
 }
@@ -726,6 +858,18 @@ export class MemoryGlobalStore implements GlobalStore {
       now: Date.now,
     })
     if (!plan.ok) refuseWrite(plan.error)
+    const prefix = skillPrefixOf(plan.value.key)
+    if (prefix !== undefined && !this.#files.has(plan.value.key)) {
+      const count = removalMembers(this.#files.entries(), {
+        kind: 'skill',
+        name: prefix,
+        prefix,
+        manifest: `${prefix}SKILL.md`,
+      }).length
+      if (count >= GLOBAL_REMOVE_MAX_KEYS) {
+        refuseWrite(refusalForTooMany(plan.value.key, count))
+      }
+    }
     this.#files.set(plan.value.key, plan.value.record)
     this.#remember(plan.value.key, plan.value.record.updatedAt)
     return toGlobalFile(plan.value.record)
@@ -741,6 +885,51 @@ export class MemoryGlobalStore implements GlobalStore {
     const removed = this.#files.delete(key)
     if (removed && record !== undefined) this.#remember(key, record.updatedAt)
     return removed
+  }
+
+  async removeUnit(path: string, guard?: RemovalGuard): Promise<void> {
+    const target = globalRemovalTarget(path)
+    if (target === undefined) refuseWrite({ kind: 'path_invalid', path, operation: 'remove' })
+    if (target.kind === 'file') {
+      if (guard === undefined) {
+        await this.remove(target.path)
+        return
+      }
+      const expected = guard.versions[target.path]
+      if (expected === undefined) throw notObservedRemoval(target.path)
+      await this.remove(target.path, expected)
+      return
+    }
+    const members = removalMembers(this.#files.entries(), target)
+    if (members.length > GLOBAL_REMOVE_MAX_KEYS) {
+      throw new SigilError(
+        'path_invalid',
+        `skill ${target.name} has ${members.length} files, above the ${GLOBAL_REMOVE_MAX_KEYS}-file removal budget`,
+        { data: { reason: 'too_many_entries' } },
+      )
+    }
+    if (guard !== undefined) {
+      const present = new Map(members)
+      for (const [key, expected] of Object.entries(guard.versions)) {
+        if (globalFilePath(key) === undefined || !globalRemovalCovers(target, key)) continue
+        const raw = present.get(key)
+        if (raw === undefined) {
+          refuseWrite({ kind: 'stale_version', path: key, expected })
+        }
+        const record = globalRecord(raw)
+        if (record === undefined || String(record.updatedAt) !== expected) {
+          refuseWrite({ kind: 'stale_version', path: key, expected })
+        }
+      }
+      for (const [key] of members) {
+        if (!Object.hasOwn(guard.versions, key)) throw notObservedRemoval(key)
+      }
+    }
+    for (const [key, raw] of members) {
+      const record = globalRecord(raw)
+      const removed = this.#files.delete(key)
+      if (removed && record !== undefined) this.#remember(key, record.updatedAt)
+    }
   }
 
   /** Remember one published stamp so a later incarnation cannot reuse it. */

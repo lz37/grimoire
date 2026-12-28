@@ -168,7 +168,7 @@ describe('job_ls destination slots', () => {
     })
     const held = await budget.acquire({ agent: 'child', node: 'other', service: 'hold' })
     const view = vi.fn<JobSource['view']>(async () => jobView())
-    const ctx = harness.context({ job: { list: vi.fn(), view, kill: vi.fn() } })
+    const ctx = harness.context({ job: { list: vi.fn(), view, get: vi.fn(), kill: vi.fn() } })
 
     const pending = jobList({ targets: ['node:alpha'] }, ctx)
     await Promise.resolve()
@@ -193,7 +193,7 @@ describe('job_ls destination slots', () => {
     })
     const held = await budget.acquire({ agent: 'child', node: 'other', service: 'hold' })
     const view = vi.fn<JobSource['view']>(async () => jobView())
-    const ctx = harness.context({ job: { list: vi.fn(), view, kill: vi.fn() } })
+    const ctx = harness.context({ job: { list: vi.fn(), view, get: vi.fn(), kill: vi.fn() } })
 
     const pending = jobList({ targets: ['node:alpha'] }, ctx)
     await Promise.resolve()
@@ -225,7 +225,7 @@ describe('job_ls destination slots', () => {
     })
     const held = await budget.acquire({ agent: 'child', node: 'other', service: 'hold' })
     const view = vi.fn<JobSource['view']>(async () => jobView())
-    const ctx = harness.context({ job: { list: vi.fn(), view, kill: vi.fn() } })
+    const ctx = harness.context({ job: { list: vi.fn(), view, get: vi.fn(), kill: vi.fn() } })
 
     const pending = jobList({ targets: ['ws:repo'] }, ctx)
     await Promise.resolve()
@@ -269,7 +269,7 @@ describe('job_ls destination slots', () => {
       await release.promise
       return []
     })
-    const ctx = harness.context({ job: { list, view: vi.fn(), kill: vi.fn() } })
+    const ctx = harness.context({ job: { list, view: vi.fn(), get: vi.fn(), kill: vi.fn() } })
 
     const pending = jobList({ targets: ['node:alpha', 'node:beta'] }, ctx)
     await both.promise

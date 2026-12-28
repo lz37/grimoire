@@ -36,7 +36,7 @@ tool = new Tool.Tool {
 
   parameters {
     ["target"] = Tool.target
-    ["path"] = Tool.string("Relative path for a ws target, absolute otherwise")
+    ["path"] = Tool.string("Relative path for a ws target, virtual for global, absolute for a node target")
     ["old_string"] = Tool.string("Exact literal text to replace")
     ["new_string"] = Tool.string("Replacement text")
     ["replace_all"] = Tool.boolean("Replace every match instead of requiring a unique one")

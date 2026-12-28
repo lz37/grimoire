@@ -1,8 +1,8 @@
-import { METHOD_JOB_KILL, METHOD_JOB_LIST } from 'sigil'
+import { METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST } from 'sigil'
 
 import { textProduced } from '#arcanist/render/text'
 
-import type { JobKillResult, JobListResult, ReadPage, RequestBinding } from 'sigil'
+import type { JobInfo, JobKillResult, JobListResult, ReadPage, RequestBinding } from 'sigil'
 
 import type { RpcPort } from '#arcanist/ports/types'
 import type { JobSource } from '#arcanist/sources/types'
@@ -48,6 +48,13 @@ export function jobSource(rpc: RpcPort): JobSource {
         binding,
       )
       return { jobs: result.jobs, total: result.total, page: result.page }
+    },
+
+    async get(input, binding) {
+      const job = await request<JobInfo>(rpc, input.node, METHOD_JOB_GET, { id: input.id }, binding)
+      const description = job.description ?? job.label
+      const detail = job.detail === undefined ? '' : ` (${job.detail})`
+      return textProduced(job, `${job.id} ${job.status}: ${description}${detail}`)
     },
 
     async kill(input, binding) {

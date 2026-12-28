@@ -1,4 +1,5 @@
 import { CoreError } from '#arcanist/domain/errors'
+import { globalFilePath, isGlobalDirectoryPath } from '#arcanist/domain/global'
 import { assertPathShape } from '#arcanist/domain/path'
 import {
   optionalBoolean,
@@ -37,10 +38,16 @@ function isGlobalDirectory(path: string): boolean {
 export const fsRead: Operation = async (args, ctx) => {
   if (args['target'] === 'result') return readStored(args, ctx)
   const selector = optionalStrings(args, 'selector')
+  if (ctx.bridge?.files !== undefined) assertSelector(READ_CAPABILITIES['read.text'], selector)
   if (ctx.target?.kind === 'global') {
     const path = globalPath(args)
-    const kind = programFs(ctx)?.read
-    if (kind === 'directory' || (kind === undefined && isGlobalDirectory(path))) {
+    const kind = ctx.bridge?.files === undefined ? programFs(ctx)?.read : 'file'
+    if (
+      kind === 'directory' ||
+      (kind === undefined &&
+        (isGlobalDirectory(path) ||
+          (globalFilePath(path) === undefined && isGlobalDirectoryPath(path))))
+    ) {
       assertSelector(READ_CAPABILITIES['global.list'], selector)
       return ctx.global.list(path, selector)
     }

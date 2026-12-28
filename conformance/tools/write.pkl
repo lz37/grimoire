@@ -28,7 +28,7 @@ tool = new Tool.Tool {
 
   parameters {
     ["target"] = Tool.target
-    ["path"] = Tool.string("Relative path for a ws target, absolute otherwise")
+    ["path"] = Tool.string("Relative path for a ws target, virtual for global, absolute for a node target")
     ["content"] = Tool.string("Full new UTF-8 file content")
   }
 
