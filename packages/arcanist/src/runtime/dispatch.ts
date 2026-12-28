@@ -337,7 +337,9 @@ export class Dispatch {
       const origin = this.origin
       if (adapter === 'shell.run' && this.#admitShell !== undefined && origin?.nodeId) {
         this.shell = this.#admitShell({ ...origin, nodeId: origin.nodeId }, args)
-        leaveShell = await this.shell.enter()
+        const turn = this.shell.enter()
+        // An uncontended call must reach the budget before admission can be sealed.
+        leaveShell = turn instanceof Promise ? await turn : turn
         this.check()
         this.shell.check()
       }

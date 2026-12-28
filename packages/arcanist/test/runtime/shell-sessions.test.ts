@@ -21,7 +21,7 @@ import { unusedWait } from '../support/wait.js'
 
 import type { RequestBinding, ShellRunResult } from 'sigil'
 
-import type { RuntimePorts, ShellLink } from '#arcanist/runtime/types'
+import type { Arcanist, RuntimePorts, ShellLink } from '#arcanist/runtime/types'
 import type { CallContext } from '#arcanist/tools/spec'
 
 interface Request {
@@ -191,6 +191,18 @@ function budget(): ProgramBudget {
 
 const node = 'node:alpha'
 const storedState = { workdir: '/srv/repo/src' }
+
+function programRunner(core: Arcanist, call: CallContext, limiter: ProgramBudget) {
+  const sdk = new ProgramSession(core)
+  const context = { ...call, program: { maxBytes: 1_024, budget: limiter } }
+  return (command: string, args: object = {}) =>
+    sdk.invoke(context, {
+      target: node,
+      handle: 0,
+      method: 'shell',
+      args: { command, ...args },
+    })
+}
 
 describe('foreground shell authority', () => {
   it('shares one resident route with Code Mode but does not lend it to a different Agent, fresh or job', async () => {
@@ -480,6 +492,55 @@ describe('foreground shell authority', () => {
       expect(h.requests).toEqual([])
     } finally {
       held.release()
+      limiter.close()
+    }
+  })
+
+  it.each(['fresh', 'legacy'] as const)(
+    'admits a no-queue %s shell call and withdraws the waiting call when sealed before yielding',
+    async (kind) => {
+      const h = fixture()
+      const args = kind === 'fresh' ? { fresh: true } : {}
+      if (kind === 'legacy') h.reconnect(2, false)
+      const limiter = budget()
+      const send = programRunner(h.core, h.call, limiter)
+      try {
+        const first = send('first', args)
+        const waiting = send('waiting', args)
+        limiter.sealAdmission()
+        const [admitted, withdrawn] = await Promise.all([first, waiting])
+        expect(admitted.isError).toBeUndefined()
+        expect(programValue(admitted)).toMatchObject({ stdout: 'done\r\n' })
+        expect(withdrawn.isError).toBe(true)
+        expect(withdrawn.value).toMatchObject({
+          code: 'cancelled',
+          data: { reason: 'closed', dispatched: false },
+        })
+        expect(h.requests.map(({ params }) => params.command)).toEqual(['first'])
+      } finally {
+        limiter.close()
+      }
+    },
+  )
+
+  it('admits the first resident same-lane shell and sends no later command after an immediate seal', async () => {
+    const h = fixture()
+    const limiter = budget()
+    const send = programRunner(h.core, h.call, limiter)
+    try {
+      const first = send('first')
+      const later = send('later')
+      limiter.sealAdmission()
+      const [admitted, refused] = await Promise.all([first, later])
+      expect(admitted.isError).toBeUndefined()
+      expect(programValue(admitted)).toMatchObject({ stdout: 'done\r\n' })
+      expect(refused.isError).toBe(true)
+      expect(refused.value).toMatchObject({
+        code: 'cancelled',
+        data: { reason: 'closed', dispatched: false },
+      })
+      expect(h.requests.map(({ params }) => params.command)).toEqual(['first'])
+    } finally {
       limiter.close()
     }
   })

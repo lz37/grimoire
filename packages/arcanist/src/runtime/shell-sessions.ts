@@ -191,42 +191,19 @@ export class ShellInvocation {
   }
 
   /** Keep waiting effects on the host, where the current Agent grant can be rechecked. */
-  async enter(): Promise<(() => void) | undefined> {
+  enter(): (() => void) | Promise<() => void> | undefined {
     const owner = this.#owner
     if (owner === undefined || !this.#retained || !this.#resident) return undefined
     const { target, nodeId, registration } = this.#origin
     const key = JSON.stringify([target, nodeId, registration, this.link?.generation])
     const pending = owner.lanes.get(key)
-    const queue = pending ?? new Set<() => void>()
-    if (pending === undefined) {
-      owner.lanes.set(key, queue)
-    } else {
-      if (queue.size >= MAX_WAITING_PER_SHELL) {
-        throw new CoreError('overloaded', 'too many commands waiting for this shell', {
-          dispatched: false,
-        })
-      }
-      await this.prepare((signal) => {
-        this.check()
-        const { promise, resolve, reject } = Promise.withResolvers<void>()
-        const turn = () => {
-          signal.removeEventListener('abort', cancel)
-          resolve()
-        }
-        const cancel = () => {
-          queue.delete(turn)
-          reject(
-            owner.stop.signal.aborted
-              ? revoked()
-              : new CoreError('cancelled', 'cancelled before dispatch', { dispatched: false }),
-          )
-        }
-        queue.add(turn)
-        signal.addEventListener('abort', cancel, { once: true })
-        return promise
+    if (pending !== undefined && pending.size >= MAX_WAITING_PER_SHELL) {
+      throw new CoreError('overloaded', 'too many commands waiting for this shell', {
+        dispatched: false,
       })
     }
-    return () => {
+    const queue = pending ?? new Set<() => void>()
+    const leave = () => {
       const next = queue.values().next()
       if (next.done) owner.lanes.delete(key)
       else {
@@ -234,6 +211,29 @@ export class ShellInvocation {
         next.value()
       }
     }
+    if (pending === undefined) {
+      owner.lanes.set(key, queue)
+      return leave
+    }
+    return this.prepare((signal) => {
+      this.check()
+      const { promise, resolve, reject } = Promise.withResolvers<void>()
+      const turn = () => {
+        signal.removeEventListener('abort', cancel)
+        resolve()
+      }
+      const cancel = () => {
+        queue.delete(turn)
+        reject(
+          owner.stop.signal.aborted
+            ? revoked()
+            : new CoreError('cancelled', 'cancelled before dispatch', { dispatched: false }),
+        )
+      }
+      queue.add(turn)
+      signal.addEventListener('abort', cancel, { once: true })
+      return promise
+    }).then(() => leave)
   }
 
   /** Spend the same command budget waiting for a slot and preparing the bridge. */
