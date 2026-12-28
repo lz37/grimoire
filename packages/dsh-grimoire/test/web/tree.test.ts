@@ -172,7 +172,7 @@ function makeWorld() {
     return root === '/' ? `/${raw}` : `${root}/${raw}`
   }
 
-  const rpc = {
+  const rpc: RpcPort = {
     async request<Result>(
       _node: string,
       method: string,

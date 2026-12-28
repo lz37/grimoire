@@ -41,8 +41,7 @@ export function verifyFilesChecks(evidence: ProgramEvidence): Check[] {
       programComplete(row.read) &&
       row.read.program.value === expected &&
       row.disk === expected &&
-      !
-      row.read.isError
+      !row.read.isError
     )
   })
   const longRow = losslessByPath.get('lossless/long-folded.txt')
@@ -58,7 +57,6 @@ export function verifyFilesChecks(evidence: ProgramEvidence): Check[] {
       typeof wideDisplay?.['text'] === 'string' &&
       wideDisplay['text'] !== wideRow?.read.program?.value &&
       wideRow?.read.program?.value === filesAlpha['lossless/wide.txt'] &&
-      
       filesAlpha['lossless/wide.txt']?.includes('↳') &&
       losslessByPath.get('lossless/empty.txt')?.read.program?.value === '' &&
       losslessByPath.get('lossless/crlf.txt')?.read.program?.value === 'first\r\nsecond\r\n' &&
@@ -76,7 +74,6 @@ export function verifyFilesChecks(evidence: ProgramEvidence): Check[] {
   checks.push([
     programLimit(b3.limitOnlyRead) &&
       typeof recordOf(b3.limitOnlyRead.value)?.['version'] === 'string' &&
-      
       b3.limitOnlyWrite.isError &&
       errorOf(b3.limitOnlyWrite)?.['code'] === 'precondition_failed' &&
       (reasonOf(b3.limitOnlyWrite) === 'not_observed' ||
@@ -187,29 +184,24 @@ export function verifyFilesChecks(evidence: ProgramEvidence): Check[] {
   const guarded = b3.guarded
   const updatedContent = 'one\r\n三↳\nno-tail'
   checks.push([
-    !
-    guarded.create.isError &&
+    !guarded.create.isError &&
       guarded.create.program === undefined &&
       guarded.diskCreate === 'one\r\n二↳\nno-tail' &&
       typeof recordOf(guarded.create.value)?.['version'] === 'string' &&
-      
       guarded.createExisting.isError &&
       errorOf(guarded.createExisting)?.['code'] === 'precondition_failed' &&
       reasonOf(guarded.createExisting) === 'already_exists' &&
       guarded.diskAfterExisting === 'seed\n' &&
       programComplete(guarded.readCreated) &&
-      !
-      guarded.edit.isError &&
+      !guarded.edit.isError &&
       guarded.edit.program === undefined &&
       recordOf(guarded.edit.value)?.['replacements'] === 1 &&
       guarded.diskEdit === updatedContent &&
-      
       guarded.staleEdit.isError &&
       errorOf(guarded.staleEdit)?.['code'] === 'precondition_failed' &&
       reasonOf(guarded.staleEdit) === 'stale_version' &&
       guarded.diskAfterStaleEdit === updatedContent &&
       programComplete(guarded.rereadCreated) &&
-      
       guarded.staleAfterReread.isError &&
       errorOf(guarded.staleAfterReread)?.['code'] === 'precondition_failed' &&
       reasonOf(guarded.staleAfterReread) === 'stale_version' &&
@@ -223,20 +215,16 @@ export function verifyFilesChecks(evidence: ProgramEvidence): Check[] {
     )}`,
   ])
   checks.push([
-    
     guarded.omittedVersion.isError &&
       guarded.diskAfterOmitted === 'seed\n' &&
-      
       guarded.crossAgent.isError &&
       errorOf(guarded.crossAgent)?.['code'] === 'precondition_failed' &&
       (reasonOf(guarded.crossAgent) === 'not_observed' ||
         reasonOf(guarded.crossAgent) === 'stale_version') &&
       guarded.diskAfterCrossAgent === 'seed\n' &&
       programComplete(guarded.ownReadAfterCross) &&
-      !
-      guarded.ownWriteAfterCross.isError &&
+      !guarded.ownWriteAfterCross.isError &&
       guarded.diskAfterOwnWrite === 'cross-agent\n' &&
-      
       guarded.crossTarget.isError &&
       errorOf(guarded.crossTarget)?.['code'] === 'precondition_failed' &&
       guarded.diskBetaBefore === programFilesFor('beta')['alias-a/same.mjs'] &&
@@ -251,35 +239,24 @@ export function verifyFilesChecks(evidence: ProgramEvidence): Check[] {
     )}`,
   ])
   checks.push([
-    !
-    guarded.deleteWithoutVersion.isError &&
-      !
-      guarded.diskAfterDeleteExists &&
-      
+    !guarded.deleteWithoutVersion.isError &&
+      !guarded.diskAfterDeleteExists &&
       guarded.writeAfterDelete.isError &&
       errorOf(guarded.writeAfterDelete)?.['code'] === 'precondition_failed' &&
-      !
-      guarded.diskAfterDeleteWriteExists &&
-      
+      !guarded.diskAfterDeleteWriteExists &&
       guarded.readFailure.isError &&
       errorOf(guarded.readFailure)?.['code'] === 'path_invalid' &&
-      
       guarded.corruptNullWrite.isError &&
       errorOf(guarded.corruptNullWrite)?.['code'] === 'precondition_failed' &&
       reasonOf(guarded.corruptNullWrite) === 'already_exists' &&
-      
       guarded.corruptVersionWrite.isError &&
       errorOf(guarded.corruptVersionWrite)?.['code'] === 'precondition_failed' &&
       guarded.diskBinaryAfter === BINARY_BYTES.toString('base64') &&
-      
       guarded.outOfBoundsRead.isError &&
       (errorOf(guarded.outOfBoundsRead)?.['code'] === 'path_invalid' ||
         errorOf(guarded.outOfBoundsRead)?.['code'] === 'target_denied') &&
-      
       guarded.outOfBoundsWrite.isError &&
-      !
-      guarded.escapeExists &&
-      
+      !guarded.escapeExists &&
       guarded.searchProofWrite.isError &&
       errorOf(guarded.searchProofWrite)?.['code'] === 'precondition_failed' &&
       reasonOf(guarded.searchProofWrite) === 'already_exists' &&

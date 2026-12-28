@@ -26,7 +26,8 @@ steps {
   ["oxlint"] = new Step {
     glob = List("**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.mts", "**/*.cts")
     check = "pnpm exec oxlint {{files}}"
-    fix = "pnpm exec oxlint --fix {{files}}"
+    // Removing a redundant assertion can leave its type import unused.
+    fix = "pnpm exec oxlint --fix {{files}} && \(check)"
   }
 
   ["oxfmt"] = new Step {

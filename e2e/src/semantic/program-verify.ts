@@ -57,10 +57,8 @@ export function verifySemanticPrograms(evidence: ProgramEvidence | undefined): C
       programComplete(drift.secondRightRead) &&
       drift.secondRightRead.program.value === DRIFT_FILES.rightChanged &&
       drift.diskInitial !== drift.diskEdited &&
-      !
-      drift.mutatedRightWrite.isError &&
-      !
-      drift.initialWrite.isError &&
+      !drift.mutatedRightWrite.isError &&
+      !drift.initialWrite.isError &&
       drift.initialWrite.program === undefined &&
       drift.diskInitial === initialExpected &&
       drift.diskAlphaRightDecoy === DRIFT_DECOYS.rightOnAlpha &&
@@ -68,19 +66,16 @@ export function verifySemanticPrograms(evidence: ProgramEvidence | undefined): C
     `drift reads both permitted workspaces' complete inputs and writes the exact independent diff: initial=${JSON.stringify(drift.diskInitial)} expected=${JSON.stringify(initialExpected)}`,
   ])
   checks.push([
-    !
-    drift.editedWrite.isError &&
+    !drift.editedWrite.isError &&
       drift.editedWrite.program === undefined &&
       drift.diskEdited === changedExpected &&
-      
       drift.staleWrite.isError &&
       errorOf(drift.staleWrite)?.['code'] === 'precondition_failed' &&
       reasonOf(drift.staleWrite) === 'stale_version' &&
       drift.diskAfterStale === changedExpected &&
       programComplete(drift.emptyLeftRead) &&
       programComplete(drift.emptyRightRead) &&
-      !
-      drift.emptyWrite.isError &&
+      !drift.emptyWrite.isError &&
       drift.diskEmpty === emptyExpected &&
       drift.diskEmpty !== null &&
       drift.diskEmpty.includes('"onlyLeft":[]') &&
@@ -167,8 +162,7 @@ export function verifySemanticPrograms(evidence: ProgramEvidence | undefined): C
       ) &&
       evidence.impact.workspaceSymbolsDelta === 2 &&
       programLimit(evidence.impact.limitReferences) &&
-      !
-      evidence.impact.limitReferences.isError,
+      !evidence.impact.limitReferences.isError,
     `LSP symbols aggregate all servers and a workspace query, and the tiny budget is a visible limit without error: ${JSON.stringify(
       {
         symbolsStatus: evidence.impact.symbols.program?.status,
@@ -304,8 +298,7 @@ export function verifySemanticPrograms(evidence: ProgramEvidence | undefined): C
       largeSummary['parts'] !== undefined &&
       evidence.b2.mcp.largeTraceCalls === 1 &&
       programLimit(evidence.impact.limitMcp) &&
-      !
-      evidence.impact.limitMcp.isError &&
+      !evidence.impact.limitMcp.isError &&
       evidence.impact.normalMcp.program === undefined &&
       displayOwnerValue(evidence.impact.normalMcp) === OWNERS_ALPHA[alphaFirstContent.trim()],
     `MCP program data keeps the raw structured answer and business error while display may spill and limit stays visible: ${JSON.stringify(

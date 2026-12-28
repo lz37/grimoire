@@ -27,16 +27,13 @@ export function verifyRuntimeChecks(evidence: ProgramEvidence, expectedRefCount:
   )
   const leaked = JSON.stringify(evidence).includes(INVISIBLE_SECRET)
   checks.push([
-    
     invisibleDenied.isError &&
       errorOf(invisibleDenied)?.['code'] === 'target_denied' &&
       invisibleDenied.program === undefined &&
       impact.invisibleMcpBefore === impact.invisibleMcpAfter &&
-      
       revokedRead.isError &&
       errorOf(revokedRead)?.['code'] === 'target_denied' &&
       revokedRead.program === undefined &&
-      
       revokedMcp.isError &&
       errorOf(revokedMcp)?.['code'] === 'target_denied' &&
       revokedMcp.program === undefined &&
@@ -71,10 +68,8 @@ export function verifyRuntimeChecks(evidence: ProgramEvidence, expectedRefCount:
       shared.bytes > 0 &&
       shared.running === 0 &&
       shared.queued === 0 &&
-      !
-      shared.timedOut &&
-      !
-      shared.aborted &&
+      !shared.timedOut &&
+      !shared.aborted &&
       programAgent !== undefined &&
       programAgent.calls > 0 &&
       programAgent.bytes > 0 &&
@@ -87,13 +82,10 @@ export function verifyRuntimeChecks(evidence: ProgramEvidence, expectedRefCount:
       serviceRows.every(([, row]) => row.calls > 0) &&
       serviceRows.some(([, row]) => row.bytes > 0) &&
       serviceCallSum === shared.calls &&
-      !
-      maxCalls.first.isError &&
+      !maxCalls.first.isError &&
       programComplete(maxCalls.first) &&
-      !
-      maxCalls.second.isError &&
+      !maxCalls.second.isError &&
       programComplete(maxCalls.second) &&
-      
       maxCalls.third.isError &&
       errorOf(maxCalls.third)?.['code'] === 'overloaded' &&
       reasonOf(maxCalls.third) === 'calls' &&
@@ -103,19 +95,15 @@ export function verifyRuntimeChecks(evidence: ProgramEvidence, expectedRefCount:
       maxCalls.snapshot.rejected === 1 &&
       maxCalls.snapshot.agents['program']?.calls === 2 &&
       maxCalls.snapshot.nodes['sem-a']?.calls === 2 &&
-      !
-      bytes.first.isError &&
+      !bytes.first.isError &&
       programLimit(bytes.first, 'total_bytes') &&
       typeof recordOf(bytes.first.value)?.['version'] === 'string' &&
-      
       bytes.second.isError &&
       errorOf(bytes.second)?.['code'] === 'overloaded' &&
       reasonOf(bytes.second) === 'bytes' &&
-      
       bytes.write.isError &&
       errorOf(bytes.write)?.['code'] === 'precondition_failed' &&
       (reasonOf(bytes.write) === 'not_observed' || reasonOf(bytes.write) === 'stale_version') &&
-      
       bytes.ordinaryWrite.isError &&
       errorOf(bytes.ordinaryWrite)?.['code'] === 'precondition_failed' &&
       reasonOf(bytes.ordinaryWrite) === 'not_observed' &&

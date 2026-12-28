@@ -6,12 +6,12 @@ Use `glob` when you want names, `grep` when you want text.
 
 ## Common fields
 
-| Field      | Notes                                                                                  |
-| ---------- | -------------------------------------------------------------------------------------- |
-| `target`   | `node:<node>` or `ws:<workspace>`. Omit to use this Agent's default target.            |
+| Field      | Notes                                                                                                                       |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `target`   | `node:<node>` or `ws:<workspace>`. Omit to use this Agent's default target.                                                 |
 | `path`     | Optional. The root to walk: relative for `ws:`, absolute for `node:`. Omitting it uses the target's safe default directory. |
-| `pattern`  | Required. A glob for `glob`; a Rust regular expression for `grep`.                     |
-| `selector` | Line ranges over the rendered document. Default `["folded:1-2000"]`; `raw` drops `N:`. |
+| `pattern`  | Required. A glob for `glob`; a Rust regular expression for `grep`.                                                          |
+| `selector` | Line ranges over the rendered document. Default `["folded:1-2000"]`; `raw` drops `N:`.                                      |
 
 `path` follows the file path rules (`docs/files.md`): relative and inside the workspace root for a `ws:` target, absolute for a `node:` target. The root must exist. A wildcard in `path` is a literal path character, and a path that contains one is usually just not found. Every path in a result uses the same spelling: the node's native absolute path for `node:`, and the path relative to the workspace root for `ws:` — not relative to the searched subdirectory. The `global` target is not accepted, because the global layer is not a filesystem to walk.
 

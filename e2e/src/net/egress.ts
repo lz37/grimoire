@@ -457,7 +457,7 @@ const egressCase = async (test: Case): Promise<void> => {
     record(
       checks,
       'isolation.a-counter-ready',
-      
+
       readyInfoA.counter && !readyInfoB.counter,
       'A private arrival counter ready inside its namespace; B has only the marker server',
     )
@@ -584,9 +584,7 @@ const egressCase = async (test: Case): Promise<void> => {
       'global-call.controlled-server-reached',
       globalCalls.length === 1 &&
         globalCalls[0]?.tool === 'reject' &&
-        
         globalCalls[0]?.valid &&
-        
         globalCalls[0]?.auth &&
         globalReceipts.every((receipt) => receipt.valid && receipt.auth),
       `receipts=${JSON.stringify(globalReceipts)}`,
