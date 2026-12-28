@@ -43,6 +43,15 @@ pub(crate) enum Input {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
+  // An executor built without this policy must reject the new launch handshake.
+  #[cfg_attr(
+    all(
+      target_os = "linux",
+      target_arch = "x86_64",
+      target_pointer_width = "64"
+    ),
+    serde(rename = "confined_init")
+  )]
   Init,
   Run,
   Reply,

@@ -51,12 +51,17 @@ describe('Kernel isolation platform', () => {
         '--unshare-user',
         '--new-session',
         '--die-with-parent',
-        '--disable-userns',
         '--clearenv',
         '--cap-drop',
         'ALL',
       ]),
     )
+    if (process.arch === 'x64') {
+      expect(args).not.toContain('--disable-userns')
+      expect(args).not.toContain('--proc')
+    } else {
+      expect(args).toEqual(expect.arrayContaining(['--disable-userns', '--proc', '/proc']))
+    }
     expect(args).not.toContain('--share-net')
     expect(args).not.toContain('--bind')
     expect(args).not.toContain('--bind-try')
@@ -88,7 +93,7 @@ describe('Kernel isolation platform', () => {
     expect(setenv).toEqual([['FAMILIAR_MEMORY_BYTES', String(memoryBytes)]])
   })
 
-  it('denies a readable host file, inherited credential and a reachable listener to the same confined process profile', async () => {
+  it('isolates the filesystem, environment and network from reachable host resources', async () => {
     const { command } = resolved(64 * 1024 * 1024)
     const bash = realpathSync('/bin/bash')
     const libs = inspectLibraries(bash, process.env.PATH ?? '')
@@ -106,20 +111,20 @@ describe('Kernel isolation platform', () => {
       if (!address || typeof address === 'string') throw new Error('missing listen port')
       const probe = [
         '-c',
-        `[[ -r $1 ]] && printf file; [[ -n $PROBE ]] && printf env; if { : >/dev/tcp/127.0.0.1/$2; } 2>/dev/null; then printf net; fi; printf end`,
+        `[[ -r $1 ]] && printf file; [[ -n $PROBE ]] && printf env; if { : >/dev/tcp/127.0.0.1/$2; } 2>/dev/null; then printf net; fi; [[ -r /proc/self/status ]] && printf proc; printf end`,
         'probe',
         file,
         String(address.port),
       ]
       const options = { env: { PROBE: 'visible' }, encoding: 'utf8', timeout: 3000 } as const
-      expect(spawnSync(bash, probe, options).stdout).toBe('fileenvnetend')
+      expect(spawnSync(bash, probe, options).stdout).toBe('fileenvnetprocend')
       const sandboxed = spawnSync(
         command,
         [...bwrapArguments(bash, libs.libraries, 64 * 1024 * 1024), ...probe],
         options,
       )
       expect(sandboxed.status, sandboxed.stderr).toBe(0)
-      expect(sandboxed.stdout).toBe('end')
+      expect(sandboxed.stdout).toBe(process.arch === 'x64' ? 'end' : 'procend')
     } finally {
       server.close()
       rmSync(root, { recursive: true, force: true })

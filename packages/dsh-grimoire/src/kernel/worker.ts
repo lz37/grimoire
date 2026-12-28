@@ -3,7 +3,11 @@ import { spawn } from 'node:child_process'
 import { CoreError, PROGRAM_METHODS } from 'arcanist'
 
 import { LineReader, parseFrame, StderrTail } from '#dsh-grimoire/kernel/frames'
-import { MAX_MESSAGE_BYTES, resolveIsolation } from '#dsh-grimoire/kernel/platform'
+import {
+  MAX_MESSAGE_BYTES,
+  REQUIRE_GUEST_SECCOMP,
+  resolveIsolation,
+} from '#dsh-grimoire/kernel/platform'
 
 import type { ChildProcess } from 'node:child_process'
 
@@ -55,6 +59,10 @@ interface ActiveRun {
 }
 
 const FRAME_FAILURE = 'Incoming worker message exceeds the 16 MiB frame limit'
+const CONFINEMENT_PROOF = Buffer.from('{"kind":"confined","policy":"linux-x86_64-v1"}')
+const CONFINEMENT_TIMEOUT = 5_000
+const CONFINEMENT_BUDGET_EXPIRED =
+  'Run budget expired before required guest confinement was confirmed'
 
 function describeError(error: unknown): string {
   if (error instanceof Error) return error.message
@@ -90,9 +98,9 @@ function exitDescription(code: number | null, signal: string | null, stderr: str
  *
  * The process is created already confined by bubblewrap with an empty mount
  * namespace, no network, no inherited environment, and only the executor plus
- * its shared libraries. Each `run` exchanges bounded NDJSON frames with that
- * process, forwarding worker call requests to the trusted callback and replying
- * with its result or typed error.
+ * its shared libraries. On Linux x86_64 the executor must also confirm its
+ * syscall policy before any guest code is sent. Each `run` exchanges bounded
+ * NDJSON frames and forwards calls through the trusted callback.
  */
 export class KernelWorker {
   readonly #onExit: (reason: string) => void
@@ -103,6 +111,10 @@ export class KernelWorker {
   #spawnFailure?: string
   readonly #stderr = new StderrTail()
   readonly #lines = new LineReader(MAX_MESSAGE_BYTES)
+  #startup?: {
+    readonly timer: NodeJS.Timeout
+    run?: { readonly line: string; readonly deadline: number }
+  }
   #runSequence = 0
   #active?: ActiveRun
   #dead = false
@@ -148,9 +160,16 @@ export class KernelWorker {
     }
     this.#child = child
     this.#attach(child)
+    if (REQUIRE_GUEST_SECCOMP) {
+      this.#startup = {
+        timer: setTimeout(() => {
+          this.#crash('Timed out waiting for required guest confinement')
+        }, CONFINEMENT_TIMEOUT),
+      }
+    }
 
     const init = JSON.stringify({
-      kind: 'init',
+      kind: REQUIRE_GUEST_SECCOMP ? 'confined_init' : 'init',
       methods,
       concurrency: this.#concurrency,
     })
@@ -221,10 +240,13 @@ export class KernelWorker {
       return failure('bad_frame', 'Run message exceeds the 16 MiB frame limit', false)
 
     const { promise, resolve } = Promise.withResolvers<KernelReply>()
+    const startup = this.#startup
+    if (startup !== undefined) startup.run = { line, deadline: performance.now() + timeoutMs }
     let active: ActiveRun
     const timer = setTimeout(
       () => {
-        this.#fail(active, 'Code Mode script timed out', true, true, 'code_mode_timeout')
+        if (this.#startup !== undefined) this.#crash(CONFINEMENT_BUDGET_EXPIRED)
+        else this.#fail(active, 'Code Mode script timed out', true, true, 'code_mode_timeout')
       },
       Math.min(timeoutMs, 2_147_483_647),
     )
@@ -248,9 +270,7 @@ export class KernelWorker {
     this.#active = active
     signal.addEventListener('abort', active.abort, { once: true })
 
-    const rejected = this.#sendLine(line)
-    if (rejected !== undefined)
-      this.#fail(active, `Code Mode transport failure: ${rejected}`, true, true)
+    if (startup === undefined) this.#sendRun(active, line)
     return promise
   }
 
@@ -289,6 +309,12 @@ export class KernelWorker {
     })
   }
 
+  #sendRun(active: ActiveRun, line: string): void {
+    const rejected = this.#sendLine(line)
+    if (rejected !== undefined)
+      this.#fail(active, `Code Mode transport failure: ${rejected}`, true, true)
+  }
+
   #sendLine(line: string): string | undefined {
     const child = this.#child
     if (child === undefined || child.stdin === null) return 'worker stdin is not available'
@@ -311,7 +337,22 @@ export class KernelWorker {
   }
 
   #onLine(line: Buffer): boolean {
+    const startup = this.#startup
+    if (startup !== undefined && !line.equals(CONFINEMENT_PROOF)) {
+      this.#crash('Worker did not confirm required guest confinement')
+      return false
+    }
+    if (startup?.run !== undefined && performance.now() >= startup.run.deadline) {
+      this.#crash(CONFINEMENT_BUDGET_EXPIRED)
+      return false
+    }
     this.#sawMessage = true
+    if (startup !== undefined) {
+      this.#clearStartup()
+      const active = this.#active
+      if (active !== undefined && startup.run !== undefined) this.#sendRun(active, startup.run.line)
+      return !this.#dead
+    }
     const parsed = parseFrame(line, this.#concurrency)
     if (!parsed.ok) {
       this.#crash(parsed.reason)
@@ -604,10 +645,20 @@ export class KernelWorker {
   #crash(reason: string): void {
     if (this.#dead || this.#closed || this.#suppressExit) return
     this.#dead = true
+    if (this.#startup !== undefined)
+      this.#unavailable = `Code Mode isolation unavailable: ${reason}`
     const active = this.#active
-    if (active !== undefined && !active.finished) this.#fail(active, reason, false, false)
+    const message = this.#unavailable ?? reason
+    if (active !== undefined && !active.finished)
+      this.#fail(
+        active,
+        message,
+        false,
+        false,
+        this.#unavailable === undefined ? 'code_mode_crash' : 'code_mode_unavailable',
+      )
     if (!this.#closed && !this.#suppressExit && this.#spawnFailure === undefined)
-      this.#notifyExit(reason)
+      this.#notifyExit(message)
     this.#killChild()
   }
 
@@ -640,20 +691,20 @@ export class KernelWorker {
     const stderr = this.#stderr.text()
     this.#stderr.clear()
     const description = exitDescription(code, signal, stderr)
-    const isolationFailure = stderr.includes('bwrap:') || this.#spawnFailure !== undefined
+    const isolationFailure =
+      this.#startup !== undefined || stderr.includes('bwrap:') || this.#spawnFailure !== undefined
+    this.#clearStartup()
     if (!this.#sawMessage && isolationFailure)
-      this.#unavailable = `Code Mode isolation unavailable: ${stderr || description}`
+      this.#unavailable ??= `Code Mode isolation unavailable: ${stderr || description}`
     const active = this.#active
-    if (active !== undefined && !active.finished) {
-      const unavailable = isolationFailure && !this.#sawMessage
+    if (active !== undefined && !active.finished)
       this.#fail(
         active,
-        unavailable ? `Code Mode isolation unavailable: ${stderr || description}` : description,
+        this.#unavailable ?? description,
         false,
         false,
-        unavailable ? 'code_mode_unavailable' : 'code_mode_crash',
+        this.#unavailable === undefined ? 'code_mode_crash' : 'code_mode_unavailable',
       )
-    }
     if (!this.#closed && !this.#suppressExit && this.#spawnFailure === undefined)
       this.#notifyExit(description)
   }
@@ -664,7 +715,13 @@ export class KernelWorker {
     this.#onExit(reason)
   }
 
+  #clearStartup(): void {
+    clearTimeout(this.#startup?.timer)
+    this.#startup = undefined
+  }
+
   #killChild(): void {
+    this.#clearStartup()
     this.#lines.clear()
     const child = this.#child
     if (child === undefined) return

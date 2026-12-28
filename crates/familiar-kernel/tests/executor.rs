@@ -31,13 +31,21 @@ impl Worker {
       released: Vec::new(),
       child,
     };
+    let confined = cfg!(all(target_arch = "x86_64", target_pointer_width = "64"));
     worker.send(json!({
-      "kind": "init", "concurrency": concurrency,
+      "kind": if confined { "confined_init" } else { "init" },
+      "concurrency": concurrency,
       "methods": {
         "ws": ["shell", "fs.readFile", "mcp_tool_call", "tools", "describe"],
         "node": ["shell"], "global": ["mcp_tool_call"], "result": ["read"],
       },
     }));
+    if confined {
+      assert_eq!(
+        worker.next_frame(),
+        json!({"kind": "confined", "policy": "linux-x86_64-v1"})
+      );
+    }
     worker
   }
 

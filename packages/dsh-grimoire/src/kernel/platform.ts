@@ -6,6 +6,9 @@ import { fileURLToPath } from 'node:url'
 /** Largest NDJSON frame in either direction, excluding its newline. */
 export const MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 
+/** The launch profile whose executor must confirm its own syscall confinement. */
+export const REQUIRE_GUEST_SECCOMP = process.platform === 'linux' && process.arch === 'x64'
+
 export type LibraryResolution =
   | { readonly ok: true; readonly libraries: readonly string[] }
   | { readonly ok: false; readonly reason: string }
@@ -147,8 +150,8 @@ function sidecarLibraries(binary: string): LibraryResolution | undefined {
 /**
  * The bubblewrap invocation for one worker: an empty root carrying only the
  * trusted executor and the shared libraries its loader needs, plus virtual
- * /proc, /dev, and /tmp. No host directory, network namespace, capability, or
- * inherited environment is available.
+ * /dev and /tmp (and a private /proc only on the legacy profile). No host
+ * directory, network namespace, capability, or inherited environment is available.
  */
 export function bwrapArguments(
   binary: string,
@@ -160,12 +163,9 @@ export function bwrapArguments(
     '--unshare-user',
     '--new-session',
     '--die-with-parent',
-    '--disable-userns',
     '--cap-drop',
     'ALL',
     '--clearenv',
-    '--proc',
-    '/proc',
     '--dev',
     '/dev',
     '--tmpfs',
@@ -174,6 +174,9 @@ export function bwrapArguments(
     'FAMILIAR_MEMORY_BYTES',
     String(memoryBytes),
   ]
+  // x86_64 requires executor seccomp instead of a writable namespace sysctl.
+  // Do not mount a guest /proc on that profile.
+  if (!REQUIRE_GUEST_SECCOMP) args.push('--disable-userns', '--proc', '/proc')
   for (const library of libraries) {
     const source = realpathSync(library)
     args.push('--ro-bind', source, library)

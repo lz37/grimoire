@@ -1,4 +1,6 @@
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 
 import { CoreError } from 'arcanist'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -57,6 +59,15 @@ function childrenOf(ppid: number): { pid: number; cmdline: string }[] {
   return rows
 }
 
+function kernelDescendant(ppid: number): number | undefined {
+  for (const child of childrenOf(ppid)) {
+    if (child.cmdline === '/kernel\0') return child.pid
+    const nested = kernelDescendant(child.pid)
+    if (nested !== undefined) return nested
+  }
+  return undefined
+}
+
 async function waitFor<T>(probe: () => T | undefined, timeout = 3000): Promise<T> {
   const deadline = Date.now() + timeout
   for (;;) {
@@ -70,7 +81,8 @@ async function waitFor<T>(probe: () => T | undefined, timeout = 3000): Promise<T
 
 describe('KernelWorker', () => {
   it('runs code in the isolated process, forwards calls, and persists state across runs', async () => {
-    const { worker } = makeWorker()
+    const memory = 67_108_864 + 3141
+    const { worker } = makeWorker(memory)
     const calls: ProgramRequest[] = []
     const reply = await worker.run(
       `const demo = target("ws:demo")
@@ -94,6 +106,25 @@ return { text, ok: true }`,
     expect(Number.isSafeInteger(handle)).toBe(true)
     expect(handle).toBeGreaterThan(0)
     expect(reply).toEqual({ value: { text: 'hello', ok: true }, pending: 0, failed: 0 })
+
+    if (process.arch === 'x64') {
+      const launcher = childrenOf(process.pid).find(
+        (row) => row.cmdline.includes('bwrap') && row.cmdline.includes(String(memory)),
+      )
+      if (launcher === undefined) throw new Error('missing live bubblewrap launcher')
+      const executor = kernelDescendant(launcher.pid)
+      if (executor === undefined) throw new Error('missing live confined executor')
+      const launcherStatus = readFileSync(`/proc/${launcher.pid}/status`, 'utf8')
+      const guestStatus = readFileSync(`/proc/${executor}/status`, 'utf8')
+      const filters = /^Seccomp_filters:\s+(\d+)$/mu
+      expect(guestStatus).toMatch(/^NoNewPrivs:\s+1$/mu)
+      expect(guestStatus).toMatch(/^Seccomp:\s+2$/mu)
+      expect(guestStatus).toMatch(/^CapEff:\s+0+$/mu)
+      // OCI may already apply a filter to the launcher. The executor must add its own.
+      expect(Number(filters.exec(guestStatus)?.[1])).toBeGreaterThan(
+        Number(filters.exec(launcherStatus)?.[1]),
+      )
+    }
 
     const second = await worker.run('return { text }', 5000, signal(), async () => null)
     expect(second).toEqual({ value: { text: 'hello' }, pending: 0, failed: 0 })
@@ -435,6 +466,42 @@ return 3`,
       process.env.PATH = previous
     }
   })
+
+  if (process.arch === 'x64') {
+    it.each(['missing', 'unexpected'])(
+      'refuses %s startup proof without sending source',
+      async (proof) => {
+        // This launcher fixture never runs an executor. Only the startup handshake is under test.
+        const dir = mkdtempSync(path.join(tmpdir(), 'kernel-unconfirmed-'))
+        const launcher = path.join(dir, 'bwrap')
+        const previous = process.env.PATH
+        try {
+          writeFileSync(
+            launcher,
+            `#!/bin/bash
+IFS= read -r init || exit 1
+: > "$0.started"
+if IFS= read -r -t 0.2 line; then printf '%s\\n' "$line" > "$0.input"; fi
+${proof === 'unexpected' ? `printf '%s\\n' '{"kind":"done","run":1,"value":1}'` : 'exit 1'}
+`,
+            { mode: 0o700 },
+          )
+          process.env.PATH = `${dir}${path.delimiter}${previous ?? ''}`
+          const { worker } = makeWorker()
+          const invoke = vi.fn(async () => null)
+          const reply = await worker.run('return 1', 2000, signal(), invoke)
+          expect(reply).toMatchObject({ fatal: true, error: { code: 'code_mode_unavailable' } })
+          expect(invoke).not.toHaveBeenCalled()
+          await worker.terminated
+          expect(existsSync(`${launcher}.started`)).toBe(true)
+          expect(existsSync(`${launcher}.input`)).toBe(false)
+        } finally {
+          process.env.PATH = previous
+          rmSync(dir, { recursive: true, force: true })
+        }
+      },
+    )
+  }
 
   it('accepts a large reply below 16 MiB and rejects one above the limit', async () => {
     const { worker } = makeWorker(256 * 1024 * 1024)
