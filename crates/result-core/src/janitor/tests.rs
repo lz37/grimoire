@@ -25,6 +25,7 @@ fn record(store: &Store<crate::test_support::MemStorage>, key: &Key, closed: boo
       &Record::End {
         t,
         reason: EndReason::SourceEnd,
+        submission: None,
       },
     )
     .expect("end");

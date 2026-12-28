@@ -43,7 +43,12 @@ fn records(harness: &Harness, stream: &Stream<MemStorage>) -> Vec<Record> {
 fn a_result_inside_its_budget_never_becomes_a_file() {
   let harness = Harness::open(Limits::default());
   let store = Arc::clone(&harness.store);
-  let stream = Stream::foreground(Arc::clone(&store), None, 4096);
+  let stream = Stream::foreground_submitted(
+    Arc::clone(&store),
+    Some("owner".to_string()),
+    4096,
+    Some("0123456789abcdef0123456789abcdef".to_string()),
+  );
   stream.write(Channel::Stdout, b"one\ntwo\n");
   stream.write(Channel::Stderr, b"warn\n");
   assert_eq!(stream.id(), None, "no id before the file exists");
@@ -53,10 +58,74 @@ fn a_result_inside_its_budget_never_becomes_a_file() {
   assert_eq!(facts.incomplete_reason, None);
   assert_eq!(facts.total_lines, 3);
   assert!(facts.bytes_kept > 0, "the buffered records are the result");
-  assert!(store.list(None).expect("list").is_empty(), "no file at all");
+  assert!(store.scan().expect("scan").is_empty(), "no file at all");
   let tail = stream.tail();
   assert_eq!(tail.stdout, "one\ntwo");
   assert_eq!(tail.stderr, "warn");
+}
+
+#[test]
+fn interrupted_inline_output_is_readable_only_by_its_original_owner() {
+  let harness = Harness::open(Limits::default());
+  let stream = Stream::foreground_submitted(
+    Arc::clone(&harness.store),
+    Some("owner".to_string()),
+    4096,
+    Some("0123456789abcdef0123456789abcdef".to_string()),
+  );
+  stream.write(Channel::Stdout, b"ready\n");
+  stream.write(Channel::Stderr, b"unfinished diagnostic");
+  let facts = stream.finish_retained(EndReason::Disconnect);
+  assert!(!facts.source_complete);
+  assert_eq!(facts.incomplete_reason, Some(IncompleteReason::Disconnect));
+  let id = stream
+    .id()
+    .expect("partial output gets an id even below the inline limit");
+  assert!(harness.store.resolve(Some("other-agent"), &id).is_err());
+  let key = harness.store.resolve(Some("owner"), &id).unwrap();
+  let page = harness.store.page(&key, &["raw".to_string()]).unwrap();
+  assert!(page.closed);
+  assert_eq!(page.text, "ready\nunfinished diagnostic");
+  stream.finish_retained(EndReason::Disconnect);
+  let reopened = harness.reopen();
+  let files = reopened.list(Some("owner")).unwrap();
+  assert_eq!(files.len(), 1);
+  assert_eq!(files[0].id, id);
+  assert_eq!(
+    files[0].submission.as_deref(),
+    Some("0123456789abcdef0123456789abcdef")
+  );
+  assert!(reopened.list(Some("other-agent")).unwrap().is_empty());
+}
+
+#[test]
+fn failed_submitted_spills_never_leave_a_recoverable_file() {
+  for spilled in [false, true] {
+    let harness = Harness::open(Limits::default());
+    let stream = Stream::foreground_submitted(
+      Arc::clone(&harness.store),
+      Some("owner".to_string()),
+      4096,
+      Some("0123456789abcdef0123456789abcdef".to_string()),
+    );
+    if spilled {
+      stream.write(
+        Channel::Stdout,
+        format!("{}\n", "x".repeat(8192)).as_bytes(),
+      );
+      assert!(stream.id().is_some());
+    }
+    harness.storage.deny_write(true);
+    stream.write(
+      Channel::Stderr,
+      format!("{}\n", "y".repeat(8192)).as_bytes(),
+    );
+    harness.storage.deny_write(false);
+    let facts = stream.finish_retained(EndReason::Disconnect);
+    assert!(!stream.closed());
+    assert_eq!(facts.incomplete_reason, Some(IncompleteReason::Disconnect));
+    assert!(harness.reopen().list(Some("owner")).unwrap().is_empty());
+  }
 }
 
 #[test]

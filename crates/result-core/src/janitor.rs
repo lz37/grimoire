@@ -48,6 +48,7 @@ pub fn seal<S: Storage>(store: &Store<S>) -> io::Result<u32> {
     let record = Record::End {
       t: now,
       reason: EndReason::NodeShutdown,
+      submission: None,
     };
     let text = render_record(&record)?;
     let mut handle = store.open_append(&file.key)?;

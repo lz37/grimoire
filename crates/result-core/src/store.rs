@@ -54,6 +54,8 @@ pub struct FileInfo {
   /// The highest `l` the file holds, for a listing that must say how many lines
   /// a result has without reading it twice.
   pub lines: u64,
+  /// The originating foreground submission, only from a sealed writer.
+  pub submission: Option<String>,
 }
 
 /// A checkpoint: a byte offset in the file and the `l` of the group that starts
@@ -196,7 +198,15 @@ impl<S: Storage> Store<S> {
       v: crate::record::FORMAT_VERSION,
       t,
     };
-    write_record(&mut file, &meta)?;
+    if let Err(error) = write_record(&mut file, &meta) {
+      drop(file);
+      if let Err(cleanup) = self.remove(&key)
+        && cleanup.kind() != io::ErrorKind::NotFound
+      {
+        self.warn(&format!("cannot remove failed result header: {cleanup}"));
+      }
+      return Err(error);
+    }
     Ok((
       Handle {
         id,
@@ -335,6 +345,7 @@ impl<S: Storage> Store<S> {
         bytes: entry.bytes,
         closed: inspected.closed,
         lines: inspected.lines,
+        submission: inspected.submission,
       });
     }
     files.sort_by_key(|file| (file.created_s, file.id.clone()));
@@ -370,6 +381,7 @@ struct Inspected {
   lines: u64,
   #[allow(dead_code)]
   reason: Option<EndReason>,
+  submission: Option<String>,
 }
 
 /// Bytes read from the head of one file to recover its `meta` record.
@@ -387,12 +399,13 @@ const TAIL_READ_LIMIT: u64 = 16 * 1024;
 fn inspect<S: Storage>(storage: &S, key: &Key) -> Option<Inspected> {
   let mut reader = storage.open(key).ok()?;
   let created_s = read_meta_time(&mut reader).unwrap_or(0);
-  let (closed, lines, reason) = read_tail_state(&mut reader);
+  let (closed, lines, reason, submission) = read_tail_state(&mut reader);
   Some(Inspected {
     created_s,
     closed,
     lines,
     reason,
+    submission,
   })
 }
 
@@ -412,16 +425,17 @@ fn read_meta_time(reader: &mut Box<dyn Source>) -> Option<i64> {
 /// The writer appends whole lines in order, so the last complete `r` record
 /// carries the highest line number and a closed file's `end` record is last. A
 /// trailing partial write fails to parse and is skipped, matching a full scan.
-fn read_tail_state(reader: &mut Box<dyn Source>) -> (bool, u64, Option<EndReason>) {
+fn read_tail_state(reader: &mut Box<dyn Source>) -> (bool, u64, Option<EndReason>, Option<String>) {
   let mut closed = false;
   let mut lines = 0u64;
   let mut reason = None;
+  let mut submission = None;
   let Ok(len) = reader.seek(SeekFrom::End(0)) else {
-    return (closed, lines, reason);
+    return (closed, lines, reason, None);
   };
   let start = len.saturating_sub(TAIL_READ_LIMIT);
   if reader.seek(SeekFrom::Start(start)).is_err() {
-    return (closed, lines, reason);
+    return (closed, lines, reason, None);
   }
   let capacity = usize::try_from(len.min(TAIL_READ_LIMIT)).unwrap_or(0);
   let mut tail = Vec::with_capacity(capacity);
@@ -430,7 +444,7 @@ fn read_tail_state(reader: &mut Box<dyn Source>) -> (bool, u64, Option<EndReason
     .read_to_end(&mut tail)
     .is_err()
   {
-    return (closed, lines, reason);
+    return (closed, lines, reason, None);
   }
   // When the window starts mid-file its first line is cut; start after the next
   // newline so only whole records are parsed.
@@ -442,12 +456,11 @@ fn read_tail_state(reader: &mut Box<dyn Source>) -> (bool, u64, Option<EndReason
   } else {
     tail.as_slice()
   };
-  for raw in body.split(|byte| *byte == b'\n') {
-    let raw = if raw.last() == Some(&b'\r') {
-      &raw[..raw.len() - 1]
-    } else {
-      raw
-    };
+  let mut records = body.split_inclusive(|byte| *byte == b'\n').peekable();
+  while let Some(raw) = records.next() {
+    let complete = raw.ends_with(b"\n");
+    let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
     if raw.is_empty() {
       continue;
     }
@@ -460,13 +473,21 @@ fn read_tail_state(reader: &mut Box<dyn Source>) -> (bool, u64, Option<EndReason
     match record {
       Record::Meta { .. } => {}
       Record::R { l, .. } => lines = lines.max(l),
-      Record::End { reason: ended, .. } => {
+      Record::End {
+        reason: ended,
+        submission: sealed,
+        ..
+      } => {
         closed = true;
         reason = Some(ended);
+        // An unterminated write or an end followed by other data is not proof.
+        if complete && records.peek().is_none() {
+          submission = sealed;
+        }
       }
     }
   }
-  (closed, lines, reason)
+  (closed, lines, reason, submission)
 }
 
 fn read_epoch<S: Storage>(storage: &S) -> io::Result<Option<u64>> {

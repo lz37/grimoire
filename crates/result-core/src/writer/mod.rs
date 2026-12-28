@@ -111,6 +111,8 @@ struct Parts {
   sink: ResultSink,
   /// The reason this stream is closed, once it is.
   end: Option<EndReason>,
+  /// Publish only as part of a successful close, never as a spill begins.
+  submission: Option<String>,
   /// The stop threshold was already reported.
   refused: bool,
   /// Segments and lines the units handed back, reused so a chunk does not
@@ -137,9 +139,22 @@ impl<S> std::fmt::Debug for Stream<S> {
 impl<S: Storage> Stream<S> {
   /// A foreground result: buffered in memory until it crosses the budget.
   pub fn foreground(store: Arc<Store<S>>, agent: Option<String>, max_bytes: u64) -> Arc<Self> {
+    Self::foreground_submitted(store, agent, max_bytes, None)
+  }
+
+  /// A foreground result whose sealed file can attest to a host submission.
+  pub fn foreground_submitted(
+    store: Arc<Store<S>>,
+    agent: Option<String>,
+    max_bytes: u64,
+    submission: Option<String>,
+  ) -> Arc<Self> {
     let retention = Retention::for_request(max_bytes, store.limits());
     Arc::new(Self {
-      parts: Mutex::new(Parts::new(retention)),
+      parts: Mutex::new(Parts {
+        submission,
+        ..Parts::new(retention)
+      }),
       store,
       agent,
       retention,
@@ -250,8 +265,13 @@ impl<S: Storage> Stream<S> {
   /// close failed stays open — [`Stream::closed`] then answers `false` and the
   /// job that owns it announces nothing.
   pub fn finish(&self, reason: EndReason) -> Facts {
-    let mut parts = lock(&self.parts);
-    parts.finish(self, reason)
+    lock(&self.parts).finish(self, reason, false)
+  }
+
+  /// Close and preserve any output even if the caller is gone and the
+  /// original inline answer would have been the only copy.
+  pub fn finish_retained(&self, reason: EndReason) -> Facts {
+    lock(&self.parts).finish(self, reason, true)
   }
 
   /// Whether the result is closed: an `end` record reached the file.

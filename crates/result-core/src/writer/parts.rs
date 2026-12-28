@@ -27,6 +27,7 @@ impl Parts {
       tail: TailWindow::new(retention.inline()),
       sink: ResultSink::new(),
       end: None,
+      submission: None,
       refused: false,
       folds: Vec::new(),
       lines: Vec::new(),
@@ -152,7 +153,7 @@ impl Parts {
   fn maintain<S: Storage>(&mut self, stream: &Stream<S>) {
     if let Err(error) = self
       .sink
-      .compact(stream.store().as_ref(), stream.retention(), self.end)
+      .compact(stream.store().as_ref(), stream.retention())
     {
       stream
         .store()
@@ -187,13 +188,27 @@ impl Parts {
   /// An empty chunk is still a chunk: the old `feed(channel, &[])` took one inline
   /// decision and one compaction per channel before that channel's folder flush,
   /// and the lines `close_stream` writes take neither.
-  pub(super) fn finish<S: Storage>(&mut self, stream: &Stream<S>, reason: EndReason) -> Facts {
-    if self.end.is_none() {
+  pub(super) fn finish<S: Storage>(
+    &mut self,
+    stream: &Stream<S>,
+    reason: EndReason,
+    retain_inline: bool,
+  ) -> Facts {
+    let submission = self.submission.take();
+    let submitted = submission.is_some();
+    if self.end.is_none() && !self.sink.poisoned() {
       for channel in Channel::ALL {
         self.feed(stream, channel, &[]);
         self.finish_channel(stream, channel);
       }
       self.close_stream(stream);
+      if retain_inline
+        && self.sink.memory_only()
+        && self.sink.buffered_len() != 0
+        && let Err(error) = self.sink.spill(stream.store().as_ref(), stream.agent())
+      {
+        self.sink.fail(stream.store().as_ref(), &error);
+      }
       let reason = if self.lost() > 0 && reason == EndReason::SourceEnd {
         EndReason::Decode
       } else {
@@ -202,10 +217,13 @@ impl Parts {
       // The last group may have pushed the file past `Yp`: a closed result is
       // still compacted, so a reader never pays for a head nobody can use.
       self.maintain(stream);
-      match self.sink.close(reason, stream.store().now_s()) {
+      match self.sink.close(reason, stream.store().now_s(), submission) {
         Ok(()) => self.end = Some(reason),
         Err(error) => self.sink.fail(stream.store().as_ref(), &error),
       }
+    }
+    if submitted && self.sink.poisoned() {
+      self.sink.discard(stream.store().as_ref());
     }
     self.facts(self.end.unwrap_or(reason))
   }

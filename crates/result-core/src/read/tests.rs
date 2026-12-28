@@ -483,6 +483,7 @@ fn a_stored_continuation_is_served_as_stored_not_refolded() {
       Record::End {
         t: 0,
         reason: EndReason::SourceEnd,
+        submission: None,
       },
     ] {
       file

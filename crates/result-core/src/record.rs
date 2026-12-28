@@ -90,7 +90,13 @@ pub enum Record {
   },
   /// The last line of a closed file.
   #[serde(rename = "end")]
-  End { t: i64, reason: EndReason },
+  End {
+    t: i64,
+    reason: EndReason,
+    /// Only an executing foreground writer can attest to this submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submission: Option<String>,
+  },
 }
 
 impl Record {

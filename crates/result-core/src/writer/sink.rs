@@ -193,7 +193,12 @@ impl ResultSink {
   ///
   /// The caller commits the reason only when this succeeds: a result whose close
   /// failed is open, not complete.
-  pub(crate) fn close(&mut self, reason: EndReason, now_s: i64) -> io::Result<()> {
+  pub(crate) fn close(
+    &mut self,
+    reason: EndReason,
+    now_s: i64,
+    submission: Option<String>,
+  ) -> io::Result<()> {
     if self.failed {
       return Err(io::Error::other("the result is no longer writable"));
     }
@@ -202,7 +207,11 @@ impl ResultSink {
     let Some(file) = self.file.as_mut() else {
       return Ok(());
     };
-    let record = Record::End { t: now_s, reason };
+    let record = Record::End {
+      t: now_s,
+      reason,
+      submission,
+    };
     let text = render_record(&record)?;
     file.write_all(text.as_bytes())?;
     self.written += text.len() as u64;
@@ -215,6 +224,16 @@ impl ResultSink {
     }
     self.failed = true;
     self.file = None;
+  }
+
+  /// A failed submitted foreground stream never had a usable address.
+  pub(crate) fn discard<S: Storage>(&mut self, store: &Store<S>) {
+    if let Some(handle) = self.handle.take()
+      && let Err(error) = store.remove(&handle.key)
+      && error.kind() != io::ErrorKind::NotFound
+    {
+      store.warn(&format!("cannot remove failed foreground result: {error}"));
+    }
   }
 
   /// Make the file unwritable without removing it, so a test can watch a close
@@ -233,14 +252,12 @@ impl ResultSink {
   /// and the file is left exactly as written. When there is excess, two streaming
   /// passes follow: the first finds where the retained part begins, the second
   /// copies from there. Nothing larger than one line is ever held in memory, and
-  /// the temporary file is bounded by `Y` plus one line. A file whose stream is
-  /// already closed keeps its `end` record, because the rewrite drops whatever sat
-  /// behind it.
+  /// the temporary file is bounded by `Y` plus one line. Compaction happens before
+  /// writing the final closing record.
   pub(crate) fn compact<S: Storage>(
     &mut self,
     store: &Store<S>,
     retention: Retention,
-    end: Option<EndReason>,
   ) -> io::Result<()> {
     if self.file.is_none() || !retention.compact_due(self.written) {
       return Ok(());
@@ -276,13 +293,6 @@ impl ResultSink {
         }
         Start::Nothing => None,
       };
-      if kept.is_some() && end.is_some() {
-        let record = Record::End {
-          t: store.now_s(),
-          reason: end.unwrap_or(EndReason::SourceEnd),
-        };
-        writer.write_all(render_record(&record)?.as_bytes())?;
-      }
       writer.flush()?;
       kept
     };
@@ -300,7 +310,12 @@ impl ResultSink {
     self.partial_first_line = partial;
     // The bytes moved, so every checkpoint of this file is stale from here on.
     store.bump_generation(&handle.key);
-    self.file = Some(store.open_append(&handle.key)?);
+    // The original handle now addresses the unlinked file. Never report a seal
+    // written through it if the replacement cannot be opened for appending.
+    match store.open_append(&handle.key) {
+      Ok(file) => self.file = Some(file),
+      Err(error) => self.fail(store, &error),
+    }
     Ok(())
   }
 }

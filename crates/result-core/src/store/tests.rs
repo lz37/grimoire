@@ -263,6 +263,7 @@ fn an_end_record_closes_a_file_and_a_scan_reads_it_back() {
       &Record::End {
         t: 7,
         reason: EndReason::SourceEnd,
+        submission: None,
       },
     )
     .expect("end");
