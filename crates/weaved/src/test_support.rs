@@ -19,6 +19,12 @@ pub fn temp_dir(label: &str) -> PathBuf {
   ));
   let _ = std::fs::remove_dir_all(&path);
   std::fs::create_dir_all(&path).expect("create temp dir");
+  // Windows can supply an 8.3 TEMP alias. Use the long, non-verbatim spelling
+  // so fixtures compare paths independently of the runner's user directory.
+  #[cfg(windows)]
+  let path = PathBuf::from(crate::fs::path::display(
+    &path.canonicalize().expect("resolve test directory"),
+  ));
   path
 }
 

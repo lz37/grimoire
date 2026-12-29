@@ -6,18 +6,18 @@ use super::*;
 use crate::shell::powershell::tests::{NATIVE_PROBE, NATIVE_TEXT, native_output_environment};
 use crate::test_support::temp_dir;
 
+// A cold command lookup can load modules even after PowerShell has started.
+const DRIVER_TIMEOUT: Duration = Duration::from_secs(15);
+
 async fn start(root: &Path, environment: &Environment) -> Process {
   let shells = crate::shell::Shells::detect();
   let pwsh = shells
     .path(sigil_protocol::rpc::shell::ShellKind::Pwsh)
     .expect("native Windows tests require pwsh on PATH");
-  timeout(
-    Duration::from_secs(15),
-    Process::start(pwsh, root, environment),
-  )
-  .await
-  .expect("driver startup is bounded")
-  .expect("start a real resident PowerShell")
+  timeout(DRIVER_TIMEOUT, Process::start(pwsh, root, environment))
+    .await
+    .expect("driver startup is bounded")
+    .expect("start a real resident PowerShell")
 }
 
 struct Turn {
@@ -31,7 +31,7 @@ async fn turn(process: &mut Process, directory: Option<&Path>, code: &str) -> Tu
   let (mut output, [mut out, mut err]) = Outputs::open().unwrap();
   let mut stdout = String::new();
   let mut stderr = String::new();
-  let (reply, out_read, err_read) = timeout(Duration::from_secs(5), async {
+  let (reply, out_read, err_read) = timeout(DRIVER_TIMEOUT, async {
     tokio::join!(
       async {
         let result = process.evaluate(&mut output, directory, None, code).await;
@@ -43,7 +43,7 @@ async fn turn(process: &mut Process, directory: Option<&Path>, code: &str) -> Tu
     )
   })
   .await
-  .expect("turn ends and closes both output channels");
+  .unwrap_or_else(|_| panic!("timed out waiting for PowerShell reply and both outputs: {code}"));
   out_read.expect("stdout drains");
   err_read.expect("stderr drains");
   let status = timeout(Duration::from_secs(3), process.clean())
