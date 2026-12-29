@@ -8,6 +8,9 @@ import type { ResourceFamily } from '#dsh-grimoire/host/command-resources'
 
 type ContractSpec = ToolSpec & { readonly contract: ToolContract }
 
+/** Static builtin families backed by Arcanist contracts; host tools are discovered live. */
+type ContractFamily = Exclude<BuiltinFamily, 'host'>
+
 export function contractSpec(core: Arcanist, adapter: string): ContractSpec {
   const spec = core.toolSpecs.find(
     (item): item is ContractSpec => item.contract?.adapter === adapter,
@@ -45,7 +48,7 @@ const resources = {
   },
 } as const satisfies Record<string, Route>
 
-const routes: Readonly<Record<BuiltinFamily, Readonly<Record<string, Route>>>> = {
+const routes: Readonly<Record<ContractFamily, Readonly<Record<string, Route>>>> = {
   result: {
     ls: { adapter: 'fs.read', omit: ['path'], description: "List this Agent's stored results." },
     read: { adapter: 'fs.read', description: 'Read one page by its opaque stored result path.' },
@@ -88,7 +91,7 @@ const routes: Readonly<Record<BuiltinFamily, Readonly<Record<string, Route>>>> =
   },
 }
 
-function isResource(family: BuiltinFamily): family is ResourceFamily {
+function isResource(family: ContractFamily): family is ResourceFamily {
   return family === 'skill' || family === 'command'
 }
 
@@ -107,7 +110,7 @@ function matches(kind: NonNullable<Route['targets']>, target: string): boolean {
 
 export function builtinEntries(
   core: Arcanist,
-  family: BuiltinFamily,
+  family: ContractFamily,
   name: string,
   layers: readonly string[],
   memoryWritable: boolean,
@@ -187,7 +190,7 @@ async function oneRow(
 
 export function invokeBuiltin(
   call: BuiltinCall,
-  family: BuiltinFamily,
+  family: ContractFamily,
   { name, target }: CommandEntry,
   input: Input,
 ): Promise<Produced> {

@@ -175,10 +175,20 @@ fn plan_family<'a>(
 ) -> Result<Plan<'a>, String> {
   let mut offset = start;
   let verb = loop {
-    let raw = args
-      .get(offset)
-      .ok_or_else(|| format!("{family} expects <verb>"))?
-      .as_str();
+    let Some(raw) = args.get(offset).map(String::as_str) else {
+      // `targetcall host` discovers the current session's host tools.
+      if family == "host" {
+        return Ok(Plan::Entry {
+          family,
+          verb: "ls",
+          layer: None,
+          json,
+          help: false,
+          offset,
+        });
+      }
+      return Err(format!("{family} expects <verb>"));
+    };
     offset += 1;
     match token(raw) {
       Token::Json => json = true,
@@ -189,6 +199,9 @@ fn plan_family<'a>(
           help: true,
           offset: args.len(),
         });
+      }
+      _ if family == "host" && matches!(token(raw), Token::Flag { key: "layer", .. }) => {
+        return Err("--layer is not valid for host tools".to_string());
       }
       _ if raw.starts_with('-') => {
         return Err(format!(
@@ -206,6 +219,9 @@ fn plan_family<'a>(
         inline,
       },
     )) => {
+      if family == "host" {
+        return Err("--layer is not valid for host tools".to_string());
+      }
       let value = if let Some(value) = inline {
         offset += 1;
         value
@@ -338,6 +354,9 @@ fn plan_help<'a>(args: &'a [String], start: usize, leading_json: bool) -> Result
   if BUILTIN_FAMILIES.contains(&topic) {
     return match rest {
       [] => {
+        if topic == "host" && layer.is_some() {
+          return Err("--layer is not valid for host tools".to_string());
+        }
         if layer.is_some() {
           return Err("--layer requires a <family> <verb>".to_string());
         }
@@ -353,6 +372,9 @@ fn plan_help<'a>(args: &'a [String], start: usize, leading_json: bool) -> Result
           return Err(format!(
             "{topic} expects <verb> before options; got '{verb}'"
           ));
+        }
+        if topic == "host" && layer.is_some() {
+          return Err("--layer is not valid for host tools".to_string());
         }
         Ok(Plan::Entry {
           family: topic,

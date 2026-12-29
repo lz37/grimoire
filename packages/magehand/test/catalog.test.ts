@@ -1052,3 +1052,155 @@ describe('MageHand targetcall entry names and builtin families', () => {
     }
   })
 })
+
+describe('MageHand host session tool family', () => {
+  const hostLs: CommandEntry = {
+    family: 'host',
+    name: 'ls',
+    description: 'List session host tools.',
+    schema: schema(),
+  }
+  const todoSchema = schema(
+    {
+      todos: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { id: { type: 'string' } },
+          required: ['id'],
+        },
+      },
+    },
+    ['todos'],
+  )
+  const todo: CommandEntry = {
+    family: 'host',
+    name: 'todo_write',
+    description: 'Replace the todo list.',
+    schema: todoSchema,
+  }
+  const catalog = new MageHand([hostLs, todo])
+
+  it('routes bare host discovery, host ls and host calls through the shared grammar', () => {
+    expect(classify('targetcall', ['host'])).toEqual({
+      kind: 'entry',
+      family: 'host',
+      verb: 'ls',
+      json: false,
+      help: false,
+      offset: 1,
+    })
+    expect(classify('targetcall', ['host', 'ls', '--json'])).toEqual({
+      kind: 'entry',
+      family: 'host',
+      verb: 'ls',
+      json: false,
+      help: false,
+      offset: 2,
+    })
+    expect(classify('targetcall', ['host', 'todo_write', '-j', '{"todos":[]}'])).toEqual({
+      kind: 'entry',
+      family: 'host',
+      verb: 'todo_write',
+      json: false,
+      help: false,
+      offset: 2,
+    })
+    expect(classify('targetcall', ['help', 'host', 'todo_write'])).toEqual({
+      kind: 'entry',
+      family: 'host',
+      verb: 'todo_write',
+      json: false,
+      help: true,
+      offset: 3,
+    })
+    expect(() => classify('targetcall', ['host', 'ls', '--layer', 'ws:proj'])).toThrow(
+      CommandUsageError,
+    )
+  })
+
+  it('invokes host tools and renders their schema-derived help without invoking', async () => {
+    const calls = recorder()
+    const listed = await catalog.execute('targetcall', ['host', '--json'], calls.invoke)
+    expect(listed.exit_code).toBe(0)
+    expect(calls.calls).toEqual([{ entry: hostLs, input: {} }])
+
+    const args = { todos: [{ id: 'one' }] }
+    const written = await catalog.execute(
+      'targetcall',
+      ['host', 'todo_write', '-j', JSON.stringify(args)],
+      calls.invoke,
+    )
+    expect(written.exit_code).toBe(0)
+    expect(calls.calls.at(-1)).toEqual({ entry: todo, input: args })
+
+    const before = calls.calls.length
+    const help = await catalog.execute('targetcall', ['host', 'todo_write', '--help'], calls.invoke)
+    expect(help.exit_code).toBe(0)
+    expect(help.stdout).toContain('targetcall host todo_write [options]')
+    expect(help.stdout).toContain('--todos <json-or-value>  (required; repeatable)')
+    expect(help.stdout).not.toContain('--layer')
+    expect(calls.calls).toHaveLength(before)
+
+    const family = await catalog.execute('targetcall', ['host', '--help'], calls.invoke)
+    expect(family.exit_code).toBe(0)
+    expect(family.stdout).toContain('targetcall host [<verb>] [options]')
+
+    const missing = await catalog.execute('targetcall', ['host', 'missing'], calls.invoke)
+    expect(missing.exit_code).toBe(2)
+    expect(missing.stdout).toBe('')
+    expect(missing.stderr).toContain("no builtin 'host missing' is available")
+    expect(calls.calls).toHaveLength(before)
+  })
+
+  it('keeps an absent question out of help and reports a typed runtime failure on an explicit attempt', async () => {
+    const closed = new MageHand([hostLs], undefined, undefined, (family, verb) =>
+      family === 'host' && verb === 'ask_user_question'
+        ? Object.assign(new Error('Foreground interaction is unavailable'), {
+            code: 'interaction_unavailable',
+          })
+        : undefined,
+    )
+    const calls = recorder()
+    const help = await closed.execute('targetcall', ['host', '--help'], calls.invoke)
+    expect(help.stdout).not.toContain('ask_user_question')
+    const denial = await closed.execute(
+      'targetcall',
+      ['host', 'ask_user_question', '-j', '{}'],
+      calls.invoke,
+    )
+    expect(denial).toEqual({
+      stdout: '',
+      stderr: 'targetcall: interaction_unavailable: Foreground interaction is unavailable\n',
+      exit_code: 1,
+    })
+    expect(calls.calls).toEqual([])
+  })
+
+  it('uses an unknown schema fallback without exposing route overrides', async () => {
+    const unknown: CommandEntry = {
+      family: 'host',
+      name: 'mystery',
+      description: 'Unknown host method',
+      schema: { type: 'unknown' },
+    }
+    const open = new MageHand([unknown])
+    const calls = recorder()
+    const out = await open.execute(
+      'targetcall',
+      ['host', 'mystery', '-j', '{"anything":[1,2]}'],
+      calls.invoke,
+    )
+    expect(out.exit_code).toBe(0)
+    expect(calls.calls).toEqual([{ entry: unknown, input: { anything: [1, 2] } }])
+    const override = await open.execute(
+      'targetcall',
+      ['host', 'mystery', '-j', '{"layer":"global"}'],
+      calls.invoke,
+    )
+    expect(override.exit_code).toBe(2)
+    expect(override.stderr).toContain("argument 'layer' is reserved by the command route")
+    expect(calls.calls).toHaveLength(1)
+  })
+})

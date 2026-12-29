@@ -101,14 +101,17 @@ export class MageHand {
   readonly #aliasSet: ReadonlySet<string>
   readonly #resolveSchema: SchemaResolver | undefined
   readonly #initial?: MageHand
+  readonly #missingBuiltin?: (family: BuiltinFamily, verb: string) => Error | undefined
 
   constructor(
     entries: readonly CommandEntry[],
     resolveSchema?: SchemaResolver,
     initial?: MageHand,
+    missingBuiltin?: (family: BuiltinFamily, verb: string) => Error | undefined,
   ) {
     this.#resolveSchema = resolveSchema
     this.#initial = initial
+    this.#missingBuiltin = missingBuiltin
     const views: CommandView[] = []
     const seen = new Set<string>()
     for (const entry of entries) {
@@ -216,7 +219,11 @@ export class MageHand {
       if (error instanceof CommandUsageError) {
         return { stdout: '', stderr: `${program}: ${error.message}\n`, exit_code: 2 }
       }
-      const detail = error instanceof Error ? error.message : String(error)
+      const message = error instanceof Error ? error.message : String(error)
+      const detail =
+        error instanceof Error && 'code' in error && typeof error.code === 'string'
+          ? `${error.code}: ${message}`
+          : message
       return {
         stdout: '',
         stderr: `${program}: ${detail.length > 0 ? detail : 'command failed'}\n`,
@@ -388,7 +395,10 @@ export class MageHand {
       return exact[0]
     }
     if (candidates.length === 0) {
-      throw new CommandUsageError(`no builtin '${family} ${verb}' is available`)
+      throw (
+        this.#missingBuiltin?.(family, verb) ??
+        new CommandUsageError(`no builtin '${family} ${verb}' is available`)
+      )
     }
     if (candidates.length === 1) return candidates[0]
     const unlayered = candidates.filter((view) => view.entry.target === undefined)

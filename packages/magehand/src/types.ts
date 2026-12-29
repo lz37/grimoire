@@ -10,6 +10,7 @@ export const BUILTIN_FAMILIES = [
   'memory',
   'skill',
   'command',
+  'host',
   'job',
   'node',
   'ws',

@@ -96,3 +96,35 @@ fn renders_builtin_help_with_layer_selector_and_structure() {
   assert!(doc.get("layer").is_none());
   assert!(doc.get("target").is_none());
 }
+
+#[test]
+fn renders_host_tool_help_without_a_target_layer() {
+  let view = serde_json::from_value(json!({
+    "name": "host todo_write",
+    "kind": "builtin",
+    "family": "host",
+    "tool": "todo_write",
+    "aliases": [],
+    "description": "Replace this Agent's todo list."
+  }))
+  .unwrap();
+  let schema = json!({
+    "type": "object",
+    "properties": {"todos": {"type": "array", "items": {"type": "object"}}},
+    "required": ["todos"]
+  });
+  let text = command(&view, &schema, false);
+  assert!(text.contains("targetcall host todo_write [options]"));
+  assert!(text.contains("targetcall help host todo_write [--json]"));
+  assert!(text.contains("--todos <json-or-value>  (required; repeatable)"));
+  assert!(!text.contains("--layer"));
+  assert!(!text.contains("The target is fixed by the command route."));
+
+  let doc: Value = serde_json::from_str(&command(&view, &schema, true)).unwrap();
+  assert_eq!(doc["name"], "host todo_write");
+  assert_eq!(doc["kind"], "builtin");
+  assert_eq!(doc["family"], "host");
+  assert_eq!(doc["tool"], "todo_write");
+  assert!(doc.get("layer").is_none());
+  assert!(doc.get("target").is_none());
+}

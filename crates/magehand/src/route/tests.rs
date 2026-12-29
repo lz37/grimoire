@@ -295,7 +295,9 @@ fn routes_builtin_family_verbs_and_layer_selector() {
       offset: 2,
     }
   );
-  for family in ["result", "memory", "skill", "command", "job", "node", "ws"] {
+  for family in [
+    "result", "memory", "skill", "command", "host", "job", "node", "ws",
+  ] {
     assert_eq!(
       plan("targetcall", &args(&[family, "list"])).unwrap(),
       Plan::Entry {
@@ -308,6 +310,133 @@ fn routes_builtin_family_verbs_and_layer_selector() {
       }
     );
   }
+}
+
+#[test]
+fn routes_host_discovery_help_and_calls_without_a_layer() {
+  assert_eq!(
+    plan("targetcall", &args(&["host"])).unwrap(),
+    Plan::Entry {
+      family: "host",
+      verb: "ls",
+      layer: None,
+      json: false,
+      help: false,
+      offset: 1,
+    }
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["--json", "host"])).unwrap(),
+    Plan::Entry {
+      family: "host",
+      verb: "ls",
+      layer: None,
+      json: true,
+      help: false,
+      offset: 2,
+    }
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["host", "--json"])).unwrap(),
+    Plan::Entry {
+      family: "host",
+      verb: "ls",
+      layer: None,
+      json: true,
+      help: false,
+      offset: 2,
+    }
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["host", "ls"])).unwrap(),
+    Plan::Entry {
+      family: "host",
+      verb: "ls",
+      layer: None,
+      json: false,
+      help: false,
+      offset: 2,
+    }
+  );
+  assert_eq!(
+    plan(
+      "targetcall",
+      &args(&["host", "todo_write", "-j", "@todos.json"])
+    )
+    .unwrap(),
+    Plan::Entry {
+      family: "host",
+      verb: "todo_write",
+      layer: None,
+      json: false,
+      help: false,
+      offset: 2,
+    }
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["host", "--help"])).unwrap(),
+    Plan::Builtin {
+      topic: "host",
+      json: false,
+      help: true,
+      offset: 2,
+    }
+  );
+  assert_eq!(
+    plan(
+      "targetcall",
+      &args(&["help", "host", "todo_write", "--json"])
+    )
+    .unwrap(),
+    Plan::Entry {
+      family: "host",
+      verb: "todo_write",
+      layer: None,
+      json: true,
+      help: true,
+      offset: 4,
+    }
+  );
+  for items in [
+    &["host", "ls", "--layer", "ws:proj"][..],
+    &["host", "todo_write", "--layer=node:dev"][..],
+    &["host", "--layer", "global", "ls"][..],
+    &["help", "host", "--layer", "ws:proj"][..],
+    &["help", "host", "todo_write", "--layer", "global"][..],
+  ] {
+    assert_eq!(
+      plan("targetcall", &args(items)).unwrap_err(),
+      "--layer is not valid for host tools",
+      "unexpected error for {items:?}"
+    );
+  }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn host_calls_expose_an_explicit_input_marker_only_for_business_input() {
+  use super::input_marker;
+  let input = args(&["host", "todo_write", "-j", "@todos.json"]);
+  let marker = input_marker("targetcall", &input).unwrap();
+  assert_eq!(marker.index, 3);
+  assert_eq!(marker.path, Some("todos.json"));
+  assert!(marker.explicit);
+  assert!(input_marker("targetcall", &args(&["host"])).is_none());
+  assert!(
+    input_marker(
+      "targetcall",
+      &args(&["host", "todo_write", "--help", "@missing"])
+    )
+    .is_none()
+  );
+  assert!(input_marker("targetcall", &args(&["host", "@missing"])).is_none());
+  assert!(
+    input_marker(
+      "targetcall",
+      &args(&["host", "ls", "--layer", "ws:x", "@missing"])
+    )
+    .is_none()
+  );
 }
 
 #[test]

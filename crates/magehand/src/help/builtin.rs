@@ -41,11 +41,11 @@ const COMMANDS: [ListedCommand; 5] = [
   },
   ListedCommand {
     name: "<family> <verb>",
-    description: "Call a built-in family: result, memory, skill, command, job, node, or ws",
+    description: "Call a built-in family: result, memory, skill, command, host, job, node, or ws",
   },
 ];
 
-const FAMILIES: [ListedCommand; 7] = [
+const FAMILIES: [ListedCommand; 8] = [
   ListedCommand {
     name: "result",
     description: "List, read, and page results visible to the current Agent",
@@ -61,6 +61,10 @@ const FAMILIES: [ListedCommand; 7] = [
   ListedCommand {
     name: "command",
     description: "Discover, read, and maintain Command definitions",
+  },
+  ListedCommand {
+    name: "host",
+    description: "List and call session host tools available to this script",
   },
   ListedCommand {
     name: "job",
@@ -201,7 +205,12 @@ fn main_help(json: bool) -> String {
 }
 
 fn family_help(family: &ListedCommand, json: bool) -> String {
-  let form = format!("{} <verb> [--layer <target>] [options]", family.name);
+  let host = family.name == "host";
+  let form = if host {
+    "host [<verb>] [options]".to_string()
+  } else {
+    format!("{} <verb> [--layer <target>] [options]", family.name)
+  };
   let usage = vec![format!("{TARGETCALL} {form}")];
   if json {
     return json_document(&BuiltinHelp {
@@ -217,10 +226,17 @@ fn family_help(family: &ListedCommand, json: bool) -> String {
   let mut output = usage_text(&usage);
   output.push('\n');
   writeln!(output, "{}", family.description).unwrap();
-  output.push_str(concat!(
-    "Pass --layer <target> immediately after <verb> to select an authorized layer\n",
-    "(global, ws:<workspace>, or node:<node>). Omit it to use the nearest authorized entry.\n",
-  ));
+  if host {
+    output.push_str(concat!(
+      "Host tools belong to the current session, not a target layer; omit --layer.\n",
+      "Run 'targetcall host' or 'targetcall host ls' to list the available tools.\n",
+    ));
+  } else {
+    output.push_str(concat!(
+      "Pass --layer <target> immediately after <verb> to select an authorized layer\n",
+      "(global, ws:<workspace>, or node:<node>). Omit it to use the nearest authorized entry.\n",
+    ));
+  }
   writeln!(
     output,
     "\nRun '{TARGETCALL} {} <verb> --help' for one verb's arguments.",

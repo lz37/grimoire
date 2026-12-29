@@ -386,3 +386,50 @@ fn builtin_mode_fixes_target_and_reserves_layer() {
   .unwrap();
   assert_eq!(parsed.input, json!({ "path": "a", "line": 2 }));
 }
+
+#[test]
+fn host_tools_reject_route_fields_and_accept_unknown_schemas() {
+  let host_schema = json!({
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "todos": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {"id": {"type": "string"}},
+          "required": ["id"]
+        }
+      }
+    },
+    "required": ["todos"]
+  });
+  let parsed = parse(
+    &args(&["-j", r#"{"todos":[{"id":"one"}]}"#]),
+    &host_schema,
+    Mode::Builtin,
+  )
+  .unwrap();
+  assert_eq!(parsed.input, json!({"todos": [{"id": "one"}]}));
+
+  for bad in [
+    vec!["--todos", "[]", "--target", "global"],
+    vec!["-j", r#"{"todos":[],"layer":"global"}"#],
+  ] {
+    let err = parse(&args(&bad), &host_schema, Mode::Builtin).unwrap_err();
+    assert!(
+      err.contains("fixed by the command route") || err.contains("reserved by the command route"),
+      "unexpected error for {bad:?}: {err}"
+    );
+  }
+
+  let unknown = json!({"type": "unknown"});
+  let parsed = parse(
+    &args(&["-j", r#"{"arbitrary":1}"#]),
+    &unknown,
+    Mode::Builtin,
+  )
+  .unwrap();
+  assert_eq!(parsed.input, json!({"arbitrary": 1}));
+  assert_eq!(crate::schema::label(&unknown), "unknown");
+}
