@@ -12,38 +12,47 @@ pub struct Injection {
   pub bin_dir: PathBuf,
   /// Absolute path of the canonical `targetcall` applet (`$TARGETCALL_BIN`).
   pub executable: PathBuf,
-  /// Bridge socket path (`$TARGETCALL_SOCKET`).
+  /// Local IPC endpoint (`$TARGETCALL_SOCKET`).
   pub socket: PathBuf,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod cli;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+mod ipc;
+#[cfg(any(unix, windows))]
 mod link;
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use cli::maybe_run;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use link::{Channel, Link};
 #[cfg(unix)]
 pub use unix::{MageHand, supported};
-#[cfg(unix)]
+#[cfg(windows)]
+pub use windows::{MageHand, supported};
+#[cfg(any(unix, windows))]
 const SOCKET_ENV: &str = crate::TARGETCALL_SOCKET_ENV;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const BIN_ENV: &str = crate::TARGETCALL_BIN_ENV;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const TEMP_PREFIX: &str = "targetcall-";
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const BIN_DIR: &str = "bin";
+
+#[cfg(any(unix, windows))]
+const MAX_SHELL_CLIENTS: usize = 16;
 
 // Room for the host channel, invocation id, and notification envelope. The
 // compact local JSON payload already pays the escaping cost of its strings.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const MAX_INVOCATION_BYTES: usize = sigil_protocol::version::MAX_FRAME_BYTES - 2048;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invocation {
@@ -51,7 +60,7 @@ struct Invocation {
   args: Vec<String>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Output {
   stdout: String,
@@ -59,10 +68,10 @@ struct Output {
   exit_code: u8,
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub use unsupported::{Channel, Link, MageHand, supported, unsupported_error};
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod unsupported {
   use process_wrap::tokio::ChildWrapper;
   use sigil_protocol::frame::WeavedToSigil;

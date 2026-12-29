@@ -475,14 +475,14 @@ fn plan_explicit<'a>(
 
 /// Only a complete business object can be supplied externally. After the first
 /// named option, even a standalone `-` or `@path` may be a literal flag value.
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
 pub struct InputMarker<'a> {
   pub index: usize,
   pub path: Option<&'a str>,
   pub explicit: bool,
 }
 
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
 pub fn input_marker<'a>(program: &str, args: &'a [String]) -> Option<InputMarker<'a>> {
   let mut index = match plan(program, args).ok()? {
     Plan::Alias {

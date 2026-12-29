@@ -1,30 +1,48 @@
 use std::env;
-use std::fs::{self, File};
+#[cfg(unix)]
+use std::fs;
+use std::fs::File;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::ExitCode;
 
+#[cfg(unix)]
 use sigil_protocol::version::MAX_FRAME_BYTES;
 
-use super::{BIN_DIR, Invocation, MAX_INVOCATION_BYTES, Output, SOCKET_ENV, TEMP_PREFIX};
+#[cfg(unix)]
+use super::{BIN_DIR, TEMP_PREFIX};
+use super::{Invocation, MAX_INVOCATION_BYTES, Output, SOCKET_ENV};
 use crate::route::input_marker;
 
 /// Run an injected applet, or return control to the daemon's regular CLI.
 pub fn maybe_run(daemon_name: &str) -> Option<ExitCode> {
   let mut args = env::args_os();
   let invoked = args.next()?;
-  let invoked = Path::new(&invoked);
-  let name = invoked.file_name()?.to_str()?;
-  if name == daemon_name {
-    return None;
-  }
   let socket = env::var_os(SOCKET_ENV);
-  if !is_bridge_entry(invoked, socket.as_deref().map(Path::new)) {
-    return None;
-  }
-  Some(match run(name, socket.as_deref().map(Path::new), args) {
+  let socket = socket.as_deref().map(Path::new);
+  #[cfg(unix)]
+  let name = {
+    let invoked = Path::new(&invoked);
+    let name = invoked.file_name()?.to_str()?;
+    if name == daemon_name || !is_bridge_entry(invoked, socket) {
+      return None;
+    }
+    name
+  };
+  #[cfg(windows)]
+  let executable = env::current_exe().ok()?;
+  #[cfg(windows)]
+  let (name, socket) = {
+    // GetModuleFileName identifies the image Windows loaded, not the
+    // spelling supplied by the caller in argv[0].
+    drop(invoked);
+    super::windows::entry(&executable, daemon_name, socket)?
+  };
+  Some(match run(name, socket, args) {
     Ok(code) => ExitCode::from(code),
     Err(error) => {
       eprintln!("{name}: {error}");
@@ -33,6 +51,7 @@ pub fn maybe_run(daemon_name: &str) -> Option<ExitCode> {
   })
 }
 
+#[cfg(unix)]
 fn is_bridge_entry(invoked: &Path, socket: Option<&Path>) -> bool {
   let owned_bin = socket.and_then(Path::parent).map(|root| root.join(BIN_DIR));
   let is_bin = |path: &Path| {
@@ -70,7 +89,7 @@ fn is_bridge_entry(invoked: &Path, socket: Option<&Path>) -> bool {
   false
 }
 
-fn run(
+pub(super) fn run(
   name: &str,
   socket: Option<&Path>,
   args: impl Iterator<Item = std::ffi::OsString>,
@@ -96,7 +115,11 @@ fn run(
   }
   // No client slot is occupied while an upstream process prepares stdin or
   // a file. That producer may itself need to invoke a tool on this bridge.
-  let mut socket = UnixStream::connect(socket).map_err(|error| {
+  #[cfg(unix)]
+  let connected = UnixStream::connect(socket);
+  #[cfg(windows)]
+  let connected = super::windows::connect(socket);
+  let mut socket = connected.map_err(|error| {
     io::Error::new(
       error.kind(),
       format!("cannot connect to the shell command bridge: {error}"),
@@ -106,18 +129,24 @@ fn run(
   socket.write_all(&payload)?;
   // Keep the writer open while awaiting the answer: EOF tells the broker a
   // killed/disconnected CLI is not waiting for a reply anymore.
-  let mut payload = Vec::new();
-  socket
-    .take(MAX_FRAME_BYTES as u64 + 1)
-    .read_to_end(&mut payload)?;
-  if payload.is_empty() {
-    return Err(io::Error::other(
-      "the shell command channel closed before answering",
-    ));
-  }
-  if payload.len() > MAX_FRAME_BYTES {
-    return Err(io::Error::other("command reply is too large"));
-  }
+  #[cfg(windows)]
+  let payload = super::ipc::read_framed_answer(socket)?;
+  #[cfg(unix)]
+  let payload = {
+    let mut payload = Vec::new();
+    socket
+      .take(MAX_FRAME_BYTES as u64 + 1)
+      .read_to_end(&mut payload)?;
+    if payload.is_empty() {
+      return Err(io::Error::other(
+        "the shell command channel closed before answering",
+      ));
+    }
+    if payload.len() > MAX_FRAME_BYTES {
+      return Err(io::Error::other("command reply is too large"));
+    }
+    payload
+  };
   let Output {
     stdout,
     stderr,

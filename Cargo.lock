@@ -1114,6 +1114,7 @@ dependencies = [
  "tokio-util",
  "uuid",
  "wasm-bindgen",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+#[cfg(windows)]
+use process_wrap::tokio::JobObjectHandle;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::frame::{
   NOTIFY_COMMAND_CANCELLED, NOTIFY_COMMAND_CHANNEL_CLOSED, NOTIFY_COMMAND_REQUEST, Notify,
@@ -49,6 +51,8 @@ struct Live {
 struct Waiting {
   stop: DropGuard,
   replies: HashMap<String, oneshot::Sender<Output>>,
+  #[cfg(windows)]
+  job: Option<JobObjectHandle>,
 }
 
 impl Link {
@@ -91,6 +95,8 @@ impl Link {
         entry.insert(Waiting {
           stop: stop.clone().drop_guard(),
           replies: HashMap::new(),
+          #[cfg(windows)]
+          job: None,
         });
         Ok(Channel(Scope {
           id,
@@ -149,13 +155,15 @@ impl Link {
     {
       return;
     }
-    let (id, Waiting { stop, replies }) = live
+    let (id, waiting) = live
       .channels
       .remove_entry(id)
       .expect("channel found while locked");
-    drop(stop);
+    drop(waiting.stop);
+    #[cfg(windows)]
+    drop(waiting.job);
     drop(table);
-    drop(replies);
+    drop(waiting.replies);
     let frame = notice(
       NOTIFY_COMMAND_CHANNEL_CLOSED,
       CommandChannelClosed {
@@ -211,10 +219,42 @@ impl Scope {
     self.link.0.clients.try_acquire().ok()
   }
 
+  /// Keep the query handle in the revocable link entry, never in a pipe task.
+  /// Revocation releases it immediately so pipe cleanup cannot keep a job alive.
+  #[cfg(windows)]
+  pub(super) fn attach_job(&self, job: &JobObjectHandle) {
+    let mut table = self.link.0.lock_table();
+    if !self.stop.is_cancelled()
+      && let Some(waiting) = table
+        .as_mut()
+        .and_then(|live| live.channels.get_mut(&self.id))
+    {
+      waiting.job = Some(job.clone());
+    }
+  }
+
+  #[cfg(windows)]
+  pub(super) fn check_peer(
+    &self,
+    check: impl FnOnce(&JobObjectHandle) -> io::Result<()>,
+  ) -> io::Result<()> {
+    let table = self.link.0.lock_table();
+    if self.stop.is_cancelled() {
+      return Err(closed());
+    }
+    let job = table
+      .as_ref()
+      .and_then(|live| live.channels.get(&self.id))
+      .and_then(|waiting| waiting.job.as_ref())
+      .ok_or_else(closed)?;
+    check(job)
+  }
+
   pub(super) async fn submit(
     &self,
     invocation: Invocation,
-    owns_peer: impl FnOnce() -> bool,
+    #[cfg(unix)] owns_peer: impl FnOnce() -> bool,
+    #[cfg(windows)] check_peer: impl FnOnce(&JobObjectHandle) -> io::Result<()>,
   ) -> io::Result<AwaitReply<'_>> {
     let mut data = serde_json::to_value(CommandRequest {
       channel: self.id.to_string(),
@@ -230,9 +270,15 @@ impl Scope {
     let waiting = live.channels.get_mut(&self.id).ok_or_else(closed)?;
     // The socket peer may have stopped since accept. Allocate the id under
     // the link lock so ids are monotonic in the order the host sees them.
-    if self.stop.is_cancelled() || !owns_peer() {
+    if self.stop.is_cancelled() {
       return Err(closed());
     }
+    #[cfg(unix)]
+    if !owns_peer() {
+      return Err(closed());
+    }
+    #[cfg(windows)]
+    check_peer(waiting.job.as_ref().ok_or_else(closed)?)?;
     let id = live.next_id.to_string();
     live.next_id += 1;
     data["id"] = serde_json::Value::String(id.clone());

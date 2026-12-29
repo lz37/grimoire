@@ -10,18 +10,17 @@ use process_wrap::tokio::ChildWrapper;
 use sigil_protocol::error::ProtocolError;
 use sigil_protocol::rpc::command::ShellCommands;
 use sigil_protocol::rpc::shared::REASON_INVALID_PARAMS;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
 
-use super::link::{Scope, closed};
+use super::ipc::{encode_answer, read_invocation, wait_reply};
+use super::link::Scope;
 use super::{
-  BIN_DIR, BIN_ENV, Channel, Injection, Invocation, MAX_INVOCATION_BYTES, Output, SOCKET_ENV,
-  TEMP_PREFIX, unavailable,
+  BIN_DIR, BIN_ENV, Channel, Injection, MAX_SHELL_CLIENTS, Output, SOCKET_ENV, TEMP_PREFIX,
+  unavailable,
 };
 use crate::{TARGETCALL, TARGETCALL_ALIASES};
-
-const MAX_SHELL_CLIENTS: usize = 16;
 
 /// Some Unix socket implementations expose the uid but not the peer pid.
 /// Without a pid we cannot tie a client to the shell process's session.
@@ -194,16 +193,7 @@ async fn serve_client(
   } else {
     Err(io::Error::other("command bridge is at capacity"))
   };
-  let output = match answer {
-    Ok(output) => output,
-    Err(error) => Output {
-      stdout: String::new(),
-      stderr: format!("command bridge: {error}\n"),
-      exit_code: 1,
-    },
-  };
-  let data = serde_json::to_vec(&output).expect("command output only contains JSON values");
-  let _ = stream.write_all(&data).await;
+  let _ = stream.write_all(&encode_answer(answer)).await;
 }
 
 async fn invoke(
@@ -212,35 +202,17 @@ async fn invoke(
   session: libc::pid_t,
   names: &HashSet<String>,
 ) -> io::Result<Output> {
-  let len = stream.read_u32().await? as usize;
-  if len > MAX_INVOCATION_BYTES {
-    return Err(io::Error::new(
-      io::ErrorKind::InvalidInput,
-      "command invocation is too large",
-    ));
-  }
-  let mut data = vec![0; len];
-  stream.read_exact(&mut data).await?;
-  let invocation: Invocation = serde_json::from_slice(&data)?;
-  drop(data);
+  let invocation = read_invocation(stream).await?;
   if !names.contains(&invocation.command) {
     return Err(io::Error::new(
       io::ErrorKind::PermissionDenied,
       "command is not exposed in this shell",
     ));
   }
-  let mut pending = scope
+  let pending = scope
     .submit(invocation, || owns_peer(stream, session))
     .await?;
-  let mut extra = [0];
-  tokio::select! {
-    biased;
-    _ = stream.read(&mut extra) => {
-      pending.cancel().await;
-      Err(closed())
-    },
-    output = &mut pending.response => output.map_err(|_| closed()),
-  }
+  wait_reply(stream, pending).await
 }
 
 fn owns_peer(stream: &UnixStream, session: libc::pid_t) -> bool {
