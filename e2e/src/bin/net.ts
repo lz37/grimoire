@@ -25,8 +25,10 @@ function script(test: Case) {
   const plan = networkScript(test)
   const { step } = plan
   function bulk(target: string, server: string, marker: string, seen?: string[]) {
-    step('mcp_tool_call', { target, server, tool: 'bulk', arguments: {}, timeout }, (row) =>
-      assert.equal(row.status, 'completed'),
+    step(
+      'mcp_tool_call',
+      { target, server, tool: 'bulk', arguments: {}, timeout_ms: timeout },
+      (row) => assert.equal(row.status, 'completed'),
     )
     step('read', { target: 'result', path: '$RESULT_PATH', selector: ['-2'] }, (row) => {
       assert.equal(row.status, 'completed')
@@ -192,7 +194,7 @@ async function reject(test: Case, kind: 'implicit' | 'explicit' | 'mixed') {
     '[config changed] target=global',
     'invalid configuration',
   ])
-  plan.step('mcp_reload', { target: 'global', server: 'forbidden', timeout }, (row) => {
+  plan.step('mcp_reload', { target: 'global', server: 'forbidden', timeout_ms: timeout }, (row) => {
     for (const word of ['forbidden', field, 'node:', 'ws:'])
       assert(row.result.includes(word), `${kind}: missing ${word} in reload refusal`)
     assert(
@@ -217,13 +219,13 @@ async function faults(test: Case, target: string) {
     workspaceConfig(test, 'proj', config)
     plan.open('proj')
   }
-  plan.step('mcp_reload', { target, server: 'denied', timeout }, (row) =>
+  plan.step('mcp_reload', { target, server: 'denied', timeout_ms: timeout }, (row) =>
     assert.match(row.result, /unauthorized|denied access|auth_failed|authentication failed|401/iu),
   )
   plan.bulk(target, 'good', good.marker)
   plan.step(
     'mcp_tool_call',
-    { target, server: 'good', tool: 'refuse', arguments: {}, timeout },
+    { target, server: 'good', tool: 'refuse', arguments: {}, timeout_ms: timeout },
     (row) => {
       assert.equal(row.status, 'completed')
       assert.deepEqual(valueOf(row), { isError: true, content: 'user input rejected' })
@@ -231,18 +233,18 @@ async function faults(test: Case, target: string) {
   )
   plan.step(
     'mcp_tool_call',
-    { target, server: 'good', tool: 'reject', arguments: {}, timeout },
+    { target, server: 'good', tool: 'reject', arguments: {}, timeout_ms: timeout },
     (row) => assert.match(row.result, /upstream_error|rejected the request|32602/iu),
   )
   plan.step(
     'mcp_tool_call',
-    { target, server: 'good', tool: 'stall', arguments: {}, timeout: 500 },
+    { target, server: 'good', tool: 'stall', arguments: {}, timeout_ms: 500 },
     (row) => assert.match(row.result, /timeout|timed out/iu),
   )
   plan.echo(target, 'good', `${good.marker} `)
   plan.step(
     'mcp_tool_call',
-    { target, server: 'good', tool: 'drop', arguments: {}, timeout },
+    { target, server: 'good', tool: 'drop', arguments: {}, timeout_ms: timeout },
     (row) => assert.match(row.result, /mcp_unavailable|failed|disconn|closed|lost/iu),
   )
   plan.reload(target, 'good')
@@ -302,7 +304,13 @@ async function isolation(test: Case) {
   plan.echo('global', shared, 'host_shared ')
   plan.step(
     'mcp_tool_call',
-    { target: nodeTarget, server: shared, tool: 'echo', arguments: { text: 'hi' }, timeout },
+    {
+      target: nodeTarget,
+      server: shared,
+      tool: 'echo',
+      arguments: { text: 'hi' },
+      timeout_ms: timeout,
+    },
     (row) => {
       assert.match(
         row.result,
@@ -338,7 +346,13 @@ async function idle(test: Case) {
   plan.step('ws_stat', { target: workspace }, ['mcp added: fresh'], 1600)
   plan.step(
     'mcp_tool_call',
-    { target: workspace, server: shared, tool: 'echo', arguments: { text: 'hi' }, timeout },
+    {
+      target: workspace,
+      server: shared,
+      tool: 'echo',
+      arguments: { text: 'hi' },
+      timeout_ms: timeout,
+    },
     (row) => {
       assert.match(row.result, /idle_stopped|stopped.*idle/iu)
       assert(!row.result.includes('proj_idle echo:'))
@@ -379,7 +393,13 @@ async function discover(test: Case) {
   })
   plan.step(
     'mcp_tool_call',
-    { target: workspace, server: 'fresh', tool: 'echo', arguments: { text: 'hi' }, timeout },
+    {
+      target: workspace,
+      server: 'fresh',
+      tool: 'echo',
+      arguments: { text: 'hi' },
+      timeout_ms: timeout,
+    },
     (row) => {
       assert.match(
         row.result,

@@ -15,7 +15,7 @@ export const s11Stream: Scenario = {
         workdir: ROOT_A,
         command: "seq 1 20000; head -c 600 /dev/zero | tr '\\0' x; printf '\\n'",
         shell: 'bash',
-        timeout: 30000,
+        timeout_ms: 30000,
       },
     },
     { tool: 'set_default_target', args: {} },

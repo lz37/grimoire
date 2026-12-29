@@ -205,13 +205,13 @@ const jobScript = [
   'while [ ! -s resident-job-id ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done',
   'jobid=$(cat resident-job-id)',
   'code=0',
-  'targetcall --json job wait --id "$jobid" --timeout 5000 > resident-self.out 2> resident-self.err || code=$?',
+  'targetcall --json job wait --id "$jobid" --timeout_ms 5000 > resident-self.out 2> resident-self.err || code=$?',
   'printf \'self=%s\\n\' "$code" > resident-self.status',
 ].join('\n')
 
 const publishJobCommand = 'printf \'%s\\n\' "$JOB_ID" > resident-job-id'
 const waitJobCommand =
-  'targetcall --json job wait --id "$JOB_ID" --timeout 5000 > resident-wait.json'
+  'targetcall --json job wait --id "$JOB_ID" --timeout_ms 5000 > resident-wait.json'
 
 const finalCommand = [
   "printf 'stage=final\\n'",
@@ -273,21 +273,21 @@ export const s20Resident: Scenario = {
     { tool: 'shell', args: { target: left, command: freshCommand, fresh: true } },
     { tool: 'shell', args: { target: left, command: afterFreshCommand } },
     { tool: 'shell', args: { target: left, workdir: '.', command: switchCommand } },
-    { tool: 'shell', args: { target: left, command: stdinCommand, timeout: 10_000 } },
+    { tool: 'shell', args: { target: left, command: stdinCommand, timeout_ms: 10_000 } },
     {
       tool: 'shell',
-      args: { target: nodeA, workdir: subPath, command: nodeSetCommand, timeout: 10_000 },
+      args: { target: nodeA, workdir: subPath, command: nodeSetCommand, timeout_ms: 10_000 },
     },
-    { tool: 'shell', args: { target: nodeA, command: nodeVerifyCommand, timeout: 10_000 } },
-    { tool: 'shell', args: { target: left, command: wsIndependentCommand, timeout: 10_000 } },
-    { tool: 'shell', args: { target: left, command: spillCommand, timeout: 30_000 } },
+    { tool: 'shell', args: { target: nodeA, command: nodeVerifyCommand, timeout_ms: 10_000 } },
+    { tool: 'shell', args: { target: left, command: wsIndependentCommand, timeout_ms: 10_000 } },
+    { tool: 'shell', args: { target: left, command: spillCommand, timeout_ms: 30_000 } },
     {
       tool: 'shell',
       args: {
         target: left,
         workdir: '.',
         command: 'targetcall --json result ls > resident-results.json',
-        timeout: 20_000,
+        timeout_ms: 20_000,
       },
     },
     {
@@ -302,23 +302,23 @@ export const s20Resident: Scenario = {
     },
     {
       tool: 'shell',
-      args: { target: left, workdir: '.', command: createDefinitionsCommand, timeout: 20_000 },
+      args: { target: left, workdir: '.', command: createDefinitionsCommand, timeout_ms: 20_000 },
     },
     {
       tool: 'shell',
-      args: { target: left, workdir: '.', command: layerCommand, timeout: 30_000 },
+      args: { target: left, workdir: '.', command: layerCommand, timeout_ms: 30_000 },
     },
     {
       tool: 'shell',
-      args: { target: left, workdir: '.', command: skillEditCommand, timeout: 20_000 },
+      args: { target: left, workdir: '.', command: skillEditCommand, timeout_ms: 20_000 },
     },
     {
       tool: 'shell',
-      args: { target: left, workdir: '.', command: skillDeleteCommand, timeout: 20_000 },
+      args: { target: left, workdir: '.', command: skillDeleteCommand, timeout_ms: 20_000 },
     },
     {
       tool: 'shell',
-      args: { target: left, workdir: '.', command: commandEditDeleteCommand, timeout: 20_000 },
+      args: { target: left, workdir: '.', command: commandEditDeleteCommand, timeout_ms: 20_000 },
     },
     {
       tool: 'shell',
@@ -328,18 +328,18 @@ export const s20Resident: Scenario = {
         command: jobScript,
         description: 'resident self wait fixture',
         run_in_background: true,
-        timeout: 30_000,
+        timeout_ms: 30_000,
       },
     },
     {
       tool: 'shell',
-      args: { target: left, workdir: '.', command: publishJobCommand, timeout: 10_000 },
+      args: { target: left, workdir: '.', command: publishJobCommand, timeout_ms: 10_000 },
     },
     {
       tool: 'shell',
-      args: { target: left, workdir: '.', command: waitJobCommand, timeout: 20_000 },
+      args: { target: left, workdir: '.', command: waitJobCommand, timeout_ms: 20_000 },
     },
-    { tool: 'shell', args: { target: left, command: finalCommand, timeout: 10_000 } },
+    { tool: 'shell', args: { target: left, command: finalCommand, timeout_ms: 10_000 } },
     { text: 'Resident shell and targetcall fixture complete.' },
   ],
   check({ rows, logDir }) {

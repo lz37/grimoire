@@ -55,7 +55,7 @@ export async function x1Attribution(test: Case) {
       server: shared,
       tool: 'gated',
       arguments: { gate: 'host-order', text: 'parent-global' },
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     (row) => {
       assert.equal(row.status, 'completed', row.result.slice(0, 300))
@@ -67,7 +67,13 @@ export async function x1Attribution(test: Case) {
   const refuseArgs = { target: 'biz-refuse', selector: ['s'], result_id: 'r-refuse' }
   plan.step(
     'mcp_tool_call',
-    { target: nodeTarget, server: shared, tool: 'refuse', arguments: refuseArgs, timeout: 10_000 },
+    {
+      target: nodeTarget,
+      server: shared,
+      tool: 'refuse',
+      arguments: refuseArgs,
+      timeout_ms: 10_000,
+    },
     (row) => {
       assert.equal(row.status, 'completed', row.result.slice(0, 300))
       assert.deepEqual(valueOf(row), { isError: true, content: 'user input rejected' })
@@ -77,7 +83,7 @@ export async function x1Attribution(test: Case) {
   const bulkArgs = { target: 'biz-bulk', selector: ['s'], result_id: 'r-bulk' }
   plan.step(
     'mcp_tool_call',
-    { target: workspace, server: shared, tool: 'bulk', arguments: bulkArgs, timeout: 10_000 },
+    { target: workspace, server: shared, tool: 'bulk', arguments: bulkArgs, timeout_ms: 10_000 },
     (row) => {
       assert.equal(row.status, 'completed', row.result.slice(0, 300))
     },
@@ -93,7 +99,7 @@ export async function x1Attribution(test: Case) {
   const stallArgs = { target: 'biz-stall', selector: ['s'], result_id: 'r-stall' }
   plan.step(
     'mcp_tool_call',
-    { target: 'global', server: shared, tool: 'stall', arguments: stallArgs, timeout: 800 },
+    { target: 'global', server: shared, tool: 'stall', arguments: stallArgs, timeout_ms: 800 },
     (row) => {
       assert.match(row.result, /timeout|deadline|timed out/iu)
       assertNoMarker(row, nodePeer.marker)
@@ -104,10 +110,10 @@ export async function x1Attribution(test: Case) {
   const nodeBiz = { target: 'business-node', selector: ['selector-node'], result_id: 'result-node' }
   plan.step(
     'mcp_tool_call',
-    { target: nodeTarget, server: shared, tool: 'inspect', arguments: nodeBiz, timeout: 10_000 },
+    { target: nodeTarget, server: shared, tool: 'inspect', arguments: nodeBiz, timeout_ms: 10_000 },
     (row) => assertInspect(row, nodePeer.marker, nodeBiz),
   )
-  plan.step('wait', { subagents: ['$CHILD_ID'], timeout: 20_000 }, (row) => {
+  plan.step('wait', { subagents: ['$CHILD_ID'], timeout_ms: 20_000 }, (row) => {
     assert.equal(row.status, 'completed', row.result.slice(0, 300))
   })
 
@@ -116,7 +122,7 @@ export async function x1Attribution(test: Case) {
     server: shared,
     tool: 'gated',
     arguments: { gate: 'child-start', text: 'child-start' },
-    timeout: 10_000,
+    timeout_ms: 10_000,
   })
   const deniedArgs = {
     text: 'deny-attempt',
@@ -129,14 +135,14 @@ export async function x1Attribution(test: Case) {
     server: shared,
     tool: 'inspect',
     arguments: deniedArgs,
-    timeout: 10_000,
+    timeout_ms: 10_000,
   })
   plan.childStep('mcp_tool_call', {
     target: workspace,
     server: shared,
     tool: 'gated',
     arguments: { gate: 'ws-order', text: 'child-workspace' },
-    timeout: 10_000,
+    timeout_ms: 10_000,
   })
   plan.childText('X1 child complete.')
 
@@ -217,7 +223,7 @@ export async function x1Attribution(test: Case) {
     server: shared,
     tool: 'gated',
     arguments: { gate: 'child-start', text: 'child-start' },
-    timeout: 10_000,
+    timeout_ms: 10_000,
   })
   assert.equal(child[0].content.trim(), `${wsPeer.marker} gate:child-start:child-start`)
   assert.equal(child[1].tool, 'mcp_tool_call')
@@ -226,7 +232,7 @@ export async function x1Attribution(test: Case) {
     server: shared,
     tool: 'inspect',
     arguments: deniedArgs,
-    timeout: 10_000,
+    timeout_ms: 10_000,
   })
   assert.match(child[1].content, /target_denied|denied/iu)
   assert(!child[1].content.includes(nodePeer.marker))
@@ -236,7 +242,7 @@ export async function x1Attribution(test: Case) {
     server: shared,
     tool: 'gated',
     arguments: { gate: 'ws-order', text: 'child-workspace' },
-    timeout: 10_000,
+    timeout_ms: 10_000,
   })
   assert.equal(child[2].content.trim(), `${wsPeer.marker} gate:ws-order:child-workspace`)
   assert(child.every((result) => !result.content.includes(hostPeer.marker)))

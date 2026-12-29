@@ -23,9 +23,9 @@ export const s5Mcp: Scenario = {
     { tool: 'mcp_res_ls', args: { server: 'e2e', selector: ['4-4'] } },
     {
       tool: 'mcp_tool_call',
-      args: { server: 'e2e', tool: 'echo', arguments: { text: 'hi' }, timeout: 10000 },
+      args: { server: 'e2e', tool: 'echo', arguments: { text: 'hi' }, timeout_ms: 10000 },
     },
-    { tool: 'mcp_tool_call', args: { server: 'e2e', tool: 'bulk', timeout: 10000 } },
+    { tool: 'mcp_tool_call', args: { server: 'e2e', tool: 'bulk', timeout_ms: 10000 } },
     { tool: 'read', args: { target: 'result', path: '$RESULT_PATH', selector: ['-50'] } },
     { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://text' } },
     { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://text', selector: ['folded:1-200'] } },
@@ -37,7 +37,7 @@ export const s5Mcp: Scenario = {
     { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://text', selector: ['2-3'] } },
     { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://third' } },
     { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://blob' } },
-    { tool: 'mcp_reload', args: { server: 'e2e', timeout: 20000 } },
+    { tool: 'mcp_reload', args: { server: 'e2e', timeout_ms: 20000 } },
     { text: 'mcp complete' },
   ],
   check({ rows, traceDir, logDir }) {

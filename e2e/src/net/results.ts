@@ -38,7 +38,7 @@ export async function r1Results(test: Case) {
   for (const { target, peer } of targets) {
     plan.step(
       'mcp_tool_call',
-      { target, server: shared, tool: 'bulk_error', arguments: {}, timeout: 10_000 },
+      { target, server: shared, tool: 'bulk_error', arguments: {}, timeout_ms: 10_000 },
       (row) => {
         assert.equal(row.status, 'completed', row.result.slice(0, 350))
         const shown = providerResults(test, false).find(
@@ -125,7 +125,7 @@ export async function r1Results(test: Case) {
   plan.childTransform('read', 'readSharedResult', { file: idFile, selector: ['-1'] })
   plan.childStep('read', { target: 'result', path: '.' })
   plan.childText('R1 results child complete.')
-  plan.step('wait', { subagents: ['$CHILD_ID'], timeout: 20_000 }, (row) => {
+  plan.step('wait', { subagents: ['$CHILD_ID'], timeout_ms: 20_000 }, (row) => {
     assert.equal(row.status, 'completed', row.result.slice(0, 300))
   })
   plan.step('read', { target: 'result', path: '.' }, (row) => {
@@ -142,7 +142,7 @@ export async function r1Results(test: Case) {
   })
   plan.step(
     'shell',
-    { target: 'result', workdir: '.', command: 'printf forbidden', timeout: 1000 },
+    { target: 'result', workdir: '.', command: 'printf forbidden', timeout_ms: 1000 },
     (row) => {
       assert.match(row.result, /target_invalid|kind_not_allowed|invalid|not allowed/iu)
       for (const peer of [hostPeer, nodePeer, wsPeer]) assert(!row.result.includes(peer.marker))
@@ -154,7 +154,7 @@ export async function r1Results(test: Case) {
   })
   plan.step(
     'mcp_tool_call',
-    { target: 'result', server: shared, tool: 'inspect', arguments: {}, timeout: 1000 },
+    { target: 'result', server: shared, tool: 'inspect', arguments: {}, timeout_ms: 1000 },
     (row) => {
       assert.match(row.result, /target_invalid|kind_not_allowed|invalid|not allowed/iu)
       for (const peer of [hostPeer, nodePeer, wsPeer]) assert(!row.result.includes(peer.marker))

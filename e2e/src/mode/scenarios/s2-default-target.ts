@@ -24,7 +24,7 @@ export const s2DefaultTarget: Scenario = {
         target: `node:${NODES.b.alias}`,
         workdir: ROOT_B,
         command: `printf '%s\\n' "$HOME"; cat hello.txt`,
-        timeout: 5000,
+        timeout_ms: 5000,
       },
     },
     { tool: 'get_default_target', args: {} },

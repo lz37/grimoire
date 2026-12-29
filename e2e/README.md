@@ -281,7 +281,7 @@ contract tools (`ws_open`, `get_default_target`, `set_default_target`, `read`,
 and read through `read` with `target: "result"`; the retired public
 `result_ls`/`result_read` tools have no aliases or old parameters, and the grouped
 `node`/`workspace`/`anchor`/`global`/`result`/`mcp`/`lsp`/`job` tools do not exist.
-With memory enabled a Grimoire root has 46 contract tools; a descendant has 42
+With memory enabled a Grimoire root has 50 contract tools; a descendant has 46
 because it receives `recall` but none of the four memory writes.
 
 The flat-surface baseline above records the earlier 42-tool cutover. U1 moved

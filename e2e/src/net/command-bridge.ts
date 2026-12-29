@@ -148,7 +148,7 @@ export async function commandBridge(test: Case) {
     target,
     command: `set -eu\n${command}`,
     shell: 'sh',
-    timeout: 20000,
+    timeout_ms: 20000,
   })
   const pipeFilter = shellQuote(`
     const result = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
@@ -328,7 +328,7 @@ expect_failure no-node "$TARGETCALL_BIN" mcp node policy echo --text must-not-ru
     ),
   )
   plan.childText('Scoped bridge commands finished.')
-  plan.step('wait', { subagents: ['$CHILD_ID'], timeout: 20000 }, (row) => {
+  plan.step('wait', { subagents: ['$CHILD_ID'], timeout_ms: 20000 }, (row) => {
     assert.equal(row.status, 'completed')
   })
 
@@ -349,7 +349,7 @@ printf 'done\\n' > .bridge-bg-done
 `,
       ),
       run_in_background: true,
-      timeout: 30000,
+      timeout_ms: 30000,
     },
     (row) => {
       assert.equal(row.status, 'completed')
@@ -377,7 +377,7 @@ printf 'job-ran-after-reload\\n'
     ),
     ['[exit 0]', 'job-ran-after-reload'],
   )
-  plan.step('wait', { jobs: [{ target: workspace, id: '$JOB_ID' }], timeout: 10000 }, (row) => {
+  plan.step('wait', { jobs: [{ target: workspace, id: '$JOB_ID' }], timeout_ms: 10000 }, (row) => {
     assert.equal(row.status, 'completed')
     assert.deepEqual(inputOf(row).jobs, [{ target: workspace, id: job }])
   })

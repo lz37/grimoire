@@ -91,7 +91,7 @@ const task = (root: string): string =>
     `1. List the nodes with node_ls, open the workspace at ${root} named ${WORKSPACE} with ws_open using target "node:${NODE.alias}", then set the default target to "ws:${WORKSPACE}".`,
     '2. With that default target: read notes.txt, write a new file cycle.txt with "alpha\\n", edit it to "beta", then read it back.',
     '3. Use glob for "*.txt" and grep for "beta" under the workspace.',
-    '4. Run `printf "fg-ok\\n"` in the workspace with shell and timeout 30000, then start `seq 1 5000` in the background with timeout 30000.',
+    '4. Run `printf "fg-ok\\n"` in the workspace with shell and timeout_ms 30000, then start `seq 1 5000` in the background with timeout_ms 30000.',
     '5. Read the background job with read using target "result", the path from the start hint, and selector ["-20"], then list the jobs with job_ls and kill the listed job id with job_kill.',
     '6. Write the global file AGENTS.md with write using target "global" and path "AGENTS.md", then read it back with read and the same target.',
     `7. MCP: call mcp_ls with target "ws:${WORKSPACE}", server "full" and selector ["folded:1-34"]. Copy the target, server and next_selector from its continuation into a second mcp_ls. Describe the last tool with mcp_tool_describe, and read resource memo://full with mcp_res and selector ["301-301"].`,

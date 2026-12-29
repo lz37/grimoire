@@ -48,7 +48,7 @@ export const transforms = {
       args: {
         jobs: [{ target, id }],
         mode: 'all',
-        timeout: input.timeoutMs ?? 5000,
+        timeout_ms: input.timeoutMs ?? 5000,
       },
     }
   },

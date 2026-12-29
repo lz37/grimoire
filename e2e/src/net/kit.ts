@@ -121,7 +121,7 @@ export function script(test: Case, options: PlanOptions = {}) {
   function echo(target: string, server: string, marker: string, delay_ms?: number, text = 'hi') {
     step(
       'mcp_tool_call',
-      { target, server, tool: 'echo', arguments: { text }, timeout: 10_000 },
+      { target, server, tool: 'echo', arguments: { text }, timeout_ms: 10_000 },
       [`${marker}echo: ${text}`],
       delay_ms,
     )
@@ -129,7 +129,7 @@ export function script(test: Case, options: PlanOptions = {}) {
 
   function reload(target: string, server: string, timeout = 10_000) {
     const state = target === 'global' ? 'restarted running' : 'running'
-    step('mcp_reload', { target, server, timeout }, [`${server}: ${state}`])
+    step('mcp_reload', { target, server, timeout_ms: timeout }, [`${server}: ${state}`])
   }
 
   function open(name: string) {
@@ -140,7 +140,7 @@ export function script(test: Case, options: PlanOptions = {}) {
   }
 
   function close(name: string) {
-    step('ws_close', { target: `ws:${name}`, timeout: 10_000 }, (row) => {
+    step('ws_close', { target: `ws:${name}`, timeout_ms: 10_000 }, (row) => {
       assert.equal(row.status, 'completed')
       assert.match(row.result, /clos(?:e|ed)|released/iu)
     })

@@ -64,7 +64,7 @@ export async function runImpactExercise(
     await programCall('lsp_diagnostics', {
       target: 'ws:alpha',
       path: 'src/registry.mjs',
-      timeout: 10,
+      timeout_ms: 10000,
     }),
   )
   const refsBefore = trace(traces.alphaLsp).filter(
@@ -76,7 +76,7 @@ export async function runImpactExercise(
       path: 'src/registry.mjs',
       line: 1,
       column: 14,
-      timeout: 10,
+      timeout_ms: 10000,
       selector: ['1-1'],
     }),
   )
@@ -90,7 +90,7 @@ export async function runImpactExercise(
     await programCall('lsp_symbols', {
       target: 'ws:alpha',
       path: 'src/registry.mjs',
-      timeout: 10,
+      timeout_ms: 10000,
     }),
   )
   const symbolsAfter = trace(traces.alphaLsp).filter(
@@ -104,7 +104,7 @@ export async function runImpactExercise(
       target: 'ws:alpha',
       path: '*',
       query: 'readOwner',
-      timeout: 10,
+      timeout_ms: 10000,
     }),
   )
   const workspaceAfter = trace(traces.alphaLsp).filter(
@@ -118,7 +118,7 @@ export async function runImpactExercise(
         path: 'src/registry.mjs',
         line: 1,
         column: 14,
-        timeout: 10,
+        timeout_ms: 10000,
       },
       { maxBytes: TINY_BUDGET },
     ),
@@ -127,7 +127,7 @@ export async function runImpactExercise(
     await semanticCall('lsp_diagnostics', {
       target: 'ws:slow-a',
       path: 'src/registry.mjs',
-      timeout: 10,
+      timeout_ms: 10000,
     }),
   )
   const extracted = locationsOf(references.program?.value)
@@ -166,7 +166,7 @@ export async function runImpactExercise(
             batch: IMPACT_BATCH_ID,
             total: readRows.length,
           },
-          timeout: 5_000,
+          timeout_ms: 5_000,
         }),
       )
       return { location, read, owner }
@@ -202,7 +202,7 @@ export async function runImpactExercise(
       server: 'owner',
       tool: 'owner',
       arguments: { text: probeContent },
-      timeout: 5_000,
+      timeout_ms: 5_000,
     }),
   )
   const businessError = observed(
@@ -211,7 +211,7 @@ export async function runImpactExercise(
       server: 'owner',
       tool: 'owner',
       arguments: { text: 'unregistered program line' },
-      timeout: 5_000,
+      timeout_ms: 5_000,
     }),
   )
   const largeBefore = trace(traces.alphaMcp).filter(
@@ -223,7 +223,7 @@ export async function runImpactExercise(
       server: 'owner',
       tool: 'large',
       arguments: { size: 70_000 },
-      timeout: 5_000,
+      timeout_ms: 5_000,
     }),
   )
   const largeAfter = trace(traces.alphaMcp).filter(
@@ -237,7 +237,7 @@ export async function runImpactExercise(
         server: 'owner',
         tool: 'owner',
         arguments: { text: probeContent },
-        timeout: 5_000,
+        timeout_ms: 5_000,
       },
       { maxBytes: TINY_BUDGET },
     ),
@@ -248,7 +248,7 @@ export async function runImpactExercise(
       server: 'owner',
       tool: 'owner',
       arguments: { text: probeContent },
-      timeout: 5_000,
+      timeout_ms: 5_000,
     }),
   )
   const impact: ProgramEvidence['impact'] = {

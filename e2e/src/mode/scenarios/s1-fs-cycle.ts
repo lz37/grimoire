@@ -84,7 +84,7 @@ export const s1FsCycle: Scenario = {
       args: {
         workdir: '.',
         command: `printf 'external\\n' > '${SAME_SOURCE}'`,
-        timeout: 30000,
+        timeout_ms: 30000,
       },
     },
     {
@@ -114,7 +114,7 @@ export const s1FsCycle: Scenario = {
         permissions: { allow: ['ws:root'] },
       },
     },
-    { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout: 15000 } },
+    { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout_ms: 15000 } },
     {
       tool: 'edit',
       args: { path: CROSS_FILE, old_string: 'cross-v1', new_string: 'cross-parent' },
@@ -133,7 +133,7 @@ export const s1FsCycle: Scenario = {
       args: {
         workdir: '.',
         command: `ln -sfn '${SYMLINK_TARGET_B}' '${SYMLINK_LINK}'`,
-        timeout: 30000,
+        timeout_ms: 30000,
       },
     },
     { tool: 'write', args: { path: SYMLINK_LINK, content: 'overwrite-through-link\n' } },

@@ -50,7 +50,7 @@ export async function r1Overlap(test: Case) {
       server: shared,
       tool: 'gated',
       arguments: { gate: 'host-A', text: 'parent-global' },
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     (row) => {
       assert.equal(row.status, 'completed', row.result.slice(0, 300))
@@ -66,7 +66,7 @@ export async function r1Overlap(test: Case) {
       server: shared,
       tool: 'stall',
       arguments: {},
-      timeout: 2500,
+      timeout_ms: 2500,
     },
     (row) => {
       assert.match(row.result, /timeout|deadline|timed out/iu)
@@ -76,7 +76,7 @@ export async function r1Overlap(test: Case) {
     },
   )
   plan.echo(workspace, shared, `${wsPeer.marker} `)
-  plan.step('wait', { subagents: ['$CHILD_ID'], timeout: 20_000 }, (row) => {
+  plan.step('wait', { subagents: ['$CHILD_ID'], timeout_ms: 20_000 }, (row) => {
     assert.equal(row.status, 'completed', row.result.slice(0, 300))
     assert.match(row.result, /subagent|completed|finished/iu)
   })
@@ -85,21 +85,21 @@ export async function r1Overlap(test: Case) {
     server: shared,
     tool: 'gated',
     arguments: { gate: 'child-start', text: 'child-start' },
-    timeout: 10_000,
+    timeout_ms: 10_000,
   })
   plan.childStep('mcp_tool_call', {
     target: nodeTarget,
     server: shared,
     tool: 'gated',
     arguments: { gate: 'node-B', text: 'child-node' },
-    timeout: 10_000,
+    timeout_ms: 10_000,
   })
   plan.childStep('mcp_tool_call', {
     target: nodeTarget,
     server: shared,
     tool: 'gated',
     arguments: { gate: 'node-C', text: 'child-echo' },
-    timeout: 10_000,
+    timeout_ms: 10_000,
   })
   plan.childText('R1 child complete.')
 
@@ -211,7 +211,7 @@ export async function r1Overlap(test: Case) {
           server: shared,
           tool: 'gated',
           arguments: { gate: 'child-start', text: 'child-start' },
-          timeout: 10_000,
+          timeout_ms: 10_000,
         },
         content: `${wsPeer.marker} gate:child-start:child-start`,
       },
@@ -221,7 +221,7 @@ export async function r1Overlap(test: Case) {
           server: shared,
           tool: 'gated',
           arguments: { gate: 'node-B', text: 'child-node' },
-          timeout: 10_000,
+          timeout_ms: 10_000,
         },
         content: `${nodePeer.marker} gate:node-B:child-node`,
       },
@@ -231,7 +231,7 @@ export async function r1Overlap(test: Case) {
           server: shared,
           tool: 'gated',
           arguments: { gate: 'node-C', text: 'child-echo' },
-          timeout: 10_000,
+          timeout_ms: 10_000,
         },
         content: `${nodePeer.marker} gate:node-C:child-echo`,
       },

@@ -108,12 +108,12 @@ function successfulExchanges(): Exchange[] {
     ),
     completed(
       'shell',
-      { workdir: '.', command: 'printf "fg-ok\\n"', shell: 'bash', timeout: 30000 },
+      { workdir: '.', command: 'printf "fg-ok\\n"', shell: 'bash', timeout_ms: 30000 },
       '[exit 0]\nfg-ok',
     ),
     completed(
       'shell',
-      { workdir: '.', command: 'seq 1 5000', run_in_background: true, timeout: 30000 },
+      { workdir: '.', command: 'seq 1 5000', run_in_background: true, timeout_ms: 30000 },
       `started 7-abc (bash)\nread with read { target: "result", path: "${RESULT_PATH}", selector: ["-200"] }`,
     ),
     completed('read', { target: 'result', path: RESULT_PATH, selector: ['-20'] }, seqTail()),
@@ -250,7 +250,7 @@ void test('allows a first missing-workdir failure followed by the corrected call
   assert.ok(foreground >= 0)
   exchanges.splice(foreground, 0, {
     tool: 'shell',
-    input: { command: 'printf "fg-ok\\n"', timeout: 30000 },
+    input: { command: 'printf "fg-ok\\n"', timeout_ms: 30000 },
     status: 'error',
     result: 'workdir is required',
   })
@@ -268,7 +268,7 @@ void test('does not recover an unrelated failed shell command through the requir
   assert.ok(foreground >= 0)
   exchanges.splice(foreground, 0, {
     tool: 'shell',
-    input: { workdir: '/nonexistent', command: 'pwd', timeout: 30000 },
+    input: { workdir: '/nonexistent', command: 'pwd', timeout_ms: 30000 },
     status: 'error',
     result: 'path_invalid: workdir does not exist',
   })
@@ -312,7 +312,7 @@ void test('counts nonzero foreground exits as failures even after the checklist'
   const exchanges = successfulExchanges()
   exchanges.push({
     tool: 'shell',
-    input: { workdir: '.', command: 'true', timeout: 30000 },
+    input: { workdir: '.', command: 'true', timeout_ms: 30000 },
     status: 'completed',
     result: '[exit 7]\n',
   })
@@ -574,7 +574,7 @@ void test('fails wrong result read path, target, or window and wrong job listing
     workdir: '.',
     command: 'seq 1 5000',
     run_in_background: true,
-    timeout: 30000,
+    timeout_ms: 30000,
     target: `node:${FULL_NODE}`,
   }
   assertFails(wrongStart, 'background shell did not start')

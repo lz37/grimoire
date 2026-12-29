@@ -54,10 +54,10 @@ export const s14Config: Scenario = {
         permissions: { allow: [target] },
       },
     },
-    { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout: 10000 } },
+    { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout_ms: 10000 } },
     { tool: 'ws_stat', delay_ms: 1000, args: { target } },
     { tool: 'mcp_ls', args: { target: node } },
-    { tool: 'lsp_stat', args: { target, timeout: 10 } },
+    { tool: 'lsp_stat', args: { target, timeout_ms: 10000 } },
     { text: 'Greeting checked.' },
   ],
   child: {

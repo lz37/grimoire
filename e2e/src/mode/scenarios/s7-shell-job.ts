@@ -21,7 +21,7 @@ export const s7ShellJob: Scenario = {
     { tool: 'set_default_target', args: { target: NODE_A } },
     {
       tool: 'shell',
-      args: { workdir: ROOT_A, command: "printf 'fg-ok\\n'", shell: 'bash', timeout: 30000 },
+      args: { workdir: ROOT_A, command: "printf 'fg-ok\\n'", shell: 'bash', timeout_ms: 30000 },
     },
     {
       tool: 'shell',
@@ -30,7 +30,7 @@ export const s7ShellJob: Scenario = {
         command: 'for i in 1 2 3; do echo bg-$i; sleep 0.2; done; sleep 30',
         description: `bg demo ${CLUSTERS.repeat(86)}`,
         run_in_background: true,
-        timeout: 30000,
+        timeout_ms: 30000,
       },
     },
     {
@@ -52,7 +52,7 @@ export const s7ShellJob: Scenario = {
         command:
           'echo run >> spill-count; for ((i=1;i<=3200;i++)); do printf "row-%04d-abcdefghij\\n" "$i"; done; exit 17',
         shell: 'bash',
-        timeout: 30000,
+        timeout_ms: 30000,
       },
     },
     { tool: 'set_default_target', args: { target: NODE_B } },

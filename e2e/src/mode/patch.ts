@@ -8,8 +8,12 @@ import { NODES, PATCH, PROVIDER_PORT, SIGIL_PORT, STANDARD_PATCH } from './confi
 import type { NodeKeys } from './scenario.ts'
 
 export const COMPACTION_MODEL = 'grimoire-compaction'
+export const CHILD_MODEL = 'grimoire-child'
 export const COMPACTION_SUMMARY =
   'E2E checkpoint: earlier conversation summarized without tool data.'
+
+/** Leave room beyond dsh's 32K compaction reserve when a fork switches models. */
+const conversationWindow = 131_072
 
 /** The stub provider every profile shares. */
 const stubProvider = (compact = false): string => `- id: llm-pi-ai
@@ -26,7 +30,12 @@ const stubProvider = (compact = false): string => `- id: llm-pi-ai
         models:
           - id: grimoire-smoke
             name: Grimoire smoke
-            contextWindow: 32768
+            contextWindow: ${conversationWindow}
+            maxTokens: 2048
+            input: [text]
+          - id: ${CHILD_MODEL}
+            name: Grimoire child smoke
+            contextWindow: ${conversationWindow}
             maxTokens: 2048
             input: [text]
 ${
@@ -73,7 +82,26 @@ ${trusted}
     lsp:
       configHints: false
 ${options.memory === undefined ? '' : `    memory: ${JSON.stringify(options.memory)}\n`}
-${stubProvider(options.compact)}`
+${stubProvider(options.compact)}
+- id: subagent
+  config:
+    maxDepth: 2
+- id: tool-subagent
+  config:
+    provider: spawn
+    toolName: subagent
+    modelDiscovery: true
+- insert:
+    - id: subagent-model-selection-settings
+      name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
+      config:
+        enabled: true
+        allowedModels:
+          - provider: local
+            model: grimoire-smoke
+          - provider: local
+            model: ${CHILD_MODEL}
+`
   fs.writeFileSync(options.file ?? PATCH, text)
 }
 

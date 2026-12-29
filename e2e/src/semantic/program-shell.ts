@@ -21,7 +21,7 @@ export async function runShellExercise(
       target: 'ws:alpha',
       workdir: 'program',
       command: "printf 'out-中文\\r\\nline2\\n'; printf 'err-chan\\n' >&2; exit 0",
-      timeout: 10_000,
+      timeout_ms: 10_000,
     }),
   )
   const nonzero = observed(
@@ -29,7 +29,7 @@ export async function runShellExercise(
       target: 'ws:alpha',
       workdir: 'program',
       command: "printf 'fail-out'; printf 'fail-err' >&2; exit 7",
-      timeout: 10_000,
+      timeout_ms: 10_000,
     }),
   )
   const sideEffect = observed(
@@ -37,7 +37,7 @@ export async function runShellExercise(
       target: 'ws:alpha',
       workdir: 'program',
       command: "printf 'tick\\n' >> count.txt",
-      timeout: 10_000,
+      timeout_ms: 10_000,
     }),
   )
   const limit = observed(
@@ -47,7 +47,7 @@ export async function runShellExercise(
         target: 'ws:alpha',
         workdir: 'program',
         command: "printf 'abcdefghijklmnop'",
-        timeout: 10_000,
+        timeout_ms: 10_000,
       },
       { maxBytes: 4 },
     ),
@@ -58,7 +58,7 @@ export async function runShellExercise(
       workdir: 'program',
       command: "printf 'bg-ok\\n'",
       run_in_background: true,
-      timeout: 10_000,
+      timeout_ms: 10_000,
     }),
   )
   const nonUtf8 = observed(
@@ -66,7 +66,7 @@ export async function runShellExercise(
       target: 'ws:alpha',
       workdir: 'program',
       command: "printf '\\377'; exit 0",
-      timeout: 10_000,
+      timeout_ms: 10_000,
     }),
   )
   return {

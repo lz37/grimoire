@@ -101,6 +101,14 @@ export function verifyLifecycle(input: LifecycleCheckInput): {
     wsOpen.status === 'completed' && wsOpen.result.includes('lifecycle=open'),
     wsOpen.result,
   )
+  const wsStat = rows.find((row) => row.tool === 'ws_stat')
+  record(
+    checks,
+    'workspace.stat-lists-environment-source',
+    wsStat?.status === 'completed' &&
+      wsStat.result.includes('Environment: resolved (source: direnv)'),
+    wsStat?.result ?? 'missing',
+  )
 
   const foreground = rowFor(rows, 'fg-cwd=')
   record(
@@ -314,13 +322,15 @@ export function verifyLifecycle(input: LifecycleCheckInput): {
   const waitPath = storedPathOf(waitTimeoutStart.result)
   const waitReady = rowFor(rows, 'test -s wait-job-ready.txt && test -s wait-job.pid')
   const waitReadyPid = parseReadyPid(waitReady.result, 'wait-job-ready')
-  const waitTimeout = rows.find((row) => row.tool === 'wait' && inputValue(row, 'timeout') === 300)
+  const waitTimeout = rows.find(
+    (row) => row.tool === 'wait' && inputValue(row, 'timeout_ms') === 300,
+  )
   const waitRef = JSON.stringify({ target: TARGET, id: waitJob })
   const waitRelease = rowFor(rows, 'wait-release-written')
   const waitFinal = rows.find(
     (row) =>
       row.tool === 'wait' &&
-      inputValue(row, 'timeout') === 5000 &&
+      inputValue(row, 'timeout_ms') === 5000 &&
       row.result.includes(`job ${waitRef} (completed)`),
   )
   const waitRead = waitPath === undefined ? undefined : readRow(rows, waitPath)
@@ -335,7 +345,7 @@ export function verifyLifecycle(input: LifecycleCheckInput): {
       waitReadyPid !== undefined &&
       waitReady.result.includes(`\nwait-job-ready pid=${waitReadyPid}`) &&
       !waitReady.result.includes('wait-job-not-ready') &&
-      inputValue(waitTimeoutStart, 'timeout') === 200 &&
+      inputValue(waitTimeoutStart, 'timeout_ms') === 200 &&
       waitTimeout !== undefined &&
       waitTimeout.status === 'completed' &&
       waitTimeout.result.includes('[timeout] the wait budget expired; the work continues') &&

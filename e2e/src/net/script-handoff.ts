@@ -51,7 +51,7 @@ export async function scriptHandoff(test: Case) {
   )
   plan.childStep('shell', childShell)
   plan.childText('Handoff script finished.')
-  plan.step('wait', { subagents: ['$CHILD_ID'], timeout: 20_000 }, (row) => {
+  plan.step('wait', { subagents: ['$CHILD_ID'], timeout_ms: 20_000 }, (row) => {
     assert.equal(row.status, 'completed', row.result)
   })
   const rows = await plan.verify()

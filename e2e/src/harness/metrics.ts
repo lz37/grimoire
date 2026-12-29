@@ -108,7 +108,7 @@ export function auditTools(tools: unknown) {
       continue
     }
     const required: readonly unknown[] = Array.isArray(schema.required) ? schema.required : []
-    if (required.includes('timeout')) requiredTimeouts++
+    if (required.includes('timeout') || required.includes('timeout_ms')) requiredTimeouts++
     if (wrapped.name === 'result_read' || wrapped.name === 'result_ls') legacyResultTools = true
     if (wrapped.name === 'read') {
       readPresent = true
@@ -127,7 +127,7 @@ export function auditTools(tools: unknown) {
     readTargetProperty,
     shellRequiresCommand: shell.includes('command'),
     shellRequiresWorkdir: shell.includes('workdir'),
-    shellRequiresTimeout: shell.includes('timeout'),
+    shellRequiresTimeout: shell.includes('timeout') || shell.includes('timeout_ms'),
     shellRequiresTarget: shell.includes('target'),
     shellOnlyCommandRequired: shell.length === 1 && shell[0] === 'command',
     invalidSchemas,

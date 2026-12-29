@@ -21,7 +21,7 @@ export const s8Errors: Scenario = {
     { tool: 'get_default_target', args: {} },
     {
       tool: 'shell',
-      args: { target: 'result', workdir: ROOT_A, command: 'printf x', timeout: 30000 },
+      args: { target: 'result', workdir: ROOT_A, command: 'printf x', timeout_ms: 30000 },
     },
     { tool: 'glob', args: { target: 'result', path: '.', pattern: '*' } },
     { tool: 'read', args: { target: 'result', path: './task' } },
@@ -33,7 +33,10 @@ export const s8Errors: Scenario = {
         selector: ['img'],
       },
     },
-    { tool: 'mcp_tool_call', args: { server: 'e2e', tool: 'echo', arguments: {}, timeout: 10000 } },
+    {
+      tool: 'mcp_tool_call',
+      args: { server: 'e2e', tool: 'echo', arguments: {}, timeout_ms: 10000 },
+    },
     { text: 'errors complete' },
   ],
   check({ rows }) {

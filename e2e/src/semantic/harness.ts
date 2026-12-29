@@ -531,12 +531,12 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
     const alphaDiagnostics = await callFacts('semantic', 'lsp_diagnostics', {
       target: 'ws:alpha',
       path: SYMBOL_DECLARATION.path,
-      timeout: 10,
+      timeout_ms: 10000,
     })
     const slowDiagnostics = await callFacts('semantic', 'lsp_diagnostics', {
       target: 'ws:slow-a',
       path: SYMBOL_DECLARATION.path,
-      timeout: 10,
+      timeout_ms: 10000,
     })
 
     // 2. References consume the real structured facts from that same query. No
@@ -546,7 +546,7 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
       path: SYMBOL_DECLARATION.path,
       line: SYMBOL_DECLARATION.line,
       column: SYMBOL_DECLARATION.column,
-      timeout: 10,
+      timeout_ms: 10000,
       selector: ['raw'],
     })
     const extracted = locationsFromReferences(references.value)
@@ -583,7 +583,7 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
         server: 'owner',
         tool: 'owner',
         arguments: { text: content },
-        timeout: 5_000,
+        timeout_ms: 5_000,
       })
       owners.push({
         target: 'ws:alpha',
@@ -596,7 +596,7 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
 
     // 4. Same-named MCP service on node B returns a different value for the
     // same observed line content.
-    const betaArgs = { target: 'ws:beta', path: SYMBOL_DECLARATION.path, timeout: 10 }
+    const betaArgs = { target: 'ws:beta', path: SYMBOL_DECLARATION.path, timeout_ms: 10000 }
     await callFacts('semantic', 'lsp_diagnostics', betaArgs)
     const beta = await callFacts('semantic', 'lsp_references', {
       ...betaArgs,
@@ -622,7 +622,7 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
       server: 'owner',
       tool: 'owner',
       arguments: { text: probeLine },
-      timeout: 5_000,
+      timeout_ms: 5_000,
     })
     const betaObservation: OwnerObservation = {
       target: 'ws:beta',
@@ -637,7 +637,7 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
       server: 'owner',
       tool: 'owner',
       arguments: { text: 'unregistered line' },
-      timeout: 5000,
+      timeout_ms: 5000,
     })
 
     // 5. The invisible workspace is real and healthy before the managed denial:
@@ -646,14 +646,14 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
     const invisibleDiagnostics = await callFacts('setup', 'lsp_diagnostics', {
       target: 'ws:invisible-b',
       path: SYMBOL_DECLARATION.path,
-      timeout: 10,
+      timeout_ms: 10000,
     })
     const invisibleSetupOwner = await call('setup', 'mcp_tool_call', {
       target: 'ws:invisible-b',
       server: 'owner',
       tool: 'owner',
       arguments: { text: probeLine },
-      timeout: 5_000,
+      timeout_ms: 5_000,
     })
     const invisibleOwnerHealthy =
       invisibleSetupOwner.isError !== true &&
@@ -667,7 +667,7 @@ export async function runSemanticHarness(dir: string): Promise<SemanticEvidence>
       server: 'owner',
       tool: 'owner',
       arguments: { text: probeLine },
-      timeout: 5_000,
+      timeout_ms: 5_000,
     })
     const afterDenial = traceSnapshot(names.invisibleMcp)
     const preservedPrefix =

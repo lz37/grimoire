@@ -99,7 +99,7 @@ async function exercise(ctx) {
   assert.equal(status.value.holder_count, 1)
   const read = await call(agent, 'read', { target, path: 'hello.txt' })
   assert.equal(read.content[0].text, '1:holder survived')
-  const close = await call(agent, 'ws_close', { target, timeout: 5000 })
+  const close = await call(agent, 'ws_close', { target, timeout_ms: 5000 })
   assert.equal(close.value.closed, true)
   assert.equal((await call(agent, 'ws_ls')).value.workspaces.length, 0)
   // An erroneous replay at boot three would close this new same-id registration.

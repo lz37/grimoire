@@ -18,7 +18,7 @@ export const s12Wait: Scenario = {
         command: "printf 'waited\\n'",
         description: 'wait demo',
         run_in_background: true,
-        timeout: 30000,
+        timeout_ms: 30000,
       },
     },
     // The short job finishes while the scripted model is still deciding; the
@@ -29,7 +29,7 @@ export const s12Wait: Scenario = {
       args: {
         jobs: [{ target: `node:${NODES.a.alias}`, id: '$JOB_ID' }],
         mode: 'all',
-        timeout: 5000,
+        timeout_ms: 5000,
       },
     },
     { tool: 'job_ls', args: {} },
@@ -40,7 +40,7 @@ export const s12Wait: Scenario = {
         command: 'sleep 30',
         description: 'long wait demo',
         run_in_background: true,
-        timeout: 30000,
+        timeout_ms: 30000,
       },
     },
     { tool: 'job_ls', args: {} },
@@ -49,7 +49,7 @@ export const s12Wait: Scenario = {
       args: {
         jobs: [{ target: `node:${NODES.a.alias}`, id: '$JOB_ID' }],
         mode: 'all',
-        timeout: 200,
+        timeout_ms: 200,
       },
     },
     // Keep the timed-out job alive as a guard. job.wait can observe a terminal
@@ -61,7 +61,7 @@ export const s12Wait: Scenario = {
         command: "sleep 0.3; printf 'notice\\n'",
         description: 'notice wait demo',
         run_in_background: true,
-        timeout: 30000,
+        timeout_ms: 30000,
       },
     },
     {
@@ -69,7 +69,7 @@ export const s12Wait: Scenario = {
       args: {
         jobs: [{ id: '$JOB_ID' }, { id: '$GUARD_ID' }],
         mode: 'all',
-        timeout: 5000,
+        timeout_ms: 5000,
       },
     },
     { tool: 'read', args: '$FINISHED_JOB' },

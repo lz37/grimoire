@@ -243,6 +243,7 @@ export async function runScenario(scenario: Scenario, keys: NodeKeys): Promise<S
     scenario.steps.length + liveRequests,
     scriptBranches(scenario.child).reduce((total, child) => total + child.steps.length, 0),
     scenario.memory?.enabled !== false,
+    sdk,
   )
   const rows = toolOutcomes(events)
   fs.writeFileSync(

@@ -39,7 +39,7 @@ export const s13Delegation: Scenario = {
         permissions: { allow: [target] },
       },
     },
-    { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout: 15000 } },
+    { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout_ms: 15000 } },
     { text: 'delegation complete' },
   ],
   child: {
@@ -55,7 +55,7 @@ export const s13Delegation: Scenario = {
       // Keep wait(all) parked until the message arrives, then cancel the guard.
       {
         tool: 'shell',
-        args: { command: 'sleep 30', workdir: '.', run_in_background: true, timeout: 30000 },
+        args: { command: 'sleep 30', workdir: '.', run_in_background: true, timeout_ms: 30000 },
       },
       {
         tool: 'shell',
@@ -63,12 +63,12 @@ export const s13Delegation: Scenario = {
           command: 'sleep 0.5; printf "scoped-%s\\n" 392',
           workdir: '.',
           run_in_background: true,
-          timeout: 10000,
+          timeout_ms: 10000,
         },
       },
       {
         tool: 'wait',
-        args: { jobs: [{ id: '$JOB_ID' }, { id: '$GUARD_ID' }], mode: 'all', timeout: 5000 },
+        args: { jobs: [{ id: '$JOB_ID' }, { id: '$GUARD_ID' }], mode: 'all', timeout_ms: 5000 },
       },
       { tool: 'read', args: '$FINISHED_JOB' },
       { tool: 'job_kill', args: { id: '$GUARD_ID' } },

@@ -58,7 +58,7 @@ const a = target(${JSON.stringify(left)});
 const b = target(${JSON.stringify(right)});
 const fault = ${faultParser};
 const order: string[] = [];
-const aRun = a.shell({command: ${JSON.stringify(aCommand)}, shell: 'bash', timeout: 15000})
+const aRun = a.shell({command: ${JSON.stringify(aCommand)}, shell: 'bash', timeout_ms: 15000})
   .then(out => { order.push('a'); return out; });
 const bRun = b.shell({command: ${JSON.stringify(identityAndInventory)}})
   .then(async out => {
@@ -170,10 +170,10 @@ export const s16CodeMode: Scenario = {
         permissions: { allow: [left, right] },
       },
     },
-    { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout: 30000 } },
+    { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout_ms: 30000 } },
     { tool: 'read', transform: 'readChildResult', input: sharedResult },
     { tool: 'read', args: { target: 'result', path: '.' } },
-    { tool: 'ws_close', args: { target: left, timeout: 10000 } },
+    { tool: 'ws_close', args: { target: left, timeout_ms: 10000 } },
     code(
       `const staleFault = ${faultParser}; return await staleFault(() => parentOnly.fs.readFile({path: '${inventory}'}));`,
     ),

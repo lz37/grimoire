@@ -99,7 +99,7 @@ export async function runProgramExercise(input: ProgramExerciseInput): Promise<P
       server: 'owner',
       tool: 'owner',
       arguments: { text: probeContent },
-      timeout: 5_000,
+      timeout_ms: 5_000,
     }),
   )
   const betaMcpAfterRevoke = trace(traces.betaMcp).length

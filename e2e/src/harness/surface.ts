@@ -63,13 +63,13 @@ const hostTools = new Set([
   'get_goal',
   'update_goal',
   'list_agents',
+  'list_subagent_models',
   'send_message',
-  'subagent_fork',
   'todo_write',
   'wait_agent',
   'web_fetch',
 ])
-const anchor = 'Tools address one execution target:'
+const anchor = 'Most tools address one execution target:'
 const markers = [
   'read-only resource target',
   'Discover before calling.',
@@ -150,6 +150,7 @@ export function checkRequest(
   body: Request,
   mode: 'standard' | 'grimoire' | 'ptc',
   memory: 'root' | 'child' | 'disabled' = 'root',
+  presentation = false,
 ): void {
   const system = [
     text(body.system),
@@ -159,6 +160,9 @@ export function checkRequest(
   ].join('\n')
   const remote = mode === 'grimoire'
   if (remote) {
+    assert.doesNotMatch(system, /\bjob_output\b/u, 'obsolete native job guidance')
+    if (!presentation || memory === 'child')
+      assert.doesNotMatch(system, /`present`/u, 'delivery guidance without an active receiver')
     for (const message of body.messages ?? []) {
       if (message.role !== 'tool') continue
       const output = text(message.content)
@@ -204,7 +208,18 @@ export function checkRequest(
       const tool = tools.get(name)
       if (!tool) continue
       assert(
-        ['edit', 'glob', 'grep', 'job_kill', 'read', 'subagent', 'write'].includes(name),
+        [
+          'apply_patch',
+          'edit',
+          'glob',
+          'grep',
+          'job_kill',
+          'present',
+          'read',
+          'subagent',
+          'subagent_fork',
+          'write',
+        ].includes(name),
         `unexpected remote ${name}`,
       )
       const fields = (tool.parameters ?? tool.input_schema)?.properties
@@ -231,33 +246,67 @@ export function checkRequest(
   assert.deepEqual(schema.required?.toSorted(), ['path'], 'read requires only path')
   assert(Object.hasOwn(schema.properties, 'selector'), 'read selector schema missing')
   const exposed = names.filter(
-    (name) => !memoryTools.has(name) || (memoryEnabled && (memory === 'root' || name === 'recall')),
+    (name) =>
+      (!memoryTools.has(name) || (memoryEnabled && (memory === 'root' || name === 'recall'))) &&
+      (name !== 'present' || (presentation && memory !== 'child')),
   )
   for (const name of exposed) assert(tools.has(name), `missing catalog tool: ${name}`)
   for (const name of tools.keys()) {
     assert(exposed.includes(name) || hostTools.has(name), `unexpected tool: ${name}`)
   }
-  assert.equal(names.length, 46, 'Grimoire declares 46 catalog tools')
+  assert.equal(names.length, 50, 'Grimoire declares 50 catalog tools')
   const executor = tools.get('code_mode')
   const executorSchema = executor?.parameters ?? executor?.input_schema
   assert.deepEqual(executorSchema?.required, ['code'], 'code_mode requires only code')
   const executorFields = executorSchema?.properties
   // oxlint-disable-next-line unicorn/no-array-sort -- Sort the fresh property keys in place.
-  assert.deepEqual(Object.keys(executorFields ?? {}).sort(), ['code', 'reset', 'timeout'])
-  const { code, reset, timeout } = executorFields ?? {}
-  assert(object(code) && object(reset) && object(timeout), 'invalid code_mode field schema')
+  assert.deepEqual(Object.keys(executorFields ?? {}).sort(), [
+    'code',
+    'description',
+    'reset',
+    'run_in_background',
+    'timeout_ms',
+    'wait_ms',
+  ])
+  const {
+    code,
+    description,
+    reset,
+    run_in_background: background,
+    timeout_ms: timeout,
+    wait_ms: wait,
+  } = executorFields ?? {}
+  assert(
+    object(code) &&
+      object(description) &&
+      object(reset) &&
+      object(background) &&
+      object(timeout) &&
+      object(wait),
+    'invalid code_mode field schema',
+  )
   assert.equal(code.type, 'string')
+  assert.equal(description.type, 'string')
   assert.equal(reset.type, 'boolean')
-  assert(typeof timeout.type === 'string', 'code_mode timeout schema has no type')
+  assert.equal(background.type, 'boolean')
+  assert(typeof timeout.type === 'string', 'code_mode timeout_ms schema has no type')
   assert.match(timeout.type, /^(integer|number)$/u)
+  assert(typeof wait.type === 'string', 'code_mode wait_ms schema has no type')
+  assert.match(wait.type, /^(integer|number)$/u)
   const requiredOf = (name: string): readonly string[] => {
     const tool = tools.get(name)
     return (tool?.parameters ?? tool?.input_schema)?.required ?? []
   }
   for (const name of names) {
-    assert(!requiredOf(name).includes('timeout'), `remote ${name} must not require timeout`)
+    assert(!requiredOf(name).includes('timeout_ms'), `remote ${name} must not require timeout_ms`)
   }
   assert.deepEqual(requiredOf('shell').toSorted(), ['command'], 'shell requires only command')
+  const shellFields = (tools.get('shell')?.parameters ?? tools.get('shell')?.input_schema)
+    ?.properties
+  assert(
+    object(shellFields?.timeout_ms) && object(shellFields?.wait_ms),
+    'shell timeout_ms and wait_ms schemas missing',
+  )
   assert.match(tools.get('shell')?.description ?? '', /\btargetcall ls\b/u)
   assert.match(system, /\btargetcall ls\b/u)
   assert(system.includes('"$TARGETCALL_BIN"'), 'missing shell command collision guidance')
@@ -311,6 +360,16 @@ export function checkRequest(
   }
   assert(object(allow) && typeof allow.description === 'string')
   assert.match(allow.description, /omitted allows every target before deny/u)
+  for (const field of ['name', 'provider', 'model', 'reasoning_effort']) {
+    assert(object(params?.properties?.[field]), `missing subagent ${field} schema`)
+  }
+  const forked = tools.get('subagent_fork')
+  const forkParams = forked?.parameters ?? forked?.input_schema
+  assert.deepEqual(
+    forkParams?.required?.toSorted(),
+    ['description', 'permissions', 'prompt'],
+    'subagent_fork required fields',
+  )
 }
 
 /** Keep counts separate for first and later requests, including the final text turn. */
@@ -321,6 +380,7 @@ export function auditProviderSurface(
   expectedParent: number,
   expectedChild: number,
   memoryEnabled = true,
+  presentation = false,
 ): void {
   const rows = requests(logDir, runId)
   const child = rows.filter(({ delegated }) => delegated).length
@@ -338,7 +398,7 @@ export function auditProviderSurface(
     const file = requestFile(logDir, runId, index)
     try {
       const memory = memoryEnabled ? (delegated ? 'child' : 'root') : 'disabled'
-      checkRequest(readProviderRequest(file), mode, memory)
+      checkRequest(readProviderRequest(file), mode, memory, presentation)
     } catch (error) {
       throw new Error(`${file}: ${String(error)}`, { cause: error })
     }

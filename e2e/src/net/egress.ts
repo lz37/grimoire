@@ -145,7 +145,7 @@ const parentSteps = [
       server: 'egress_global',
       tool: 'reject',
       arguments: {},
-      timeout: 10000,
+      timeout_ms: 10000,
     },
   },
   {
@@ -155,7 +155,7 @@ const parentSteps = [
       workdir: '/work',
       command: `curl -sS --max-time 3 'http://127.0.0.1:${ISOLATED_PORT}/marker?origin=parent-a'`,
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
     },
   },
   {
@@ -167,7 +167,7 @@ const parentSteps = [
       permissions: { allow: [TARGET_A] },
     },
   },
-  { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout: 15000 } },
+  { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout_ms: 15000 } },
   {
     tool: 'shell',
     args: {
@@ -175,7 +175,7 @@ const parentSteps = [
       workdir: '/work',
       command: `curl -sS --max-time 3 -w '\\nHTTP_STATUS=%{http_code}\\n' 'http://127.0.0.1:${ISOLATED_PORT}/marker?origin=parent-b'`,
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
     },
   },
   {
@@ -185,7 +185,7 @@ const parentSteps = [
       workdir: '/work',
       command: "printf 'no-global-fallback' > /work/fallback-marker",
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
     },
   },
   { tool: 'node_ls', args: {} },
@@ -200,7 +200,7 @@ const childSteps = [
       workdir: '/work',
       command: `curl -sS --max-time 3 'http://127.0.0.1:${ISOLATED_PORT}/marker?origin=child-a'`,
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
     },
   },
   {
@@ -210,7 +210,7 @@ const childSteps = [
       workdir: '/work',
       command: `curl -sS --max-time 3 'http://127.0.0.1:${ISOLATED_PORT}/marker?origin=child-b'`,
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
     },
   },
   { text: 'child egress complete' },

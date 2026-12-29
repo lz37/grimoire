@@ -21,8 +21,41 @@ IFS= read -r answer < answer.txt
 test "$answer" = 42
 "$TARGETCALL_BIN" mcp ws ${MCP_SERVER} echo --text "$1:$answer"
 `
-  const wait = { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout: 90_000 } }
+  const wait = { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout_ms: 90_000 } }
   return {
+    'W3 PRESENT': [
+      open('alpha', alpha),
+      {
+        tool: 'shell',
+        args: { target: workspace, command: "printf 'node-data\\000file-end\\n' > report.bin" },
+      },
+      {
+        tool: 'present',
+        args: {
+          target: workspace,
+          files: [
+            { path: 'report.bin', description: 'Binary result from alpha' },
+            { path: 'notes/reference.txt' },
+          ],
+        },
+      },
+      { text: 'Delivery references returned.' },
+    ],
+    'W3 CHANGE': [
+      { tool: 'shell', args: { target: workspace, command: 'printf changed > report.bin' } },
+      { text: 'Changed the remote file.' },
+    ],
+    'W3 ASK': [
+      {
+        tool: 'code_mode',
+        args: {
+          wait_ms: 2000,
+          timeout_ms: 80000,
+          code: 'const approved = await host.ask_user_question({questions:[{id:"pick",header:"Sample",question:"Which synthetic report?",options:[{label:"Alpha",description:"Use alpha"},{label:"Beta",description:"Use beta"}]}]});return JSON.stringify(approved)',
+        },
+      },
+      { text: 'Answer step finished.' },
+    ],
     'W2 LIST': [
       { tool: 'ws_ls', args: {} },
       { tool: 'get_default_target', args: {} },

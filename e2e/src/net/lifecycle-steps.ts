@@ -10,13 +10,14 @@ export const FOREGROUND_TIMEOUT_MS = 2000
 
 export const parentSteps = [
   { tool: 'ws_open', args: { target: TARGET, path: 'PROJECT_DIR', name: 'proj' } },
+  { tool: 'ws_stat', args: { target: WORKSPACE } },
   {
     tool: 'shell',
     args: {
       target: WORKSPACE,
       workdir: '.',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       command:
         `printf 'fg-cwd=%s project=%s daemon=%s spoof=%s\\n' "$PWD" "\${LIFECYCLE_PROJECT_MARKER:-}" "\${LIFECYCLE_DAEMON_ONLY:-}" "\${GRIMOIRE_TARGET:-}"\n` +
         `cd sub\n` +
@@ -33,7 +34,7 @@ export const parentSteps = [
       target: WORKSPACE,
       workdir: '.',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       command:
         `printf 'observed\\n' > ROOT_SH/fg-observed\n` +
         `for i in $(seq 1 160); do test -f sub/child-marker.txt && break; sleep 0.05; done\n` +
@@ -47,7 +48,7 @@ export const parentSteps = [
       target: TARGET,
       workdir: 'PROJECT_DIR',
       shell: 'bash',
-      timeout: 15000,
+      timeout_ms: 15000,
       command:
         `seq 1 12000\n` +
         `printf 'node-abs-cwd=%s project=%s daemon=%s spoof=%s\\n' "$PWD" "\${LIFECYCLE_PROJECT_MARKER:-}" "\${LIFECYCLE_DAEMON_ONLY:-}" "\${GRIMOIRE_TARGET:-}"`,
@@ -63,7 +64,7 @@ export const parentSteps = [
       target: TARGET,
       workdir: 'OUTSIDE_DIR',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       command: `printf 'outside-cwd=%s project=%s daemon=%s spoof=%s end\\n' "$PWD" "\${LIFECYCLE_PROJECT_MARKER:-}" "\${LIFECYCLE_DAEMON_ONLY:-}" "\${GRIMOIRE_TARGET:-}"`,
     },
   },
@@ -73,7 +74,7 @@ export const parentSteps = [
       target: WORKSPACE,
       workdir: '.',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       run_in_background: true,
       command:
         `printf 'bg cwd=%s project=%s daemon=%s end\\n' "$PWD" "\${LIFECYCLE_PROJECT_MARKER:-}" "\${LIFECYCLE_DAEMON_ONLY:-}"\n` +
@@ -93,14 +94,14 @@ export const parentSteps = [
       call: { tool: 'read', args: { target: 'result', path: '$RESULT_PATH', selector: ['-20'] } },
     },
   },
-  { tool: 'ws_close', args: { target: WORKSPACE, timeout: 10000 } },
+  { tool: 'ws_close', args: { target: WORKSPACE, timeout_ms: 10000 } },
   {
     tool: 'shell',
     args: {
       target: TARGET,
       workdir: 'PROJECT_DIR',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       command:
         `printf 'observed\\n' > ROOT_SH/close-observed\n` +
         `for i in $(seq 1 160); do test -f bg-marker.txt && break; sleep 0.05; done\n` +
@@ -121,7 +122,7 @@ export const parentSteps = [
       target: TARGET,
       workdir: 'PROJECT_DIR',
       shell: 'bash',
-      timeout: FOREGROUND_TIMEOUT_MS,
+      timeout_ms: FOREGROUND_TIMEOUT_MS,
       command:
         `printf 'timeout-started\\n'\n` +
         `( printf '%s\\n' "$BASHPID" > timeout-child.pid\n` +
@@ -139,7 +140,7 @@ export const parentSteps = [
       target: TARGET,
       workdir: 'PROJECT_DIR',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       command: childTerminationShell({
         label: 'timeout-child',
         trigger: 'ROOT_SH/timeout-observed',
@@ -155,7 +156,7 @@ export const parentSteps = [
       target: TARGET,
       workdir: 'PROJECT_DIR',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       run_in_background: true,
       command:
         `printf 'job-cancel-started\\n'\n` +
@@ -173,7 +174,7 @@ export const parentSteps = [
       target: TARGET,
       workdir: 'PROJECT_DIR',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       command: childReadyCheckShell({
         label: 'job-ready',
         missing: 'job-not-ready',
@@ -189,7 +190,7 @@ export const parentSteps = [
       target: TARGET,
       workdir: 'PROJECT_DIR',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       command: childTerminationShell({
         label: 'job-late',
         trigger: 'ROOT_SH/cancel-observed',
@@ -209,7 +210,7 @@ export const parentSteps = [
       target: TARGET,
       workdir: 'PROJECT_DIR',
       shell: 'bash',
-      timeout: 200,
+      timeout_ms: 200,
       run_in_background: true,
       command:
         `printf 'wait-timeout-started\\n'\n` +
@@ -228,7 +229,7 @@ export const parentSteps = [
       target: TARGET,
       workdir: 'PROJECT_DIR',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       command: childReadyCheckShell({
         label: 'wait-job-ready',
         missing: 'wait-job-not-ready',
@@ -239,7 +240,7 @@ export const parentSteps = [
   },
   {
     tool: 'wait',
-    args: { jobs: [{ target: TARGET, id: '$JOB_ID' }], mode: 'all', timeout: 300 },
+    args: { jobs: [{ target: TARGET, id: '$JOB_ID' }], mode: 'all', timeout_ms: 300 },
   },
   {
     tool: 'shell',
@@ -247,7 +248,7 @@ export const parentSteps = [
       target: TARGET,
       workdir: 'PROJECT_DIR',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       command:
         `printf 'wait-release\\n' > ROOT_SH/wait-release\n` +
         `for i in $(seq 1 160); do test -f wait-job-done.txt && break; sleep 0.05; done\n` +
@@ -257,7 +258,7 @@ export const parentSteps = [
   },
   {
     tool: 'wait',
-    args: { jobs: [{ target: TARGET, id: '$JOB_ID' }], mode: 'all', timeout: 5000 },
+    args: { jobs: [{ target: TARGET, id: '$JOB_ID' }], mode: 'all', timeout_ms: 5000 },
   },
   {
     tool: 'read',
@@ -269,7 +270,7 @@ export const parentSteps = [
       target: TARGET,
       workdir: 'PROJECT_DIR',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       run_in_background: true,
       command:
         `printf '%s\\n' "$BASHPID" > disconnect-bg-group.pid\n` +
@@ -289,7 +290,7 @@ export const parentSteps = [
       target: TARGET,
       workdir: 'PROJECT_DIR',
       shell: 'bash',
-      timeout: 30000,
+      timeout_ms: 30000,
       command:
         `printf '%s\\n' "$BASHPID" > disconnect-fg-group.pid\n` +
         `for i in $(seq 1 200); do test -f disconnect-bg-ready.txt && break; sleep 0.05; done\n` +
@@ -322,7 +323,7 @@ export const parentSteps = [
       target: TARGET,
       workdir: 'PROJECT_DIR',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       command: `printf '${DISCONNECT_PROBE}\\n'`,
     },
   },
@@ -337,7 +338,7 @@ export const parentSteps = [
           target: TARGET,
           workdir: 'PROJECT_DIR',
           shell: 'bash',
-          timeout: 15000,
+          timeout_ms: 15000,
           command:
             `for i in $(seq 1 100); do test -f disconnect-bg-done.txt && break; sleep 0.1; done\n` +
             `printf 'reconnect-cwd=%s\\n' "$PWD"\n` +
@@ -349,7 +350,7 @@ export const parentSteps = [
   },
   {
     tool: 'wait',
-    args: { jobs: [{ target: TARGET, id: '$JOB_ID' }], mode: 'all', timeout: 10000 },
+    args: { jobs: [{ target: TARGET, id: '$JOB_ID' }], mode: 'all', timeout_ms: 10000 },
   },
   { tool: 'job_ls', args: { targets: [TARGET] } },
   {
@@ -364,14 +365,14 @@ export const parentSteps = [
       permissions: { allow: [TARGET] },
     },
   },
-  { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout: 20000 } },
+  { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout_ms: 20000 } },
   {
     tool: 'shell',
     args: {
       target: TARGET,
       workdir: 'ROOT_DIR',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       command:
         `printf 'disposed\\n' > ROOT_SH/child-disposal-observed\n` +
         `for i in $(seq 1 160); do test -f childws/child-job.txt && break; sleep 0.05; done\n` +
@@ -386,7 +387,7 @@ export const parentSteps = [
   { tool: 'job_ls', args: { targets: [TARGET] } },
   { tool: 'ws_ls', args: { target: TARGET } },
   { tool: 'ws_open', args: { target: TARGET, path: 'CHILD_PROJECT_DIR', name: 'childws' } },
-  { tool: 'ws_close', args: { target: 'ws:childws', timeout: 10000 } },
+  { tool: 'ws_close', args: { target: 'ws:childws', timeout_ms: 10000 } },
   { text: 'lifecycle complete' },
 ]
 
@@ -398,7 +399,7 @@ export const childSteps = [
       target: 'ws:childws',
       workdir: '.',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       command: `printf 'child-shell-cwd=%s project=%s daemon=%s end\\n' "$PWD" "\${LIFECYCLE_PROJECT_MARKER:-}" "\${LIFECYCLE_DAEMON_ONLY:-}"`,
     },
   },
@@ -408,7 +409,7 @@ export const childSteps = [
       target: 'ws:childws',
       workdir: '.',
       shell: 'bash',
-      timeout: 10000,
+      timeout_ms: 10000,
       run_in_background: true,
       command:
         `printf '%s\\n' "$BASHPID" > child-bg.pid\n` +

@@ -24,28 +24,28 @@ export const s6Lsp: Scenario = {
   steps: [
     { tool: 'ws_open', args: { target: `node:${NODES.a.alias}`, path: ROOT_A } },
     { tool: 'set_default_target', args: { target: 'ws:root' } },
-    { tool: 'lsp_ls', args: { timeout: 30 } },
-    { tool: 'lsp_diagnostics', args: { path: 'src/sample.rs', timeout: 30 } },
+    { tool: 'lsp_ls', args: { timeout_ms: 30000 } },
+    { tool: 'lsp_diagnostics', args: { path: 'src/sample.rs', timeout_ms: 30000 } },
     {
       tool: 'lsp_definition',
-      args: { path: 'src/sample.rs', line: 1, column: 5, timeout: 30 },
+      args: { path: 'src/sample.rs', line: 1, column: 5, timeout_ms: 30000 },
     },
     {
       tool: 'lsp_references',
-      args: { path: 'src/sample.rs', line: 1, column: 5, timeout: 30 },
+      args: { path: 'src/sample.rs', line: 1, column: 5, timeout_ms: 30000 },
     },
     {
       tool: 'lsp_implementation',
-      args: { path: 'src/sample.rs', line: 1, column: 5, timeout: 30 },
+      args: { path: 'src/sample.rs', line: 1, column: 5, timeout_ms: 30000 },
     },
     {
       tool: 'lsp_type_definition',
-      args: { path: 'src/sample.rs', line: 1, column: 5, timeout: 30 },
+      args: { path: 'src/sample.rs', line: 1, column: 5, timeout_ms: 30000 },
     },
-    { tool: 'lsp_symbols', args: { path: 'src/sample.rs', timeout: 30 } },
+    { tool: 'lsp_symbols', args: { path: 'src/sample.rs', timeout_ms: 30000 } },
     {
       tool: 'lsp_code_actions',
-      args: { path: 'src/sample.rs', line: 1, column: 5, timeout: 30 },
+      args: { path: 'src/sample.rs', line: 1, column: 5, timeout_ms: 30000 },
     },
     {
       tool: 'lsp_rename',
@@ -55,37 +55,53 @@ export const s6Lsp: Scenario = {
         column: 5,
         new_name: 'renamed',
         apply: false,
-        timeout: 30,
+        timeout_ms: 30000,
       },
     },
     {
       tool: 'lsp_rename_file',
-      args: { path: 'src/sample.rs', new_name: 'src/moved.rs', apply: false, timeout: 30 },
+      args: { path: 'src/sample.rs', new_name: 'src/moved.rs', apply: false, timeout_ms: 30000 },
     },
-    { tool: 'lsp_hover', args: { path: 'src/sample.rs', line: 1, column: 5, timeout: 30 } },
-    { tool: 'lsp_stat', args: { timeout: 30 } },
+    { tool: 'lsp_hover', args: { path: 'src/sample.rs', line: 1, column: 5, timeout_ms: 30000 } },
+    { tool: 'lsp_stat', args: { timeout_ms: 30000 } },
     {
       tool: 'lsp_stat',
-      args: { target: 'ws:root', selector: ['folded:1-1'], timeout: 30 },
+      args: { target: 'ws:root', selector: ['folded:1-1'], timeout_ms: 30000 },
     },
     {
       tool: 'lsp_stat',
-      args: { target: 'ws:root', selector: ['folded:2-2'], timeout: 30 },
+      args: { target: 'ws:root', selector: ['folded:2-2'], timeout_ms: 30000 },
     },
-    { tool: 'lsp_capabilities', args: { path: 'src/sample.rs', timeout: 30 } },
+    { tool: 'lsp_capabilities', args: { path: 'src/sample.rs', timeout_ms: 30000 } },
     {
       tool: 'lsp_capabilities',
-      args: { target: 'ws:root', path: 'src/sample.rs', selector: ['folded:1-1'], timeout: 30 },
+      args: {
+        target: 'ws:root',
+        path: 'src/sample.rs',
+        selector: ['folded:1-1'],
+        timeout_ms: 30000,
+      },
     },
     {
       tool: 'lsp_capabilities',
-      args: { target: 'ws:root', path: 'src/sample.rs', selector: ['folded:2-2'], timeout: 30 },
+      args: {
+        target: 'ws:root',
+        path: 'src/sample.rs',
+        selector: ['folded:2-2'],
+        timeout_ms: 30000,
+      },
     },
     {
       tool: 'lsp_request',
-      args: { query: 'textDocument/hover', path: 'src/sample.rs', line: 1, column: 5, timeout: 30 },
+      args: {
+        query: 'textDocument/hover',
+        path: 'src/sample.rs',
+        line: 1,
+        column: 5,
+        timeout_ms: 30000,
+      },
     },
-    { tool: 'lsp_request', args: { query: 'e2e/large', timeout: 30 } },
+    { tool: 'lsp_request', args: { query: 'e2e/large', timeout_ms: 30000 } },
     {
       tool: 'read',
       args: { target: 'result', path: '$RESULT_PATH', selector: '$NEXT_SELECTOR' },
@@ -94,7 +110,7 @@ export const s6Lsp: Scenario = {
       tool: 'read',
       args: { target: 'result', path: '$RESULT_PATH', selector: '$NEXT_SELECTOR' },
     },
-    { tool: 'lsp_reload', args: { server: 'e2e', timeout: 20 } },
+    { tool: 'lsp_reload', args: { server: 'e2e', timeout_ms: 20000 } },
     { text: 'lsp complete' },
   ],
   check({ rows, traceDir, logDir }) {
@@ -202,9 +218,9 @@ export const s6Lsp: Scenario = {
     checks.push([
       statHead.result.startsWith('1:') &&
         statHead.result.includes(
-          'next: lsp_stat { target: "ws:root", timeout: 30, selector: ["folded:2-2"] }',
+          'next: lsp_stat { target: "ws:root", timeout_ms: 30000, selector: ["folded:2-2"] }',
         ),
-      `lsp_stat's logical continuation replays target and timeout: ${statHead.result}`,
+      `lsp_stat's logical continuation replays target and timeout_ms: ${statHead.result}`,
     ])
     checks.push([
       statNext.status === 'completed' && statNext.result.startsWith('2:'),
@@ -218,9 +234,9 @@ export const s6Lsp: Scenario = {
     checks.push([
       capabilitiesHead.result.startsWith('1:') &&
         capabilitiesHead.result.includes(
-          'next: lsp_capabilities { target: "ws:root", path: "src/sample.rs", timeout: 30, selector: ["folded:2-2"] }',
+          'next: lsp_capabilities { target: "ws:root", path: "src/sample.rs", timeout_ms: 30000, selector: ["folded:2-2"] }',
         ),
-      `lsp_capabilities' logical continuation replays target, path, and timeout: ${capabilitiesHead.result}`,
+      `lsp_capabilities' logical continuation replays target, path, and timeout_ms: ${capabilitiesHead.result}`,
     ])
     checks.push([
       capabilitiesNext.status === 'completed' && capabilitiesNext.result.startsWith('2:'),

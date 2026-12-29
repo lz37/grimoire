@@ -55,7 +55,7 @@ export const transforms: ScriptedTransforms = {
     const id = /started subagent ([\w.-]+)/u.exec(started[index]?.content ?? '')?.[1]
     assert(id, `missing actual delegation receipt ${index}`)
     if (release) fs.writeFileSync(release, 'released\n')
-    return { tool: 'wait', args: { subagents: [id], timeout: 15_000 } }
+    return { tool: 'wait', args: { subagents: [id], timeout_ms: 15_000 } }
   },
   async reportAfterGate({ input }) {
     assert(object(input), 'reportAfterGate needs an input object')

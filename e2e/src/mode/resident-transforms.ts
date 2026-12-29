@@ -55,7 +55,7 @@ export const transforms: ScriptedTransforms = {
       args: {
         target,
         workdir: '.',
-        timeout: 20_000,
+        timeout_ms: 20_000,
         command: [
           'set -eu',
           `targetcall --json result read -j ${payload} > ${shellLiteral(page)}`,

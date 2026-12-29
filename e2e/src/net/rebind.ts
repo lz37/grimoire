@@ -50,7 +50,7 @@ export async function x2Rebind(test: Case) {
       server: shared,
       tool: 'inspect',
       arguments: { text: 'global-before' },
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     (row) => assertInspect(row, hostPeer.marker, { text: 'global-before' }),
   )
@@ -65,7 +65,7 @@ export async function x2Rebind(test: Case) {
       server: shared,
       tool: 'inspect',
       arguments: { text: 'node-before' },
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     (row) => assertInspect(row, nodePeer.marker, { text: 'node-before' }),
   )
@@ -80,7 +80,7 @@ export async function x2Rebind(test: Case) {
       server: shared,
       tool: 'inspect',
       arguments: { text: 'ws-before' },
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     (row) => assertInspect(row, oldPeer.marker, { text: 'ws-before' }),
   )
@@ -91,7 +91,7 @@ export async function x2Rebind(test: Case) {
       server: shared,
       tool: 'echo',
       arguments: { text: 'trigger-config' },
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     [`${oldPeer.marker} echo: trigger-config`],
   )
@@ -123,7 +123,7 @@ export async function x2Rebind(test: Case) {
       server: shared,
       tool: 'inspect',
       arguments: { text: 'pending-old' },
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     (row) => assertInspect(row, oldPeer.marker, { text: 'pending-old' }),
   )
@@ -147,7 +147,7 @@ export async function x2Rebind(test: Case) {
       server: shared,
       tool: 'gated',
       arguments: { gate: 'ws-old-call', text: 'old-inflight' },
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     (row) => {
       assertNoMarker(row, newPeer.marker)
@@ -164,7 +164,7 @@ export async function x2Rebind(test: Case) {
       assertOldInflightOutcome(row.result, oldPeer.marker, oldPeer.trace, receipt.id)
     },
   )
-  plan.step('wait', { subagents: ['$CHILD_ID'], timeout: 20_000 }, (row) => {
+  plan.step('wait', { subagents: ['$CHILD_ID'], timeout_ms: 20_000 }, (row) => {
     assert.equal(row.status, 'completed', row.result.slice(0, 300))
   })
   plan.step(
@@ -174,7 +174,7 @@ export async function x2Rebind(test: Case) {
       server: shared,
       tool: 'inspect',
       arguments: { text: 'parent-after-reload' },
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     (row) => assertInspect(row, newPeer.marker, { text: 'parent-after-reload' }),
   )
@@ -185,7 +185,7 @@ export async function x2Rebind(test: Case) {
       server: shared,
       tool: 'inspect',
       arguments: { text: 'node-after-reload' },
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     (row) => assertInspect(row, nodePeer.marker, { text: 'node-after-reload' }),
   )
@@ -197,7 +197,7 @@ export async function x2Rebind(test: Case) {
       server: shared,
       tool: 'inspect',
       arguments: { text: 'after-close' },
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     (row) => {
       assert.match(
@@ -224,7 +224,7 @@ export async function x2Rebind(test: Case) {
       server: shared,
       tool: 'inspect',
       arguments: { text: 'after-reopen' },
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     (row) => assertInspect(row, newPeer.marker, { text: 'after-reopen' }),
   )
@@ -235,7 +235,7 @@ export async function x2Rebind(test: Case) {
       server: shared,
       tool: 'gated',
       arguments: { gate: 'node-offline', text: 'node-inflight' },
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     (row) => {
       assert.match(row.result, /offline|unavailable|disconnect|cancel|closed|failed|stopped/iu)
@@ -250,7 +250,7 @@ export async function x2Rebind(test: Case) {
       server: shared,
       tool: 'inspect',
       arguments: { text: 'node-after-reconnect' },
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     (row) => assertInspect(row, nodePeer.marker, { text: 'node-after-reconnect' }),
   )
@@ -260,9 +260,9 @@ export async function x2Rebind(test: Case) {
     server: shared,
     tool: 'gated',
     arguments: { gate: 'child-barrier', text: 'child-barrier' },
-    timeout: 10_000,
+    timeout_ms: 10_000,
   })
-  plan.childStep('mcp_reload', { target: workspace, server: shared, timeout: 10_000 })
+  plan.childStep('mcp_reload', { target: workspace, server: shared, timeout_ms: 10_000 })
   plan.childStep('mcp_ls', { target: workspace, server: shared })
   plan.childStep('mcp_tool_describe', { target: workspace, server: shared, tool: 'inspect' })
   const childInspect = {
@@ -276,14 +276,14 @@ export async function x2Rebind(test: Case) {
     server: shared,
     tool: 'inspect',
     arguments: childInspect,
-    timeout: 10_000,
+    timeout_ms: 10_000,
   })
   plan.childStep('mcp_tool_call', {
     target: nodeTarget,
     server: shared,
     tool: 'inspect',
     arguments: { text: 'child-node' },
-    timeout: 10_000,
+    timeout_ms: 10_000,
   })
   plan.childText('X2 child complete.')
 
@@ -399,10 +399,10 @@ export async function x2Rebind(test: Case) {
         server: shared,
         tool: 'gated',
         arguments: { gate: 'child-barrier', text: 'child-barrier' },
-        timeout: 10_000,
+        timeout_ms: 10_000,
       },
     },
-    { tool: 'mcp_reload', args: { target: workspace, server: shared, timeout: 10_000 } },
+    { tool: 'mcp_reload', args: { target: workspace, server: shared, timeout_ms: 10_000 } },
     { tool: 'mcp_ls', args: { target: workspace, server: shared } },
     {
       tool: 'mcp_tool_describe',
@@ -415,7 +415,7 @@ export async function x2Rebind(test: Case) {
         server: shared,
         tool: 'inspect',
         arguments: childInspect,
-        timeout: 10_000,
+        timeout_ms: 10_000,
       },
     },
     {
@@ -425,7 +425,7 @@ export async function x2Rebind(test: Case) {
         server: shared,
         tool: 'inspect',
         arguments: { text: 'child-node' },
-        timeout: 10_000,
+        timeout_ms: 10_000,
       },
     },
   ] as const

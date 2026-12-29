@@ -63,17 +63,17 @@ export async function a3Params(test: Case) {
     }
     plan.step(
       'mcp_tool_call',
-      { target, server: 'param', tool: 'inspect', arguments: richArgs, timeout: 10_000 },
+      { target, server: 'param', tool: 'inspect', arguments: richArgs, timeout_ms: 10_000 },
       (row) => assertInspect(row, peer.marker, richArgs),
     )
     plan.step(
       'mcp_tool_call',
-      { target, server: 'param', tool: 'inspect', timeout: 10_000 },
+      { target, server: 'param', tool: 'inspect', timeout_ms: 10_000 },
       (row) => assertInspect(row, peer.marker, {}),
     )
     plan.step(
       'mcp_tool_call',
-      { target, server: 'param', tool: 'inspect', arguments: {}, timeout: 10_000 },
+      { target, server: 'param', tool: 'inspect', arguments: {}, timeout_ms: 10_000 },
       (row) => assertInspect(row, peer.marker, {}),
     )
     for (const name of dynamicTools) {
@@ -84,7 +84,7 @@ export async function a3Params(test: Case) {
           server: 'param',
           tool: name,
           arguments: { text: `dyn-${name}` },
-          timeout: 10_000,
+          timeout_ms: 10_000,
         },
         (row) => {
           assert.equal(row.status, 'completed', row.result.slice(0, 300))
@@ -102,24 +102,24 @@ export async function a3Params(test: Case) {
       tool: 'inspect',
       arguments: {},
       selector: ['1-2'],
-      timeout: 10_000,
+      timeout_ms: 10_000,
     },
     (row) => assertRejected(row, 'selector'),
   )
   plan.step(
     'mcp_tool_call',
-    { target: nodeTarget, server: 'param', tool: 'inspect', arguments: [], timeout: 10_000 },
+    { target: nodeTarget, server: 'param', tool: 'inspect', arguments: [], timeout_ms: 10_000 },
     (row) => assertRejected(row, 'arguments'),
   )
   plan.step(
     'mcp_tool_call',
-    { target: workspace, server: 'param', tool: 'inspect', arguments: null, timeout: 10_000 },
+    { target: workspace, server: 'param', tool: 'inspect', arguments: null, timeout_ms: 10_000 },
     (row) => assertRejected(row, 'arguments'),
   )
   plan.step(
     'mcp_tool_call',
-    { target: 'global', server: 'param', tool: 'inspect', arguments: {}, timeout: 0 },
-    (row) => assertRejected(row, 'timeout'),
+    { target: 'global', server: 'param', tool: 'inspect', arguments: {}, timeout_ms: 0 },
+    (row) => assertRejected(row, 'timeout_ms'),
   )
   await plan.verify()
   for (const { target, peer } of targets) {

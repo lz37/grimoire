@@ -16,14 +16,14 @@ function parentFixture() {
     server: 'shared',
     tool: 'gated',
     arguments: { gate: 'host-order', text: 'parent-global' },
-    timeout: 10_000,
+    timeout_ms: 10_000,
   }
   const stallInput = {
     target: 'ws:proj',
     server: 'shared',
     tool: 'stall',
     arguments: {},
-    timeout: 800,
+    timeout_ms: 800,
   }
   const rows: ToolRow[] = [
     {
