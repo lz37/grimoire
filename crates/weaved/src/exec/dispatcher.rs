@@ -43,6 +43,7 @@ pub struct Dispatcher {
   transfers: Arc<crate::arcanegate::Gate>,
   #[cfg(any(target_os = "linux", windows))]
   shells: Arc<shell::resident::Sessions>,
+  users: Arc<crate::workspace::usage::Consumers>,
 }
 
 impl Dispatcher {
@@ -56,6 +57,7 @@ impl Dispatcher {
       transfers: Arc::default(),
       #[cfg(any(target_os = "linux", windows))]
       shells: Arc::default(),
+      users: Arc::default(),
       out,
       backend,
       slots: Arc::new(Mutex::new(HashMap::new())),
@@ -163,6 +165,7 @@ impl Dispatcher {
       channel: commands,
       #[cfg(any(target_os = "linux", windows))]
       sessions: Arc::clone(&self.shells),
+      users: Arc::clone(&self.users),
       received,
     };
     let tasks = if request.method == METHOD_SHELL_RUN {
@@ -190,6 +193,7 @@ impl Dispatcher {
   /// answer about; the latch is what ends it at its next entry.
   pub fn abort_all(&mut self) {
     self.transfers.close();
+    self.users.clear();
     #[cfg(any(target_os = "linux", windows))]
     self.shells.close();
     {
@@ -259,6 +263,7 @@ async fn run(
     }
   };
 
+  let usage = backend.inline_usage(&request, &link.users);
   let streaming = backend.stream(
     StreamTask {
       request: request.clone(),
@@ -282,17 +287,27 @@ async fn run(
       // this handle, not the work, and the thread keeps running. Releasing the
       // guard here instead would let a close drain to zero and stop a service
       // under an operation that is still executing.
-      let work = tokio::task::spawn_blocking(move || {
+      let work = move || {
         // Released when this thread ends, never when the handle is dropped.
         let _admitted = admitted;
         backend.execute(&request, &watch)
-      });
+      };
+      let joined = async move {
+        match usage {
+          Some(call) => {
+            call
+              .run(async move { workspace::usage::blocking(work).await })
+              .await
+          }
+          None => tokio::task::spawn_blocking(work).await,
+        }
+      };
       tokio::select! {
           biased;
           // The loop already answered `cancelled`; this task only stops.
           () = stop.stopped() => return,
           () = tokio::time::sleep(deadline) => Terminal::Err(deadline_error(deadline)),
-          joined = work => match joined {
+          outcome = joined => match outcome {
               Ok(terminal) => terminal,
               Err(error) => Terminal::Err(
                   ProtocolError::new(

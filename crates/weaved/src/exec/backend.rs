@@ -30,6 +30,15 @@ pub trait Backend: Send + Sync {
     Ok(None)
   }
 
+  /// Capture ownership for inline operations that can queue service state.
+  fn inline_usage(
+    &self,
+    _request: &Request,
+    _users: &workspace::usage::Consumers,
+  ) -> Option<Arc<workspace::usage::Call>> {
+    None
+  }
+
   /// Long-running methods that stream `event` frames and control their own
   /// cleanup. `None` means [`Backend::execute`] owns the request.
   fn stream(
@@ -324,21 +333,16 @@ impl NodeBackend {
     let Some(workspace) = workspace else {
       return Vec::new();
     };
-    let Ok(root) = self.workspaces.root(workspace) else {
-      return Vec::new();
-    };
-    let Ok(servers) = self.workspaces.lsp_servers(workspace) else {
-      return Vec::new();
-    };
-    let Ok(environment) = self.workspaces.environment(workspace) else {
+    let path = std::path::Path::new(path);
+    let Some(target) = self.workspaces.lsp_write_target(workspace, path) else {
       return Vec::new();
     };
     self.lsp.synced(
       workspace,
-      &root,
-      &servers,
-      &environment,
-      std::path::Path::new(path),
+      &target.root,
+      &target.servers,
+      &target.environment,
+      path,
       text,
       ordered,
     )
@@ -383,21 +387,15 @@ impl NodeBackend {
     let Some(workspace) = workspace else {
       return settled;
     };
-    let Ok(root) = self.workspaces.root(workspace) else {
-      return settled;
-    };
-    let Ok(servers) = self.workspaces.lsp_servers(workspace) else {
-      return settled;
-    };
-    let Ok(environment) = self.workspaces.environment(workspace) else {
-      return settled;
-    };
     let path = std::path::Path::new(display);
+    let Some(target) = self.workspaces.lsp_write_target(workspace, path) else {
+      return settled;
+    };
     let outcome = self.lsp.formatted(
       workspace,
-      &root,
-      &servers,
-      &environment,
+      &target.root,
+      &target.servers,
+      &target.environment,
       lsp::FormatSource { path, text },
       budget,
       ordered,
@@ -446,24 +444,23 @@ impl NodeBackend {
   ///
   /// The registry reports what was configured; a server that has been started
   /// since is `running`, one that failed or exited is `degraded`, and the workspace
-  /// status is the worst of them. An MCP status is only asked of the registration
-  /// this record belongs to: a runtime entry left over from a closed or reloaded
-  /// generation describes a workspace that no longer exists.
-  pub(super) fn decorate(&self, info: WorkspaceInfo) -> WorkspaceInfo {
-    let registration = self.workspaces.identity(&info.name);
-    self.decorate_at(info, registration)
-  }
-
-  fn decorate_at(&self, mut info: WorkspaceInfo, registration: Option<u64>) -> WorkspaceInfo {
-    for service in &mut info.lsp {
-      service.status = self.lsp.service_status(&info.name, &service.server);
-    }
-    if let Some(registration) = registration {
+  /// status is the worst of them. Neither runtime can overlay service state
+  /// from another registration of the same workspace name.
+  pub(super) fn decorate(&self, mut info: WorkspaceInfo) -> WorkspaceInfo {
+    let snapshot = info.registration.as_deref().and_then(|token| {
+      self.workspaces.with_registration(&info.name, token, |id| {
+        (id, self.lsp.status_lookup(&info.name))
+      })
+    });
+    if let Some((registration, lsp_status)) = snapshot {
+      for service in &mut info.lsp {
+        service.status = lsp_status(&service.server);
+      }
       for service in &mut info.mcp {
         service.status = self.mcp.status(&info.name, registration, &service.server);
       }
+      info.status = workspace::aggregate(&info.lsp, &info.mcp);
     }
-    info.status = workspace::aggregate(&info.lsp, &info.mcp);
     info
   }
 
@@ -479,7 +476,7 @@ impl NodeBackend {
         .map(|_| sigil_protocol::rpc::workspace::ConfigChangeFamily::Lsp),
       expected_registration,
     )?;
-    let info = self.decorate_at(registration.info, Some(registration.id));
+    let info = self.decorate(registration.info);
     let page = match (params.view, params.selector) {
       (Some(WorkspaceStatusView::Lsp), tokens) => Some(
         vfs_render::lsp::read_servers(&info.lsp, tokens.as_deref().unwrap_or_default(), LSP_LIST)

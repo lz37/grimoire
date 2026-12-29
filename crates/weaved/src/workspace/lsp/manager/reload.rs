@@ -54,6 +54,7 @@ pub(crate) struct Accepted {
   pub config: Option<LspServer>,
   /// The runtime lifetime of the registration above.
   pub lease: Arc<Lease>,
+  pub confirm_ready: bool,
 }
 
 impl Accepted {
@@ -105,22 +106,62 @@ impl ReloadJob {
   /// while the work continues, which is exactly what the contract says a caller's
   /// budget bounds.
   pub(crate) async fn wait(&self, budget: Duration) -> Option<LspReloadServer> {
+    tokio::time::timeout(budget, self.join()).await.ok()
+  }
+
+  pub(crate) async fn join(&self) -> LspReloadServer {
     let mut outcome = self.outcome.subscribe();
-    let settled = async {
-      loop {
-        if let Some(outcome) = outcome.borrow_and_update().clone() {
-          return Some(outcome);
-        }
-        if outcome.changed().await.is_err() {
-          return None;
-        }
+    loop {
+      if let Some(outcome) = outcome.borrow_and_update().clone() {
+        return outcome;
       }
-    };
-    tokio::time::timeout(budget, settled).await.ok().flatten()
+      outcome
+        .changed()
+        .await
+        .expect("the job still holds the outcome sender");
+    }
   }
 }
 
+pub(crate) struct ReloadTarget {
+  pub(crate) name: String,
+  pub(crate) registration: u64,
+  pub(crate) root: PathBuf,
+  pub(crate) environment: Arc<Environment>,
+  pub(crate) entries: Vec<(String, Option<LspServer>)>,
+}
+
 impl LspRuntime {
+  pub(crate) fn accept_selected(
+    self: &Arc<Self>,
+    registry: Arc<Registry>,
+    target: ReloadTarget,
+  ) -> Vec<Arc<ReloadJob>> {
+    if target.entries.is_empty() {
+      return Vec::new();
+    }
+    let lease = self.lease(&target.name);
+    target
+      .entries
+      .into_iter()
+      .map(|(server, config)| {
+        self.begin_reload(
+          Arc::clone(&registry),
+          &server,
+          Accepted {
+            workspace: target.name.clone(),
+            identity: target.registration,
+            root: target.root.clone(),
+            access: target.environment.as_ref().clone(),
+            config,
+            lease: Arc::clone(&lease),
+            confirm_ready: true,
+          },
+        )
+      })
+      .collect()
+  }
+
   /// Join the reload already running for this key, or accept a new one.
   ///
   /// Equal declarations within a registration share one job. A newer
@@ -237,6 +278,7 @@ impl LspRuntime {
         &accepted.access,
         &accepted.lease,
         config,
+        accepted.confirm_ready,
       )
     })();
     reload_server(server, outcome)

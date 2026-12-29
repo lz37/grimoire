@@ -257,6 +257,7 @@ pub(crate) struct LinkContext {
   pub(crate) channel: Option<CommandChannel>,
   #[cfg(any(target_os = "linux", windows))]
   pub(crate) sessions: Arc<resident::Sessions>,
+  pub(crate) users: Arc<crate::workspace::usage::Consumers>,
   pub(crate) received: Instant,
 }
 
@@ -267,6 +268,7 @@ impl Default for LinkContext {
       channel: None,
       #[cfg(any(target_os = "linux", windows))]
       sessions: Arc::default(),
+      users: Arc::default(),
       received: Instant::now(),
     }
   }

@@ -226,7 +226,10 @@ pub(crate) fn observe(root: &Path) -> Result<Declarations, ProtocolError> {
   build(root, ConfigFile::observe(root, LSP_CONFIG_FILE)?)
 }
 
-fn build(root: &Path, config: Option<ConfigFile>) -> Result<Declarations, ProtocolError> {
+pub(in crate::workspace) fn build(
+  root: &Path,
+  config: Option<ConfigFile>,
+) -> Result<Declarations, ProtocolError> {
   let mut entries: Entries = BTreeMap::new();
   if let Some(config) = config
     && let Some(configured) = servers(&config, "servers")?

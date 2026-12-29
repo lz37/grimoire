@@ -78,6 +78,44 @@ function isIdentifier(value: unknown): value is string {
 function decodeHello(record: Record<string, unknown>): FrameDecode {
   const { protocol_version, node_id, name, pubkey, os, arch, shells, capabilities } = record
   const agentsRoot = record.agents_root
+  const workdir = record.default_workdir
+  if (
+    workdir !== undefined &&
+    (typeof workdir !== 'string' || !workdir || workdir.includes('\0'))
+  ) {
+    return bad('hello.default_workdir must be a non-empty path')
+  }
+  let shellLimits: Hello['shell_limits']
+  if (record.shell_limits !== undefined) {
+    const limits = record.shell_limits
+    if (
+      !limits ||
+      typeof limits !== 'object' ||
+      !('node_scope_enabled' in limits) ||
+      !('default_shell' in limits) ||
+      !('max_output_bytes' in limits) ||
+      !('output_ceiling_bytes' in limits)
+    )
+      return bad('incomplete hello.shell_limits')
+    const { node_scope_enabled, default_shell, max_output_bytes, output_ceiling_bytes } = limits
+    if (
+      typeof node_scope_enabled !== 'boolean' ||
+      (default_shell !== 'bash' &&
+        default_shell !== 'sh' &&
+        default_shell !== 'zsh' &&
+        default_shell !== 'fish' &&
+        default_shell !== 'pwsh' &&
+        default_shell !== 'cmd') ||
+      typeof max_output_bytes !== 'number' ||
+      !Number.isSafeInteger(max_output_bytes) ||
+      max_output_bytes < 0 ||
+      typeof output_ceiling_bytes !== 'number' ||
+      !Number.isSafeInteger(output_ceiling_bytes) ||
+      output_ceiling_bytes < 0
+    )
+      return bad('invalid hello.shell_limits')
+    shellLimits = { node_scope_enabled, default_shell, max_output_bytes, output_ceiling_bytes }
+  }
   // An older node's frame has no description at all; that is the documented
   // backward-compatible default, not a malformed frame. Anything else must be
   // text: `null` is not "no description".
@@ -176,6 +214,8 @@ function decodeHello(record: Record<string, unknown>): FrameDecode {
       description,
       machine,
       ...(agentsRoot === undefined ? {} : { agents_root: agentsRoot }),
+      ...(workdir === undefined ? {} : { default_workdir: workdir }),
+      ...(shellLimits === undefined ? {} : { shell_limits: shellLimits }),
       ...(resultRetention === undefined ? {} : { result_retention: resultRetention }),
     },
   }

@@ -139,6 +139,7 @@ impl Environment {
   /// A source change or a config-file edit that exports the same map is not an
   /// effective change and must not invalidate a live shell. The caller still
   /// installs the new record so its source and input fingerprints advance.
+  #[cfg(test)]
   pub fn same_effective(&self, other: &Self) -> bool {
     same_effective(self, other, cfg!(windows))
   }
@@ -260,6 +261,7 @@ fn config_changed(source: EnvironmentSource, root: &Path) -> ProtocolError {
   }))
 }
 
+#[cfg(test)]
 fn same_effective(left: &Environment, right: &Environment, case_insensitive: bool) -> bool {
   if !case_insensitive {
     return left.env == right.env && left.unset == right.unset;

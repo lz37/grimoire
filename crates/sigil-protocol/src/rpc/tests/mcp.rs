@@ -91,6 +91,7 @@ fn mcp_list_projects_native_tools_into_discovery_summaries() {
       tools: vec![McpToolSummary {
         name: "status".to_string(),
         description: Some("Show the working tree status".to_string()),
+        required: Some(vec!["repository".to_string()]),
       }],
       total: 1,
     }),
@@ -99,6 +100,7 @@ fn mcp_list_projects_native_tools_into_discovery_summaries() {
         "tools": [{
             "name": "status",
             "description": "Show the working tree status",
+            "required": ["repository"],
         }],
         "total": 1,
     })
@@ -113,6 +115,7 @@ fn mcp_list_projects_native_tools_into_discovery_summaries() {
         tools: vec![McpToolSummary {
           name: "status".to_string(),
           description: Some("Show the working tree status".to_string()),
+          required: None,
         }],
         total: 1,
       }],

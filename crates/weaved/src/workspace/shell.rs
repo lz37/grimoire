@@ -21,29 +21,18 @@ impl ShellEpoch {
 }
 
 /// An explicit workspace binding rotates on every full registration change.
-/// A node shell borrowing the same applied environment need not rotate unless
-/// the environment changed or its workspace closed.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ShellEpochs {
   registration: Arc<ShellEpoch>,
-  environment: Arc<ShellEpoch>,
 }
 
 impl ShellEpochs {
   pub(super) fn close(&self) {
     self.registration.retire("workspace_closed");
-    self.environment.retire("workspace_closed");
   }
 
-  pub(super) fn reload(&mut self, changed_environment: bool) {
-    let reason = if changed_environment {
-      self.environment.retire("environment_changed");
-      self.environment = Arc::default();
-      "environment_changed"
-    } else {
-      "workspace_registration_changed"
-    };
-    self.registration.retire(reason);
+  pub(super) fn reload(&mut self) {
+    self.registration.retire("workspace_registration_changed");
     self.registration = Arc::default();
   }
 }
@@ -53,6 +42,7 @@ impl ShellEpochs {
 pub(crate) struct ShellSource(Option<Arc<ShellEpoch>>);
 
 impl ShellSource {
+  #[cfg(test)]
   pub(crate) fn same_as(&self, other: &Self) -> bool {
     match (&self.0, &other.0) {
       (Some(left), Some(right)) => Arc::ptr_eq(left, right),
@@ -108,8 +98,7 @@ impl ShellTarget {
 pub(crate) struct ShellEnvironment {
   pub(crate) source: ShellSource,
   pub(crate) environment: Arc<Environment>,
-  // A close drains an active shell that borrowed this environment as well as
-  // a directly scoped call. An idle shell owns no workspace activity.
+  // An idle shell owns no workspace activity.
   _admitted: WorkGuard,
 }
 
@@ -127,58 +116,22 @@ impl Registry {
     })
   }
 
-  pub(crate) fn node_shell_source(&self, directory: &Path) -> ShellSource {
-    ShellSource(
-      deepest_open(&self.read(), directory)
-        .map(|workspace| Arc::clone(&workspace.shell_epochs.environment)),
-    )
-  }
-
   pub(crate) fn shell_admit(
     &self,
     scope: Option<(&str, &ShellTarget)>,
-    directory: &Path,
-    pinned_source: Option<&ShellSource>,
   ) -> Result<Option<ShellEnvironment>, ProtocolError> {
-    let guard = self.read();
-    let workspace = match scope {
-      Some((name, target)) => Some(open_target(&guard, name, Some(&target.token))?),
-      None => deepest_open(&guard, directory),
+    let Some((name, target)) = scope else {
+      return Ok(None);
     };
-    let source = ShellSource(workspace.map(|workspace| {
-      let epochs = &workspace.shell_epochs;
-      Arc::clone(if scope.is_some() {
-        &epochs.registration
-      } else {
-        &epochs.environment
-      })
-    }));
-    if let Some(pinned) = pinned_source
-      && !pinned.same_as(&source)
-    {
-      return Err(stale_shell_turn(
-        pinned.reason().unwrap_or("environment_source_changed"),
-      ));
-    }
-    Ok(workspace.map(|workspace| ShellEnvironment {
-      source,
+    let guard = self.read();
+    let workspace = open_target(&guard, name, Some(&target.token))?;
+    workspace.usage.allows_work()?;
+    Ok(Some(ShellEnvironment {
+      source: ShellSource(Some(Arc::clone(&workspace.shell_epochs.registration))),
       environment: Arc::clone(&workspace.environment),
       _admitted: workspace.activity.enter(),
     }))
   }
-}
-
-fn deepest_open<'a>(
-  workspaces: &'a BTreeMap<String, Workspace>,
-  directory: &Path,
-) -> Option<&'a Workspace> {
-  workspaces
-    .values()
-    .filter(|workspace| {
-      matches!(workspace.state, WorkspaceState::Open { .. })
-        && path::contains(&workspace.path, directory)
-    })
-    .max_by_key(|workspace| workspace.path.components().count())
 }
 
 fn open_target<'a>(
@@ -200,38 +153,4 @@ fn open_target<'a>(
     return Err(closing(name));
   }
   Ok(workspace)
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn a_queued_node_shell_cannot_use_a_closed_workspace_environment() {
-    let root = std::fs::canonicalize(crate::test_support::temp_dir("shell-close-source")).unwrap();
-    let registry = Registry::new();
-    registry
-      .open(&WorkspaceOpenParams {
-        path: path::display(&root),
-        name: Some("project".into()),
-        direnv: None,
-        timeout_ms: None,
-      })
-      .expect("open the project");
-    let pinned = registry.node_shell_source(&root);
-    registry
-      .shell_admit(None, &root, Some(&pinned))
-      .expect("the environment is available before close")
-      .expect("the node shell borrows the project environment");
-
-    registry
-      .begin_close("project", ANONYMOUS_AGENT)
-      .expect("accept the workspace close");
-    let error = registry
-      .shell_admit(None, &root, Some(&pinned))
-      .err()
-      .expect("the queued call cannot fall back to the native environment");
-    assert_eq!(error.reason(), Some(REASON_SHELL_QUEUE_STALE));
-    assert_eq!(error.data.unwrap()["reset"], "workspace_closed");
-  }
 }

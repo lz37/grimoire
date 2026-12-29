@@ -17,6 +17,7 @@ use std::sync::{Mutex, OnceLock};
 
 use process::{Outputs, Process};
 use sigil_protocol::frame::Request;
+use sigil_protocol::rpc::reload::ReloadComponent;
 use sigil_protocol::rpc::shell::{REASON_SHELL_STATE_LOST, ShellReleaseParams};
 #[cfg(all(target_os = "linux", not(test)))]
 pub(crate) use supervisor::maybe_run;
@@ -25,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::stream::ResultOwner;
+use crate::workspace::usage::{Kind, Resource, Use};
 use crate::workspace::{ShellSource, ShellTarget, stale_shell_turn};
 
 const IDLE: Duration = Duration::from_secs(900);
@@ -124,6 +126,42 @@ impl Sessions {
       Ok(()) => Terminal::Ok(json!({})),
       Err(error) => Terminal::Err(error),
     }
+  }
+
+  pub(crate) async fn reset(&self, scope: Option<&str>, agent: Option<&str>) -> bool {
+    // The selected gate has drained active turns. Invalidate even queued turns
+    // that already captured this slot before taking and stopping its process.
+    let scope = scope.map(str::to_owned);
+    let slots: Vec<_> = {
+      let identities = crate::sync::lock(&self.identities);
+      identities
+        .iter()
+        .filter_map(|((owner, _), life)| {
+          if agent.is_some_and(|agent| owner != agent) {
+            return None;
+          }
+          let life = life.as_ref()?;
+          let slots = crate::sync::lock(&life.slots);
+          let slot = slots.get(&scope)?;
+          let mut epoch = crate::sync::lock(&slot.epoch);
+          let _ = epoch.set("shell_reloaded");
+          *epoch = Arc::default();
+          Some(Arc::clone(slot))
+        })
+        .collect()
+    };
+    let mut reset = false;
+    for slot in slots {
+      let mut state = slot.turn.lock().await;
+      if let Some(live) = state.live.take() {
+        live.stop().await;
+        reset = true;
+      }
+      // The committed reload itself is the reset receipt. The next turn can
+      // start at the target baseline without a second lost-state handshake.
+      state.reset = None;
+    }
+    reset
   }
 
   pub(crate) fn close(&self) {
@@ -255,6 +293,7 @@ struct Loss {
 }
 
 struct Live {
+  _residency: Option<Use>,
   process: Process,
   source: ShellSource,
   idle: CancellationToken,
@@ -371,17 +410,18 @@ async fn attempt(
     .map(|id| link.sessions.lifetime(&request, id))
     .transpose()?;
   let persistent = !params.fresh && lifetime.is_some();
-  // A Node call naming its directory knows its environment source at enqueue.
-  // This snapshot does not hold workspace activity or authorize anything.
-  let pinned_node = if persistent && scope.is_none() {
+  let queued_usage = persistent
+    .then(|| {
+      let gate = exec.workspaces.usage(workspace)?;
+      let version = gate.stamp();
+      Ok::<_, ProtocolError>((gate, version))
+    })
+    .transpose()?;
+  let pinned_directory = if persistent && scope.is_none() {
     params
       .workdir
       .as_deref()
-      .map(|raw| {
-        let directory = exec.directory(None, Some(raw))?;
-        let source = exec.workspaces.node_shell_source(&directory);
-        Ok::<_, ProtocolError>((directory, source))
-      })
+      .map(|raw| exec.directory(None, Some(raw)))
       .transpose()?
   } else {
     None
@@ -407,10 +447,25 @@ async fn attempt(
     .as_deref()
     .map(|raw| exec.directory(scope, Some(raw)))
     .transpose()?;
-  if let Some((directory, _)) = &pinned_node
-    && explicit.as_deref() != Some(directory.as_path())
+  if let Some(directory) = &pinned_directory
+    && explicit.as_ref() != Some(directory)
   {
     return Err(stale_shell_turn("working_directory_changed"));
+  }
+  let actor = persistent.then(|| link.users.identify(request.agent.as_deref()));
+  let resource =
+    persistent.then(|| Resource::new(ReloadComponent::Shell, request.agent.as_deref()));
+  let _running = match (&queued_usage, &resource) {
+    (Some((gate, version)), Some(resource)) => Some(gate.enter(
+      resource.clone(),
+      actor.clone(),
+      Kind::Active,
+      Some(*version),
+    )?),
+    _ => None,
+  };
+  if let Some(reason) = queued.get() {
+    return Err(stale_shell_turn(reason));
   }
   let mut previous_dir = None;
   if let Some(live) = &mut state.live {
@@ -442,32 +497,12 @@ async fn attempt(
     Some(dir) => dir,
     None => exec.directory(scope, None)?,
   };
-  // Queueing did not count as active workspace work. Pin the binding, actual
-  // environment source and activity in one registry read before authorizing
-  // the command. No cwd can add a workspace to the shell's command channel.
-  let applied = exec.workspaces.shell_admit(
-    scope,
-    &workdir,
-    pinned_node.as_ref().map(|(_, source)| source),
-  )?;
+  // A queued request must still resolve to its original registration, and a
+  // Node turn never acquires a workspace from the directory it runs in.
+  let applied = exec.workspaces.shell_admit(scope)?;
   let source = applied
     .as_ref()
     .map_or_else(ShellSource::default, |applied| applied.source.clone());
-  if state
-    .live
-    .as_ref()
-    .is_some_and(|live| !live.source.same_as(&source))
-  {
-    let live = state.live.take().expect("checked above");
-    slot.record_loss(&mut state, "environment_source_changed", explicit.is_none());
-    live.stop().await;
-    if explicit.is_none() {
-      return Err(state_lost(
-        "environment_source_changed",
-        exec.baseline(scope),
-      ));
-    }
-  }
   if let Some(reason) = source.reason() {
     return Err(stale_shell_turn(reason));
   }
@@ -500,7 +535,14 @@ async fn attempt(
         process.map_err(|error| spawn_error(program, &error))?
       },
     };
+    let residency = match (&queued_usage, resource) {
+      (Some((gate, _)), Some(resource)) => {
+        Some(gate.enter(resource, actor, Kind::Resident, None)?)
+      }
+      _ => None,
+    };
     Live {
+      _residency: residency,
       process,
       source,
       idle: CancellationToken::new(),

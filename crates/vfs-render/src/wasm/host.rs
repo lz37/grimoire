@@ -63,6 +63,10 @@ struct NodeInput<'a> {
   description: Option<Cow<'a, str>>,
   #[serde(default, borrow)]
   agents_root: Option<Cow<'a, str>>,
+  #[serde(default, borrow)]
+  default_workdir: Option<Cow<'a, str>>,
+  shells: Option<Vec<String>>,
+  shell_limits: Option<sigil_protocol::frame::ShellLimits>,
   #[serde(default)]
   capabilities: Vec<String>,
 }
@@ -182,6 +186,9 @@ pub fn read_node_detail(input_json: &str) -> Result<String, String> {
     node_id: node.node_id.as_deref(),
     version: node.version.as_deref(),
     agents_root: node.agents_root.as_deref(),
+    default_workdir: node.default_workdir.as_deref(),
+    shells: node.shells.as_deref(),
+    shell_limits: node.shell_limits.as_ref(),
     capabilities: &node.capabilities,
     description: node.description.as_deref(),
   };

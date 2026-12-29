@@ -153,7 +153,9 @@ pub(crate) fn observe(root: &Path) -> Result<Vec<McpServer>, ProtocolError> {
   declared(ConfigFile::observe(root, MCP_CONFIG_FILE)?)
 }
 
-fn declared(config: Option<ConfigFile>) -> Result<Vec<McpServer>, ProtocolError> {
+pub(in crate::workspace) fn declared(
+  config: Option<ConfigFile>,
+) -> Result<Vec<McpServer>, ProtocolError> {
   let Some(config) = config else {
     return Ok(Vec::new());
   };
@@ -206,13 +208,20 @@ pub(crate) fn discover_node(file: &Path) -> Result<Vec<McpServer>, ProtocolError
 /// Passive observation of the node table, sharing the parser above.
 pub(crate) fn observe_node(file: &Path) -> Result<Vec<McpServer>, ProtocolError> {
   let bytes = read_config_passive(file).map_err(|error| unreadable(file, &error))?;
-  let text = String::from_utf8(bytes).map_err(|error| {
+  parse_node_bytes(file, &bytes)
+}
+
+pub(in crate::workspace) fn parse_node_bytes(
+  file: &Path,
+  bytes: &[u8],
+) -> Result<Vec<McpServer>, ProtocolError> {
+  let text = std::str::from_utf8(bytes).map_err(|error| {
     unreadable(
       file,
       &std::io::Error::new(std::io::ErrorKind::InvalidData, error),
     )
   })?;
-  parse_node(file, &text)
+  parse_node(file, text)
 }
 
 fn parse_node(file: &Path, text: &str) -> Result<Vec<McpServer>, ProtocolError> {

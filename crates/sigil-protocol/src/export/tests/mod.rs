@@ -123,6 +123,13 @@ fn hello() -> Box<Hello> {
     os: "windows".to_string(),
     arch: "x86_64".to_string(),
     shells,
+    default_workdir: Some("/tmp/project".to_string()),
+    shell_limits: Some(ShellLimits {
+      node_scope_enabled: true,
+      default_shell: ShellKind::Bash,
+      max_output_bytes: 4095,
+      output_ceiling_bytes: 8192,
+    }),
     capabilities: Vec::new(),
   })
 }
@@ -213,6 +220,10 @@ const DEDICATED_TEST_DECLARATIONS: &[&str] = &[
   "LspProgressKind",
   "LspFileOperationKind",
   "ShellKind",
+  "ReloadComponent",
+  "ReloadImpactComponent",
+  "ReloadOutcomeComponent",
+  "ReloadStatus",
   "PatchOperation",
   "EnvironmentSource",
   "EnvironmentStatus",

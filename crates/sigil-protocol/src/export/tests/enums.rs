@@ -79,6 +79,46 @@ fn wire_enums_declare_exactly_the_values_serde_emits() {
   let decl = declaration(&module, "ShellKind");
   literals("ShellKind", decl, &ShellKind::ALL);
   literals(
+    "ReloadComponent",
+    declaration(&module, "ReloadComponent"),
+    &[
+      ReloadComponent::All,
+      ReloadComponent::Mcp,
+      ReloadComponent::Lsp,
+      ReloadComponent::Shell,
+    ],
+  );
+  literals(
+    "ReloadImpactComponent",
+    declaration(&module, "ReloadImpactComponent"),
+    &[
+      ReloadImpactComponent::Mcp,
+      ReloadImpactComponent::Lsp,
+      ReloadImpactComponent::Shell,
+    ],
+  );
+  literals(
+    "ReloadOutcomeComponent",
+    declaration(&module, "ReloadOutcomeComponent"),
+    &[
+      ReloadOutcomeComponent::Mcp,
+      ReloadOutcomeComponent::Lsp,
+      ReloadOutcomeComponent::Shell,
+      ReloadOutcomeComponent::Env,
+    ],
+  );
+  literals(
+    "ReloadStatus",
+    declaration(&module, "ReloadStatus"),
+    &[
+      ReloadStatus::Restarted,
+      ReloadStatus::Stopped,
+      ReloadStatus::Reset,
+      ReloadStatus::Unchanged,
+      ReloadStatus::Failed,
+    ],
+  );
+  literals(
     "PatchOperation",
     declaration(&module, "PatchOperation"),
     &[

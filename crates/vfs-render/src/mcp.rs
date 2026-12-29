@@ -20,6 +20,8 @@ use crate::markdown::{push_cell, push_identity_cell, read_view, selected_rows};
 pub struct ToolRow<'a> {
   /// Tool name as the server's catalog spells it.
   pub name: &'a str,
+  /// Only explicit, unconditional parameters of the input object.
+  pub required: &'a [String],
   /// The server's own description, when it wrote one.
   pub description: Option<&'a str>,
 }
@@ -98,7 +100,18 @@ pub fn read_catalog<'a>(
       out.push('|');
       push_identity_cell(out, input[server].server);
       push_identity_cell(out, row.name);
-      push_cell(out, row.description.unwrap_or_default());
+      let description = row.description.unwrap_or_default();
+      if row.required.is_empty() {
+        push_cell(out, description);
+      } else {
+        let mut summary = String::from("required: ");
+        summary.push_str(&row.required.join(", "));
+        if !description.is_empty() {
+          summary.push_str("; ");
+          summary.push_str(description);
+        }
+        push_cell(out, &summary);
+      }
     },
     tokens,
     capability,

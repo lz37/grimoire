@@ -202,6 +202,68 @@ async fn a_successful_write_queues_one_version_per_tracked_file() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn inline_writes_own_only_the_language_server_that_queued_their_document() {
+  use serde_json::json;
+  use sigil_protocol::rpc::reload::{ReloadImpactComponent, ReloadPreviewResult};
+
+  let root = lsp_project(
+    "lsp-write-owners",
+    json!({
+      "rust": {"command":"sleep", "args":["30"], "fileTypes":[".rs"]},
+      "typescript": {"command":"sleep", "args":["30"], "fileTypes":[".ts"]},
+    }),
+  );
+  let backend = Arc::new(NodeBackend::new(Arc::new(Shells::detect())));
+  let workspace = opened(&backend, &root).name;
+  let (mut dispatcher, mut answers) = linked(backend);
+  for (agent, params, server) in [
+    (
+      "beta",
+      json!({"workspace":workspace, "path":"src/a.rs", "content":"fn main() {}\n"}),
+      "rust",
+    ),
+    (
+      "charlie",
+      json!({"path":root.join("src/b.ts"), "content":"export {}\n"}),
+      "typescript",
+    ),
+  ] {
+    let mut write = request(agent, METHOD_FS_WRITE, params, 5_000);
+    write.agent = Some(agent.to_owned());
+    let Response::Ok { result, .. } = dispatched(&mut dispatcher, &mut answers, write).await else {
+      panic!("file mutation must succeed");
+    };
+    let receipt: FsWriteResult = serde_json::from_value(result).unwrap();
+    assert_eq!(receipt.lsp.len(), 1);
+    assert_eq!(receipt.lsp[0].server, server);
+    assert_eq!(receipt.lsp[0].version, 1);
+  }
+
+  for (agent, server) in [("beta", "rust"), ("charlie", "typescript")] {
+    let mut preview = request(
+      server,
+      METHOD_RELOAD_PREVIEW,
+      json!({"workspace":workspace, "component":"lsp", "server":server}),
+      5_000,
+    );
+    preview.agent = Some("alpha".to_owned());
+    let Response::Ok { result, .. } = dispatched(&mut dispatcher, &mut answers, preview).await
+    else {
+      panic!("the reload must identify the document consumer");
+    };
+    let preview: ReloadPreviewResult = serde_json::from_value(result).unwrap();
+    assert_eq!(preview.affected.len(), 1);
+    let owner = &preview.affected[0];
+    assert_eq!(owner.agent, agent);
+    assert_eq!(owner.impacts.len(), 1);
+    assert_eq!(owner.impacts[0].component, ReloadImpactComponent::Lsp);
+    assert_eq!(owner.impacts[0].server.as_deref(), Some(server));
+    assert!(owner.impacts[0].generation.is_some());
+  }
+}
+
+#[cfg(unix)]
 #[test]
 fn a_failed_write_or_edit_starts_nothing() {
   let dir = temp_dir("exec-lsp-failed");

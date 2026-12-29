@@ -135,4 +135,6 @@ methods! {
     METHOD_MCP_RESOURCES => McpResources => "mcp.resources" => "List the resources and templates of the selected MCP servers.",
     METHOD_MCP_RESOURCE => McpResource => "mcp.resource" => "Read one resource from one running MCP server.",
     METHOD_MCP_RELOAD => McpReload => "mcp.reload" => "Re-read MCP configuration and reconcile the selected servers.",
+    METHOD_RELOAD_PREVIEW => ReloadPreview => "reload.preview" => "Observe one target reload's current revision and affected Agents.",
+    METHOD_RELOAD_COMMIT => ReloadCommit => "reload.commit" => "Apply one target reload if its approved revision is still current.",
 }

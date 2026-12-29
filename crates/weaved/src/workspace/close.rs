@@ -166,6 +166,7 @@ pub fn release(
   registry: Arc<Registry>,
   lsp: Arc<LspRuntime>,
   mcp: Arc<McpRuntime>,
+  users: Arc<super::usage::Consumers>,
 ) -> futures_util::future::BoxFuture<'static, Terminal> {
   Box::pin(async move {
     let StreamTask { request, stop, .. } = task;
@@ -180,6 +181,7 @@ pub fn release(
       Some(agent) => agent,
       None => caller_agent(&request).to_string(),
     };
+    users.release(&agent);
     let released = registry.release_agent(&agent);
     // Every admitted close is started before anything can be cancelled: a
     // disposed agent never leaves an open workspace without holders.

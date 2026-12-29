@@ -71,6 +71,55 @@ async fn started(
 }
 
 #[tokio::test]
+async fn an_unrepresentable_required_hint_does_not_hide_other_tools_or_the_schema() {
+  let harness = Harness::new();
+  let mut fixture = Fixture::default();
+  fixture.tools.push(json!({
+    "name":"odd",
+    "inputSchema": {
+      "type":"object",
+      "properties": {"": {"type":"string"}, "text": {"type":"string"}},
+      "required": ["text", ""],
+    },
+  }));
+  harness.server("alpha", fixture.echoing_arguments());
+  let (registry, workspace) = project("mcp-empty-required-name", &["alpha"]);
+  started(&registry, &harness.runtime, &workspace.name).await;
+  let server = &workspace.servers[0];
+  let (catalog, _) = harness
+    .runtime
+    .list(&workspace, &[server], None)
+    .await
+    .unwrap();
+  let tools = &catalog[0].tools;
+  let echo = tools.iter().find(|tool| tool.name == "echo").unwrap();
+  let odd = tools.iter().find(|tool| tool.name == "odd").unwrap();
+  assert_eq!(echo.required, Some(vec![String::from("text")]));
+  assert!(odd.required.is_none());
+  let described = harness
+    .runtime
+    .describe(&workspace, server, "odd", None)
+    .await
+    .unwrap();
+  assert_eq!(
+    described.tool["inputSchema"]["required"],
+    json!(["text", ""])
+  );
+  let arguments = json!({"":"value", "text":"sample"});
+  let result = harness
+    .runtime
+    .call(
+      &workspace,
+      server,
+      "odd",
+      arguments.as_object().unwrap().clone(),
+    )
+    .await
+    .unwrap();
+  assert_eq!(result.result["echoedArguments"], arguments);
+}
+
+#[tokio::test]
 async fn resources_answer_a_page_templates_and_both_content_kinds() {
   const TEXT: &str = "file:///srv/README.md";
   const BLOB: &str = "file:///srv/logo.png";

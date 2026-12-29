@@ -12,8 +12,8 @@
 use std::collections::BTreeMap;
 
 use sigil_protocol::frame::{
-  Auth, Cancel, Heartbeat, Hello, Request, Response, ResultRetention, ShellInfo, SigilToWeaved,
-  WeavedToSigil,
+  Auth, Cancel, Heartbeat, Hello, Request, Response, ResultRetention, ShellInfo, ShellLimits,
+  SigilToWeaved, WeavedToSigil,
 };
 use sigil_protocol::version::{
   CLOSE_BAD_FRAME, CLOSE_VERSION_MISMATCH, HEARTBEAT_PING_INTERVAL_MS, HEARTBEAT_PONG_TIMEOUT_MS,
@@ -46,6 +46,8 @@ pub enum Action {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Surface {
   pub shells: BTreeMap<String, ShellInfo>,
+  pub default_workdir: Option<String>,
+  pub shell_limits: Option<ShellLimits>,
   pub capabilities: Vec<String>,
 }
 
@@ -101,6 +103,8 @@ impl Session {
       os: std::env::consts::OS.to_string(),
       arch: std::env::consts::ARCH.to_string(),
       shells: surface.shells,
+      default_workdir: surface.default_workdir,
+      shell_limits: surface.shell_limits,
       capabilities: surface.capabilities,
     };
     Self {

@@ -263,14 +263,14 @@ pub(crate) async fn connect(endpoint: &Endpoint) -> Result<(DuplexStream, Bridge
 /// once the bridge has observed the protocol's final handshake exchange over
 /// HTTP, so a rejected or blocked notification cannot be reported as running.
 pub(crate) struct Bridge {
-  ready: oneshot::Receiver<Result<(), String>>,
+  ready: oneshot::Receiver<Result<bool, String>>,
   task: tokio::task::JoinHandle<()>,
 }
 
 impl Bridge {
   /// Wait for the startup exchange to finish successfully or report its
   /// sanitized cause.
-  pub(crate) async fn ready(&mut self) -> Result<(), String> {
+  pub(crate) async fn ready(&mut self) -> Result<bool, String> {
     match (&mut self.ready).await {
       Ok(result) => result,
       Err(_) => Err("MCP connection closed during startup".into()),
@@ -317,7 +317,7 @@ struct Connection {
   legacy: bool,
   negotiated: OnceLock<HeaderMap>,
   output: mpsc::Sender<Delivery>,
-  ready: Mutex<Option<oneshot::Sender<Result<(), String>>>>,
+  ready: Mutex<Option<oneshot::Sender<Result<bool, String>>>>,
 }
 
 // No upstream text is returned as a transport diagnostic. The exception is an
@@ -365,7 +365,13 @@ impl Connection {
           self.finish_startup(Err(detail));
           return Err(());
         }
-        self.finish_startup(Ok(()));
+        self.finish_startup(Ok(
+          self.legacy
+            || self
+              .negotiated
+              .get()
+              .is_some_and(|headers| headers.contains_key(SESSION)),
+        ));
         if !self.legacy {
           pending.push(Box::pin(self.get_stream()));
         }
@@ -508,7 +514,7 @@ impl Connection {
     Err(())
   }
 
-  fn finish_startup(&self, result: Result<(), String>) {
+  fn finish_startup(&self, result: Result<bool, String>) {
     let sender = crate::sync::lock(&self.ready).take();
     if let Some(sender) = sender {
       let _ = sender.send(result);
@@ -598,7 +604,7 @@ impl Connection {
     drop(frame);
     self.write(bytes).await?;
     if discover && successful {
-      self.finish_startup(Ok(()));
+      self.finish_startup(Ok(false));
     }
     Ok(answer)
   }

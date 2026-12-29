@@ -24,7 +24,7 @@ use crate::frame::{
   NOTIFY_COMMAND_CHANNEL_CLOSED, NOTIFY_COMMAND_REQUEST, NOTIFY_CONFIG_CHANGED,
   NOTIFY_JOB_FINISHED, NOTIFY_LSP_EXITED, NOTIFY_MCP_CATALOG_CHANGED, NOTIFY_MCP_IDLE_STOPPED,
   Notify, REASON_METHOD_UNKNOWN, Request, Response, ResponseErrRef, ResponseOkRef, ResultRetention,
-  ShellInfo, SigilToWeaved, WeavedToSigil, Welcome,
+  ShellInfo, ShellLimits, SigilToWeaved, WeavedToSigil, Welcome,
 };
 use crate::keys::{ED25519_PREFIX, PrivateKey, PublicKey};
 use crate::node::{MAX_DESCRIPTION_SUMMARY_BYTES, NODE_NAME_REGEX, NodeMeta, NodeStatus};
@@ -63,6 +63,12 @@ use crate::rpc::mcp::{
   McpServersParams, McpSummary, McpToolParams, McpToolSummary,
 };
 use crate::rpc::methods::METHOD_SPECS;
+use crate::rpc::reload::{
+  CAPABILITY_SCOPED_RELOAD, REASON_RELOAD_BUSY, REASON_RELOAD_IN_PROGRESS,
+  REASON_RELOAD_REVISION_CHANGED, REASON_RELOAD_UNTRACKED_USAGE, ReloadAffectedAgent,
+  ReloadCommitParams, ReloadCommitResult, ReloadComponent, ReloadImpact, ReloadImpactComponent,
+  ReloadOutcome, ReloadOutcomeComponent, ReloadPreviewParams, ReloadPreviewResult, ReloadStatus,
+};
 use crate::rpc::result::{
   FactPart, FactPartKind, Facts, IncompleteReason, MAX_RESULT_SUBMISSIONS, ResultInfo,
   ResultListParams, ResultListResult, ResultReadParams, ResultReadResult, ResultReleaseParams,
@@ -241,6 +247,17 @@ const CONSTANTS_AFTER_METHODS: &[Constant] = &[
   text(
     "CAPABILITY_SHELL_RESULT_RECOVERY",
     CAPABILITY_SHELL_RESULT_RECOVERY,
+  ),
+  text("CAPABILITY_SCOPED_RELOAD", CAPABILITY_SCOPED_RELOAD),
+  text("REASON_RELOAD_BUSY", REASON_RELOAD_BUSY),
+  text("REASON_RELOAD_IN_PROGRESS", REASON_RELOAD_IN_PROGRESS),
+  text(
+    "REASON_RELOAD_REVISION_CHANGED",
+    REASON_RELOAD_REVISION_CHANGED,
+  ),
+  text(
+    "REASON_RELOAD_UNTRACKED_USAGE",
+    REASON_RELOAD_UNTRACKED_USAGE,
   ),
   number("MAX_RESULT_SUBMISSIONS", MAX_RESULT_SUBMISSIONS as u64),
   text("REASON_SHELL_QUEUE_STALE", REASON_SHELL_QUEUE_STALE),
@@ -623,6 +640,7 @@ fn push_declarations(out: &mut String, cfg: &Config) {
 
   // Handshake and frame payloads.
   push_type::<ShellInfo>(out, cfg);
+  push_type::<ShellLimits>(out, cfg);
   push_type::<Heartbeat>(out, cfg);
   push_type::<ResultRetention>(out, cfg);
   push_tagged::<Hello>(out, cfg, FRAME_TYPE_HELLO);
@@ -798,6 +816,17 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<McpResourceResult>(out, cfg);
   push_type::<McpResult>(out, cfg);
   push_type::<McpSummary>(out, cfg);
+  push_type::<ReloadComponent>(out, cfg);
+  push_type::<ReloadPreviewParams>(out, cfg);
+  push_type::<ReloadCommitParams>(out, cfg);
+  push_type::<ReloadImpactComponent>(out, cfg);
+  push_type::<ReloadImpact>(out, cfg);
+  push_type::<ReloadAffectedAgent>(out, cfg);
+  push_type::<ReloadPreviewResult>(out, cfg);
+  push_type::<ReloadOutcomeComponent>(out, cfg);
+  push_type::<ReloadStatus>(out, cfg);
+  push_type::<ReloadOutcome>(out, cfg);
+  push_type::<ReloadCommitResult>(out, cfg);
 
   // Wire enums: literal unions.
   push_type::<ErrorCode>(out, cfg);

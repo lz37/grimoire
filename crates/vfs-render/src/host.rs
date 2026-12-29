@@ -81,6 +81,10 @@ pub struct NodeDetail<'a> {
   pub version: Option<&'a str>,
   /// The root the node serves skills and agents from, when it has one.
   pub agents_root: Option<&'a str>,
+  /// Node-target directory and installed shell families, if advertised.
+  pub default_workdir: Option<&'a str>,
+  pub shells: Option<&'a [String]>,
+  pub shell_limits: Option<&'a sigil_protocol::frame::ShellLimits>,
   /// Capability names the node declared, in the order it declared them.
   pub capabilities: &'a [String],
   /// The node's authored description, absent when it wrote none.
@@ -240,6 +244,39 @@ fn metadata_lines(node: &NodeDetail<'_>) -> Vec<String> {
   }
   if let Some(agents_root) = node.agents_root {
     lines.push(label_line("Agents root: ", agents_root));
+  }
+  if let Some(path) = node.default_workdir {
+    lines.push(label_line("Default workdir: ", path));
+  }
+  if let Some(shells) = node.shells {
+    let mut line = String::from("Node shell: ");
+    if !node.online {
+      line.push_str("offline");
+    } else if node
+      .shell_limits
+      .is_some_and(|limits| !limits.node_scope_enabled)
+    {
+      line.push_str("disabled by policy");
+    } else if shells.is_empty() {
+      line.push_str("unavailable");
+    } else {
+      push_text(&mut line, &shells.join(", "));
+      if let Some(limits) = node.shell_limits {
+        let default = limits.default_shell.as_str();
+        let status = if shells.iter().any(|name| name == default) {
+          ""
+        } else {
+          " unavailable"
+        };
+        line.push_str(&format!(
+          " (default: {default}{status}); max_bytes <= {}; output cutoff: {} bytes",
+          limits.max_output_bytes, limits.output_ceiling_bytes
+        ));
+      } else {
+        line.push_str(" (policy and limits not reported)");
+      }
+    }
+    lines.push(line);
   }
   if !node.capabilities.is_empty() {
     let mut line = String::from("Capabilities: ");
@@ -472,6 +509,9 @@ mod tests {
       node_id: Some("3f9c"),
       version: None,
       agents_root: Some("/home/user/.agents"),
+      default_workdir: None,
+      shells: None,
+      shell_limits: None,
       capabilities: &capabilities,
       description: Some("First line\r\nSecond line\r\n"),
     };
@@ -501,6 +541,9 @@ mod tests {
       node_id: None,
       version: None,
       agents_root: None,
+      default_workdir: None,
+      shells: None,
+      shell_limits: None,
       capabilities: &[],
       description: Some("one\ntwo\nthree"),
     };
@@ -526,6 +569,9 @@ mod tests {
       node_id: None,
       version: None,
       agents_root: None,
+      default_workdir: None,
+      shells: None,
+      shell_limits: None,
       capabilities: &[],
       description: None,
     };
@@ -549,6 +595,9 @@ mod tests {
       node_id: None,
       version: None,
       agents_root: None,
+      default_workdir: None,
+      shells: None,
+      shell_limits: None,
       capabilities: &[],
       description: None,
     };
@@ -570,6 +619,9 @@ mod tests {
       node_id: None,
       version: None,
       agents_root: None,
+      default_workdir: None,
+      shells: None,
+      shell_limits: None,
       capabilities: &[],
       description: Some(&description),
     };

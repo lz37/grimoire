@@ -20,6 +20,7 @@ async fn hello_advertises_the_shells_and_capabilities_that_exist() {
       "lsp",
       "search",
       "shell",
+      sigil_protocol::rpc::reload::CAPABILITY_SCOPED_RELOAD,
       sigil_protocol::rpc::shell::CAPABILITY_SHELL_RESULT_RECOVERY,
       "workspace",
     ] {
@@ -71,6 +72,12 @@ async fn hello_advertises_the_shells_and_capabilities_that_exist() {
 async fn hello_advertises_the_configured_result_retention() {
   let (listener, address) = bind().await;
   let mut config = config_for(address);
+  let workdir =
+    std::fs::canonicalize(crate::test_support::temp_dir("hello-default-workdir")).unwrap();
+  let workdir = crate::fs::path::display(&workdir);
+  config.shells.default_workdir = Some(workdir.clone());
+  config.global_shell = false;
+  let limits = config.streams.limits();
   config.streams.idle_ttl_ms = Some(7_000);
   config.streams.max_lifetime_ms = Some(90_000);
 
@@ -80,6 +87,14 @@ async fn hello_advertises_the_configured_result_retention() {
     let WeavedToSigil::Hello(hello) = next_frame(&mut socket).await else {
       panic!("hello must be the first frame");
     };
+    assert_eq!(hello.default_workdir.as_deref(), Some(workdir.as_str()));
+    let shell = hello
+      .shell_limits
+      .expect("the node reports its actual Shell policy");
+    assert!(!shell.node_scope_enabled);
+    assert_eq!(shell.default_shell, crate::shell::platform_default());
+    assert_eq!(shell.max_output_bytes, limits.retain - 1);
+    assert_eq!(shell.output_ceiling_bytes, limits.discard);
     assert_eq!(
       hello.result_retention,
       Some(ResultRetention {

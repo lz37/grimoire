@@ -65,6 +65,8 @@ export function evaluateHello(hello: Hello, trusted: readonly TrustedKey[]): Hel
       arch: hello.arch,
       capabilities: hello.capabilities,
       shells: hello.shells,
+      ...(hello.default_workdir === undefined ? {} : { default_workdir: hello.default_workdir }),
+      ...(hello.shell_limits === undefined ? {} : { shell_limits: hello.shell_limits }),
       // Notes are the node's own prose, stored verbatim and never interpreted
       // as routing or authorization input.
       description: hello.description,

@@ -34,6 +34,7 @@ use sigil_protocol::rpc::fs::{
 use sigil_protocol::rpc::job::{JobGetParams, JobKillParams, JobListParams, JobListResult};
 use sigil_protocol::rpc::lsp::{FormatStatus, LspFormat, LspSync};
 use sigil_protocol::rpc::methods::Method;
+use sigil_protocol::rpc::reload::CAPABILITY_SCOPED_RELOAD;
 use sigil_protocol::rpc::result::{
   ResultInfo, ResultListParams, ResultReadParams, ResultReadResult, ResultReleaseParams,
   ResultReleaseResult,
@@ -75,12 +76,13 @@ use crate::{fs, search};
 /// answered by a job table that outlives a single link. `mcp` says the `mcp.*`
 /// family is answered, which is a promise about the methods and not about any
 /// workspace having started a server.
-pub const CAPABILITIES: [&str; 9] = [
+pub const CAPABILITIES: [&str; 10] = [
   "fs",
   "image",
   "job",
   "lsp",
   "mcp",
+  CAPABILITY_SCOPED_RELOAD,
   "search",
   "shell",
   CAPABILITY_SHELL_RESULT_RECOVERY,

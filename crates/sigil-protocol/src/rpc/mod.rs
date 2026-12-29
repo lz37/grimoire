@@ -109,6 +109,7 @@ pub mod job;
 pub mod lsp;
 pub mod mcp;
 pub mod methods;
+pub mod reload;
 pub mod result;
 pub mod search;
 pub mod shared;

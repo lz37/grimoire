@@ -17,6 +17,7 @@ use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::mcp::{
   McpDescribeResult, McpResourceResult, McpServerResources, McpServerTools, McpToolSummary,
 };
+use sigil_protocol::rpc::reload::ReloadComponent;
 use sigil_protocol::rpc::shared::ReadPage;
 use vfs_core::{MCP_LIST, MCP_RESOURCE_TEXT, MCP_RESOURCES, MCP_TOOL_DESCRIBE, read_text_page};
 use vfs_render::mcp::{
@@ -37,6 +38,7 @@ use crate::workspace::mcp::{
   REASON_MCP_STOPPED, REASON_MCP_UNKNOWN_TOOL, REASON_MCP_UNSUPPORTED, ResourceAnswer,
   ResourcePage, client,
 };
+use crate::workspace::usage::{Call, Kind, Resource};
 
 /// Fail rather than return an unpublished catalog if every walk is invalidated.
 const LIST_ATTEMPTS: u32 = 3;
@@ -69,9 +71,20 @@ impl McpRuntime {
       let tools = tool_catalog(active.instance(), config, selector.is_none()).await?;
       catalogs.push((config, tools));
     }
+    let mut required: Vec<Vec<_>> = catalogs
+      .iter()
+      .map(|(_, tools)| tools.iter().map(required_arguments).collect())
+      .collect();
     let rows: Vec<Vec<ToolRow<'_>>> = catalogs
       .iter()
-      .map(|(_, tools)| tools.iter().map(tool_row).collect())
+      .zip(&required)
+      .map(|((_, tools), required)| {
+        tools
+          .iter()
+          .zip(required)
+          .map(|(tool, required)| tool_row(tool, required.as_deref().unwrap_or_default()))
+          .collect()
+      })
       .collect();
     let servers: Vec<CatalogServer<'_>> = catalogs
       .iter()
@@ -86,11 +99,12 @@ impl McpRuntime {
     let tools = catalogs
       .iter()
       .zip(&page.rows)
-      .map(|((config, tools), covered)| McpServerTools {
+      .zip(&mut required)
+      .map(|(((config, tools), covered), required)| McpServerTools {
         server: config.name.clone(),
         tools: covered
           .iter()
-          .map(|index| tool_summary(&tools[*index]))
+          .map(|index| tool_summary(&tools[*index], required[*index].take()))
           .collect(),
         total: tools.len() as u32,
       })
@@ -166,6 +180,11 @@ impl McpRuntime {
           &error,
         )
       })?;
+    if instance.stateful
+      && let Some(caller) = Call::get()
+    {
+      instance.dependents.retain(caller.agent.as_ref());
+    }
     // The SDK's own request id is this call's identity: the recorded answer is
     // looked up by it, never by the tool name or the arguments.
     let id = handle.id.clone();
@@ -224,6 +243,13 @@ impl McpRuntime {
   /// in-flight count under the same lock the reclaimer decides with, and touches
   /// the idle clock both when it starts and when it ends.
   fn enter(&self, workspace: &McpWorkspace, config: &McpServer) -> Result<Active, ProtocolError> {
+    if let Some(call) = Call::get() {
+      call.claim(
+        (!workspace.is_node()).then_some(workspace.name.as_str()),
+        Resource::new(ReloadComponent::Mcp, Some(&config.name)),
+        Kind::Active,
+      )?;
+    }
     match self.slot_for(workspace, &config.name)? {
       Some(slot) => {
         let absent = slot.absent();
@@ -452,7 +478,7 @@ fn stopped(workspace: &McpWorkspace, config: &McpServer, absent: Absent) -> Prot
         Absent::Stopped => ProtocolError::new(
             ErrorCode::McpUnavailable,
             format!(
-                "MCP server {} is not running in {}; use mcp_reload to start it",
+                "MCP server {} is not running in {}; use reload with component mcp and this server name to start it",
                 config.name,
                 workspace.described()
             ),
@@ -467,7 +493,7 @@ fn stopped(workspace: &McpWorkspace, config: &McpServer, absent: Absent) -> Prot
         Absent::IdleStopped => ProtocolError::new(
             ErrorCode::McpUnavailable,
             format!(
-                "MCP server {} in {} was stopped after being idle for longer than the node's [mcp] idle_ms; use mcp_reload to start it again",
+                "MCP server {} in {} was stopped after being idle for longer than the node's [mcp] idle_ms; use reload with component mcp and this server name to start it again",
                 config.name,
                 workspace.described()
             ),
@@ -826,7 +852,7 @@ async fn enumerate_resources(
 }
 
 /// The discovery projection of one upstream tool object.
-fn tool_summary(tool: &Value) -> McpToolSummary {
+fn tool_summary(tool: &Value, required: Option<Vec<String>>) -> McpToolSummary {
   McpToolSummary {
     name: tool
       .get("name")
@@ -837,14 +863,51 @@ fn tool_summary(tool: &Value) -> McpToolSummary {
       .get("description")
       .and_then(Value::as_str)
       .map(str::to_string),
+    required,
   }
 }
 
+fn required_arguments(tool: &Value) -> Option<Vec<String>> {
+  let schema = tool.get("inputSchema")?.as_object()?;
+  if [
+    "$ref",
+    "$dynamicRef",
+    "$recursiveRef",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "if",
+    "not",
+  ]
+  .iter()
+  .any(|key| schema.contains_key(*key))
+  {
+    return None;
+  }
+  let properties = schema.get("properties")?.as_object()?;
+  let required = schema.get("required")?.as_array()?;
+  if required.is_empty() {
+    return None;
+  }
+  let mut names = Vec::with_capacity(required.len());
+  for name in required {
+    let name = name.as_str()?;
+    if name.is_empty() || !properties.contains_key(name) {
+      return None;
+    }
+    if !names.iter().any(|held| held == name) {
+      names.push(name.to_owned());
+    }
+  }
+  Some(names)
+}
+
 /// The layout projection of one upstream tool object.
-fn tool_row(tool: &Value) -> ToolRow<'_> {
+fn tool_row<'a>(tool: &'a Value, required: &'a [String]) -> ToolRow<'a> {
   ToolRow {
     name: tool.get("name").and_then(Value::as_str).unwrap_or_default(),
     description: tool.get("description").and_then(Value::as_str),
+    required,
   }
 }
 

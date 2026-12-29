@@ -186,6 +186,7 @@ fn the_surface_is_published_verbatim() {
       ),
     ]),
     capabilities: vec!["fs".to_string(), "shell".to_string()],
+    ..Surface::default()
   };
   let session = Session::new(
     Identity::generate().expect("entropy available"),

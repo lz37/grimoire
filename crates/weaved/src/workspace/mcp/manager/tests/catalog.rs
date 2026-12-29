@@ -53,7 +53,12 @@ async fn start_initializes_lists_describes_and_calls_the_native_objects() {
   let tool = catalog[0].tools[0].clone();
   assert_eq!(tool.name, "echo");
   assert_eq!(tool.description.as_deref(), Some("echoes its input"));
-  assert!(page.text.contains("| alpha | echo | echoes its input |"));
+  assert_eq!(tool.required.as_deref(), Some(&["text".to_string()][..]));
+  assert!(
+    page
+      .text
+      .contains("| alpha | echo | required: text; echoes its input |")
+  );
 
   let described = harness
     .runtime
@@ -79,6 +84,51 @@ async fn start_initializes_lists_describes_and_calls_the_native_objects() {
     .expect("call");
   assert_eq!(result.result["content"][0]["text"], "ok");
   assert_eq!(handle.calls(), 1);
+}
+
+#[tokio::test]
+async fn catalog_omits_unproven_required_arguments_but_describe_preserves_the_schema() {
+  let harness = Harness::new();
+  let complex = json!({
+    "name":"conditional",
+    "inputSchema":{
+      "type":"object", "properties":{"term":{"type":"string"}},
+      "required":["term"], "anyOf":[{"required":["other"]}, {}]
+    }
+  });
+  harness.server(
+    "alpha",
+    Fixture {
+      tools: vec![
+        complex.clone(),
+        json!({"name":"empty","inputSchema":{"type":"object"}}),
+      ],
+      ..Fixture::default()
+    },
+  );
+  let (_registry, workspace) = project("mcp-catalog-required", &["alpha"]);
+  let server = &workspace.servers[0];
+  harness.runtime.start(&workspace, &[server]).await.unwrap();
+  let (catalog, page) = harness
+    .runtime
+    .list(&workspace, &[server], None)
+    .await
+    .unwrap();
+  assert_eq!(
+    catalog[0]
+      .tools
+      .iter()
+      .map(|row| (&*row.name, row.required.as_deref()))
+      .collect::<Vec<_>>(),
+    [("conditional", None), ("empty", None)]
+  );
+  assert!(!page.text.contains("required:"));
+  let detail = harness
+    .runtime
+    .describe(&workspace, server, "conditional", None)
+    .await
+    .unwrap();
+  assert_eq!(detail.tool, complex);
 }
 
 #[tokio::test]

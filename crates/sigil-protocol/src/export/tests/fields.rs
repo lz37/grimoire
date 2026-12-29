@@ -127,6 +127,7 @@ fn json_passthrough_fields_stay_untyped() {
     tools: vec![McpToolSummary {
       name: "status".to_string(),
       description: None,
+      required: None,
     }],
     total: 1,
   };

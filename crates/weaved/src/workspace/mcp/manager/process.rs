@@ -314,7 +314,7 @@ impl Slot {
         State::Running { instance } if instance.is_alive() => Arc::clone(instance),
         _ => return None,
       };
-      if state.in_flight > 0 {
+      if state.in_flight > 0 || instance.dependents.is_held() {
         return None;
       }
       let unused = instance.idle_for(now);
@@ -336,12 +336,15 @@ impl Slot {
   /// `Empty` afterwards, so the next answer is the plain `stopped` of a server
   /// nobody started and not the idle mark or the failure of the process that was
   /// stopped.
-  pub(super) async fn stop(&self, server: &str) -> McpServerState {
+  pub(super) async fn stop(&self, server: &str, on_remove: impl FnOnce()) -> McpServerState {
     let _transition = self.transition.lock().await;
     let previous = self.take();
     self.clear();
     let error = match previous {
-      Some(instance) => instance.close().await,
+      Some(instance) => {
+        on_remove();
+        instance.close().await
+      }
       None => None,
     };
     state(server, WorkspaceStatus::Stopped, error)
@@ -350,6 +353,9 @@ impl Slot {
 
 /// One running connection, with process ownership only for stdio.
 pub(super) struct Instance {
+  pub(super) id: u64,
+  pub(super) stateful: bool,
+  pub(super) dependents: crate::workspace::usage::Dependents,
   pub(super) catalog: Arc<Catalog>,
   /// What this connection declared about resources, and its catalog generation.
   pub(super) resources: Arc<Resources>,
@@ -382,6 +388,9 @@ impl Instance {
   ) -> Self {
     let peer = started.service.peer().clone();
     Self {
+      id: crate::workspace::usage::instance_id(),
+      stateful: started.stateful,
+      dependents: Default::default(),
       catalog,
       resources,
       tap,
@@ -431,7 +440,7 @@ impl Instance {
   }
 
   /// Whether the process behind this instance is still connected.
-  fn is_alive(&self) -> bool {
+  pub(super) fn is_alive(&self) -> bool {
     !self.peer.is_transport_closed() && self.lock().is_some()
   }
 

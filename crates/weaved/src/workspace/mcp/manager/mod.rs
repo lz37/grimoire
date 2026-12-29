@@ -332,6 +332,39 @@ impl McpRuntime {
     )
   }
 
+  pub(in crate::workspace) fn reload_usage(
+    &self,
+    workspace: &McpWorkspace,
+    selected: Option<&[String]>,
+    view: &mut crate::workspace::usage::View,
+    hash: &mut sha2::Sha256,
+  ) -> Result<(), ProtocolError> {
+    use sha2::Digest;
+    use sigil_protocol::rpc::reload::ReloadComponent;
+
+    use crate::workspace::usage::Resource;
+
+    let Some(entry) = self.current(workspace)? else {
+      return Ok(());
+    };
+    let state = entry.slots();
+    for (name, slot) in &state.slots {
+      if selected.is_some_and(|names| !names.contains(name)) {
+        continue;
+      }
+      if let Some(instance) = slot.running() {
+        crate::workspace::reload::hash_field(hash, name.as_bytes());
+        hash.update(instance.id.to_le_bytes());
+        instance.dependents.observe(
+          view,
+          Resource::new(ReloadComponent::Mcp, Some(name)),
+          instance.id,
+        )?;
+      }
+    }
+    Ok(())
+  }
+
   fn lock(&self) -> MutexGuard<'_, Book> {
     self
       .book
@@ -487,7 +520,10 @@ impl WorkspaceMcp {
   /// A reload that removed an entry has no new configuration for the name, and a
   /// name is all a stop needs: the slot is what holds the process.
   async fn stop_named(&self, server: &str) -> McpServerState {
-    self.slot(server).stop(server).await
+    self
+      .slot(server)
+      .stop(server, || self.mark_switch(server))
+      .await
   }
 }
 

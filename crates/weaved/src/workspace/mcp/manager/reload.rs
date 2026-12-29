@@ -101,20 +101,20 @@ impl ReloadJob {
   /// `None` means the reload is still running: the caller is answered `timeout`
   /// while the work continues, which is exactly what a caller's budget bounds.
   pub(crate) async fn wait(&self, budget: Duration) -> Option<McpServerState> {
+    tokio::time::timeout(budget, self.join()).await.ok()
+  }
+
+  pub(crate) async fn join(&self) -> McpServerState {
     let mut outcome = self.outcome.subscribe();
-    let settled = async {
-      loop {
-        if let Some(state) = outcome.borrow().clone() {
-          return Some(state);
-        }
-        if outcome.changed().await.is_err() {
-          // The worker ended without publishing: the job is gone, and the
-          // caller has nothing to report but its own timeout.
-          return None;
-        }
+    loop {
+      if let Some(state) = outcome.borrow_and_update().clone() {
+        return state;
       }
-    };
-    tokio::time::timeout(budget, settled).await.ok().flatten()
+      outcome
+        .changed()
+        .await
+        .expect("the job still holds the outcome sender");
+    }
   }
 }
 

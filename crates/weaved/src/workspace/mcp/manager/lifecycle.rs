@@ -44,11 +44,17 @@ impl McpRuntime {
     workspace: &McpWorkspace,
     selected: &[&McpServer],
   ) -> Result<Vec<McpServerState>, ProtocolError> {
+    claim_lifecycle(workspace, selected)?;
     let mut states = Vec::with_capacity(selected.len());
     for config in selected {
       let slot = self.slot_for(workspace, &config.name)?;
       states.push(match slot {
-        Some(slot) => slot.stop(&config.name).await,
+        Some(slot) => {
+          let scope = (!workspace.is_node()).then_some(workspace.name.as_str());
+          slot
+            .stop(&config.name, || mark_switch(scope, &config.name))
+            .await
+        }
         // Nothing of this registration is running, which is the state the
         // caller asked for.
         None => state(&config.name, WorkspaceStatus::Stopped, None),
@@ -79,6 +85,7 @@ impl McpRuntime {
     if selected.is_empty() {
       return Ok(Vec::new());
     }
+    claim_lifecycle(workspace, selected)?;
     let (entry, stale) = self.entry(workspace)?;
     if let Some(stale) = stale {
       stale.close_all().await;
@@ -164,7 +171,40 @@ impl McpRuntime {
   }
 }
 
+fn claim_lifecycle(workspace: &McpWorkspace, selected: &[&McpServer]) -> Result<(), ProtocolError> {
+  use sigil_protocol::rpc::reload::ReloadComponent;
+
+  use crate::workspace::usage::{Call, Kind, Resource};
+  if let Some(call) = Call::get() {
+    let scope = (!workspace.is_node()).then_some(workspace.name.as_str());
+    for config in selected {
+      call.claim(
+        scope,
+        Resource::new(ReloadComponent::Mcp, Some(&config.name)),
+        Kind::Internal,
+      )?;
+    }
+  }
+  Ok(())
+}
+
+fn mark_switch(scope: Option<&str>, server: &str) {
+  use sigil_protocol::rpc::reload::ReloadComponent;
+
+  use crate::workspace::usage::{Call, Resource};
+  if let Some(call) = Call::get() {
+    call.switched(scope, Resource::new(ReloadComponent::Mcp, Some(server)));
+  }
+}
+
 impl WorkspaceMcp {
+  pub(super) fn mark_switch(&self, server: &str) {
+    mark_switch(
+      (self.scope != McpScope::Node).then_some(self.name.as_str()),
+      server,
+    );
+  }
+
   /// Start one server, unless a healthy process is already there.
   ///
   /// A duplicate start is answered from the running process rather than by
@@ -187,7 +227,10 @@ impl WorkspaceMcp {
       let previous = slot.take();
       slot.clear();
       let error = match previous {
-        Some(previous) => previous.close().await,
+        Some(previous) => {
+          self.mark_switch(&config.name);
+          previous.close().await
+        }
         None => None,
       };
       return Ok(state(&config.name, WorkspaceStatus::Stopped, error));
@@ -206,6 +249,7 @@ impl WorkspaceMcp {
     // A process that exited on its own is replaced, and the failure it left
     // behind is not this start's answer.
     if let Some(dead) = slot.take() {
+      self.mark_switch(&config.name);
       dead.close().await;
     }
     self.launch(&slot, config, env, connect).await
@@ -227,15 +271,23 @@ impl WorkspaceMcp {
       let previous = slot.take();
       slot.clear();
       let error = match previous {
-        Some(previous) => previous.close().await,
+        Some(previous) => {
+          self.mark_switch(&config.name);
+          previous.close().await
+        }
         None => None,
       };
       return Ok(state(&config.name, WorkspaceStatus::Stopped, error));
     }
     if let Some(previous) = slot.take() {
-      // A replacement that starts answers the requested state; a lingering
-      // old child is not that answer's failure.
-      previous.close().await;
+      self.mark_switch(&config.name);
+      let was_live = previous.is_alive();
+      if let Some(error) = previous.close().await
+        && was_live
+      {
+        slot.fail(error.clone());
+        return Ok(state(&config.name, WorkspaceStatus::Degraded, Some(error)));
+      }
     }
     self.launch(&slot, config, env, connect).await
   }
@@ -291,6 +343,7 @@ impl WorkspaceMcp {
     match started {
       Ok(started) => {
         let instance = Arc::new(Instance::new(started, catalog, resources, tap, transport));
+        self.mark_switch(&config.name);
         if self.install(&config.name, Arc::clone(&instance)) {
           instance.supervise();
           Ok(state(&config.name, WorkspaceStatus::Running, None))

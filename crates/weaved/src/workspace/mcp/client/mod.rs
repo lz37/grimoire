@@ -153,6 +153,7 @@ impl From<&McpTransport> for TransportKind {
 /// The SDK owns the connection. Only stdio additionally owns a local process.
 pub(crate) struct Started {
   pub(crate) service: RunningService<RoleClient, ToolClient>,
+  pub(crate) stateful: bool,
   /// `None` for network and in-process peers.
   pub(crate) child: Option<Box<dyn ChildWrapper>>,
   /// The network bridge finishes session teardown after SDK transport EOF.
@@ -162,6 +163,10 @@ pub(crate) struct Started {
 /// Keep the entire network startup below rmcp Auto's ten-second discovery
 /// timeout. Only a protocol response, never silence, may trigger initialization.
 const NETWORK_START_TIMEOUT: Duration = Duration::from_secs(9);
+
+// The direct RPC's usual startup budget also bounds detached stdio starts,
+// which no longer have a waiting caller to time out an unanswered initialize.
+const STDIO_START_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Both connection types run the SDK and tap over the same JSON-RPC framing.
 pub(crate) async fn connect(
@@ -198,12 +203,13 @@ pub(crate) async fn connect(
       // initialized notification (or discovers a stateless server). Wait for
       // the bridge to observe the corresponding HTTP exchange under the same
       // startup budget so a rejected or blocked notification is not Running.
-      bridge
+      let stateful = bridge
         .ready()
         .await
         .map_err(|detail| start_failure(server, detail))?;
       Ok(Started {
         service,
+        stateful,
         child: None,
         bridge: Some(bridge.into_task()),
       })
@@ -257,11 +263,22 @@ pub(crate) async fn connect(
     .stdout()
     .take()
     .ok_or_else(|| start_failure(server, "missing stdout pipe"))?;
-  let service = handshake(recorded(stdout, stdin, tap), client)
-    .await
-    .map_err(|error| start_failure(server, handshake_failure(&error)))?;
+  let service = tokio::time::timeout(
+    STDIO_START_TIMEOUT,
+    handshake(recorded(stdout, stdin, tap), client),
+  )
+  .await
+  .map_err(|_| {
+    ProtocolError::new(
+      ErrorCode::Timeout,
+      format!("MCP server {} initialization timed out", server.name),
+    )
+    .with_data(json!({"reason": REASON_MCP_START_FAILED, "server": server.name}))
+  })?
+  .map_err(|error| start_failure(server, handshake_failure(&error)))?;
   Ok(Started {
     service,
+    stateful: true,
     child: pending.0.take(),
     bridge: None,
   })

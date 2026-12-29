@@ -84,7 +84,7 @@ mod network;
 mod tap;
 
 #[cfg(test)]
-mod test_server;
+pub(crate) mod test_server;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -417,6 +417,22 @@ pub fn reload(
     if stop.is_stopped() {
       return Terminal::Err(cancelled("cancelled"));
     }
+    let caller = super::usage::Call::get();
+    if let Some(caller) = &caller {
+      use sigil_protocol::rpc::reload::ReloadComponent::Mcp;
+
+      use super::usage::{Kind, Resource};
+      let scope = params.workspace.as_deref();
+      let requested = match &params.servers {
+        Some(names) => names.iter().map(|name| Some(name.as_str())).collect(),
+        None => vec![None],
+      };
+      for name in requested {
+        if let Err(error) = caller.claim(scope, Resource::new(Mcp, name), Kind::Mutation) {
+          return Terminal::Err(error);
+        }
+      }
+    }
     // Acceptance is detached rather than cancelled at the deadline: a slow
     // registry read may finish after this caller left, and the reconcile it
     // accepts still belongs to the workspace.
@@ -424,7 +440,19 @@ pub fn reload(
       let params = params.clone();
       let registry = Arc::clone(&registry);
       let runtime = Arc::clone(&runtime);
-      async move { accept(params, registry, runtime).await }
+      async move {
+        let jobs = accept(params, registry, runtime).await?;
+        if let Some(caller) = caller {
+          let settling = jobs.clone();
+          tokio::spawn(async move {
+            let _caller = caller;
+            for job in settling {
+              job.join().await;
+            }
+          });
+        }
+        Ok::<_, ProtocolError>(jobs)
+      }
     });
     tokio::pin!(accepting);
     let jobs = tokio::select! {

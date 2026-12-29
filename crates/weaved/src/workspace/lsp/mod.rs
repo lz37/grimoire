@@ -45,6 +45,7 @@ use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::shared::DETAIL_NOT_ABSOLUTE;
 
 pub use self::config::LspServer;
+pub(super) use self::config::build as reload_declarations;
 pub(crate) use self::config::{Declarations, discover, observe};
 pub use self::manager::{
   FormatSource, LspRuntime, REASON_LSP_EXITED, REASON_LSP_NAVIGATION_FAILED,
@@ -53,7 +54,8 @@ pub use self::manager::{
   implementation, references, type_definition,
 };
 pub(crate) use self::manager::{
-  capabilities, code_actions, reload, rename, rename_file, request, status, symbols,
+  ReloadTarget, RetiredWorkspace, capabilities, code_actions, reload, rename, rename_file, request,
+  status, symbols,
 };
 use crate::fs::path;
 

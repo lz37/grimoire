@@ -1572,7 +1572,7 @@ fn a_delayed_close_or_reload_cannot_touch_a_reopened_registration() {
   );
 
   let error = registry
-    .reload_for(&named("proj"), None, Some(&old))
+    .reload_for(&named("proj"), None, Some(&old), || ())
     .expect_err("an old reload must not replace the reopened configuration");
   assert_eq!(error.reason(), Some(REASON_STALE_BINDING));
   assert_eq!(
@@ -1713,12 +1713,19 @@ exec cat env.json"#,
   assert_eq!(environment.source, EnvironmentSource::Mise);
   assert_eq!(environment.lookup("A"), Some("1"));
   assert_eq!(environment.lookup("PATH"), Some("/mise/bin"));
-  let admitted = registry.shell_admit(None, &project, None).unwrap().unwrap();
+  let admit_shell = || {
+    let target = registry.shell_target("proj", None).unwrap();
+    registry
+      .shell_admit(Some(("proj", &target)))
+      .unwrap()
+      .unwrap()
+  };
+  let admitted = admit_shell();
   let first_source = admitted.source.clone();
   let first_token = registry.registration_token("proj").unwrap();
 
-  // A config-file edit that exports the same map is pending, then clears on
-  // reload without retiring the borrowing shell's environment source.
+  // A full reload installs a fresh explicit workspace Shell generation even
+  // when the environment manager exports exactly the same map.
   std::fs::write(project.join("mise.toml"), "[env]\nA = \"1\"\n# edited\n").unwrap();
   let reopened = registry.reload(&named("proj")).expect("same-export reload");
   assert_ne!(
@@ -1727,11 +1734,8 @@ exec cat env.json"#,
   );
   let same = registry.environment("proj").unwrap();
   assert!(environment.same_effective(&same));
-  let after_same = registry.shell_admit(None, &project, None).unwrap().unwrap();
-  assert!(
-    first_source.same_as(&after_same.source),
-    "same export must not rotate a live environment generation"
-  );
+  let after_same = admit_shell();
+  assert!(!first_source.same_as(&after_same.source));
 
   // Overwriting a variable through mise changes the effective generation.
   std::fs::write(
@@ -1743,11 +1747,8 @@ exec cat env.json"#,
   let changed = registry.environment("proj").unwrap();
   assert_eq!(changed.lookup("A"), Some("2"));
   assert_eq!(changed.lookup("NEW"), Some("x"));
-  let after_changed = registry.shell_admit(None, &project, None).unwrap().unwrap();
-  assert!(
-    !first_source.same_as(&after_changed.source),
-    "an effective change retires the borrowing shell source"
-  );
+  let after_changed = admit_shell();
+  assert!(!after_same.source.same_as(&after_changed.source));
 
   // A null export deletes a variable from the applied environment.
   std::fs::write(project.join("env.json"), r#"{"A":null,"NEW":"2"}"#).unwrap();
@@ -1756,12 +1757,7 @@ exec cat env.json"#,
   assert!(!deleted.env.contains_key("A"));
   assert!(deleted.is_unset("A"));
   assert_eq!(deleted.lookup("NEW"), Some("2"));
-  let deleted_source = registry
-    .shell_admit(None, &project, None)
-    .unwrap()
-    .unwrap()
-    .source
-    .clone();
+  let deleted_source = admit_shell().source;
 
   // A failed reload keeps the old environment, registration and shell source.
   let token = registry.registration_token("proj").unwrap();
@@ -1781,7 +1777,7 @@ exec cat env.json"#,
     registry.registration_token("proj").as_deref(),
     Some(token.as_str())
   );
-  let after_failed = registry.shell_admit(None, &project, None).unwrap().unwrap();
+  let after_failed = admit_shell();
   assert!(deleted_source.same_as(&after_failed.source));
 }
 
@@ -1799,7 +1795,11 @@ fn selective_mcp_reload_does_not_resolve_or_rotate_the_environment() {
     ..EnvironmentConfig::default()
   });
   registry.open(&open_as(&project, "proj")).unwrap();
-  let before = registry.shell_admit(None, &project, None).unwrap().unwrap();
+  let target = registry.shell_target("proj", None).unwrap();
+  let before = registry
+    .shell_admit(Some(("proj", &target)))
+    .unwrap()
+    .unwrap();
   std::fs::write(project.join("env.json"), r#"{"A":"2"}"#).unwrap();
   std::fs::write(
     project.join(".mcp.json"),
@@ -1809,43 +1809,11 @@ fn selective_mcp_reload_does_not_resolve_or_rotate_the_environment() {
   let staged = registry.prepare_mcp_reload("proj").expect("prepare");
   registry.commit_mcp_reload(&staged, None).expect("commit");
   assert_eq!(registry.environment("proj").unwrap().lookup("A"), Some("1"));
-  let after = registry.shell_admit(None, &project, None).unwrap().unwrap();
+  let after = registry
+    .shell_admit(Some(("proj", &target)))
+    .unwrap()
+    .unwrap();
   assert!(before.source.same_as(&after.source));
-}
-
-#[cfg(unix)]
-#[test]
-fn node_cwd_environment_chooses_the_deepest_open_workspace() {
-  let dir = temp_dir("ws-attune-nested");
-  let parent = dir.join("parent");
-  let child = parent.join("child");
-  std::fs::create_dir_all(&child).unwrap();
-  let script = fixture_manager(&dir, "fixture-mise", "exec cat env.json");
-  std::fs::write(parent.join("env.json"), r#"{"MARK":"parent"}"#).unwrap();
-  std::fs::write(child.join("env.json"), r#"{"MARK":"child"}"#).unwrap();
-  let registry = Registry::with_environment(EnvironmentConfig {
-    mise: true,
-    mise_bin: Some(script),
-    ..EnvironmentConfig::default()
-  });
-  registry.open(&open_as(&parent, "parent")).unwrap();
-  registry.open(&open_as(&child, "child")).unwrap();
-  let (name, environment) = registry
-    .environment_for_path(&child.join("file.txt"))
-    .unwrap();
-  assert_eq!(name, "child");
-  assert_eq!(environment.lookup("MARK"), Some("child"));
-  let (name, environment) = registry
-    .environment_for_path(&parent.join("other.txt"))
-    .unwrap();
-  assert_eq!(name, "parent");
-  assert_eq!(environment.lookup("MARK"), Some("parent"));
-  registry.close(&named("child")).unwrap();
-  let (name, environment) = registry
-    .environment_for_path(&child.join("file.txt"))
-    .unwrap();
-  assert_eq!(name, "parent");
-  assert_eq!(environment.lookup("MARK"), Some("parent"));
 }
 
 #[cfg(target_os = "linux")]

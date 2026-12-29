@@ -43,6 +43,58 @@ async fn ping_succeeds_and_unknown_methods_are_upstream_errors() {
 }
 
 #[test]
+fn hello_omits_unrepresentable_shell_limits_without_refusing_the_node() {
+  use sigil_protocol::frame::ResultRetention;
+
+  let default = result_core::Limits::default();
+  for (limits, expected) in [
+    (default.clone(), Some((default.retain - 1, default.discard))),
+    (
+      result_core::Limits {
+        retain: 0,
+        compact_at: 32,
+        ..default.clone()
+      },
+      None,
+    ),
+    (
+      result_core::Limits {
+        discard: 1 << 53,
+        ..default.clone()
+      },
+      None,
+    ),
+  ] {
+    let mut backend = NodeBackend::new(Arc::new(Shells::detect()));
+    backend.streams = crate::stream::open_store(temp_dir("hello-shell-limits"), limits).unwrap();
+    let session = crate::session::Session::new(
+      crate::identity::Identity::generate().unwrap(),
+      "8f14e45f-6a1b-4d3c-9e2f-0a1b2c3d4e5f".to_owned(),
+      "node".to_owned(),
+      String::new(),
+      String::new(),
+      ResultRetention {
+        store_id: None,
+        idle_ttl_ms: 60_000,
+        max_lifetime_ms: 60_000,
+      },
+      backend.surface(),
+    );
+    let frame = serde_json::to_value(session.start()).unwrap();
+    assert_eq!(
+      frame["protocol_version"],
+      sigil_protocol::version::PROTOCOL_VERSION
+    );
+    if let Some((retained, ceiling)) = expected {
+      assert_eq!(frame["shell_limits"]["max_output_bytes"], retained);
+      assert_eq!(frame["shell_limits"]["output_ceiling_bytes"], ceiling);
+    } else {
+      assert!(frame.get("shell_limits").is_none());
+    }
+  }
+}
+
+#[test]
 fn fs_stat_and_fs_read_decode_the_frozen_params() {
   let path = sample_file();
   let backend = NodeBackend::new(Arc::new(Shells::detect()));

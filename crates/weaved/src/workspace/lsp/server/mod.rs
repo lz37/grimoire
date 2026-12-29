@@ -387,6 +387,8 @@ pub(crate) enum FormatAnswer {
 
 /// A running (or starting) language server for one workspace.
 pub(crate) struct Server {
+  pub(crate) id: u64,
+  pub(crate) dependents: crate::workspace::usage::Dependents,
   name: String,
   /// Where this session's requests and notifications go; queuing into it never
   /// waits for the wire.
@@ -856,6 +858,8 @@ impl Server {
       }
     };
     Ok(Arc::new(Self {
+      id: crate::workspace::usage::instance_id(),
+      dependents: Default::default(),
       name: name.to_string(),
       socket,
       handle,
@@ -879,7 +883,7 @@ impl Server {
   /// receipt may be reported for it. `text` is shared with every other server
   /// queued for the same version and any snapshot the caller keeps for it.
   pub fn enqueue(&self, uri: String, text: Arc<str>, version: u64, language_id: String) -> bool {
-    self.gate.enqueue(
+    let queued = self.gate.enqueue(
       &self.socket,
       Document {
         uri,
@@ -887,7 +891,11 @@ impl Server {
         version,
         language_id,
       },
-    )
+    );
+    if queued && let Some(caller) = crate::workspace::usage::Call::get() {
+      self.dependents.retain(caller.agent.as_ref());
+    }
+    queued
   }
 
   /// Whether this session is up and was handed `uri`.

@@ -106,9 +106,7 @@ pub(crate) fn resolve_target(
 /// outside its root, so it keeps that workspace's environment and permission.
 /// A node-scoped call is always subject to `global_shell`, even when its cwd is
 /// inside an open workspace: the coincidence of a path never grants workspace
-/// capability. Once the node permits it, the deepest open workspace containing
-/// the workdir may still contribute its resolved environment; outside every
-/// workspace the environment is the bare `BASE_ENV`.
+/// capability. The node's native baseline is independent of the directory.
 fn shell_environment(
   workdir: &Path,
   requested: Option<&str>,
@@ -120,9 +118,6 @@ fn shell_environment(
   }
   if !global_shell {
     return Err(global_disabled(Some(&fs::path::display(workdir))));
-  }
-  if let Some((_, environment)) = workspaces.environment_for_path(workdir) {
-    return Ok(environment);
   }
   Ok(Environment::skipped())
 }

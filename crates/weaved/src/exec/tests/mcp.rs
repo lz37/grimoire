@@ -186,6 +186,150 @@ async fn a_reload_with_a_broken_configuration_changes_nothing() {
   );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_accepted_full_reload_exposes_the_new_binding_during_mcp_startup() {
+  use serde_json::json;
+  use sigil_protocol::rpc::reload::{ReloadCommitResult, ReloadOutcomeComponent, ReloadStatus};
+
+  use crate::workspace::mcp::test_server::{Fixture, Fixtures, InitializeGate};
+
+  let root = temp_dir("reload-mcp-startup-publication");
+  std::fs::write(
+    root.join(".mcp.json"),
+    r#"{"mcpServers":{"catalog":{"command":"catalog"}}}"#,
+  )
+  .unwrap();
+  std::fs::write(root.join("probe"), "work is available\n").unwrap();
+  let fixtures = Arc::new(Fixtures::new());
+  let mut backend = NodeBackend::new(Arc::new(Shells::detect()));
+  backend.mcp = Arc::new(fixtures.runtime());
+  let old = opened(&backend, &root);
+  let workspace = old.name;
+  let backend = Arc::new(backend);
+  let (mut dispatcher, mut answers) = linked(backend.clone());
+  let ask = |id: &str, method: &str, params| {
+    let mut query = request(id, method, params, 5_000);
+    query.agent = Some("alpha".into());
+    query
+  };
+  let shell = |id: &str, command: &str| {
+    ask(
+      id,
+      METHOD_SHELL_RUN,
+      json!({
+        "workspace":workspace, "session":"alpha-shell", "command":command,
+        "timeout_ms":3_000, "program_bytes":4096,
+      }),
+    )
+  };
+  let Response::Ok { result: warm, .. } = dispatched(
+    &mut dispatcher,
+    &mut answers,
+    shell("warm", "marker=old; printf '%s' \"$marker\""),
+  )
+  .await
+  else {
+    panic!("the old registration must run a persistent shell");
+  };
+  assert_eq!(warm["program"]["value"]["stdout"], "old");
+
+  let gate = Arc::new(InitializeGate::default());
+  let handle = fixtures.server(
+    "catalog",
+    Fixture {
+      initialize_gate: Some(Arc::clone(&gate)),
+      ..Fixture::default()
+    },
+  );
+  let preview = ask(
+    "preview",
+    METHOD_RELOAD_PREVIEW,
+    json!({"workspace":workspace}),
+  );
+  let Response::Ok {
+    result: preview, ..
+  } = dispatched(&mut dispatcher, &mut answers, preview).await
+  else {
+    panic!("preview must succeed before the service starts");
+  };
+  let commit = ask(
+    "commit",
+    METHOD_RELOAD_COMMIT,
+    json!({
+      "workspace":workspace, "revision":preview["revision"], "timeout_ms":500,
+    }),
+  );
+  dispatcher.spawn(commit);
+  timeout(Duration::from_secs(2), gate.entered.notified())
+    .await
+    .unwrap();
+  let registration = backend.workspaces.registration_token(&workspace).unwrap();
+  assert_ne!(Some(&registration), old.registration.as_ref());
+  let bound = |mut query: Request| {
+    query.binding = Some(RequestBinding {
+      node_id: "node".into(),
+      workspace: Some(workspace.clone()),
+      registration: Some(registration.clone()),
+    });
+    query
+  };
+  let read = bound(ask(
+    "read",
+    METHOD_FS_READ,
+    json!({"workspace":workspace, "path":"probe", "selector":["raw"]}),
+  ));
+  let Response::Ok { result: read, .. } = dispatched(&mut dispatcher, &mut answers, read).await
+  else {
+    panic!("a healthy file read must not wait for MCP readiness");
+  };
+  assert!(read["text"].as_str().unwrap().contains("work is available"));
+  let Response::Ok { result: fresh, .. } = dispatched(
+    &mut dispatcher,
+    &mut answers,
+    bound(shell("fresh", "printf '%s' \"${marker-unset}\"")),
+  )
+  .await
+  else {
+    panic!("a new-registration Shell must not be fenced by MCP readiness");
+  };
+  assert_eq!(fresh["program"]["value"]["stdout"], "unset");
+  let call = bound(ask(
+    "during",
+    METHOD_MCP_CALL,
+    json!({"workspace":workspace, "server":"catalog", "tool":"echo", "arguments":{}}),
+  ));
+  let Response::Err { error, .. } = dispatched(&mut dispatcher, &mut answers, call).await else {
+    panic!("the settling MCP must not accept work");
+  };
+  assert_eq!(error.reason(), Some("reload_busy"));
+
+  assert!(
+    timeout(Duration::from_millis(510), answers.recv())
+      .await
+      .is_err(),
+    "the admitted RPC must retain its terminal answer past its admission budget"
+  );
+  gate.release.notify_one();
+  let frame = timeout(Duration::from_secs(2), answers.recv())
+    .await
+    .unwrap()
+    .unwrap();
+  let Response::Ok { id, result } = response(frame) else {
+    panic!("the same commit must report the accepted completion");
+  };
+  assert_eq!(id, "commit");
+  let result: ReloadCommitResult = serde_json::from_value(result).unwrap();
+  assert_eq!(
+    result.registration_id.as_deref(),
+    Some(registration.as_str())
+  );
+  assert!(result.outcomes.into_iter().any(
+    |row| row.component == ReloadOutcomeComponent::Mcp && row.status == ReloadStatus::Restarted
+  ));
+  assert_eq!(handle.initializes(), 1);
+}
+
 fn node_server(name: &str, command: &str, enabled: bool) -> crate::workspace::McpServer {
   crate::workspace::McpServer {
     name: name.to_string(),

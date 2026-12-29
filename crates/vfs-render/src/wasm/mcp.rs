@@ -29,6 +29,8 @@ use crate::mcp::{
 /// One tool a host runtime listed.
 #[derive(Deserialize)]
 struct ToolInput<'a> {
+  #[serde(default)]
+  required: Vec<String>,
   #[serde(borrow)]
   name: Cow<'a, str>,
   #[serde(default, borrow)]
@@ -207,6 +209,7 @@ pub fn read_mcp_catalog(input_json: &str) -> Result<String, String> {
         .iter()
         .map(|tool| ToolRow {
           name: tool.name.as_ref(),
+          required: &tool.required,
           description: tool.description.as_deref(),
         })
         .collect()

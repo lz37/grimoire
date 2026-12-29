@@ -20,6 +20,8 @@
 /// handshake fields and limits are unchanged.
 /// Version `5` requires the workspace environment source and the link-owned
 /// shell handoff protocol. A v4 peer cannot honour those ownership transitions.
+/// `scoped_reload` and optional discovery fields extend v5 without changing
+/// the behavior of legacy messages.
 pub const PROTOCOL_VERSION: &str = "5";
 
 /// Exact WebSocket path served by the dsh plugin.

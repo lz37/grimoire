@@ -29,6 +29,8 @@ fn hello() -> Box<Hello> {
     os: "windows".to_string(),
     arch: "x86_64".to_string(),
     shells,
+    default_workdir: None,
+    shell_limits: None,
     capabilities: Vec::new(),
   })
 }

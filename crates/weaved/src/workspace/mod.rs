@@ -29,7 +29,7 @@
 //!   semantics symlinks already had.
 //!
 //! A selective reload adds a fourth: **the registry holds what was reconciled.**
-//! `mcp_reload` parses the whole file, but installs only the servers it names, so
+//! A scoped MCP reload parses the whole file, but installs only the servers it names, so
 //! an entry it did not touch still differs from the file and the reload that names
 //! it later can see the change instead of answering `unchanged`.
 //!
@@ -60,8 +60,10 @@ mod config_watch;
 mod identity;
 pub mod lsp;
 pub mod mcp;
+pub(crate) mod reload;
 #[cfg(any(target_os = "linux", windows))]
 mod shell;
+pub(crate) mod usage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -356,6 +358,7 @@ pub struct Registry {
   instance: String,
   next_registration: AtomicU64,
   environment: Arc<EnvironmentConfig>,
+  node_usage: Arc<usage::Gate>,
 }
 
 /// The node-resident MCP configuration: the servers `weaved.toml` declares and
@@ -406,6 +409,9 @@ struct Workspace {
   state: WorkspaceState,
   /// In-flight operations admitted against this registration.
   activity: Arc<Activity>,
+  usage: Arc<usage::Gate>,
+  /// An explicit native workspace stays native when it is reloaded.
+  direnv: Option<bool>,
 }
 
 impl Workspace {
@@ -448,9 +454,17 @@ impl Workspace {
   }
 }
 
+pub(crate) struct LspWriteTarget {
+  pub(crate) root: PathBuf,
+  pub(crate) environment: Arc<Environment>,
+  pub(crate) servers: Vec<LspServer>,
+  _claims: Vec<usage::Use>,
+  _activity: WorkGuard,
+}
+
 /// A parsed MCP configuration that has not been installed yet.
 ///
-/// `mcp_reload` is selective: it reconciles the servers its caller names, and a
+/// An MCP reload is selective: it reconciles the servers its caller names, and a
 /// name it did not name keeps running the process it already has. Installing the
 /// whole re-read table would erase that difference — the later reload of an
 /// unselected server would compare the file against its own new entry, answer
@@ -560,6 +574,7 @@ impl Registry {
       instance: uuid::Uuid::new_v4().to_string(),
       next_registration: AtomicU64::new(0),
       environment: Arc::new(environment),
+      node_usage: Arc::default(),
     }
   }
 
@@ -658,6 +673,8 @@ impl Registry {
         holders: BTreeSet::from([agent.to_string()]),
       },
       activity: Arc::new(Activity::default()),
+      usage: Arc::default(),
+      direnv: params.direnv,
     };
     let info = workspace.info(&name);
     if let Some(watches) = self.watches.get() {
@@ -722,7 +739,10 @@ impl Registry {
       return Err(stale_binding(name));
     }
     match workspace.state {
-      WorkspaceState::Open { .. } => Ok(Some(workspace.activity.enter())),
+      WorkspaceState::Open { .. } => {
+        workspace.usage.allows_work()?;
+        Ok(Some(workspace.activity.enter()))
+      }
       WorkspaceState::Closing { .. } => Err(closing(name)),
     }
   }
@@ -923,18 +943,21 @@ impl Registry {
   /// processes started from the configuration it replaced are not this one's.
   #[cfg(test)]
   pub fn reload(&self, params: &WorkspaceNameParams) -> Result<Registration, ProtocolError> {
-    self.reload_for(params, None, None)
+    self
+      .reload_for(params, None, None, || ())
+      .map(|(row, ())| row)
   }
 
   /// Re-read a workspace only when it is still the registration the caller
   /// resolved. A stale token is refused both before and after the file read.
-  pub fn reload_for(
+  pub fn reload_for<T>(
     &self,
     params: &WorkspaceNameParams,
     request_deadline: Option<std::time::Duration>,
     expected_registration: Option<&str>,
-  ) -> Result<Registration, ProtocolError> {
-    let (root, registration, registration_token) = {
+    detach: impl FnOnce() -> T,
+  ) -> Result<(Registration, T), ProtocolError> {
+    let (root, registration, registration_token, direnv) = {
       let guard = self.read();
       let workspace = guard
         .get(&params.name)
@@ -948,12 +971,13 @@ impl Registry {
         workspace.path.clone(),
         workspace.registration,
         workspace.registration_token.clone(),
+        workspace.direnv,
       )
     };
 
     let services = Services::discover(&root)?;
     let environment =
-      Environment::activate(&root, &self.environment, None, None, request_deadline)?;
+      Environment::activate(&root, &self.environment, direnv, None, request_deadline)?;
 
     let mut guard = self.write();
     let Some(workspace) = guard.get_mut(&params.name) else {
@@ -978,13 +1002,11 @@ impl Registry {
     if matches!(workspace.state, WorkspaceState::Closing { .. }) {
       return Err(closing(&params.name));
     }
+    let retired = detach();
     workspace.lsp = services.lsp;
     workspace.mcp = services.mcp;
-    let environment_changed = !workspace.environment.same_effective(&environment);
     #[cfg(any(target_os = "linux", windows))]
-    workspace.shell_epochs.reload(environment_changed);
-    // A same-export reload still installs the record so its source, status and
-    // config-file fingerprint advance without retiring a live shell.
+    workspace.shell_epochs.reload();
     workspace.environment = Arc::new(environment);
     // A reload is a new generation: the processes started from the previous
     // configuration belong to an identity that no longer describes the
@@ -1001,10 +1023,13 @@ impl Registry {
         workspace.environment.source,
       );
     }
-    Ok(Registration {
-      info: workspace.info(&params.name),
-      id: workspace.registration,
-    })
+    Ok((
+      Registration {
+        info: workspace.info(&params.name),
+        id: workspace.registration,
+      },
+      retired,
+    ))
   }
 
   /// Parse `.mcp.json` for `name` without touching the registry.
@@ -1218,18 +1243,59 @@ impl Registry {
     Ok(workspace.environment.as_ref().clone())
   }
 
-  /// The deepest registered workspace containing `candidate`, with its
-  /// environment.
-  pub fn environment_for_path(&self, candidate: &Path) -> Option<(String, Environment)> {
-    let guard = self.read();
-    guard
+  /// Admit only the language servers that an optional write sync can use.
+  /// This also covers node-path writes whose workspace is only known after
+  /// resolving the actual path. A replacement cannot start under their sync.
+  pub(crate) fn lsp_write_target(&self, name: &str, path: &Path) -> Option<LspWriteTarget> {
+    use sigil_protocol::rpc::reload::ReloadComponent;
+    let bindings = self.read();
+    let binding = bindings.get(name)?;
+    if !matches!(binding.state, WorkspaceState::Open { .. }) {
+      return None;
+    }
+    let caller = usage::Call::get();
+    let mut servers = Vec::new();
+    let mut claims = Vec::new();
+    for config in binding
+      .lsp
       .iter()
-      .filter(|(_, workspace)| {
-        matches!(workspace.state, WorkspaceState::Open { .. })
-          && path::contains(Path::new(&workspace.display), candidate)
-      })
-      .max_by_key(|(_, workspace)| workspace.path.components().count())
-      .map(|(name, workspace)| (name.clone(), workspace.environment.as_ref().clone()))
+      .filter(|config| config.is_startable() && config.handles(path))
+    {
+      let resource = usage::Resource::new(ReloadComponent::Lsp, Some(&config.name));
+      let admitted = if let Some(caller) = &caller {
+        caller.claim_in(Some(name), &binding.usage, resource, usage::Kind::Active)
+      } else {
+        binding
+          .usage
+          .enter(resource, None, usage::Kind::Internal, None)
+          .map(|claim| claims.push(claim))
+      };
+      if admitted.is_ok() {
+        servers.push(config.clone());
+      }
+    }
+    if servers.is_empty() {
+      return None;
+    }
+    Some(LspWriteTarget {
+      root: binding.path.clone(),
+      environment: Arc::clone(&binding.environment),
+      servers,
+      _claims: claims,
+      _activity: binding.activity.enter(),
+    })
+  }
+
+  pub(crate) fn usage(&self, workspace: Option<&str>) -> Result<Arc<usage::Gate>, ProtocolError> {
+    let Some(name) = workspace else {
+      return Ok(Arc::clone(&self.node_usage));
+    };
+    let bindings = self.read();
+    let binding = bindings.get(name).ok_or_else(|| unknown(name, &bindings))?;
+    if matches!(binding.state, WorkspaceState::Closing { .. }) {
+      return Err(closing(name));
+    }
+    Ok(Arc::clone(&binding.usage))
   }
 
   /// The identity of one workspace's current registration.
@@ -1241,6 +1307,19 @@ impl Registry {
       .read()
       .get(name)
       .map(|workspace| workspace.registration)
+  }
+
+  pub(crate) fn with_registration<T>(
+    &self,
+    name: &str,
+    token: &str,
+    snapshot: impl FnOnce(u64) -> T,
+  ) -> Option<T> {
+    self
+      .read()
+      .get(name)
+      .filter(|workspace| workspace.registration_token == token)
+      .map(|workspace| snapshot(workspace.registration))
   }
 
   /// The durable wire identity of one workspace's current registration.
@@ -1559,7 +1638,9 @@ pub fn scoped(request: &Request) -> Option<&str> {
     | Method::WorkspaceStatus
     | Method::WorkspaceIdentity
     | Method::WorkspaceList
-    | Method::WorkspaceRelease => None,
+    | Method::WorkspaceRelease
+    | Method::ReloadPreview
+    | Method::ReloadCommit => None,
     Method::WorkspaceReload => request.params.get("name").and_then(Value::as_str),
     _ => request.params.get("workspace").and_then(Value::as_str),
   }
@@ -1801,12 +1882,13 @@ impl ConfigFile {
       Err(error) => return Err(unreadable(&candidate, &error)),
     };
     let bytes = read(&canonical).map_err(|error| unreadable(&canonical, &error))?;
-    let value = serde_json::from_slice(&bytes)
-      .map_err(|error| invalid(&canonical, format!("not valid JSON: {error}")))?;
-    Ok(Some(Self {
-      path: canonical,
-      value,
-    }))
+    Self::parse(canonical, &bytes).map(Some)
+  }
+
+  fn parse(path: PathBuf, bytes: &[u8]) -> Result<Self, ProtocolError> {
+    let value = serde_json::from_slice(bytes)
+      .map_err(|error| invalid(&path, format!("not valid JSON: {error}")))?;
+    Ok(Self { path, value })
   }
 }
 

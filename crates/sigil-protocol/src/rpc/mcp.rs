@@ -92,6 +92,11 @@ pub struct McpToolSummary {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
   pub description: Option<String>,
+  /// Unconditional top-level required argument names explicitly declared by
+  /// the server. Absence does not imply that a complex schema needs no arguments.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub required: Option<Vec<String>>,
 }
 
 /// One running MCP server's selected tool summaries.

@@ -370,12 +370,38 @@ pub fn reload(
     if stop.is_stopped() {
       return Terminal::Err(cancelled("cancelled"));
     }
+    let caller = crate::workspace::usage::Call::get();
+    if let Some(caller) = &caller {
+      use sigil_protocol::rpc::reload::ReloadComponent::Lsp;
+
+      use crate::workspace::usage::{Kind, Resource};
+      let selected = params.server.as_deref().filter(|name| *name != "*");
+      if let Err(error) = caller.claim(
+        Some(&params.workspace),
+        Resource::new(Lsp, selected),
+        Kind::Mutation,
+      ) {
+        return Terminal::Err(error);
+      }
+    }
     // Acceptance is detached rather than cancelled at the deadline: a slow
     // registry read may finish after this caller left, and the reload it accepts
     // still belongs to the workspace.
     let accepting = tokio::task::spawn({
       let params = params.clone();
-      async move { accept(params, Arc::clone(&registry), Arc::clone(&services)).await }
+      async move {
+        let jobs = accept(params, Arc::clone(&registry), Arc::clone(&services)).await?;
+        if let Some(caller) = caller {
+          let settling = jobs.clone();
+          tokio::spawn(async move {
+            let _caller = caller;
+            for job in settling {
+              job.join().await;
+            }
+          });
+        }
+        Ok::<_, ProtocolError>(jobs)
+      }
     });
     tokio::pin!(accepting);
     let jobs = tokio::select! {
@@ -533,6 +559,7 @@ async fn accept(
               access: access.clone(),
               config,
               lease: Arc::clone(&lease),
+              confirm_ready: false,
             },
           )
         })

@@ -26,6 +26,8 @@ export type NodeIdentity = Pick<
   | 'arch'
   | 'capabilities'
   | 'shells'
+  | 'default_workdir'
+  | 'shell_limits'
   | 'description'
   | 'machine'
   | 'agents_root'
@@ -213,6 +215,7 @@ export class NodeRegistry {
         ...identity,
         capabilities: [...identity.capabilities],
         shells: { ...identity.shells },
+        ...(identity.shell_limits ? { shell_limits: { ...identity.shell_limits } } : {}),
         ...(identity.result_retention === undefined
           ? {}
           : { result_retention: { ...identity.result_retention } }),
@@ -314,6 +317,19 @@ export class NodeRegistry {
    */
   agentsRoot(nodeId: string): string | undefined {
     return this.#byId.get(nodeId)?.identity.agents_root
+  }
+
+  /** Advertised policy, not an authorization decision. Do not expose binary paths. */
+  shellFacts(nodeId: string) {
+    const identity = this.#byId.get(nodeId)?.identity
+    if (!identity) return undefined
+    return {
+      defaultWorkdir: identity.default_workdir,
+      shellLimits: identity.shell_limits && { ...identity.shell_limits },
+      shells: Object.keys(identity.shells)
+        .filter((name) => identity.shells[name]?.available)
+        .sort(),
+    }
   }
 
   /**

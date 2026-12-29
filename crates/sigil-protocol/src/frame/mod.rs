@@ -95,6 +95,20 @@ pub struct ShellInfo {
   pub path: Option<String>,
 }
 
+/// Node-side shell policy and output limits. Timeout and transport deadlines
+/// are specified per command; there is no separate node runtime limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ShellLimits {
+  /// Whether node-target execution is enabled; does not grant permission.
+  pub node_scope_enabled: bool,
+  /// The family selected when a caller omits `shell`.
+  pub default_shell: crate::rpc::shell::ShellKind,
+  /// Maximum accepted `max_bytes` budget for a shell result.
+  pub max_output_bytes: u64,
+  /// Total output threshold at which collection stops.
+  pub output_ceiling_bytes: u64,
+}
+
 /// Result-store retention advertised by a node, in milliseconds.
 ///
 /// The node's config owns both numbers; sigil mirrors them so a host result
@@ -152,6 +166,14 @@ pub struct Hello {
   pub os: String,
   pub arch: String,
   pub shells: BTreeMap<String, ShellInfo>,
+  /// The actual node directory used when a command omits `workdir`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub default_workdir: Option<String>,
+  /// Absent for nodes that do not report their shell policy.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub shell_limits: Option<ShellLimits>,
   pub capabilities: Vec<String>,
 }
 

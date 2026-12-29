@@ -37,6 +37,87 @@ pub(super) fn samples() -> Vec<Sample> {
         path: Some("/bin/bash".to_string()),
       },
     ),
+    sample(
+      "ShellLimits",
+      ShellLimits {
+        node_scope_enabled: true,
+        default_shell: ShellKind::Bash,
+        max_output_bytes: 4095,
+        output_ceiling_bytes: 8192,
+      },
+    ),
+    sample(
+      "ReloadPreviewParams",
+      ReloadPreviewParams {
+        workspace: Some("proj".to_string()),
+        component: Some(ReloadComponent::Mcp),
+        server: Some("catalog".to_string()),
+      },
+    ),
+    sample(
+      "ReloadCommitParams",
+      ReloadCommitParams {
+        workspace: Some("proj".to_string()),
+        component: Some(ReloadComponent::Mcp),
+        server: Some("catalog".to_string()),
+        revision: "observed".to_string(),
+        timeout_ms: Some(60_000),
+      },
+    ),
+    sample(
+      "ReloadImpact",
+      ReloadImpact {
+        component: ReloadImpactComponent::Mcp,
+        server: Some("catalog".to_string()),
+        generation: Some("opaque-instance".to_string()),
+      },
+    ),
+    sample(
+      "ReloadAffectedAgent",
+      ReloadAffectedAgent {
+        agent: "agent-2".to_string(),
+        impacts: vec![ReloadImpact {
+          component: ReloadImpactComponent::Shell,
+          server: None,
+          generation: None,
+        }],
+      },
+    ),
+    sample(
+      "ReloadPreviewResult",
+      ReloadPreviewResult {
+        revision: "observed".to_string(),
+        configuration: "configuration".to_string(),
+        affected: Vec::new(),
+        notify_agents: vec!["agent-3".to_string()],
+      },
+    ),
+    sample(
+      "ReloadOutcome",
+      ReloadOutcome {
+        component: ReloadOutcomeComponent::Lsp,
+        server: Some("rust-analyzer".to_string()),
+        status: ReloadStatus::Failed,
+        error: Some(ProtocolError::new(
+          ErrorCode::LspUnavailable,
+          "server exited",
+        )),
+      },
+    ),
+    sample(
+      "ReloadCommitResult",
+      ReloadCommitResult {
+        registration_id: Some("current".to_string()),
+        affected: Vec::new(),
+        notify_agents: Vec::new(),
+        outcomes: vec![ReloadOutcome {
+          component: ReloadOutcomeComponent::Shell,
+          server: None,
+          status: ReloadStatus::Reset,
+          error: None,
+        }],
+      },
+    ),
     sample("Heartbeat", heartbeat),
     sample(
       "ResultRetention",
@@ -1062,6 +1143,7 @@ pub(super) fn samples() -> Vec<Sample> {
       McpToolSummary {
         name: "status".to_string(),
         description: Some("Show the working tree status".to_string()),
+        required: None,
       },
     ),
     sample(
@@ -1071,6 +1153,7 @@ pub(super) fn samples() -> Vec<Sample> {
         tools: vec![McpToolSummary {
           name: "status".to_string(),
           description: Some("Show the working tree status".to_string()),
+          required: None,
         }],
         total: 1,
       },

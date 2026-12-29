@@ -446,7 +446,7 @@ impl LspRuntime {
         };
         let server = Arc::clone(&server);
         let budget = deadline.saturating_duration_since(Instant::now());
-        match tokio::task::spawn_blocking(move || {
+        match crate::workspace::usage::blocking(move || {
           server.direct(Direct::ExecuteCommand, None, params, budget)
         })
         .await
@@ -884,7 +884,7 @@ async fn ask(
   deadline: Instant,
 ) -> Result<Value, ProtocolError> {
   let budget = deadline.saturating_duration_since(Instant::now());
-  tokio::task::spawn_blocking(move || server.direct(method, uri, params, budget))
+  crate::workspace::usage::blocking(move || server.direct(method, uri, params, budget))
     .await
     .map_err(task_failed)?
 }
@@ -899,7 +899,7 @@ async fn ask_raw(
 ) -> Result<Value, ProtocolError> {
   let budget = deadline.saturating_duration_since(Instant::now());
   let method = method.to_string();
-  tokio::task::spawn_blocking(move || server.raw(&method, uri, params, budget))
+  crate::workspace::usage::blocking(move || server.raw(&method, uri, params, budget))
     .await
     .map_err(task_failed)?
 }

@@ -39,6 +39,7 @@ use futures_util::future::join_all;
 use serde_json::Value;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::lsp::{FormatStatus, LspFormat, LspSync};
+use sigil_protocol::rpc::reload::ReloadComponent;
 use sigil_protocol::rpc::shared::{DETAIL_NOT_UTF8, REASON_INVALID_PARAMS, REASON_TASK_FAILED};
 use sigil_protocol::rpc::workspace::WorkspaceStatus;
 
@@ -50,6 +51,7 @@ use crate::exec::REASON_ENCODE_FAILED;
 use crate::fs::mutate::Exclusive;
 use crate::fs::path;
 use crate::notices::{NoticeContext, Notices};
+use crate::workspace::usage::{Call, Kind, Resource};
 use crate::workspace::{Environment, REASON_UNKNOWN_WORKSPACE, Registry};
 
 mod edit;
@@ -63,6 +65,7 @@ mod stream;
 pub use self::navigation::{
   definition, diagnostics, hover, implementation, references, type_definition,
 };
+pub(crate) use self::reload::ReloadTarget;
 pub(crate) use self::stream::{
   capabilities, code_actions, reload, rename, rename_file, request, status, symbols,
 };
@@ -179,6 +182,14 @@ pub struct LspRuntime {
 /// registration that is gone, and this token is what says "gone".
 pub(crate) struct Lease;
 
+pub(crate) struct RetiredWorkspace(Arc<WorkspaceLsp>);
+
+impl RetiredWorkspace {
+  pub(crate) fn stop(self) {
+    self.0.stop();
+  }
+}
+
 impl Default for LspRuntime {
   fn default() -> Self {
     Self::new()
@@ -279,6 +290,7 @@ impl LspRuntime {
     access: &Environment,
     lease: &Arc<Lease>,
     config: &LspServer,
+    confirm_ready: bool,
   ) -> Result<WorkspaceStatus, ProtocolError> {
     let service = {
       let leases = self.leases();
@@ -297,7 +309,20 @@ impl LspRuntime {
       service.stop_server(&config.name);
       return Ok(WorkspaceStatus::Stopped);
     }
-    started.map(|_| WorkspaceStatus::Running)
+    started.and_then(|server| {
+      if confirm_ready
+        && server
+          .capabilities(Instant::now() + Duration::from_secs(10))
+          .is_none()
+      {
+        service.stop_server(&config.name);
+        return Err(ProtocolError::upstream(
+          REASON_LSP_EXITED,
+          format!("language server {} did not initialize", config.name),
+        ));
+      }
+      Ok(WorkspaceStatus::Running)
+    })
   }
 
   /// Queue `text`, which is already on disk at `path`, for every server that
@@ -467,29 +492,33 @@ impl LspRuntime {
   /// anything — a closed workspace is never brought back to life by work it
   /// accepted before it closed.
   pub fn stop_workspace(&self, workspace: &str) {
-    {
-      let mut leases = self.leases();
-      leases.remove(workspace);
-    }
-    if let Some(service) = self.take(workspace) {
-      service.stop();
+    if let Some(retired) = self.detach_workspace(workspace) {
+      retired.stop();
     }
   }
 
-  /// The live status of one configured server, for the workspace wire shape.
-  ///
-  /// A server this runtime has never started is `stopped`; one whose process is
-  /// still driving documents is `running`; one that failed to start or exited on
-  /// its own is `degraded`.
-  pub fn service_status(&self, workspace: &str, server: &str) -> WorkspaceStatus {
-    let service = {
-      let services = self.lock();
-      services.get(workspace).map(Arc::clone)
-    };
-    match service {
-      Some(service) => service.status(server),
-      None => WorkspaceStatus::Stopped,
+  /// Detach status and lifetime while the registry switches the binding. The
+  /// returned generation can be stopped without holding the registry lock.
+  pub(crate) fn detach_workspace(&self, workspace: &str) -> Option<RetiredWorkspace> {
+    let mut leases = self.leases();
+    leases.remove(workspace);
+    self.take(workspace).map(RetiredWorkspace)
+  }
+
+  /// Capture the runtime entry under the registry's registration check, then
+  /// read its slot statuses without holding the registry lock.
+  pub(crate) fn status_lookup(&self, workspace: &str) -> impl Fn(&str) -> WorkspaceStatus + use<> {
+    let service = self.live(workspace);
+    move |server| {
+      service
+        .as_ref()
+        .map_or(WorkspaceStatus::Stopped, |service| service.status(server))
     }
+  }
+
+  #[cfg(test)]
+  pub fn service_status(&self, workspace: &str, server: &str) -> WorkspaceStatus {
+    self.status_lookup(workspace)(server)
   }
 
   /// Answer one explicit query, one entry per matching server.
@@ -529,7 +558,7 @@ impl LspRuntime {
       let uri = uri.clone();
       let display = display.clone();
       let path = path.to_path_buf();
-      tokio::task::spawn_blocking(move || {
+      crate::workspace::usage::blocking(move || {
         service.prepare(&matching, &uri, &display, &path, version)
       })
       .await
@@ -588,7 +617,7 @@ impl LspRuntime {
     budget: Duration,
   ) -> Result<Vec<ServerNavigation>, ProtocolError> {
     let service = self.workspace(workspace, root, access);
-    let tracked = service.tracked(servers, uri);
+    let tracked = service.tracked(servers, uri)?;
     if tracked.is_empty() {
       return Ok(Vec::new());
     }
@@ -601,7 +630,7 @@ impl LspRuntime {
         let extra = extra.clone();
         let remaining = deadline.saturating_duration_since(Instant::now());
         async move {
-          let outcome = tokio::task::spawn_blocking(move || {
+          let outcome = crate::workspace::usage::blocking(move || {
             server.navigate(navigation, &uri, position, extra, remaining)
           })
           .await
@@ -626,6 +655,41 @@ impl LspRuntime {
       answers.push(outcome?);
     }
     Ok(answers)
+  }
+
+  pub(in crate::workspace) fn reload_usage(
+    &self,
+    workspace: &str,
+    selected: Option<&[String]>,
+    view: &mut crate::workspace::usage::View,
+    hash: &mut sha2::Sha256,
+  ) -> Result<(), ProtocolError> {
+    use sha2::Digest;
+    let Some(service) = self.live(workspace) else {
+      return Ok(());
+    };
+    // Startup may momentarily own this table. A preview must never hold the
+    // workspace admission lock while waiting for a child to come up.
+    let slots = match service.servers.try_lock() {
+      Ok(slots) => slots,
+      Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+      Err(std::sync::TryLockError::WouldBlock) => return Err(crate::workspace::usage::busy()),
+    };
+    for (name, slot) in slots.iter() {
+      if selected.is_some_and(|names| !names.contains(name)) {
+        continue;
+      }
+      if let Some(server) = slot.server.as_ref().filter(|server| server.is_alive()) {
+        crate::workspace::reload::hash_field(hash, name.as_bytes());
+        hash.update(server.id.to_le_bytes());
+        server.dependents.observe(
+          view,
+          Resource::new(ReloadComponent::Lsp, Some(name)),
+          server.id,
+        )?;
+      }
+    }
+    Ok(())
   }
 
   fn workspace(&self, name: &str, root: &Path, access: &Environment) -> Arc<WorkspaceLsp> {
@@ -744,6 +808,7 @@ impl WorkspaceLsp {
   /// crash — or after a missing binary was installed — works again without any
   /// explicit start.
   fn ensure(&self, config: &LspServer) -> Result<Arc<Server>, ProtocolError> {
+    self.claim(&config.name)?;
     let mut servers = self.lock();
     let slot = servers.entry(config.name.clone()).or_default();
     if let Some(server) = &slot.server
@@ -897,17 +962,41 @@ impl WorkspaceLsp {
   /// A navigation never starts a process, so this is the whole selection: an
   /// entry with no live session, or one that was never handed the document, is
   /// simply not asked.
-  fn tracked(&self, configs: &[LspServer], uri: &str) -> Vec<(String, Arc<Server>)> {
-    let servers = self.lock();
-    configs
-      .iter()
-      .filter_map(|config| {
-        let server = servers.get(&config.name)?.server.as_ref()?;
-        server
-          .tracks(uri)
-          .then(|| (config.name.clone(), Arc::clone(server)))
-      })
-      .collect()
+  fn tracked(
+    &self,
+    configs: &[LspServer],
+    uri: &str,
+  ) -> Result<Vec<(String, Arc<Server>)>, ProtocolError> {
+    let tracked: Vec<_> = {
+      let servers = self.lock();
+      configs
+        .iter()
+        .filter_map(|config| {
+          let server = servers.get(&config.name)?.server.as_ref()?;
+          server
+            .tracks(uri)
+            .then(|| (config.name.clone(), Arc::clone(server)))
+        })
+        .collect()
+    };
+    for (name, server) in &tracked {
+      self.claim(name)?;
+      if let Some(caller) = Call::get() {
+        server.dependents.retain(caller.agent.as_ref());
+      }
+    }
+    Ok(tracked)
+  }
+
+  fn claim(&self, server: &str) -> Result<(), ProtocolError> {
+    if let Some(caller) = Call::get() {
+      caller.claim(
+        Some(&self.name),
+        Resource::new(ReloadComponent::Lsp, Some(server)),
+        Kind::Active,
+      )?;
+    }
+    Ok(())
   }
 
   /// Start the servers that may answer and, for a versionless query, queue the

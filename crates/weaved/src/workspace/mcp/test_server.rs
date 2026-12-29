@@ -69,6 +69,8 @@ pub(crate) struct Fixture {
   pub tap_retained: Option<usize>,
   /// How long `initialize` waits before answering.
   pub initialize_delay: Option<Duration>,
+  /// Optional test barrier between receiving and answering `initialize`.
+  pub initialize_gate: Option<Arc<InitializeGate>>,
   /// Refuse to come up at all, as a server with a missing dependency would.
   pub refuses: bool,
   /// The `resources/list` objects, or `None` to declare no resource capability.
@@ -110,6 +112,7 @@ impl Default for Fixture {
       hangs_up: false,
       tap_retained: None,
       initialize_delay: None,
+      initialize_gate: None,
       refuses: false,
       resources: None,
       templates: Vec::new(),
@@ -241,6 +244,12 @@ impl Fixture {
     self.resource_page_size = Some(size);
     self
   }
+}
+
+#[derive(Default)]
+pub(crate) struct InitializeGate {
+  pub entered: Notify,
+  pub release: Notify,
 }
 
 /// What a test observes about one fixture.
@@ -396,6 +405,7 @@ impl Fixtures {
       .await
       .map_err(|error| failure(key, format!("handshake failed: {error}")))?;
     Ok(Started {
+      stateful: true,
       service,
       child: None,
       bridge: None,
@@ -627,6 +637,10 @@ async fn answer(fixture: &Fixture, handle: &Handle, writer: &Writer, line: &str)
   match method {
     "initialize" => {
       handle.initializes.fetch_add(1, Ordering::SeqCst);
+      if let Some(gate) = &fixture.initialize_gate {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+      }
       if let Some(delay) = fixture.initialize_delay {
         tokio::time::sleep(delay).await;
       }

@@ -96,6 +96,15 @@ async fn query(
       .min(super::MAX_WAIT_MS),
   );
   let (workspace, path) = target(params.workspace.as_deref(), &params.path, registry)?;
+  let _implicit_activity = if params.workspace.is_none() {
+    let activity = registry.begin_work_for(&workspace, None)?;
+    if let Some(call) = crate::workspace::usage::Call::get() {
+      call.pin_workspace(&workspace)?;
+    }
+    activity
+  } else {
+    None
+  };
   let root = registry.root(&workspace)?;
   let servers = configured(registry, &workspace, &path, params.server.as_deref())?;
   let environment = registry.environment(&workspace)?;

@@ -1,3 +1,5 @@
+use sigil_protocol::rpc::methods::{METHOD_FS_APPLY_PATCH, METHOD_FS_EDIT, METHOD_FS_WRITE};
+
 use super::backend::*;
 use super::methods::*;
 use super::*;
@@ -230,12 +232,25 @@ impl Backend for NodeBackend {
       InlineMethod::WorkspaceReload => {
         encode(decode::<WorkspaceNameParams>(request).and_then(|params| {
           let expected = bound_registration(request, &params.name)?;
-          let reloaded = self.workspaces.reload_for(
+          let gate = self.workspaces.usage(Some(&params.name))?;
+          let _replace = gate.enter(
+            workspace::usage::Resource::new(
+              sigil_protocol::rpc::reload::ReloadComponent::All,
+              None,
+            ),
+            None,
+            workspace::usage::Kind::Mutation,
+            None,
+          )?;
+          let (reloaded, retired) = self.workspaces.reload_for(
             &params,
             Some(Duration::from_millis(request.deadline_ms)),
             expected,
+            || self.lsp.detach_workspace(&params.name),
           )?;
-          self.lsp.stop_workspace(&params.name);
+          if let Some(retired) = retired {
+            retired.stop();
+          }
           // A reload is a new generation: the processes started from the
           // configuration it replaced belong to the previous one.
           self.mcp.reloaded(&params.name, reloaded.id);
@@ -278,6 +293,24 @@ impl Backend for NodeBackend {
     }
   }
 
+  fn inline_usage(
+    &self,
+    request: &Request,
+    users: &workspace::usage::Consumers,
+  ) -> Option<Arc<workspace::usage::Call>> {
+    matches!(
+      request.method.as_str(),
+      METHOD_FS_WRITE | METHOD_FS_EDIT | METHOD_FS_APPLY_PATCH
+    )
+    .then(|| {
+      workspace::usage::Call::new(
+        Arc::clone(&self.workspaces),
+        workspace::scoped(request),
+        Some(users.identify(request.agent.as_deref())),
+      )
+    })
+  }
+
   fn stream(
     &self,
     task: StreamTask,
@@ -290,7 +323,16 @@ impl Backend for NodeBackend {
     let Class::Stream(method) = Class::of(method) else {
       return None;
     };
-    match method {
+    let service = ((task.request.method.starts_with("lsp.") && method != StreamMethod::LspStatus)
+      || task.request.method.starts_with("mcp."))
+    .then(|| {
+      workspace::usage::Call::new(
+        Arc::clone(&self.workspaces),
+        workspace::scoped(&task.request),
+        Some(link.users.identify(task.request.agent.as_deref())),
+      )
+    });
+    let work = match method {
       StreamMethod::ShellRun => Some(shell::handoff::run(
         Arc::clone(&self.jobs),
         Arc::clone(&self.notices),
@@ -489,11 +531,24 @@ impl Backend for NodeBackend {
         Arc::clone(&self.workspaces),
         Arc::clone(&self.lsp),
         Arc::clone(&self.mcp),
+        link.users,
+      )),
+      StreamMethod::ReloadPreview | StreamMethod::ReloadCommit => Some(workspace::reload::run(
+        task,
+        link,
+        Arc::clone(&self.workspaces),
+        Arc::clone(&self.mcp),
+        Arc::clone(&self.lsp),
+        method == StreamMethod::ReloadCommit,
       )),
       // The image bytes are the events, so this request owns its stream, its
       // stop latch and its deadline.
       StreamMethod::FsImage => Some(fs::image::image(task, Arc::clone(&self.workspaces))),
-    }
+    }?;
+    Some(match service {
+      Some(call) => Box::pin(call.run(work)),
+      None => work,
+    })
   }
 
   fn admit(&self, request: &Request) -> Result<Option<crate::workspace::WorkGuard>, ProtocolError> {
@@ -532,16 +587,38 @@ impl Backend for NodeBackend {
       }
       .to_string()
     }));
+    let limits = self.streams.limits();
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    let shell_limits = limits
+      .retain
+      .checked_sub(1)
+      .filter(|_| limits.discard <= MAX_SAFE_INTEGER)
+      .map(|max_output_bytes| sigil_protocol::frame::ShellLimits {
+        node_scope_enabled: self.global_shell,
+        default_shell: shell::platform_default(),
+        max_output_bytes,
+        output_ceiling_bytes: limits.discard,
+      });
     Surface {
       shells: self.shells.info(),
+      default_workdir: self
+        .shells
+        .node_cwd()
+        .resolve_omitted()
+        .ok()
+        .as_deref()
+        .map(fs::path::display),
+      shell_limits,
       capabilities: capabilities.collect(),
     }
   }
 
   fn start_resident(&self) -> BoxFuture<'static, ()> {
     let mcp = Arc::clone(&self.mcp);
-    let scope = self.workspaces.node_mcp();
-    Box::pin(async move {
+    let call = workspace::usage::Call::new(Arc::clone(&self.workspaces), None, None);
+    let workspaces = Arc::clone(&self.workspaces);
+    Box::pin(call.run(async move {
+      let scope = workspaces.node_mcp();
       // A disabled entry is listed but never launched, exactly like a workspace
       // entry; an empty table starts nothing.
       let selected: Vec<&workspace::McpServer> = scope
@@ -568,7 +645,7 @@ impl Backend for NodeBackend {
           error.message
         ),
       }
-    })
+    }))
   }
 
   fn reclaim_idle(&self, idle: Duration) -> BoxFuture<'static, Vec<IdleStop>> {
