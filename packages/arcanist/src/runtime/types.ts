@@ -17,8 +17,12 @@ import type {
   RpcPort,
 } from '#arcanist/ports/types'
 import type { AdviceProvider } from '#arcanist/runtime/advice'
+import type { TransferLink } from '#arcanist/runtime/arcanegate'
 import type { FanoutOptions } from '#arcanist/runtime/fanout'
+import type { HostTools } from '#arcanist/runtime/host-tools'
 import type { ResultFacts, ResultIndexStore } from '#arcanist/runtime/result-index'
+import type { JobNotification } from '#arcanist/runtime/unseen-servant'
+import type { ProgramResultPublication } from '#arcanist/sources/result'
 import type { ShellChannel } from '#arcanist/sources/shell'
 import type { WaitSource } from '#arcanist/sources/types'
 import type { ContractStages } from '#arcanist/tools/pipeline'
@@ -42,6 +46,16 @@ export type ShellLink = Pick<SigilLink, 'generation' | 'request' | 'supports' | 
 
 /** Everything the core runtime is built from. */
 export interface RuntimePorts {
+  readonly canPresent?: (call: CallContext) => boolean
+  readonly hostTools?: HostTools
+  readonly kernelTimeoutMs?: number
+  readonly jobFinished?: JobNotification
+  readonly transferLink?: (nodeId: string) => TransferLink | undefined
+  readonly publishOutput?: (
+    call: CallContext,
+    body: string,
+    inlineBytes?: number,
+  ) => ProgramResultPublication | undefined
   readonly codeMode?: (call: CallContext, input: CodeModeInput) => Promise<Produced>
   readonly shellCommands?: (
     call: CallContext,

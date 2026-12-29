@@ -1,6 +1,7 @@
 import type { ToolContract } from '#arcanist/contracts/types'
 import type { AgentAccess } from '#arcanist/domain/access'
 import type { Target } from '#arcanist/domain/target'
+import type { TransferInput } from '#arcanist/operations/arcanegate'
 import type { CodeModeInput } from '#arcanist/operations/code-mode'
 import type { MemoryPort } from '#arcanist/ports/memory'
 import type { BindingPort, Metrics, ObservationStore } from '#arcanist/ports/types'
@@ -8,7 +9,10 @@ import type { FileRemovalEvidence } from '#arcanist/program/context'
 import type { AdviceSeam } from '#arcanist/runtime/advice'
 import type { ProgramBudget } from '#arcanist/runtime/budget'
 import type { Dispatch } from '#arcanist/runtime/dispatch'
+import type { ExecutionWindow } from '#arcanist/runtime/foreground'
+import type { HostTools } from '#arcanist/runtime/host-tools'
 import type { Origin } from '#arcanist/runtime/result-index'
+import type { JobOwner } from '#arcanist/runtime/unseen-servant'
 import type {
   FsSource,
   GlobalSource,
@@ -43,6 +47,8 @@ export function agentIdentity(agentId: string): string | undefined {
 }
 
 export interface CallContext {
+  readonly hostContext?: object
+  readonly execution?: ExecutionWindow
   /** A live command channel needs a dispatch fence even when it requests display output. */
   readonly bridge?: {
     readonly budget: ProgramBudget
@@ -85,6 +91,13 @@ export interface CallContext {
 
 /** The port set the adapter builds once per plugin. */
 export interface Runtime {
+  readonly present?: (
+    target: import('#arcanist/domain/target').ResolvedTarget | undefined,
+    files: import('#arcanist/domain/errors').Json | undefined,
+  ) => Promise<Produced>
+  readonly hostTools?: HostTools
+  readonly transfer?: (input: TransferInput) => Promise<Produced>
+  readonly controllerJobs?: JobOwner
   readonly codeMode?: (input: CodeModeInput) => Promise<Produced>
   readonly memory?: MemoryPort
   /** Authenticated identity behind an alias, including while offline. */

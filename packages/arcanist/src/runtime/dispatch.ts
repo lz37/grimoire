@@ -229,8 +229,9 @@ export class Dispatch {
   }
 
   /** Multi-target controls pin each destination before waiting for a slot. */
-  fork(target: ResolvedTarget): Dispatch {
-    const route = new Dispatch(this.#ports, this.#catalog, this.#call)
+  fork(target: ResolvedTarget, signal = this.#call.signal): Dispatch {
+    const call = signal === this.#call.signal ? this.#call : { ...this.#call, signal }
+    const route = new Dispatch(this.#ports, this.#catalog, call)
     route.pin(target)
     route.check()
     return route

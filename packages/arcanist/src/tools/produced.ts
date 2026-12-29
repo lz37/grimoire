@@ -52,6 +52,9 @@ export function withProgram<T extends object>(
 export interface Produced {
   readonly program?: ProgramData
   /** Trusted producer facts for run receipts, never projected as guest or model data. */
+  /** Producer metadata kept outside stored program output. */
+  readonly trustedSuffix?: string
+  readonly cancelled?: boolean
   readonly programReceipt?: {
     readonly body?: string
     readonly job?: string

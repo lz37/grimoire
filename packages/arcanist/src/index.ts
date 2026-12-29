@@ -7,6 +7,15 @@ export {
 export type { ProgramRequest } from '#arcanist/program/session'
 export { ProgramRunReceipts } from '#arcanist/program/receipts'
 export type { CodeModeInput } from '#arcanist/operations/code-mode'
+export { type ExecutionWindow, interactionUnavailable } from '#arcanist/runtime/foreground'
+export { createHostTools } from '#arcanist/runtime/host-tools'
+export type {
+  HostTools,
+  HostMethod,
+  HostDispatch,
+  HostToolRegistration,
+} from '#arcanist/runtime/host-tools'
+export { completionDelivery } from '#arcanist/runtime/notifications'
 export type { ShellChannel } from '#arcanist/sources/shell'
 export { CoreError } from '#arcanist/domain/errors'
 export {
