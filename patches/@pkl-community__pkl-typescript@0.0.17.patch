@@ -1,3 +1,29 @@
+diff --git a/pkl-gen-typescript/generate.ts b/pkl-gen-typescript/generate.ts
+--- a/pkl-gen-typescript/generate.ts
++++ b/pkl-gen-typescript/generate.ts
+@@ -56,7 +56,7 @@
+     const moduleToEvaluate = `
+-amends "${settings.generatorScriptPath}"
++amends "${isAbsolute(settings.generatorScriptPath) ? pathToFileURL(settings.generatorScriptPath).href : settings.generatorScriptPath}"
+ 
+-import "${pklInputModule}" as theModule
++import "${pathToFileURL(pklInputModule).href}" as theModule
+ 
+ moduleToGenerate = theModule
+     `;
+diff --git a/dist/pkl-gen-typescript/generate.js b/dist/pkl-gen-typescript/generate.js
+--- a/dist/pkl-gen-typescript/generate.js
++++ b/dist/pkl-gen-typescript/generate.js
+@@ -37,7 +37,7 @@
+         const moduleToEvaluate = `
+-amends "${settings.generatorScriptPath}"
++amends "${(0, path_1.isAbsolute)(settings.generatorScriptPath) ? (0, url_1.pathToFileURL)(settings.generatorScriptPath).href : settings.generatorScriptPath}"
+ 
+-import "${pklInputModule}" as theModule
++import "${(0, url_1.pathToFileURL)(pklInputModule).href}" as theModule
+ 
+ moduleToGenerate = theModule
+     `;
 diff --git a/codegen/src/internal/ClassGen.pkl b/codegen/src/internal/ClassGen.pkl
 --- a/codegen/src/internal/ClassGen.pkl
 +++ b/codegen/src/internal/ClassGen.pkl

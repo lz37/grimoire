@@ -26,7 +26,7 @@
     }
   },
   "scripts": {
-    "gen:protocol": "cargo run -q -p sigil-protocol --bin export-protocol-ts",
+    "gen:protocol": "cargo run -q -p sigil-protocol --bin export-protocol-ts -- src/protocol.gen.ts",
     "prebuild": "pnpm gen:protocol",
     "pretest": "pnpm gen:protocol",
     "build": "tsc -p tsconfig.build.json",

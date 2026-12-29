@@ -13,6 +13,38 @@ function Get-PortablePaths {
     }
 }
 
+function Install-ReleaseTool($ToolsRoot, $Repo, $Tag, $Name, $Directory, $Executable) {
+    if (Test-Path -LiteralPath (Join-Path $Directory $Executable) -PathType Leaf) { return }
+    $release = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/tags/$Tag"
+    $asset = $release.assets | Where-Object name -eq $Name
+    if ($asset.digest -notmatch '^sha256:[0-9a-f]{64}$') { throw "Missing checksum for $Name." }
+    $file = Join-Path $ToolsRoot "downloads\$name"
+    $download = -not (Test-Path -LiteralPath $file -PathType Leaf)
+    if ($download) { $file = Join-Path $ToolsRoot ([guid]::NewGuid().ToString('N')) }
+    try {
+        if ($download) { Invoke-WebRequest $asset.browser_download_url -OutFile $file }
+        if ("sha256:$((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash)" -ne $asset.digest) {
+            throw "SHA-256 mismatch for $name."
+        }
+        $stage = Join-Path $ToolsRoot ([guid]::NewGuid().ToString('N'))
+        $null = [IO.Directory]::CreateDirectory($stage)
+        try {
+            $exe = Join-Path $stage $Executable
+            if ($Name.EndsWith('.zip')) {
+                Invoke-Checked tar.exe -xf $file -C $stage
+                if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing $Executable in $Name." }
+            } else {
+                [IO.File]::Copy($file, $exe)
+            }
+            [IO.Directory]::Move($stage, $Directory)
+        } finally {
+            if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+        }
+    } finally {
+        if ($download) { [IO.File]::Delete($file) }
+    }
+}
+
 function Install-PortableTools {
     param(
         [Parameter(Mandatory)][string]$ToolsRoot,

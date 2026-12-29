@@ -22,11 +22,14 @@ Tools with the Windows SDK. Run it as the developer who will use the checkout.
 ```
 
 If the machine prerequisites are already managed, use `setup.ps1 -SkipMachine`. Setup installs the
-Rust toolchain declared by the checkout, prepares the pinned Node, pnpm and wasm-bindgen CLI under
+Rust toolchain declared by the checkout, prepares pinned Node, pnpm, Pkl and wasm-bindgen under
 `%LOCALAPPDATA%\Grimoire\toolchains`, and runs `pnpm install --frozen-lockfile`. Rerun it after a
 pin changes. The machine configuration selects components, not an immutable Windows image.
 
-On a slow connection, you can prefetch the Windows x64 Node ZIP and wasm-bindgen MSVC tarball into
+If the bootstrap shell is the Store build, setup uses the matching unpackaged PowerShell 7 ZIP for
+child processes. This keeps native commands in the Windows Job Object that owns their shell.
+On a slow connection, you can prefetch the x64 Node and PowerShell ZIPs, `pkl-windows-amd64.exe`
+and wasm-bindgen MSVC tarball into
 `%LOCALAPPDATA%\Grimoire\toolchains\downloads` under their original filenames. Setup still fetches
 and checks the upstream SHA-256 manifests. This is not an offline install.
 
@@ -38,8 +41,9 @@ command without opening a shell, try the protocol fixtures:
 .\scripts\windows\dev.ps1 cargo test --locked -p sigil-protocol --test fixtures
 ```
 
-Neither daily command requires a machine install. This prepares native development, not a Windows
-Code Mode sandbox. Use Linux for the host isolation and shell bridge integration checks.
+Neither daily command requires a machine install. Run the native shell and command bridge checks with
+unpackaged PowerShell 7, not Windows PowerShell 5 or the Store executable. For a standalone node, set
+`[shells].pwsh` to the full path of that `pwsh.exe` as described in [Shell](docs/shell.md).
 
 ### Nix development shell
 

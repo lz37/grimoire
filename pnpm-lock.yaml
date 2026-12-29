@@ -211,7 +211,7 @@ overrides:
   zod: 4.6.7
 
 patchedDependencies:
-  '@pkl-community/pkl-typescript@0.0.17': efca942b9458e244e8c1ca42b27dd8e0a0497d0f799d274327b6721e8dcf65ef
+  '@pkl-community/pkl-typescript@0.0.17': ba83f294dc8d8fb40bf9983f4760eab38dff5b22a13effa571d59a55ea16fe5a
   unplugin-macros@0.23.6: 547484d96c90ee5a3b2a25349898ba73a3eb4102f07d4fb4a62997975739af7c
 
 importers:
@@ -226,7 +226,7 @@ importers:
         version: 0.30.2
       '@pkl-community/pkl-typescript':
         specifier: 0.0.17
-        version: 0.0.17(patch_hash=efca942b9458e244e8c1ca42b27dd8e0a0497d0f799d274327b6721e8dcf65ef)(@pkl-community/pkl@0.30.2)(supports-color@7.2.0)
+        version: 0.0.17(patch_hash=ba83f294dc8d8fb40bf9983f4760eab38dff5b22a13effa571d59a55ea16fe5a)(@pkl-community/pkl@0.30.2)(supports-color@7.2.0)
       '@types/node':
         specifier: ^24.19.5
         version: 24.19.5
@@ -4065,7 +4065,7 @@ snapshots:
   '@pkl-community/pkl-linux-x64@0.30.2':
     optional: true
 
-  '@pkl-community/pkl-typescript@0.0.17(patch_hash=efca942b9458e244e8c1ca42b27dd8e0a0497d0f799d274327b6721e8dcf65ef)(@pkl-community/pkl@0.30.2)(supports-color@7.2.0)':
+  '@pkl-community/pkl-typescript@0.0.17(patch_hash=ba83f294dc8d8fb40bf9983f4760eab38dff5b22a13effa571d59a55ea16fe5a)(@pkl-community/pkl@0.30.2)(supports-color@7.2.0)':
     dependencies:
       '@pkl-community/pkl': 0.30.2
       chalk: 4.1.2

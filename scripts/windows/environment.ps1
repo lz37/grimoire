@@ -27,6 +27,12 @@ $portable = @{
     WasmVersion = Read-Pin 'Cargo.toml' '(?m)^wasm-bindgen\s*=\s*"=([\d.]+)"'
 }
 $paths = Get-PortablePaths @portable
+$pklVersion = $package.devDependencies.'@pkl-community/pkl'
+$pklPath = Join-Path $portable.ToolsRoot "pkl-$pklVersion"
+# Store PowerShell can launch native children outside weaved's Job Object.
+$pwshVersion = $PSVersionTable.PSVersion.ToString()
+$storeShell = $PSHOME -like '*\WindowsApps\*'
+$pwshPath = if ($storeShell) { Join-Path $portable.ToolsRoot "pwsh-$pwshVersion" } else { $PSHOME }
 $channel = Read-Pin 'rust-toolchain.toml' '(?m)^channel\s*=\s*"([^"]+)"'
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -37,18 +43,25 @@ if (-not $vs) { throw 'MSVC x64 tools missing. Run setup.ps1.' }
 
 # The login shell may predate the WinGet installs. Keep the compiler and pinned tools first.
 $cargoHome = $env:CARGO_HOME ?? "$HOME\.cargo"
-$env:PATH = @($paths.Node, $paths.Pnpm, $paths.Wasm, "$cargoHome\bin", $PSHOME,
+$env:PATH = @($paths.Node, $paths.Pnpm, $paths.Wasm, $pklPath, "$cargoHome\bin", $pwshPath,
     $env:PATH, [Environment]::GetEnvironmentVariable('Path', 'Machine'),
     [Environment]::GetEnvironmentVariable('Path', 'User')) -join ';'
 $env:DSH_HOME = Join-Path $root '.dsh-dev'
 $env:RUSTUP_AUTO_INSTALL = '0'
+$env:PKL_EXEC = 'pkl.exe'
 
 if ($command -eq '-Install') {
     Invoke-Checked rustup.exe toolchain install --no-self-update
     Install-PortableTools @portable
+    # The npm wrapper for Pkl does not ship a Windows executable.
+    Install-ReleaseTool $portable.ToolsRoot apple/pkl $pklVersion pkl-windows-amd64.exe $pklPath pkl.exe
+    if ($storeShell) {
+        Install-ReleaseTool $portable.ToolsRoot PowerShell/PowerShell "v$pwshVersion" `
+            "PowerShell-$pwshVersion-win-x64.zip" $pwshPath pwsh.exe
+    }
 }
 
-foreach ($tool in "$($paths.Node)\node.exe", "$($paths.Pnpm)\pnpm.cmd", "$($paths.Wasm)\wasm-bindgen.exe") {
+foreach ($tool in "$($paths.Node)\node.exe", "$($paths.Pnpm)\pnpm.cmd", "$($paths.Wasm)\wasm-bindgen.exe", "$pwshPath\pwsh.exe") {
     if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw "Missing $tool. Run setup.ps1." }
 }
 
@@ -68,6 +81,9 @@ if ($command -in '-Install', '-Check') {
     if ($pnpm -ne $portable.PnpmVersion) { throw "Unexpected pnpm version: $pnpm" }
     Write-Host "Node $node, pnpm $pnpm, PowerShell $($PSVersionTable.PSVersion)"
     Invoke-Checked node.exe conformance/check-wasm-toolchain.ts
+    $pkl = Invoke-Checked pkl.exe --version
+    if (-not $pkl.StartsWith("Pkl $pklVersion ")) { throw "Unexpected Pkl version: $pkl" }
+    Write-Host $pkl
 
     # Exercise the SDK and native linker, not just the compiler's version command.
     $temp = [IO.Directory]::CreateTempSubdirectory('grimoire-')
@@ -89,6 +105,6 @@ if ($command) {
     $parameters = @($args | Select-Object -Skip 1)
     & $command @parameters
 } else {
-    & "$PSHOME\pwsh.exe" -NoLogo -NoProfile
+    & "$pwshPath\pwsh.exe" -NoLogo -NoProfile
 }
 exit $LASTEXITCODE
