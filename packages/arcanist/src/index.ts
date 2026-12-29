@@ -104,8 +104,17 @@ export * from '#arcanist/resources/index'
 export { inspectBridgeJob } from '#arcanist/program/job-info'
 export { ActivationLedger } from '#arcanist/runtime/activation'
 export type { ActivationLedgerView, SettledActivation } from '#arcanist/runtime/activation'
-export { startDelegation } from '#arcanist/runtime/delegation'
-export type { DelegationAdmission } from '#arcanist/runtime/delegation'
+export {
+  assertDelegationModelAllowed,
+  parseDelegationModel,
+  startDelegation,
+} from '#arcanist/runtime/delegation'
+export type {
+  DelegationAdmission,
+  DelegationModelRequest,
+  DelegationModelSelection,
+  DelegationModelRoute,
+} from '#arcanist/runtime/delegation'
 export { registerAgentInstance, releaseAgentInstance } from '#arcanist/runtime/agent-lifecycle'
 export {
   createJobNoticeDedup,
@@ -118,6 +127,7 @@ export type { AgentAccess, AgentAccessStore } from '#arcanist/domain/access'
 export { TARGET_KINDS, formatTarget, parseTarget, selectTarget } from '#arcanist/domain/target'
 export type { ResolvedTarget, Target, TargetKind, WorkspaceLocation } from '#arcanist/domain/target'
 export {
+  arePermissionsEqual,
   assertPermissionsSubset,
   authorizeTarget,
   evaluateTarget,

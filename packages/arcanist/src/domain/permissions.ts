@@ -242,13 +242,15 @@ function allows(permissions: Permissions, target: SymbolicTarget): boolean {
  * each named workspace on an unnamed node, and each named workspace on each named
  * node. Checking these covers every possible target.
  */
-function symbolicTargets(...sets: readonly Permissions[]): SymbolicTarget[] {
+function* symbolicTargets(...sets: readonly Permissions[]): Iterable<SymbolicTarget> {
   const nodes = new Set<string>()
   const workspaces = new Set<string>()
   for (const permissions of sets) {
-    for (const rule of [...(permissions.allow ?? []), ...(permissions.deny ?? [])]) {
-      if (rule.kind === 'node') nodes.add(rule.node)
-      if (rule.kind === 'workspace') workspaces.add(rule.workspace)
+    for (const rules of [permissions.allow, permissions.deny]) {
+      for (const rule of rules ?? []) {
+        if (rule.kind === 'node') nodes.add(rule.node)
+        if (rule.kind === 'workspace') workspaces.add(rule.workspace)
+      }
     }
   }
   const namedNodes = [...nodes].toSorted((left, right) =>
@@ -258,13 +260,13 @@ function symbolicTargets(...sets: readonly Permissions[]): SymbolicTarget[] {
     left < right ? -1 : left > right ? 1 : 0,
   )
 
-  const targets: SymbolicTarget[] = [{ kind: 'global' }, { kind: 'node' }]
-  for (const node of namedNodes) targets.push({ kind: 'node', node })
+  yield { kind: 'global' }
+  yield { kind: 'node' }
+  for (const node of namedNodes) yield { kind: 'node', node }
   for (const workspace of namedWorkspaces) {
-    targets.push({ kind: 'workspace', workspace })
-    for (const node of namedNodes) targets.push({ kind: 'workspace', node, workspace })
+    yield { kind: 'workspace', workspace }
+    for (const node of namedNodes) yield { kind: 'workspace', node, workspace }
   }
-  return targets
 }
 
 function describeSymbolic(target: SymbolicTarget): string {
@@ -275,9 +277,19 @@ function describeSymbolic(target: SymbolicTarget): string {
 
 /** Whether every target the child allows is also allowed by the parent. */
 export function isPermissionsSubset(parent: Permissions, child: Permissions): boolean {
-  return symbolicTargets(parent, child).every(
-    (target) => !allows(child, target) || allows(parent, target),
-  )
+  for (const target of symbolicTargets(parent, child)) {
+    if (allows(child, target) && !allows(parent, target)) return false
+  }
+  return true
+}
+
+/** Compare effective authority, rather than the spelling or order of rules. */
+export function arePermissionsEqual(left: Permissions, right: Permissions): boolean {
+  if (left === right) return true
+  for (const target of symbolicTargets(left, right)) {
+    if (allows(left, target) !== allows(right, target)) return false
+  }
+  return true
 }
 
 /**

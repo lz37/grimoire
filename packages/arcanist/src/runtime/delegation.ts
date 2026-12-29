@@ -20,6 +20,59 @@ import type {
 } from '#arcanist/runtime/activation'
 import type { AgentStatus, NoticeDelivery } from '#arcanist/runtime/notifications'
 
+export interface DelegationModelRoute {
+  readonly provider: string
+  readonly model: string
+}
+
+export interface DelegationModelRequest {
+  readonly provider?: string
+  readonly model?: string
+  readonly reasoning_effort?: string
+}
+
+export interface DelegationModelSelection extends DelegationModelRoute {
+  readonly reasoningEffort?: string
+}
+
+/** The catalog validates types; these requirements relate separate fields. */
+export function parseDelegationModel({
+  provider,
+  model,
+  reasoning_effort: reasoningEffort,
+}: DelegationModelRequest): DelegationModelSelection | undefined {
+  if (provider === undefined && model === undefined && reasoningEffort === undefined) {
+    return undefined
+  }
+  if (!provider || !model || reasoningEffort === '') {
+    throw new CoreError(
+      'target_invalid',
+      '`provider` and `model` require each other; `reasoning_effort` requires both. Use `list_subagent_models` to discover exact values.',
+      { reason: 'invalid_child_model_selection' },
+    )
+  }
+  return { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
+}
+
+/** The host's absent/disabled setting permits only the exact parent route. */
+export function assertDelegationModelAllowed(
+  { provider, model }: DelegationModelRoute,
+  routes: readonly DelegationModelRoute[] | undefined,
+  parent: DelegationModelRoute | undefined,
+): void {
+  const allowed =
+    routes === undefined
+      ? provider === parent?.provider && model === parent.model
+      : routes.some((route) => provider === route.provider && model === route.model)
+  if (!allowed) {
+    throw new CoreError(
+      'target_denied',
+      'that child model route is not allowed; use `list_subagent_models` to discover selectable routes',
+      { reason: 'child_model_not_allowed' },
+    )
+  }
+}
+
 interface DelegationInput {
   readonly parentId: string
   readonly permissions: unknown
