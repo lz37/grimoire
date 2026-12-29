@@ -1,0 +1,12 @@
+{
+  "repository": "lz37/grimoire",
+  "plugins": ["dsh-grimoire", "dsh-scribe"],
+  "archives": ["grimoire", "weaved"],
+  "platforms": { "linux-x64": "tar.gz", "windows-x64": "zip" },
+  "images": {
+    "grimoire": "grimoire-image",
+    "grimoire-docker": "grimoire-image-docker",
+    "grimoire-kubernetes": "grimoire-image-kubernetes",
+    "grimoire-kernel": "grimoire-kernel-image"
+  }
+}

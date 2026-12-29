@@ -88,6 +88,20 @@ in {
           hk
         ])
         ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.bubblewrap
+        ++ pkgs.lib.optionals (system == "x86_64-linux") (
+          with pkgs; [
+            binutils
+            cargo-zigbuild
+            curl
+            glibc.bin
+            patchelf
+            postgresql_17
+            unzip
+            xz
+            zig
+            zip
+          ]
+        )
         ++ [
           wasmBindgen
           dsh
