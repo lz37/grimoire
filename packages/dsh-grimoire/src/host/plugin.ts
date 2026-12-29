@@ -38,6 +38,7 @@ import { DEFAULT_PRESET_CONFIG, grimoirePreset } from '#dsh-grimoire/host/preset
 import { createAgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
 import { createSubagentTools } from '#dsh-grimoire/host/subagent'
 import { createWaitPort, HostBroker } from '#dsh-grimoire/host/wait'
+import { DEFAULT_KERNEL_SETTINGS, resolveKernelSettings } from '#dsh-grimoire/kernel/config'
 import { DEFAULT_KERNEL_LIMITS, KernelPool } from '#dsh-grimoire/kernel/pool'
 import { RunOutput } from '#dsh-grimoire/kernel/receipts'
 import { probeKernel } from '#dsh-grimoire/kernel/worker'
@@ -67,6 +68,13 @@ import type { GrimoireHost } from '#dsh-grimoire/contract'
 import type { PresetConfig } from '#dsh-grimoire/host/preset'
 import type { AgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
 import type { SubagentTools } from '#dsh-grimoire/host/subagent'
+import type {
+  DockerKernelConfig,
+  KernelBackendKind,
+  KernelIsolationKind,
+  KernelSettings,
+  KubernetesKernelConfig,
+} from '#dsh-grimoire/kernel/config'
 import type { KernelLimits } from '#dsh-grimoire/kernel/pool'
 import type { LspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
 import type { McpServerConfig } from '#dsh-grimoire/mcp/config'
@@ -165,8 +173,16 @@ export interface Config {
   readonly mcp: McpServerConfig
   /** Host-plane execution results. */
   readonly results: ResultsConfig
-  /** Host startup policy and limits for the isolated executor. */
-  readonly codeMode: KernelLimits & { readonly enabled: boolean | 'auto' }
+  /** Host startup policy, scheduling backend and limits for the isolated executor. */
+  readonly codeMode: KernelLimits & {
+    readonly enabled: boolean | 'auto'
+    readonly backend: KernelBackendKind
+    readonly isolation?: KernelIsolationKind
+    readonly deployment?: string
+    readonly startupTimeoutMs?: number
+    readonly docker?: DockerKernelConfig
+    readonly kubernetes?: KubernetesKernelConfig
+  }
   readonly memory: MemoryConfig
 }
 
@@ -222,6 +238,25 @@ export const Config: z<Record<string, unknown>, Config> = z.object({
       totalMiB: z.natural().min(1).default(DEFAULT_KERNEL_LIMITS.totalMiB),
       timeoutMs: z.natural().min(1).max(2_147_483_647).default(DEFAULT_KERNEL_LIMITS.timeoutMs),
       concurrency: z.natural().min(1).default(DEFAULT_KERNEL_LIMITS.concurrency),
+      backend: z
+        .union([z.const('local'), z.const('docker'), z.const('kubernetes')])
+        .default('local'),
+      isolation: z.union([z.const('namespace'), z.const('stdio')]),
+      deployment: z.string(),
+      startupTimeoutMs: z.natural().min(1).max(2_147_483_647),
+      docker: z.object({
+        host: z.string(),
+        image: z.string(),
+        cpus: z.number(),
+        pidsLimit: z.natural().min(1),
+      }),
+      kubernetes: z.object({
+        kubeconfig: z.string(),
+        context: z.string(),
+        namespace: z.string(),
+        image: z.string(),
+        cpus: z.number(),
+      }),
     })
     .default({}),
   // One directory, not a storage row: host results are this deployment's own
@@ -257,7 +292,8 @@ export function apply(ctx: Context, config?: Config): void {
   const trusted = parseTrustedKeys(config?.trusted ?? [])
   const log = ctx.logger(name)
   const codeMode = config?.codeMode ?? Config({}).codeMode
-  const codeModeEnabled = resolveCodeMode(codeMode, log)
+  const codeModeDecision = resolveCodeMode(codeMode, log)
+  const codeModeEnabled = codeModeDecision.enabled
   const heartbeat: HeartbeatBudget = {
     pingIntervalMs: config?.heartbeat.pingIntervalMs ?? HEARTBEAT_PING_INTERVAL_MS,
     pongTimeoutMs: config?.heartbeat.pongTimeoutMs ?? HEARTBEAT_PONG_TIMEOUT_MS,
@@ -328,7 +364,7 @@ export function apply(ctx: Context, config?: Config): void {
 
   const admit = openStorageDomains(host)
   installHostPlane(host)
-  const parts = installArcanist(host, codeMode, config?.memory ?? {})
+  const parts = installArcanist(host, codeMode, config?.memory ?? {}, codeModeDecision.settings)
   const { arcanist } = parts
   const delegation = createSubagentTools({
     service: () => ctx.get('subagents'),
@@ -354,22 +390,38 @@ export function apply(ctx: Context, config?: Config): void {
 }
 
 /** Decide before opening storage, installing listeners or publishing the host. */
-function resolveCodeMode(settings: Config['codeMode'], log: Logger): boolean {
+function resolveCodeMode(
+  settings: Config['codeMode'],
+  log: Logger,
+): { readonly enabled: boolean; readonly settings: KernelSettings } {
   if (settings.enabled === false) {
     log.info('grimoire: Code Mode disabled by configuration (codeMode.enabled: false)')
-    return false
+    return { enabled: false, settings: DEFAULT_KERNEL_SETTINGS }
+  }
+  const selected =
+    settings.isolation === undefined && process.env.GRIMOIRE_KERNEL_ISOLATION === 'stdio'
+      ? { ...settings, isolation: 'stdio' as const }
+      : settings
+  const resolved = resolveKernelSettings(selected, {
+    stateDir: dshHomePath('grimoire', 'kernels'),
+  })
+  if (!resolved.ok) {
+    if (settings.enabled === true)
+      throw new Error(`grimoire: Code Mode required but unavailable: ${resolved.reason}`)
+    process.stderr.write(`grimoire: Code Mode disabled (auto): ${resolved.reason}\n`)
+    return { enabled: false, settings: DEFAULT_KERNEL_SETTINGS }
   }
   const reason =
     settings.memoryMiB > settings.totalMiB
       ? 'codeMode.totalMiB cannot accommodate one Kernel (codeMode.memoryMiB)'
-      : probeKernel(settings.memoryMiB * 1024 ** 2, settings.concurrency)
-  if (reason === undefined) return true
+      : probeKernel(settings.memoryMiB * 1024 ** 2, settings.concurrency, resolved.settings)
+  if (reason === undefined) return { enabled: true, settings: resolved.settings }
   if (settings.enabled === true)
     throw new Error(`grimoire: Code Mode required but unavailable: ${reason}`)
   // Headless dsh discards plugin startup logs on success. Keep the reason visible
   // to operators without adding it to the model prompt or the JSON stdout stream.
   process.stderr.write(`grimoire: Code Mode disabled (auto): ${reason}\n`)
-  return false
+  return { enabled: false, settings: DEFAULT_KERNEL_SETTINGS }
 }
 
 /** Everything one plugin instance owns, named once so the phases can share it. */
@@ -688,7 +740,12 @@ interface ArcanistParts {
  * @param host - the plugin's shared state.
  * @returns the runtime and the two objects whose lifetimes its listeners own.
  */
-function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfig): ArcanistParts {
+function installArcanist(
+  host: Host,
+  limits: KernelLimits,
+  settings: MemoryConfig,
+  kernelSettings: KernelSettings,
+): ArcanistParts {
   const { ctx, hub, log, access, releases, disposeHooks, compactHooks } = host
   const { formatOnWrite, configHints } = host
 
@@ -797,7 +854,6 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
       return undefined
     })
   }
-  let kernels: KernelPool | undefined
   const arcanist: Arcanist = createArcanist({
     ...ports,
     canPresent: ({ agentId, agentInstance }) =>
@@ -815,12 +871,7 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
       },
     }),
     memory,
-    codeMode: host.codeModeEnabled
-      ? (call, input) => {
-          kernels ??= new KernelPool(arcanist, limits, host.results)
-          return kernels.run(call, input)
-        }
-      : undefined,
+    codeMode: host.codeModeEnabled ? (call, input) => kernels!.run(call, input) : undefined,
     kernelTimeoutMs: limits.timeoutMs,
     jobFinished: (owner, instance, text) => host.controllerFinished?.(owner, instance, text),
     transferLink: (nodeId) => hub.linkFor(nodeId),
@@ -843,6 +894,9 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
       )
     },
   })
+  const kernels = host.codeModeEnabled
+    ? new KernelPool(arcanist, limits, host.results, kernelSettings)
+    : undefined
   const commands = new ShellCommands(arcanist, hub, limits.concurrency, (options) => {
     const operations = createScopedResourceOperations({ core: arcanist, ports, ...options })
     return {

@@ -263,7 +263,7 @@ describe('plugin configuration', () => {
     vi.stubEnv('PATH', '')
     try {
       expect(() => apply(ctx, Config({ codeMode: { enabled: true } }))).toThrow(
-        /Code Mode required but unavailable: .*(?:bwrap|Linux)/u,
+        /Code Mode required but unavailable: .*(?:flock|Linux)/u,
       )
       expect(routes).toEqual([])
     } finally {
@@ -278,7 +278,7 @@ describe('plugin configuration', () => {
       const { host, agent, keys } = await serve()
       expect(host.tool(agent.id, 'code_mode')).toBeUndefined()
       expect(warning).toHaveBeenCalledWith(
-        expect.stringMatching(/Code Mode disabled .*auto.*(?:bwrap|Linux)/u),
+        expect.stringMatching(/Code Mode disabled .*auto.*(?:flock|Linux)/u),
       )
       connect(host, { keys })
       await waitFor(() => host.logs.some((line) => line.message.includes('is online')))

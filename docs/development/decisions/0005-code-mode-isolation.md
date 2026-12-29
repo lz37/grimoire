@@ -4,15 +4,16 @@ Status: Accepted
 
 ## Context
 
-Code Mode runs untrusted, model-authored TypeScript on the dsh host and keeps
+Code Mode runs untrusted, model-authored TypeScript outside dsh and keeps
 state between an Agent's calls. It needs a process boundary for guest code
 without creating a second path to Grimoire files, tools, or stored results.
 
 ## Decision
 
 Run [Familiar's QuickJS executor](../../../crates/familiar-kernel/src/engine.rs)
-under [bubblewrap](../../../packages/dsh-grimoire/src/kernel/platform.ts) on
-Linux. Give the child a private filesystem and network namespace, mount only
+as a separate process. The native Linux default uses
+[bubblewrap](../../../packages/dsh-grimoire/src/kernel/platform.ts).
+Give the child a private filesystem and network namespace, mount only
 its trusted binary and required libraries from the host, and clear inherited
 environment and capabilities. Refuse guest execution if isolation cannot start;
 never run in the dsh process or an unconfined child.
@@ -27,6 +28,21 @@ An older executor, a failed filter, or a missing confirmation refuses Code Mode
 without falling back. Other Linux architectures still use bubblewrap to prevent
 nested user namespaces and provide a private `/proc`.
 
+A non-privileged OCI controller cannot assume permission to create nested
+namespaces. On Linux x86_64 its `stdio` profile instead uses a mandatory
+[syscall allowlist](../../../crates/familiar-kernel/src/confinement.rs),
+restricted descriptors and a cleared environment. The trusted executor
+installs the filter before it reads the first frame. Isolation, protocol and
+executor versions must match before the controller sends source. A local
+stdio executor binds its lifetime to the actual controller process.
+
+Optional Docker and Kubernetes schedulers attach to that same stdio protocol.
+Only the controller gets the chosen CLI and endpoint. The container or Pod is
+a resource boundary, not a substitute for guest confinement. Keep a lease
+on shared state, bind each launch to its deployment and generation, and
+confirm removal by container ID or Pod UID. A lost create receipt is not
+proof that no resource exists. Do not start an alternative backend on failure.
+
 Exchange bounded JSON frames over pipes with the
 [host worker](../../../packages/dsh-grimoire/src/kernel/worker.ts). Send tool
 requests through [Arcanist's program dispatcher](../../../packages/arcanist/src/program/session.ts)
@@ -39,10 +55,11 @@ across rounds without replaying source; do not carry pending callbacks forward.
 
 ## Trade-offs
 
-Require Linux and a working bubblewrap installation only on the dsh host, not
-on remote nodes. The x86_64 profile can run under rootless OCI when the outer
-policy permits bubblewrap's namespace setup and unprivileged seccomp; it does
-not need a new procfs mount or a writable namespace sysctl. Separate processes
+The native namespace profile requires bubblewrap on the controller, not on
+remote nodes. The stdio profile requires unprivileged seccomp but not a
+nested user namespace, a new procfs mount or a writable namespace sysctl.
+Scheduling externally also requires a trusted engine or a namespace with
+scoped Pod permissions and a matching executor image. Separate processes
 and framed calls cost startup time and memory, but the host can bound and
 terminate a Kernel independently of the Agent's conversation or other Kernels.
 

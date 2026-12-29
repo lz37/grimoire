@@ -32,6 +32,15 @@ pub(crate) enum Input {
     methods: Methods,
     concurrency: usize,
   },
+  #[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+  ))]
+  StdioIsolatedInit {
+    methods: Methods,
+    concurrency: usize,
+  },
   Run {
     run: u64,
     code: String,
@@ -59,6 +68,12 @@ enum Kind {
     serde(rename = "confined_init")
   )]
   Init,
+  #[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+  ))]
+  StdioIsolatedInit,
   Run,
   Reply,
 }
@@ -262,6 +277,17 @@ fn decode(bytes: &[u8]) -> io::Result<Input> {
         .ok_or_else(|| invalid("missing init methods"))?,
       concurrency: envelope.concurrency.unwrap_or(16),
     },
+    #[cfg(all(
+      target_os = "linux",
+      target_arch = "x86_64",
+      target_pointer_width = "64"
+    ))]
+    Kind::StdioIsolatedInit => Input::StdioIsolatedInit {
+      methods: envelope
+        .methods
+        .ok_or_else(|| invalid("missing init methods"))?,
+      concurrency: envelope.concurrency.unwrap_or(16),
+    },
     Kind::Run => Input::Run {
       run: envelope.run.ok_or_else(|| invalid("missing run ID"))?,
       code: envelope.code.ok_or_else(|| invalid("missing cell code"))?,
@@ -320,6 +346,11 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
+  pub(crate) fn write_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
+    self.stream.write_all(bytes)?;
+    self.stream.flush()
+  }
+
   pub(crate) fn new(stream: io::StdoutLock<'static>) -> Self {
     Self {
       stream,

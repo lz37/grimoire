@@ -5,8 +5,13 @@ import path from 'node:path'
 import { CoreError, PROGRAM_METHODS } from 'arcanist'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { resolveKernelSettings } from '#dsh-grimoire/kernel/config'
 import { parseFrame } from '#dsh-grimoire/kernel/frames'
-import { MAX_MESSAGE_BYTES, REQUIRE_GUEST_SECCOMP } from '#dsh-grimoire/kernel/platform'
+import {
+  MAX_MESSAGE_BYTES,
+  REQUIRE_GUEST_SECCOMP,
+  supportsStdioIsolation,
+} from '#dsh-grimoire/kernel/platform'
 import { KernelWorker, probeKernel } from '#dsh-grimoire/kernel/worker'
 
 import type { Json, ProgramRequest } from 'arcanist'
@@ -588,6 +593,52 @@ return 3`,
 
   it('probes real isolated kernel confinement for the configured limits', () => {
     expect(probeKernel(64 * 1024 * 1024, 4)).toBeUndefined()
+  })
+
+  it('probes and runs the actual local stdio-isolated executor without bubblewrap', async () => {
+    if (!supportsStdioIsolation()) throw new Error('stdio isolation tests require Linux x86_64')
+    const resolved = resolveKernelSettings({ backend: 'local', isolation: 'stdio' })
+    if (!resolved.ok) throw new Error(resolved.reason)
+    expect(probeKernel(64 * 1024 * 1024, 4, resolved.settings)).toBeUndefined()
+    const worker = new KernelWorker(64 * 1024 * 1024, 4, vi.fn(), undefined, undefined, {
+      settings: resolved.settings,
+    })
+    workers.push(worker)
+    const calls: ProgramRequest[] = []
+    const first = await worker.run(
+      `const kept = 41
+const demo = target("ws:demo")
+const value = await demo.fs.readFile({ path: "README.md" })
+return { kept: kept + 1, value }`,
+      5000,
+      signal(),
+      async (request) => {
+        calls.push(request)
+        return 'stdio-ok'
+      },
+    )
+    expect(first).toEqual({
+      value: { kept: 42, value: 'stdio-ok' },
+      pending: 0,
+      failed: 0,
+    })
+    expect(calls[0]).toMatchObject({
+      target: 'ws:demo',
+      method: 'fs.readFile',
+      args: { path: 'README.md' },
+    })
+    const second = await worker.run('return kept', 5000, signal(), async () => null)
+    expect(second.value).toBe(41)
+    const children = childrenOf(process.pid)
+    expect(
+      children.some(
+        (row) =>
+          row.cmdline.includes('familiar-kernel') &&
+          row.cmdline.includes('--stdio-isolated') &&
+          row.cmdline.includes('--memory-bytes'),
+      ),
+    ).toBe(true)
+    expect(children.some((row) => row.cmdline.includes('bwrap'))).toBe(false)
   })
 
   it('rejects invalid kernel probe limits before launch', () => {

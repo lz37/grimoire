@@ -3,11 +3,36 @@ import { accessSync, constants, readFileSync, realpathSync, statSync } from 'nod
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import {
+  KernelCleanup,
+  KernelSweepError,
+  sweepOrphans,
+  sweepOrphansSync,
+} from '#dsh-grimoire/kernel/cleanup'
+import { ensureKernelStateDirs, kernelCliHome } from '#dsh-grimoire/kernel/instance'
+
+import type { KernelCleanupOutcome, KernelScheduler } from '#dsh-grimoire/kernel/cleanup'
+import type { KernelIsolationKind, KernelSettings } from '#dsh-grimoire/kernel/config'
+import type { KernelIdentity } from '#dsh-grimoire/kernel/instance'
+
+export { KernelSweepError }
+export type { KernelCleanup, KernelCleanupOutcome }
+
 /** Largest NDJSON frame in either direction, excluding its newline. */
 export const MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 
 /** The launch profile whose executor must confirm its own syscall confinement. */
 export const REQUIRE_GUEST_SECCOMP = process.platform === 'linux' && process.arch === 'x64'
+
+/** Exact proof line for the bubblewrap namespace profile on Linux x86_64. */
+export const NAMESPACE_CONFINEMENT_PROOF = Buffer.from(
+  '{"kind":"confined","policy":"linux-x86_64-v1"}',
+)
+
+/** Exact proof line for the dedicated stdio-isolated profile on Linux x86_64. */
+export const STDIO_CONFINEMENT_PROOF = Buffer.from(
+  '{"kind":"confined","policy":"linux-x86_64-stdio-v1","protocol":1,"executor":"0.0.0"}',
+)
 
 export type LibraryResolution =
   | { readonly ok: true; readonly libraries: readonly string[] }
@@ -24,15 +49,41 @@ interface ResolvedRuntime {
  */
 const resolutions = new Map<string, ResolvedRuntime>()
 
-/** How bubblewrap is invoked once the binary and its libraries are resolved. */
+/** An executable plan: local process or attachment to an acquired resource. */
 export interface KernelLaunch {
   readonly command: string
   readonly args: readonly string[]
+  readonly env: Readonly<Record<string, string>>
+  readonly isolation: KernelIsolationKind
+  readonly cleanup?: KernelCleanup
 }
 
 export type IsolationResolution =
   | { readonly ok: true; readonly launch: KernelLaunch }
   | { readonly ok: false; readonly reason: string }
+
+interface ExternalKernelLaunch {
+  readonly command: string
+  readonly env: Readonly<Record<string, string>>
+  readonly isolation: 'stdio'
+  readonly cleanup: KernelCleanup
+}
+
+export type KernelLaunchPlan = KernelLaunch | ExternalKernelLaunch
+
+interface LaunchFailure {
+  readonly ok: false
+  readonly reason: string
+  readonly diagnostic?: string
+}
+
+export type LaunchResolution = { readonly ok: true; readonly launch: KernelLaunch } | LaunchFailure
+
+type LaunchPlanResolution = { readonly ok: true; readonly launch: KernelLaunchPlan } | LaunchFailure
+
+function errorCode(error: unknown): unknown {
+  return typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+}
 
 function isExecutable(file: string): boolean {
   try {
@@ -131,7 +182,7 @@ function sidecarLibraries(binary: string): LibraryResolution | undefined {
   try {
     text = readFileSync(file, 'utf8')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    if (errorCode(error) === 'ENOENT') return undefined
     return { ok: false, reason: `unable to read ${file}: ${describe(error)}` }
   }
   let raw: unknown
@@ -185,6 +236,28 @@ export function bwrapArguments(
   return args
 }
 
+/** Whether this host can run or schedule the stdio-isolated x86_64 executor. */
+export function supportsStdioIsolation(): boolean {
+  return process.platform === 'linux' && process.arch === 'x64'
+}
+
+/** Arguments for the local stdio executor; external workers have no local parent PID. */
+export function stdioArguments(memoryBytes: number): string[] {
+  return [
+    '--stdio-isolated',
+    '--memory-bytes',
+    String(memoryBytes),
+    '--parent-pid',
+    String(process.pid),
+  ]
+}
+
+function externalEnvironment(stateDir: string): Readonly<Record<string, string>> {
+  // Keep CLI state away from the host home while still giving kubectl/docker a
+  // writable config/cache directory; never inherit the process environment.
+  return { HOME: kernelCliHome(stateDir) }
+}
+
 /**
  * Resolve every host precondition synchronously. Anything missing refuses the
  * launch; there is no fallback that runs the executor outside bubblewrap.
@@ -219,6 +292,8 @@ export function resolveIsolation(
       launch: {
         command: cached.command,
         args: bwrapArguments(binary, cached.libraries, memoryBytes),
+        env: {},
+        isolation: 'namespace',
       },
     }
   const libraries = sidecarLibraries(binary) ?? inspectLibraries(binary, searchPath)
@@ -231,8 +306,154 @@ export function resolveIsolation(
     launch: {
       command: runtime.command,
       args: bwrapArguments(binary, runtime.libraries, memoryBytes),
+      env: {},
+      isolation: 'namespace',
     },
   }
+}
+
+function resolveStdioLaunch(memoryBytes: number, moduleUrl: string): IsolationResolution {
+  if (!supportsStdioIsolation())
+    return {
+      ok: false,
+      reason: `Code Mode stdio isolation requires Linux x86_64 (host is ${process.platform}-${process.arch})`,
+    }
+  const binary = resolveKernelBinary(moduleUrl)
+  if (binary === undefined)
+    return {
+      ok: false,
+      reason: `familiar-kernel is missing; expected one of: ${kernelBinaryCandidates(moduleUrl).join(', ')}`,
+    }
+  return {
+    ok: true,
+    launch: {
+      command: binary,
+      args: stdioArguments(memoryBytes),
+      env: {},
+      isolation: 'stdio',
+    },
+  }
+}
+
+function resolveExternalScheduler(
+  backend: KernelScheduler['backend'],
+  stateDir: string | undefined,
+  searchPath: string,
+): KernelScheduler {
+  if (stateDir === undefined)
+    throw new KernelSweepError(
+      `Code Mode ${backend.kind} scheduling requires a kernel state directory`,
+    )
+  const cli = backend.kind === 'docker' ? 'docker' : 'kubectl'
+  const command = findExecutable(cli, searchPath)
+  if (command === undefined)
+    throw new KernelSweepError(
+      `${cli} CLI is not available on PATH for codeMode.backend: ${backend.kind}`,
+    )
+  return { backend, command, env: externalEnvironment(stateDir), stateDir }
+}
+
+/** Resolve the configured local, Docker or Kubernetes executor plan. */
+export function resolveKernelLaunch(
+  settings: KernelSettings,
+  identity: KernelIdentity,
+  memoryBytes: number,
+  moduleUrl: string = import.meta.url,
+  searchPath: string = process.env.PATH ?? '',
+): LaunchPlanResolution {
+  const backend = settings.backend
+  if (backend.kind === 'local') {
+    if (settings.isolation === 'stdio') return resolveStdioLaunch(memoryBytes, moduleUrl)
+    return resolveIsolation(memoryBytes, moduleUrl, searchPath)
+  }
+  if (!supportsStdioIsolation())
+    return {
+      ok: false,
+      reason: `Code Mode stdio isolation requires Linux x86_64 (host is ${process.platform}-${process.arch})`,
+    }
+  if (identity.deployment !== backend.deployment)
+    return {
+      ok: false,
+      reason: 'Code Mode kernel identity does not match the configured deployment',
+    }
+  let scheduler: KernelScheduler
+  try {
+    scheduler = resolveExternalScheduler(backend, settings.stateDir, searchPath)
+  } catch (error) {
+    if (!(error instanceof KernelSweepError)) throw error
+    return { ok: false, reason: error.message }
+  }
+  return {
+    ok: true,
+    launch: {
+      command: scheduler.command,
+      env: scheduler.env,
+      isolation: 'stdio',
+      cleanup: new KernelCleanup(scheduler, identity, memoryBytes),
+    },
+  }
+}
+
+export async function acquireKernelLaunch(
+  launch: KernelLaunchPlan,
+  timeoutMs: number,
+): Promise<LaunchResolution> {
+  if ('args' in launch) return { ok: true, launch }
+  const acquired = await launch.cleanup.acquire(timeoutMs)
+  return acquired.ok ? { ok: true, launch: { ...launch, args: acquired.args } } : acquired
+}
+
+export function acquireKernelLaunchSync(
+  launch: KernelLaunchPlan,
+  timeoutMs: number,
+): LaunchResolution {
+  if ('args' in launch) return { ok: true, launch }
+  const acquired = launch.cleanup.acquireSync(timeoutMs)
+  return acquired.ok ? { ok: true, launch: { ...launch, args: acquired.args } } : acquired
+}
+
+export function confirmKernelCleanup(cleanup: KernelCleanup): Promise<KernelCleanupOutcome> {
+  return cleanup.confirm()
+}
+
+export function confirmKernelCleanupSync(cleanup: KernelCleanup): KernelCleanupOutcome {
+  return cleanup.confirmSync()
+}
+
+function prepareSweep(settings: KernelSettings, searchPath: string): KernelScheduler | undefined {
+  if (settings.backend.kind === 'local') return undefined
+  const scheduler = resolveExternalScheduler(settings.backend, settings.stateDir, searchPath)
+  try {
+    ensureKernelStateDirs(scheduler.stateDir)
+  } catch (error) {
+    throw new KernelSweepError(
+      'unable to prepare kernel reconciliation',
+      describe(error).slice(-4096),
+    )
+  }
+  return scheduler
+}
+
+/** Remove only resources owned by dead instances on this scheduling endpoint. */
+export async function sweepKernelResources(
+  settings: KernelSettings,
+  deadInstances: ReadonlySet<string>,
+  searchPath: string = process.env.PATH ?? '',
+): Promise<void> {
+  if (deadInstances.size === 0) return
+  const scheduler = prepareSweep(settings, searchPath)
+  if (scheduler !== undefined) await sweepOrphans(scheduler, deadInstances)
+}
+
+/** Synchronous counterpart used before startup can probe and publish Code Mode. */
+export function sweepKernelResourcesSync(
+  settings: KernelSettings,
+  deadInstances: ReadonlySet<string>,
+  searchPath: string = process.env.PATH ?? '',
+): void {
+  if (deadInstances.size === 0) return
+  const scheduler = prepareSweep(settings, searchPath)
+  if (scheduler !== undefined) sweepOrphansSync(scheduler, deadInstances)
 }
 
 function describe(error: unknown): string {

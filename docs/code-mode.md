@@ -1,6 +1,6 @@
 # Code mode
 
-One tool: `code_mode`. It runs one async TypeScript function body in an isolated sandbox Kernel owned by the calling Agent. The sandbox is a separate restricted process on the Linux dsh host; it is not a Grimoire target and has no host filesystem, environment, process, module, or network access. Every file, search, MCP, LSP, and shell operation goes through an explicit target receiver and the same Arcanist authorization, budgets, cancellation, call records, and receipts as a direct tool call.
+`code_mode` runs one async TypeScript function body in a Kernel owned by the calling Agent. The Kernel is an isolated process, optionally in a dedicated container or Pod. It is not a Grimoire target. Guest code has no direct filesystem, environment, process, module, or network access. Every file, search, MCP, LSP, and shell operation goes through an explicit target receiver and the same Arcanist authorization, budgets, cancellation, call records, and receipts as a direct tool call.
 
 ## Arguments
 
@@ -173,7 +173,9 @@ A queued request counts against the round budget and is not dispatched after the
 
 ## Host configuration and requirements
 
-Code Mode requires Linux and a working bubblewrap (`bwrap`) sandbox on the dsh host, not on the nodes. Set `codeMode.enabled` in the trusted host configuration:
+The native Linux controller defaults to a local process isolated with bubblewrap (`namespace`). The x86_64 Linux OCI controller defaults to `stdio`: its executor applies a syscall allowlist before reading guest code. Neither local mode needs a container engine. The operator can instead [schedule Kernels with Docker or Kubernetes](development/packaging.md#code-mode-backend-and-isolation). The controller needs the chosen CLI and access to that endpoint; the guest receives neither. No backend falls back to a different isolation mode. Kernel state storage must support `flock` to distinguish a live controller from a crashed one.
+
+Set `codeMode.enabled` in the trusted host configuration:
 
 - `auto` (default): start an isolated executor once at plugin startup, without running a user script. If it cannot initialize, log the reason and omit `code_mode` and its instructions for all Agents. Direct tools, `transfer`, Shell and `targetcall` remain available.
 - `true`: require the same check to succeed. Failure stops the Grimoire host plugin before it registers tools or accepts nodes. The packaged controller exits before any model request. A separate dsh installation controls its own startup policy and may keep running without the plugin.

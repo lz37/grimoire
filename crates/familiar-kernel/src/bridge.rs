@@ -188,6 +188,10 @@ impl<'js> Bridge<'js> {
       .is_empty()
   }
 
+  pub(crate) fn write_proof(&self, proof: &[u8]) -> io::Result<()> {
+    self.output.borrow_mut().write_raw(proof)
+  }
+
   pub(crate) fn take_fault(&self) -> Option<io::Error> {
     self.fault.take()
   }

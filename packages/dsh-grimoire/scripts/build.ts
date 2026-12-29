@@ -5,8 +5,6 @@ import { fileURLToPath } from 'node:url'
 
 import { build } from 'esbuild'
 
-import { inspectLibraries } from '../src/kernel/platform.ts'
-
 import type { Dirent } from 'node:fs'
 
 import type { BuildOptions } from 'esbuild'
@@ -109,6 +107,8 @@ if (!CLIENT_ONLY && process.platform === 'linux') {
   }
   const source = supplied ?? path.join(repository, 'target', 'debug', 'familiar-kernel')
   const destination = path.join(PACKAGE_ROOT, 'lib', 'kernel', 'familiar-kernel')
+  // Platform helpers use package imports that resolve to buildHost's output.
+  const { inspectLibraries } = await import('#dsh-grimoire/kernel/platform')
   const libraries = inspectLibraries(source, process.env.PATH ?? '')
   if (!libraries.ok) throw new Error(libraries.reason)
   await mkdir(path.dirname(destination), { recursive: true })

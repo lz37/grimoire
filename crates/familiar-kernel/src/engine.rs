@@ -23,6 +23,33 @@ pub(crate) fn serve(
   input: Reader,
   output: Writer,
 ) -> Result<(), Box<dyn std::error::Error>> {
+  serve_inner(memory, methods, concurrency, input, output, None)
+}
+
+#[cfg(all(
+  target_os = "linux",
+  target_arch = "x86_64",
+  target_pointer_width = "64"
+))]
+pub(crate) fn serve_stdio(
+  memory: usize,
+  methods: Methods,
+  concurrency: usize,
+  input: Reader,
+  output: Writer,
+  proof: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+  serve_inner(memory, methods, concurrency, input, output, Some(proof))
+}
+
+fn serve_inner(
+  memory: usize,
+  methods: Methods,
+  concurrency: usize,
+  input: Reader,
+  output: Writer,
+  proof: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
   if concurrency == 0 {
     return Err(invalid("concurrency must be positive").into());
   }
@@ -48,6 +75,11 @@ pub(crate) fn serve(
     )?;
     let reactions = Reactions::new(&ctx, Rc::clone(&limits))?;
     let _hook = reactions.attach();
+    // Readiness is confirmed only after the guest VM, SDK, and reaction
+    // tracking are fully installed, and before any cell source is admitted.
+    if let Some(proof) = proof {
+      bridge.write_proof(proof.as_bytes())?;
+    }
     let mut kernel = Kernel {
       ctx,
       bridge,

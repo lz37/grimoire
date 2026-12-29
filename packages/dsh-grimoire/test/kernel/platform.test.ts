@@ -7,6 +7,8 @@ import { pathToFileURL } from 'node:url'
 
 import { describe, expect, it } from 'vitest'
 
+import { resolveKernelSettings } from '#dsh-grimoire/kernel/config'
+import { createKernelIdentity } from '#dsh-grimoire/kernel/instance'
 import {
   bwrapArguments,
   findExecutable,
@@ -14,6 +16,8 @@ import {
   kernelBinaryCandidates,
   MAX_MESSAGE_BYTES,
   resolveIsolation,
+  resolveKernelLaunch,
+  supportsStdioIsolation,
 } from '#dsh-grimoire/kernel/platform'
 
 function resolved(memoryBytes: number, moduleUrl?: string, searchPath?: string) {
@@ -174,5 +178,89 @@ describe('Kernel isolation platform', () => {
 
   it('bounds every frame to 16 MiB excluding the newline', () => {
     expect(MAX_MESSAGE_BYTES).toBe(16 * 1024 * 1024)
+  })
+
+  it('resolves the dedicated local stdio executor without bubblewrap', () => {
+    if (!supportsStdioIsolation()) return
+    const settings = resolveKernelSettings({ backend: 'local', isolation: 'stdio' })
+    if (!settings.ok) throw new Error(settings.reason)
+    const identity = createKernelIdentity({ owner: 'agent', generation: 1 })
+    const launch = resolveKernelLaunch(
+      settings.settings,
+      identity,
+      64 * 1024 * 1024,
+      import.meta.url,
+      '',
+    )
+    if (!launch.ok) throw new Error(launch.reason)
+    if (!('args' in launch.launch)) throw new Error('local executor unexpectedly needs acquisition')
+    expect(launch.launch.command).toBe(kernelBinaryCandidates(import.meta.url)[1])
+    expect(launch.launch.args).toEqual([
+      '--stdio-isolated',
+      '--memory-bytes',
+      String(64 * 1024 * 1024),
+      '--parent-pid',
+      String(process.pid),
+    ])
+    expect(launch.launch.env).toEqual({})
+    expect(launch.launch.isolation).toBe('stdio')
+    expect(launch.launch.cleanup).toBeUndefined()
+  })
+
+  it('refuses external scheduling when the configured CLI is unavailable', () => {
+    const docker = resolveKernelSettings(
+      {
+        backend: 'docker',
+        deployment: 'lab-1',
+        docker: { host: 'unix:///run/user/1000/docker.sock', image: 'grimoire-kernel:lab' },
+      },
+      { stateDir: '/tmp/grimoire-kernels-test' },
+    )
+    if (!docker.ok) throw new Error(docker.reason)
+    const dockerLaunch = resolveKernelLaunch(
+      docker.settings,
+      createKernelIdentity({
+        owner: 'agent',
+        generation: 1,
+        deployment: 'lab-1',
+        instanceId: 'a'.repeat(32),
+      }),
+      64 * 1024 * 1024,
+      import.meta.url,
+      '',
+    )
+    expect(dockerLaunch.ok).toBe(false)
+    if (dockerLaunch.ok) throw new Error('unexpected docker launch')
+    expect(dockerLaunch.reason).toMatch(/docker CLI/u)
+
+    const kubernetes = resolveKernelSettings(
+      {
+        backend: 'kubernetes',
+        deployment: 'lab-1',
+        kubernetes: {
+          kubeconfig: '/run/user/1000/kubeconfig',
+          context: 'lab',
+          namespace: 'grimoire',
+          image: 'grimoire-kernel:lab',
+        },
+      },
+      { stateDir: '/tmp/grimoire-kernels-test' },
+    )
+    if (!kubernetes.ok) throw new Error(kubernetes.reason)
+    const kubernetesLaunch = resolveKernelLaunch(
+      kubernetes.settings,
+      createKernelIdentity({
+        owner: 'agent',
+        generation: 1,
+        deployment: 'lab-1',
+        instanceId: 'b'.repeat(32),
+      }),
+      64 * 1024 * 1024,
+      import.meta.url,
+      '',
+    )
+    expect(kubernetesLaunch.ok).toBe(false)
+    if (kubernetesLaunch.ok) throw new Error('unexpected kubernetes launch')
+    expect(kubernetesLaunch.reason).toMatch(/kubectl CLI/u)
   })
 })

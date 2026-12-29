@@ -3,6 +3,13 @@ import { describeError, MAX_PROGRAM_BYTES } from 'sigil'
 
 import { dispatchEvent } from '#dsh-grimoire/host/dispatch-events'
 import { programBudget } from '#dsh-grimoire/kernel/budget'
+import { DEFAULT_KERNEL_SETTINGS } from '#dsh-grimoire/kernel/config'
+import {
+  createInstanceLease,
+  createKernelIdentity,
+  schedulingScope,
+  takeKernelLoss,
+} from '#dsh-grimoire/kernel/instance'
 import { RunOutput } from '#dsh-grimoire/kernel/receipts'
 import { KernelWorker } from '#dsh-grimoire/kernel/worker'
 import { renderSchema } from '#dsh-grimoire/mcp/schema'
@@ -10,6 +17,8 @@ import { PROGRAM_INLINE_BYTES } from '#dsh-grimoire/result/index'
 
 import type { Arcanist, CallContext, CodeModeInput, Produced } from 'arcanist'
 
+import type { KernelSettings } from '#dsh-grimoire/kernel/config'
+import type { KernelInstanceLease } from '#dsh-grimoire/kernel/instance'
 import type { KernelReply } from '#dsh-grimoire/kernel/worker'
 import type { HostResultProvider } from '#dsh-grimoire/result/index'
 
@@ -28,6 +37,23 @@ interface Submission {
   readonly cancel: AbortController
   readonly grant?: () => void
   readonly complete: (output: Produced) => void
+}
+
+interface Retirement {
+  readonly worker: KernelWorker
+  pending?: Promise<boolean>
+}
+
+async function waitForRetirement(work: Promise<boolean>, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return false
+  const stopped = Promise.withResolvers<boolean>()
+  const stop = () => stopped.resolve(false)
+  signal.addEventListener('abort', stop, { once: true })
+  try {
+    return await Promise.race([work, stopped.promise])
+  } finally {
+    signal.removeEventListener('abort', stop)
+  }
 }
 
 interface Kernel {
@@ -53,11 +79,15 @@ const stateLost = (why: string) => refused('code_mode_state_lost', why)
 /** Reserve the worker's full limit until exit. Never evict active or queued work. */
 export class KernelPool {
   readonly #sessions = new Map<string, Kernel>()
-  readonly #retiring = new Set<Promise<void>>()
+  readonly #retiring = new Map<string, Retirement>()
   readonly #loss = new Map<string, string>()
   readonly #limits: KernelLimits
   readonly #core: Arcanist
   readonly #provider?: HostResultProvider
+  readonly #settings: KernelSettings
+  #lease?: KernelInstanceLease
+  #instanceId = 'local'
+  #generation = 0
   #clock = 0
   #disposed = false
 
@@ -65,15 +95,27 @@ export class KernelPool {
     core: Arcanist,
     limits: KernelLimits = DEFAULT_KERNEL_LIMITS,
     provider?: HostResultProvider,
+    settings: KernelSettings = DEFAULT_KERNEL_SETTINGS,
   ) {
     this.#core = core
     this.#limits = limits
     this.#provider = provider
+    this.#settings = settings
+    const { stateDir, backend } = settings
+    if (stateDir && (process.platform === 'linux' || backend.kind !== 'local')) {
+      this.#lease = createInstanceLease(
+        backend.kind === 'local' ? 'local' : backend.deployment,
+        stateDir,
+        schedulingScope(backend),
+      )
+      this.#instanceId = this.#lease.instanceId
+    }
   }
 
   /** Claimed only by the owner's next accepted pre-step, never by a tool call. */
   takeNotice(owner: string): string | undefined {
-    const reason = this.#loss.get(owner)
+    const restored = this.#settings.stateDir && takeKernelLoss(this.#settings.stateDir, owner)
+    const reason = this.#loss.get(owner) ?? (restored ? 'controller restarted' : undefined)
     if (!reason) return undefined
     this.#loss.delete(owner)
     return `Code Mode kernel lost (${reason}). Its variables, functions and file observations are gone. Registered jobs and stored results remain available. Inspect them before continuing; do not replay side effects.`
@@ -164,38 +206,53 @@ export class KernelPool {
 
   async #admit(slot: Kernel, item: Submission): Promise<Produced | undefined> {
     const { memoryMiB, totalMiB, concurrency } = this.#limits
-    while (true) {
-      if (this.#disposed || item.cancel.signal.aborted || this.#sessions.get(slot.owner) !== slot)
-        return refused(
-          item.cancel.signal.reason === 'timeout' ? 'timeout' : 'cancelled',
-          'Stopped before startup.',
-        )
-      if (performance.now() >= item.deadline) return refused('timeout', 'Expired before startup.')
-      let count = this.#retiring.size
-      let oldest: Kernel | undefined
-      for (const other of this.#sessions.values()) {
-        if (!other.worker) continue
-        count++
-        if (!other.active && !other.queue.size && (!oldest || other.lastUsed < oldest.lastUsed))
-          oldest = other
-      }
-      if ((count + 1) * memoryMiB <= totalMiB) break
+    const { signal } = item.cancel
+    if (this.#disposed || signal.aborted || this.#sessions.get(slot.owner) !== slot)
+      return refused(
+        signal.reason === 'timeout' ? 'timeout' : 'cancelled',
+        'Stopped before startup.',
+      )
+    if (performance.now() >= item.deadline) return refused('timeout', 'Expired before startup.')
+    const retiring = this.#retiring.get(slot.owner)
+    if (retiring) {
+      const released = await waitForRetirement(this.#retire(slot.owner, retiring), signal)
+      if (!released && !signal.aborted)
+        return refused('overloaded', 'Previous executor removal is not confirmed.')
+      // Another owner can take a released slot before this continuation runs.
+      return this.#admit(slot, item)
+    }
+    let count = this.#retiring.size
+    let oldest: Kernel | undefined
+    for (const other of this.#sessions.values()) {
+      if (!other.worker) continue
+      count++
+      if (!other.active && !other.queue.size && (!oldest || other.lastUsed < oldest.lastUsed))
+        oldest = other
+    }
+    if ((count + 1) * memoryMiB > totalMiB) {
       if (!this.#retiring.size) {
         if (!oldest || memoryMiB > totalMiB)
           return refused('overloaded', 'All available kernel memory is busy.')
         this.#lose(oldest, 'memory pressure')
       }
       // Killing is asynchronous. Charge the reservation until the process has exited.
-      const stopped = Promise.withResolvers<void>()
-      const stop = () => stopped.resolve()
-      item.cancel.signal.addEventListener('abort', stop, { once: true })
-      // oxlint-disable-next-line no-await-in-loop -- Recheck capacity and cancellation before charging the next reservation.
-      await Promise.race([...this.#retiring, stopped.promise])
-      item.cancel.signal.removeEventListener('abort', stop)
+      const retirements = Array.from(this.#retiring, ([id, entry]) => this.#retire(id, entry))
+      const available = await waitForRetirement(Promise.race(retirements), signal)
+      if (!available && !signal.aborted)
+        return refused('overloaded', 'Executor retirement is not confirmed.')
+      return this.#admit(slot, item)
     }
     const sdk = new ProgramSession(this.#core, {
       renderMcpSdk: (server, tool) => renderSchema(server, tool, 'member'),
     })
+    const backend = this.#settings.backend
+    const identity = createKernelIdentity({
+      owner: slot.owner,
+      generation: ++this.#generation,
+      deployment: backend.kind === 'local' ? 'local' : backend.deployment,
+      instanceId: this.#instanceId,
+    })
+    if (!slot.isolated) this.#lease?.track(slot.owner)
     const worker = new KernelWorker(
       memoryMiB * 1024 ** 2,
       concurrency,
@@ -203,6 +260,8 @@ export class KernelPool {
         if (slot.worker === worker && !slot.active) this.#lose(slot, why)
       },
       (handles) => sdk.release(handles),
+      undefined,
+      { settings: this.#settings, identity },
     )
     slot.worker = worker
     slot.sdk = sdk
@@ -295,10 +354,22 @@ export class KernelPool {
     slot.worker = undefined
     slot.sdk = undefined
     if (!worker) return
-    const terminated = worker.terminated
-    this.#retiring.add(terminated)
-    void terminated.then(() => this.#retiring.delete(terminated))
+    const retirement: Retirement = { worker }
+    this.#retiring.set(slot.owner, retirement)
+    void this.#retire(slot.owner, retirement, worker.terminated)
     worker.close()
+    if (!slot.isolated) this.#lease?.forget(slot.owner)
+  }
+
+  /** An uncertain removal keeps its reservation. A later admission can reconcile
+   * that same immutable resource; concurrent waiters share a single check. */
+  #retire(owner: string, entry: Retirement, first?: Promise<boolean>): Promise<boolean> {
+    entry.pending ??= (first ?? entry.worker.reconcile()).then((released) => {
+      if (released) this.#retiring.delete(owner)
+      else entry.pending = undefined
+      return released
+    })
+    return entry.pending
   }
 
   #lose(slot: Kernel, reason: string): void {
@@ -323,5 +394,14 @@ export class KernelPool {
     this.#disposed = true
     for (const owner of this.#sessions.keys()) this.remove(owner)
     this.#loss.clear()
+    const lease = this.#lease
+    if (lease !== undefined) {
+      this.#lease = undefined
+      if (!this.#retiring.size) lease.release()
+      else
+        void Promise.all(
+          Array.from(this.#retiring, ([owner, entry]) => this.#retire(owner, entry)),
+        ).then((results) => (results.every(Boolean) ? lease.release() : lease.abandon()))
+    }
   }
 }
