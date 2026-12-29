@@ -30,14 +30,32 @@ weaved=$(nix build --no-link --print-out-paths --no-update-lock-file --option ac
   "path:$candidate#packages.x86_64-linux.weaved")
 controller=$(nix build --no-link --print-out-paths --no-update-lock-file --option accept-flake-config true \
   "path:$candidate#packages.x86_64-linux.grimoire-controller")
-image=$(nix build --no-link --print-out-paths --no-update-lock-file --option accept-flake-config true \
-  "path:$candidate#packages.x86_64-linux.grimoire-image")
+
+products_file="$repo_root/scripts/ci/products.json"
+[[ -f "$products_file" ]] || {
+  echo "missing product catalog: $products_file" >&2
+  exit 1
+}
+command -v jq >/dev/null 2>&1 || {
+  echo "jq is required to read $products_file" >&2
+  exit 1
+}
+image_checks=()
+while IFS=$'\t' read -r image_name image_attr; do
+  image_output=$(nix build --no-link --print-out-paths --no-update-lock-file \
+    --option accept-flake-config true "path:$candidate#packages.x86_64-linux.${image_attr}")
+  image_checks+=(--product "${image_name}=${image_output}")
+done < <(jq -er '.images | to_entries[] | [.key, .value] | @tsv' "$products_file")
+[[ ${#image_checks[@]} -gt 0 ]] || {
+  echo "no image products in $products_file" >&2
+  exit 1
+}
 
 echo "[ci] artifact assertions"
 bash "$repo_root/scripts/ci/check-artifacts.sh" \
   --weaved "$weaved" \
   --controller "$controller" \
-  --image "$image"
+  "${image_checks[@]}"
 
 echo "[ci] Nix CI checks (includes nixosModules.weaved and image exporter checks)"
 nix build --no-link --print-out-paths --no-update-lock-file --option accept-flake-config true \
