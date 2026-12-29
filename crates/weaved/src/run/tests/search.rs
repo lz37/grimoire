@@ -1,4 +1,7 @@
+use std::path::Path;
+
 use super::*;
+use crate::fs::path;
 
 /// The served matching lines of a `content` answer.
 fn lines(result: &SearchGrepResult) -> &[sigil_protocol::rpc::search::SearchLineMatch] {
@@ -42,24 +45,27 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
   std::fs::write(root.join(".gitignore"), "ignored/\n").expect("write ignore file");
 
   let canonical = std::fs::canonicalize(&root).expect("canonical root");
-  let served = canonical.to_string_lossy().into_owned();
+  let served = path::display(&canonical);
   let name = canonical
     .file_name()
     .expect("basename")
     .to_string_lossy()
     .into_owned();
-  let crlf = canonical.join("crlf.txt").to_string_lossy().into_owned();
+  let crlf = path::display(&canonical.join("crlf.txt"));
   let config = config_for(address);
 
   let server = tokio::spawn(async move {
     let mut socket = handshake(&listener, &node_id).await;
-    let relative = |path: &str| {
-      path
+    let relative = |shown: &str| {
+      Path::new(shown)
         .strip_prefix(&served)
-        .unwrap_or_else(|| panic!("{path} must be below {served}"))
-        .trim_start_matches('/')
-        .to_string()
+        .unwrap_or_else(|_| panic!("{shown} must be below {served}"))
+        .to_str()
+        .expect("UTF-8 fixture name")
+        .replace(std::path::MAIN_SEPARATOR, "/")
     };
+    let src_c = format!("src{}c.rs", std::path::MAIN_SEPARATOR);
+    let src_deep_d = ["src", "deep", "d.rs"].join(std::path::MAIN_SEPARATOR_STR);
 
     let opened = workspace_call(
       &mut socket,
@@ -128,9 +134,9 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
       scoped
         .matches
         .iter()
-        .map(|entry| entry.path.clone())
+        .map(|entry| entry.path.as_str())
         .collect::<Vec<_>>(),
-      ["src/c.rs", "src/deep/d.rs"]
+      [src_c.as_str(), src_deep_d.as_str()]
     );
     assert_eq!(scoped.workspace.as_deref(), Some(name.as_str()));
 
@@ -236,18 +242,18 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
     assert_eq!(
       counts(&counted)
         .iter()
-        .map(|row| (row.path.clone(), row.count))
+        .map(|row| (row.path.as_str(), row.count))
         .collect::<Vec<_>>(),
       [
-        ("a.rs".to_string(), 1),
-        ("crlf.txt".to_string(), 1),
-        ("src/c.rs".to_string(), 1),
-        ("src/deep/d.rs".to_string(), 1),
+        ("a.rs", 1),
+        ("crlf.txt", 1),
+        (src_c.as_str(), 1),
+        (src_deep_d.as_str(), 1),
       ]
     );
     assert_eq!(
       counted.page.text,
-      "1:- a.rs: 1\n2:- crlf.txt: 1\n3:- src/c.rs: 1\n4:- src/deep/d.rs: 1"
+      format!("1:- a.rs: 1\n2:- crlf.txt: 1\n3:- {src_c}: 1\n4:- {src_deep_d}: 1")
     );
 
     // The default page is bounded by folded lines, and the continuation is the
@@ -286,9 +292,9 @@ async fn searches_walk_a_real_tree_for_both_roots_and_budgets() {
     assert_eq!(
       lines(&next)
         .iter()
-        .map(|hit| hit.path.clone())
+        .map(|hit| hit.path.as_str())
         .collect::<Vec<_>>(),
-      ["src/c.rs", "src/deep/d.rs"]
+      [src_c.as_str(), src_deep_d.as_str()]
     );
     assert_eq!(next.page.next_selector, None);
     // A page past the end is empty and still counts the whole document.

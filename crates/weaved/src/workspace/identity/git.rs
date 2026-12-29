@@ -315,7 +315,7 @@ mod portable {
     if !metadata.file_type().is_file() || metadata.len() > limit as u64 {
       return None;
     }
-    let mut file = OpenOptions::new().read(true).open(path).ok()?;
+    let file = OpenOptions::new().read(true).open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > limit as u64 {
       return None;

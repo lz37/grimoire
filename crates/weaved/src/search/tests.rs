@@ -85,32 +85,39 @@ fn counts(result: &SearchGrepResult) -> &[SearchFileCount] {
   }
 }
 
+/// Compare fixtures in their portable spelling only after checking that the
+/// actual absolute response is below the requested root by path components.
+fn fixture_relative(root: &str, shown: &str) -> String {
+  let relative = Path::new(shown)
+    .strip_prefix(root)
+    .expect("the absolute match is below the root")
+    .to_string_lossy();
+  #[cfg(windows)]
+  {
+    relative.replace('\\', "/")
+  }
+  #[cfg(not(windows))]
+  {
+    relative.into_owned()
+  }
+}
+
 fn glob_paths(root: &Path, result: &SearchGlobResult) -> Vec<String> {
+  let root = path::display(root);
   result
     .matches
     .iter()
-    .map(|entry| {
-      entry
-        .path
-        .strip_prefix(&path::display(root))
-        .expect("a match is below the root")
-        .trim_start_matches('/')
-        .to_string()
-    })
+    .map(|entry| fixture_relative(&root, &entry.path))
     .collect()
 }
 
 fn grep_paths(root: &Path, result: &SearchGrepResult) -> Vec<(String, u64, String)> {
+  let root = path::display(root);
   lines(result)
     .iter()
     .map(|entry| {
       (
-        entry
-          .path
-          .strip_prefix(&path::display(root))
-          .expect("a match is below the root")
-          .trim_start_matches('/')
-          .to_string(),
+        fixture_relative(&root, &entry.path),
         entry.line,
         entry.text.clone(),
       )

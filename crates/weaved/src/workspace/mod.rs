@@ -1625,6 +1625,8 @@ fn relative(name: &str, root: &str, raw: &str) -> Result<PathBuf, ProtocolError>
       }),
     ));
   }
+  #[cfg(windows)]
+  path::validate_windows_components(raw)?;
   let mut nested = PathBuf::new();
   for component in Path::new(raw).components() {
     match component {

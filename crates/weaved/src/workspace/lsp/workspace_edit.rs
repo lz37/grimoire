@@ -296,7 +296,7 @@ fn text_edits(server: &str, uri: &str, value: &Value) -> Result<Vec<TextEdit>, P
 
 /// The target-native path one `file:` URI names.
 fn uri_path(server: &str, uri: &str) -> Result<PathBuf, ProtocolError> {
-  url::Url::parse(uri)
+  let path = url::Url::parse(uri)
     .ok()
     .and_then(|url| url.to_file_path().ok())
     .ok_or_else(|| {
@@ -304,7 +304,19 @@ fn uri_path(server: &str, uri: &str) -> Result<PathBuf, ProtocolError> {
         server,
         format!("{uri} is not a file URI this node can address"),
       )
-    })
+    })?;
+  #[cfg(windows)]
+  {
+    let text = path.to_str().ok_or_else(|| {
+      invalid(
+        server,
+        format!("{uri} does not name a Unicode Windows path"),
+      )
+    })?;
+    crate::fs::path::validate_windows_components(text)
+      .map_err(|error| invalid(server, error.message))?;
+  }
+  Ok(path)
 }
 
 /// The one workspace a `WorkspaceEdit` may name.

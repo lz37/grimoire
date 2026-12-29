@@ -1,17 +1,18 @@
 //! Target-native path handling: what weaved accepts, how it canonicalizes, and
 //! what it refuses before a file is opened.
 //!
-//! The tail of a path is opaque: nothing here percent-decodes, normalizes
-//! Unicode, or rewrites `..`. Validation only rejects strings the target cannot
-//! name at all, and `canonicalize` lets the OS resolve the rest (following
-//! symlinks), so every operation reports the path it actually touched. There is
-//! no read/write policy above this: a valid path is a path the node operates on.
+//! Nothing here percent-decodes, normalizes Unicode, or rewrites `..`.
+//! Validation rules out non-file namespaces and ambiguous spellings;
+//! `canonicalize` lets the OS resolve the rest, including links.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::shared::REASON_IO_ERROR;
+
+#[cfg(windows)]
+mod windows;
 
 /// `data.reason` for a path that does not exist on the target.
 pub const REASON_NOT_FOUND: &str = "not_found";
@@ -58,16 +59,24 @@ pub fn validate(raw: &str) -> Result<PathBuf, ProtocolError> {
   if raw.contains('\0') {
     return reject("path contains a NUL byte".to_string());
   }
-  // The extended-length prefix bypasses Win32 path validation; it must never
-  // reach the filesystem.
+  #[cfg(windows)]
+  validate_windows_components(raw)?;
+  #[cfg(not(windows))]
   if raw.starts_with(r"\\?\") || raw.starts_with("//?/") {
     return reject("the \\\\?\\ long-path prefix is not supported".to_string());
   }
-  let path = PathBuf::from(raw);
+  let path = Path::new(raw);
   if !path.is_absolute() {
     return reject(format!("not an absolute target path: {raw}"));
   }
-  Ok(path)
+  Ok(path.to_path_buf())
+}
+
+/// The file namespace and component checks shared by absolute and workspace
+/// paths. Apply this to a workspace-relative value before joining components.
+#[cfg(windows)]
+pub(crate) fn validate_windows_components(raw: &str) -> Result<(), ProtocolError> {
+  windows::validate_components(raw)
 }
 
 /// True when the failure simply means "nothing at that path".
@@ -119,37 +128,18 @@ fn kind_name(kind: std::io::ErrorKind) -> &'static str {
 
 /// Component-wise containment: `path` is `root` or lies below it.
 ///
-/// Neither side is canonicalized here. Callers pass paths they have already
-/// resolved, so the comparison is the target's own: `/work/proj2` is not inside
-/// `/work/proj`, and on Windows the comparison folds ASCII case like the
-/// filesystem does.
+/// Neither side is canonicalized here. Callers pass already resolved paths to
+/// avoid treating a different case-sensitive directory as the same root.
 pub(crate) fn contains(root: &Path, path: &Path) -> bool {
-  within(path, root)
-}
-
-/// Component-wise containment: `canonical` is `root` or lies below it.
-fn within(canonical: &Path, root: &Path) -> bool {
-  let mut path = canonical.components();
-  for root_component in root.components() {
-    match path.next() {
-      Some(component) if same_component(component, root_component) => {}
-      _ => return false,
-    }
-  }
-  true
+  relative(path, root).is_some()
 }
 
 #[cfg(windows)]
-fn same_component(left: Component<'_>, right: Component<'_>) -> bool {
-  left
-    .as_os_str()
-    .to_string_lossy()
-    .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
-}
+use windows::relative;
 
 #[cfg(not(windows))]
-fn same_component(left: Component<'_>, right: Component<'_>) -> bool {
-  left == right
+fn relative<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+  path.strip_prefix(root).ok()
 }
 
 /// The target-native spelling of a path for the wire.
@@ -157,14 +147,14 @@ fn same_component(left: Component<'_>, right: Component<'_>) -> bool {
 /// `std::fs::canonicalize` returns a verbatim path on Windows; the model never
 /// sent one and cannot use one, so the prefix is removed here.
 pub fn display(path: &Path) -> String {
-  let text = path.to_string_lossy().into_owned();
+  let text = path.to_string_lossy();
   #[cfg(windows)]
   {
-    strip_verbatim(&text)
+    strip_verbatim(text)
   }
   #[cfg(not(windows))]
   {
-    text
+    text.into_owned()
   }
 }
 
@@ -182,85 +172,49 @@ pub fn model(path: &Path, root: Option<&Path>) -> String {
   let Some(root) = root else {
     return display(path);
   };
-  let relative = path.strip_prefix(root).ok();
-  #[cfg(windows)]
-  let relative = relative.or_else(|| relative_across_windows_prefixes(path, root));
-  match relative {
+  match relative(path, root) {
     Some(relative) if relative.as_os_str().is_empty() => ".".to_string(),
     Some(relative) => display(relative),
     None => display(path),
   }
 }
 
-// A file URI can use an ordinary prefix for the same drive or share that a
-// canonical workspace root names with a verbatim prefix. Compare only the
-// aliases here; do not re-spell or resolve either path used for I/O.
-#[cfg(windows)]
-fn relative_across_windows_prefixes<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
-  use std::path::{Component, Prefix};
-
-  let mut path = path.components();
-  let mut root = root.components();
-  let (Some(Component::Prefix(path_prefix)), Some(Component::Prefix(root_prefix))) =
-    (path.next(), root.next())
-  else {
-    return None;
-  };
-  match (path_prefix.kind(), root_prefix.kind()) {
-    (Prefix::Disk(a), Prefix::VerbatimDisk(b)) | (Prefix::VerbatimDisk(a), Prefix::Disk(b))
-      if a == b =>
-    {
-      if path.next() != Some(Component::RootDir) || root.next() != Some(Component::RootDir) {
-        return None;
-      }
-    }
-    (Prefix::UNC(a, s), Prefix::VerbatimUNC(b, t))
-    | (Prefix::VerbatimUNC(a, s), Prefix::UNC(b, t))
-      if a == b && s == t =>
-    {
-      // The share itself also names a root without a trailing separator.
-      if path.clone().next() == Some(Component::RootDir) {
-        path.next();
-      }
-      if root.clone().next() == Some(Component::RootDir) {
-        root.next();
-      }
-    }
-    _ => return None,
-  }
-  root
-    .all(|component| path.next() == Some(component))
-    .then(|| path.as_path())
-}
-
 #[cfg(any(windows, test))]
-fn strip_verbatim(text: &str) -> String {
+fn strip_verbatim(text: std::borrow::Cow<'_, str>) -> String {
   if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
     return format!(r"\\{rest}");
   }
-  if let Some(rest) = text.strip_prefix(r"\\?\") {
+  if let Some(rest) = text.strip_prefix(r"\\?\")
+    && matches!(
+      rest.as_bytes(),
+      [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\', ..]
+    )
+  {
     return rest.to_string();
   }
-  if let Some(rest) = text.strip_prefix("//?/") {
-    return rest.to_string();
-  }
-  text.to_string()
+  text.into_owned()
 }
 
 /// Opaque observation token for preconditions: size, modification time and
-/// (where the platform has one) the file identity. Two different observations
-/// must not collide, and the caller never parses it.
+/// the file identity when the platform's metadata provides it.
 pub fn version(metadata: &std::fs::Metadata) -> String {
   let size = metadata.len();
   let mtime = modified_ns(metadata).unwrap_or(0);
   #[cfg(unix)]
-  let identity = {
+  {
     use std::os::unix::fs::MetadataExt;
-    format!("{}-{}", metadata.dev(), metadata.ino())
-  };
-  #[cfg(not(unix))]
-  let identity = String::from("0-0");
-  format!("v1-{size}-{mtime}-{identity}")
+    format!("v1-{size}-{mtime}-{}-{}", metadata.dev(), metadata.ino())
+  }
+  #[cfg(windows)]
+  {
+    use std::os::windows::fs::MetadataExt;
+    match (metadata.volume_serial_number(), metadata.file_index()) {
+      (Some(volume), Some(index)) => format!("v1-{size}-{mtime}-{volume}-{index}"),
+      _ => format!("v1-{size}-{mtime}-unidentified"),
+    }
+  }
+  #[cfg(not(any(unix, windows)))]
+  format!("v1-{size}-{mtime}-0-0")
 }
 
 /// Modification time in milliseconds since the Unix epoch.

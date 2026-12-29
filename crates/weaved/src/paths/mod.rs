@@ -169,8 +169,7 @@ pub fn agents_root() -> Option<PathBuf> {
 #[cfg(any(unix, windows, test))]
 pub fn agents_root_in(home: Option<&OsStr>) -> Option<PathBuf> {
   let home = home.filter(|home| !home.is_empty())?;
-  let path = PathBuf::from(home).join(AGENTS_DIR);
-  Some(std::path::absolute(&path).unwrap_or(path))
+  std::path::absolute(Path::new(home).join(AGENTS_DIR)).ok()
 }
 
 /// root uses the system path, everyone else the per-user XDG path.

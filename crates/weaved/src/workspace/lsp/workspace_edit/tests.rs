@@ -29,6 +29,18 @@ fn changes(uri: &str, edits: Value) -> Value {
   Value::Object(map)
 }
 
+#[cfg(windows)]
+#[test]
+fn an_lsp_edit_cannot_address_a_windows_device_in_the_workspace() {
+  let root = temp_dir("lsp-device-path");
+  let server_uri = uri(&root.join("NUL.txt"));
+  let answer = serde_json::json!({
+    "changes": changes(&server_uri, serde_json::json!([three_letters("two")]))
+  });
+  let error = parse("rust-analyzer", &root, &answer).expect_err("not an ordinary file");
+  assert!(error.message.contains("reserved Windows device"));
+}
+
 /// One edit that replaces the first three characters of the first line.
 fn three_letters(new_text: &str) -> Value {
   serde_json::json!({
