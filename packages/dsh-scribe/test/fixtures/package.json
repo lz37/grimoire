@@ -1,0 +1,10 @@
+{
+  "name": "scribe-native-probe",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": "./native-probe.mjs",
+  "engines": {
+    "dsh": "0.4.0-rc.1"
+  }
+}

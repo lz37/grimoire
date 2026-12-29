@@ -1,0 +1,57 @@
+{
+  "name": "dsh-scribe",
+  "version": "0.0.0",
+  "private": true,
+  "description": "PostgreSQL domain and session persistence for the DeepSeek Harness",
+  "files": [
+    "lib",
+    "cordis.patch.yml"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "imports": {
+    "#scribe/*": {
+      "types": "./src/*.ts",
+      "default": "./lib/*.js"
+    }
+  },
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "ioredis": "6.2.0",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh-session-data-persisted": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-session-store": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-storage-domain": "0.4.0-rc.1",
+    "@types/pg": "8.23.1",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.3.0",
+    "@deepseek-ai/dsh-error": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-session": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-session-persistence": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-storage": "0.4.0-rc.1",
+    "@deepseek-ai/schemastery": "~3.21.0"
+  },
+  "engines": {
+    "dsh": "0.4.0-rc.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

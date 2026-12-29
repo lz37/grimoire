@@ -1,0 +1,11 @@
+# Include after the native base bundle. Select the facets and routes in the
+# profile patch. The stock dsh startup audit requires agent-loop to activate.
+- id: agent-loop
+  inject: [scribeReady]
+
+- id: session-data-persisted
+  inject: [scribeReady]
+
+- insert:
+    - id: dsh-scribe
+      name: dsh-scribe
