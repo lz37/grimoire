@@ -33,7 +33,7 @@ steps {
   ["oxfmt"] = new Step {
     // Type-aware fixes can leave whitespace behind.
     depends = "oxlint"
-    glob = jsGlobs
+    glob = jsGlobs + List("**/*.css", "**/*.toml")
     exclude = List("**/lib/**", "**/node_modules/**")
     check = "pnpm exec oxfmt -c oxfmt.config.ts --check {{files}}"
     fix = "pnpm exec oxfmt -c oxfmt.config.ts --write {{files}}"

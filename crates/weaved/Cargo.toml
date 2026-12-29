@@ -39,7 +39,12 @@ vfs-core = { path = "../vfs-core" }
 vfs-render = { path = "../vfs-render" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_JobObjects",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
