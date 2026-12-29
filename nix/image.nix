@@ -2,11 +2,13 @@
   pkgs,
   nix2container,
   controller,
+  name ? "grimoire",
+  description ? "OCI image of the standalone Grimoire controller",
 }: let
   uid = 10001;
   gid = 10001;
   state = "/var/lib/grimoire";
-  root = pkgs.runCommand "grimoire-image-root" {} ''
+  root = pkgs.runCommand "${name}-image-root" {} ''
     mkdir -p "$out/etc/grimoire" "$out/bin" "$out${state}" "$out/tmp"
     echo 'grimoire:x:${toString uid}:${toString gid}:Grimoire:${state}:/bin/sh' > "$out/etc/passwd"
     echo 'grimoire:x:${toString gid}:' > "$out/etc/group"
@@ -15,7 +17,7 @@
   '';
 in
   nix2container.buildImage {
-    name = "grimoire";
+    inherit name;
     copyToRoot = root;
     perms = [
       {
@@ -48,11 +50,12 @@ in
         "DSH_HOME=${state}"
         "HOME=${state}"
         "TMPDIR=/tmp"
+        "GRIMOIRE_KERNEL_ISOLATION=stdio"
         "LANG=C.UTF-8"
         "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
       ];
       ExposedPorts."3000/tcp" = {};
       Volumes.${state} = {};
     };
-    meta.description = "OCI image of the standalone Grimoire controller";
+    meta.description = description;
   }

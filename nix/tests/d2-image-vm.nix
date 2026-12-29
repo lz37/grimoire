@@ -2,7 +2,7 @@
 # grimoire-image controller in one disposable VM.
 #
 # The node runs as the native module service with its runtime config outside
-# the store; the controller runs from the loaded image under Podman on a
+# the store; the controller runs from the loaded image in a dedicated engine on a
 # private bridge network. The scripted model is an external fixture in the VM,
 # not part of the image; the image sees only its read-only patch and its
 # writable state volume. No repository path, dev shell, host credential or real
@@ -10,6 +10,7 @@
 {
   pkgs,
   self,
+  engine ? "podman",
   ...
 }: let
   system = pkgs.stdenv.hostPlatform.system;
@@ -22,14 +23,14 @@
   bwrapBinary = "${self.packages.${system}.grimoire-controller.passthru.bubblewrap}/bin/bwrap";
 in
   pkgs.testers.nixosTest {
-    name = "grimoire-d2-joint";
+    name = "grimoire-d2-${engine}";
 
     nodes.machine = {...}: {
       imports = [self.nixosModules.weaved];
       virtualisation = {
         memorySize = 3072;
         diskSize = 8192;
-        podman.enable = true;
+        ${engine}.enable = true;
       };
 
       # The model fixture listens only on the private bridge gateway; open only
@@ -132,7 +133,7 @@ in
               + "- id: dsh-grimoire\n"
               "  config:\n"
               + trusted_block
-              + (f"    codeMode: {{ enabled: {json.dumps(code_mode)} }}\n" if code_mode is not None else "")
+              + (f"    codeMode: {{ enabled: {json.dumps(code_mode)}, isolation: namespace }}\n" if code_mode is not None else "")
               + "    lsp:\n"
               "      configHints: false\n"
               "- id: llm-pi-ai\n"
@@ -199,11 +200,11 @@ in
 
       def start_controller(name, patch, state_dir, args, bwrap_mask=None):
           put(machine, "/tmp/controller.patch.yml", patch, "0444")
-          machine.succeed(f"podman rm -f {name} >/dev/null 2>&1 || true")
+          machine.succeed(f"${engine} rm -f {name} >/dev/null 2>&1 || true")
           machine.succeed(f"rm -f /tmp/{name}.out /tmp/{name}.err")
           mask_mount = f"-v {bwrap_mask}:{BWRAP}:ro " if bwrap_mask is not None else ""
           command = (
-              f"podman run --pull=never --name {name} "
+              f"${engine} run --pull=never --name {name} "
               "--read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 "
               f"-v {state_dir}:/var/lib/grimoire:rw "
               "-v /tmp/controller.patch.yml:/etc/grimoire/controller.patch.yml:ro "
@@ -221,7 +222,7 @@ in
           deadline = time.time() + timeout
           while time.time() < deadline:
               status, out = machine.execute(
-                  f"podman inspect -f '{{{{.State.Running}}}}' {name} 2>/dev/null || echo missing"
+                  f"${engine} inspect -f '{{{{.State.Running}}}}' {name} 2>/dev/null || echo missing"
               )
               if status == 0 and out.strip() == "true":
                   return
@@ -235,12 +236,12 @@ in
           deadline = time.time() + timeout
           while time.time() < deadline:
               status, out = machine.execute(
-                  f"podman inspect -f '{{{{.State.Running}}}}' {name} 2>/dev/null || echo missing"
+                  f"${engine} inspect -f '{{{{.State.Running}}}}' {name} 2>/dev/null || echo missing"
               )
               if status == 0 and out.strip() == "false":
                   code = int(
                       machine.succeed(
-                          f"podman inspect -f '{{{{.State.ExitCode}}}}' {name}"
+                          f"${engine} inspect -f '{{{{.State.ExitCode}}}}' {name}"
                       ).strip()
                   )
                   return code
@@ -313,13 +314,13 @@ in
 
       # Load the final OCI image and create the isolated bridge network.
       machine.succeed(f"{COPY_TO} docker-archive:/tmp/grimoire.tar:{IMAGE_REF}")
-      machine.succeed("podman load -i /tmp/grimoire.tar >/dev/null")
+      machine.succeed("${engine} load -i /tmp/grimoire.tar >/dev/null")
       machine.succeed(
-          "podman network create --driver bridge --subnet 10.89.50.0/24 "
+          "${engine} network create --driver bridge --subnet 10.89.50.0/24 "
           "--gateway 10.89.50.1 d2-net >/dev/null"
       )
       image_user = machine.succeed(
-          f"podman inspect -f '{{{{.Config.User}}}}' {IMAGE_REF}"
+          f"${engine} inspect -f '{{{{.Config.User}}}}' {IMAGE_REF}"
       ).strip()
       assert "10001" in image_user, f"image must run as uid 10001, got {image_user}"
 
@@ -470,7 +471,7 @@ in
       # Bind the provider while the rejection container still holds the private
       # bridge and its 10.89.50.1 gateway address.
       start_provider("run2", scenario)
-      machine.succeed("podman rm -f d2-reject >/dev/null")
+      machine.succeed("${engine} rm -f d2-reject >/dev/null")
       machine.succeed("rm -rf /tmp/d2-state-reject")
       machine.succeed("systemctl start weaved")
       before_run2 = auth_count()
@@ -479,7 +480,7 @@ in
       wait_container_running("d2-run2")
       wait_auth_increase(before_run2)
       controller_pid = int(
-          machine.succeed("podman inspect -f '{{.State.Pid}}' d2-run2").strip()
+          machine.succeed("${engine} inspect -f '{{.State.Pid}}' d2-run2").strip()
       )
       controller_uid = int(
           machine.succeed(f"awk '/^Uid:/ {{print $2}}' /proc/{controller_pid}/status").strip()
@@ -488,7 +489,7 @@ in
 
       # The controller state volume admits only one writer at a time.
       machine.succeed(
-          "podman run --pull=never --name d2-second --network d2-net "
+          "${engine} run --pull=never --name d2-second --network d2-net "
           "--read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 "
           f"-v {STATE}:/var/lib/grimoire:rw "
           "-v /tmp/controller.patch.yml:/etc/grimoire/controller.patch.yml:ro "
@@ -499,7 +500,7 @@ in
       assert "already in use" in machine.succeed("cat /tmp/d2-second.err"), (
           "a second writer on the same state volume must be refused"
       )
-      machine.succeed("podman rm -f d2-second >/dev/null 2>&1 || true")
+      machine.succeed("${engine} rm -f d2-second >/dev/null 2>&1 || true")
 
       machine.succeed("touch /tmp/run2-gate")
 
@@ -557,7 +558,7 @@ in
       assert patch_digest == machine.succeed(
           "sha256sum /tmp/controller.patch.yml"
       ).split()[0], "the injected controller patch must stay read-only"
-      machine.succeed("podman rm -f d2-run2 >/dev/null")
+      machine.succeed("${engine} rm -f d2-run2 >/dev/null")
       stop_provider()
 
       # 3. Same-volume controller rebuild: a fresh container from the same
@@ -590,7 +591,7 @@ in
       assert "node:vm-node" in results[0] and "online" in results[0], results[0][:500]
       assert "D2-KEEP-MARKER" in results[1] and "D2-FORGET-MARKER" not in results[1], results[1][:800]
       assert "synthetic global file" in results[2], results[2][:500]
-      machine.succeed("podman rm -f d2-run3 >/dev/null")
+      machine.succeed("${engine} rm -f d2-run3 >/dev/null")
       stop_provider()
 
       # 4. Empty-volume controller: same node trusts the same identity, but no
@@ -622,7 +623,7 @@ in
       assert "node:vm-node" in results[0] and "online" in results[0], results[0][:500]
       assert "D2-KEEP-MARKER" not in results[1], results[1][:800]
       assert "synthetic global file" not in results[2], results[2][:500]
-      machine.succeed("podman rm -f d2-run4 >/dev/null")
+      machine.succeed("${engine} rm -f d2-run4 >/dev/null")
       stop_provider()
 
       # 5. A candidate with an invalid config uses its own state copy and fails
@@ -652,7 +653,7 @@ in
       ), "invalid controller config must fail before any model request"
       stop_provider()
       assert state_hash(STATE) == accepted_hash, "candidate must not touch accepted state"
-      machine.succeed("podman rm -f d2-bad >/dev/null")
+      machine.succeed("${engine} rm -f d2-bad >/dev/null")
       machine.succeed(f"rm -rf {CANDIDATE_STATE}")
 
       recover_steps = [
@@ -676,7 +677,7 @@ in
       results = [entry.get("last_tool", "") for entry in entries[1:]]
       assert "node:vm-node" in results[0] and "online" in results[0], results[0][:500]
       assert "D2-KEEP-MARKER" in results[1], results[1][:800]
-      machine.succeed("podman rm -f d2-run6 >/dev/null")
+      machine.succeed("${engine} rm -f d2-run6 >/dev/null")
       stop_provider()
 
       # 7. Deployed user journey through the installed image: Code Mode refuses
@@ -698,13 +699,15 @@ in
           "const ws = target('$OPEN_TARGET');\n"
           "const text = await ws.fs.readFile({ path: 'hello.txt' });\n"
           "let d2Counter = 40;\n"
+          "const d2Read = () => d2Counter;\n"
           "return { blocked, hostRead, text, value: d2Counter };\n"
       )
       code_reuse = (
           "d2Counter += 2;\n"
           "const ws = target('$OPEN_TARGET');\n"
           "await ws.fs.writeFile({ path: 'code-mode.txt', content: 'counter=' + d2Counter + '\\n' });\n"
-          "return { counter: d2Counter };\n"
+          "const d2Assigned = d2Read();\n"
+          "return { counter: d2Assigned, loaders: [typeof fetch, typeof require, typeof process] };\n"
       )
       parent_steps = [
           {"tool": "node_ls", "args": {}},
@@ -744,7 +747,10 @@ in
               },
           },
           {"tool": "code_mode", "args": {"code": code_probe, "timeout_ms": 30000}},
-          {"tool": "code_mode", "args": {"code": code_reuse, "timeout_ms": 30000}},
+              {
+                  "tool": "code_mode", "args": {"code": code_reuse, "timeout_ms": 30000},
+                  "signal": "/tmp/d2-familiar-live", "wait_for": "/tmp/d2-familiar-checked",
+              },
           {
               "tool": "shell",
               "args": {
@@ -790,6 +796,7 @@ in
                   "path": "/srv/weaved-project/hello.txt",
               },
           },
+          {"tool": "code_mode", "args": {"code": "return 'child sees ' + typeof d2Counter"}},
           {"text": "Child review complete: add.sh adds correctly; node access is denied."},
       ]
       make_state(JOURNEY_STATE)
@@ -808,6 +815,16 @@ in
       wait_container_running("d2-journey")
       wait_auth_increase(before_journey)
       machine.succeed("touch /tmp/journey-gate")
+      machine.wait_until_succeeds("test -f /tmp/d2-familiar-live", timeout=120)
+      # A real confined child, not an extension running in the controller.
+      machine.succeed(
+          "p=$(pgrep -f '[f]amiliar-kernel --stdio-isolated' | head -1); test -n \"$p\" && "
+          "grep -qE '^Uid:[[:space:]]+10001' /proc/$p/status && "
+          "grep -qE '^Seccomp:[[:space:]]+2$' /proc/$p/status && "
+          "grep -qE '^NoNewPrivs:[[:space:]]+1$' /proc/$p/status && "
+          "! grep -azq DSH_LOCAL_API_KEY /proc/$p/environ"
+      )
+      machine.succeed("touch /tmp/d2-familiar-checked")
       code = wait_container_exit("d2-journey", timeout=240)
       assert code == 0, "journey controller failed: " + machine.succeed(
           "cat /tmp/d2-journey.err"
@@ -846,6 +863,7 @@ in
       assert (
           "denied" in c_results[1].lower() or "target_denied" in c_results[1]
       ), c_results[1][:500]
+      assert "child sees undefined" in c_results[2], c_results[2][:500]
       assert "hello from nixos node" not in c_results[1], (
           "a workspace-only child must not read the node target"
       )
@@ -864,7 +882,7 @@ in
       result_path = hint.group(1)
       result_selector = json.loads(hint.group(2))
       session_id = session_id_of("/tmp/d2-journey.out")
-      machine.succeed("podman rm -f d2-journey >/dev/null")
+      machine.succeed("${engine} rm -f d2-journey >/dev/null")
       stop_provider()
 
       resume_steps = [
@@ -909,7 +927,7 @@ in
       assert "counter=42" in results[2], results[2][:500]
       assert session_id_of("/tmp/d2-resume.out") == session_id
       assert "D2 resume complete" in machine.succeed("cat /tmp/d2-resume.out")
-      machine.succeed("podman rm -f d2-resume >/dev/null")
+      machine.succeed("${engine} rm -f d2-resume >/dev/null")
       stop_provider()
 
       # 8. An unexecutable bwrap hides the executor and its workflow. Even a
@@ -933,7 +951,7 @@ in
       before_masked = auth_count()
       start_controller(
           "d2-masked",
-          patch,
+          patch_text(public_key, code_mode="auto"),
           masked_state,
           "headless --json d2-masked",
           bwrap_mask=bwrap_mask,
@@ -958,7 +976,7 @@ in
       assert "Code Mode disabled (auto)" in machine.succeed("cat /tmp/d2-masked.err")
       assert "node:vm-node" in results[2] and "online" in results[2], results[2][:500]
       assert "D2 masked complete" in machine.succeed("cat /tmp/d2-masked.out")
-      machine.succeed("podman rm -f d2-masked >/dev/null")
+      machine.succeed("${engine} rm -f d2-masked >/dev/null")
       stop_provider()
 
       # dsh must not turn a required isolation failure into an ordinary native turn.
@@ -973,7 +991,7 @@ in
       assert not any(
           entry.get("kind") in ("request", "title") for entry in provider_entries("required")
       ), "required isolation failure must stop startup before any model request"
-      machine.succeed("podman rm -f d2-required >/dev/null")
+      machine.succeed("${engine} rm -f d2-required >/dev/null")
       stop_provider()
       machine.succeed(f"rm -rf {masked_state} {bwrap_mask}")
     '';

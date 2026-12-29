@@ -23,7 +23,7 @@
       (fileset.maybeMissing (dir + "/scripts"))
     ];
 in {
-  inherit manifests;
+  inherit manifests packageSource;
   pluginSources = fileset.unions (
     [
       manifests

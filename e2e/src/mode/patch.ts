@@ -69,7 +69,7 @@ ${
 /** Write the overlay patch: both trusted keys, the stub provider, no hints. */
 export function writePatch(
   keys: NodeKeys,
-  options: { file?: string; memory?: object; compact?: boolean } = {},
+  options: { file?: string; memory?: object; compact?: boolean; codeMode?: object } = {},
 ): void {
   const trusted = Object.values(NODES)
     .map((node) => `      - name: ${node.alias}\n        key: "${keys[node.alias]}"`)
@@ -81,7 +81,9 @@ export function writePatch(
 ${trusted}
     lsp:
       configHints: false
-${options.memory === undefined ? '' : `    memory: ${JSON.stringify(options.memory)}\n`}
+${options.memory === undefined ? '' : `    memory: ${JSON.stringify(options.memory)}\n`}${
+    options.codeMode === undefined ? '' : `    codeMode: ${JSON.stringify(options.codeMode)}\n`
+  }
 ${stubProvider(options.compact)}
 - id: subagent
   config:

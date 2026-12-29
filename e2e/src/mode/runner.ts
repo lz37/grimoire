@@ -21,6 +21,15 @@ import { sleep, waitLog } from '../harness/wait.ts'
 
 import { CONTEXT, NODES, PATCH, PROVIDER_PORT, SIGIL_PORT, STANDARD_PATCH } from './config.ts'
 import { seedRoots, seedStandard } from './fixtures.ts'
+import {
+  jointCodeModeConfig,
+  kernelBackendOf,
+  linkScribeProfile,
+  resolveJointStorage,
+  scribeControllerEnv,
+  scribeProfilePatch,
+  writeJointMeta,
+} from './joint.ts'
 import { COMPACTION_MODEL, COMPACTION_SUMMARY, headlessPatchBody, writePatch } from './patch.ts'
 import { driveSdk } from './sdk.ts'
 
@@ -76,6 +85,10 @@ export async function runScenario(scenario: Scenario, keys: NodeKeys): Promise<S
   if (scenario.standard === true) seedStandard()
   scenario.prepare?.(logDir)
 
+  const jointStorage =
+    scenario.joint === undefined ? undefined : resolveJointStorage(scenario.joint.scribe === true)
+  const jointCodeMode = scenario.joint === undefined ? undefined : jointCodeModeConfig()
+
   const scenarioFile = path.join(logDir, 'scenario.json')
   const sdk = scenario.turns !== undefined
   const compact = scenario.turns?.some((turn) => turn.compact) ?? false
@@ -96,7 +109,7 @@ export async function runScenario(scenario: Scenario, keys: NodeKeys): Promise<S
   const ndjson = path.join(logDir, 'dsh.stdout.log')
   const dshErr = path.join(logDir, 'dsh.stderr.log')
   const profile = scenario.standard === true ? 'standard' : 'headless'
-  const isolated = scenario.memory !== undefined || sdk
+  const isolated = scenario.memory !== undefined || sdk || scenario.joint !== undefined
   const cwd = isolated ? path.join(CONTEXT.runRoot, scenario.id) : CONTEXT.runRoot
   const dshHome = isolated ? path.join(cwd, 'dsh-home') : CONTEXT.dshHome
   const patch = isolated
@@ -105,21 +118,37 @@ export async function runScenario(scenario: Scenario, keys: NodeKeys): Promise<S
       ? STANDARD_PATCH
       : PATCH
   if (isolated) {
+    const transport = sdk ? '@deepseek-ai/dsh-sdk-app' : '@deepseek-ai/dsh-headless'
+    const bundles =
+      jointStorage?.mode === 'scribe'
+        ? ['@deepseek-ai/dsh-base', 'dsh-scribe', transport, 'dsh-grimoire']
+        : ['@deepseek-ai/dsh-base', transport, 'dsh-grimoire']
+    const scribePatch = jointStorage === undefined ? '' : scribeProfilePatch(jointStorage)
     writeProfile({
       dshHome,
       name: profile,
-      bundles: [
-        '@deepseek-ai/dsh-base',
-        sdk ? '@deepseek-ai/dsh-sdk-app' : '@deepseek-ai/dsh-headless',
-        'dsh-grimoire',
-      ],
+      bundles,
       generator: 'e2e/src/mode/runner.ts',
       linkPlugin: true,
-      patchBody: headlessPatchBody(sdk),
+      patchBody: `${headlessPatchBody(sdk)}${scribePatch}`,
     })
-    writePatch(keys, { file: patch, memory: scenario.memory, compact })
+    if (jointStorage?.mode === 'scribe') linkScribeProfile(dshHome, profile)
+    writePatch(keys, {
+      file: patch,
+      memory: scenario.memory,
+      compact,
+      ...(jointCodeMode === undefined ? {} : { codeMode: jointCodeMode }),
+    })
   }
-  const env = {
+  if (jointStorage !== undefined) {
+    writeJointMeta(logDir, {
+      storage: jointStorage.mode,
+      deployment: jointStorage.deployment ?? null,
+      redis: jointStorage.redisUrl !== undefined,
+      kernelBackend: kernelBackendOf(jointCodeMode),
+    })
+  }
+  const baseEnv = {
     PATH: process.env.PATH,
     HOME: cwd,
     DSH_HOME: dshHome,
@@ -128,6 +157,10 @@ export async function runScenario(scenario: Scenario, keys: NodeKeys): Promise<S
     DSH_TELEMETRY_DISABLED: '1',
     LANG: 'C.UTF-8',
   }
+  const controllerEnv = { ...baseEnv, ...scribeControllerEnv(jointStorage) }
+  const scenarioNodeEnv = scenario.joint?.nodeEnv?.(logDir)
+  const weavedEnv =
+    scenarioNodeEnv === undefined ? { ...baseEnv } : { ...baseEnv, ...scenarioNodeEnv }
 
   if (await isListening(PROVIDER_PORT)) throw new Error(`port ${PROVIDER_PORT} is already in use`)
   if (scenario.standard !== true && (await isListening(SIGIL_PORT)))
@@ -144,7 +177,7 @@ export async function runScenario(scenario: Scenario, keys: NodeKeys): Promise<S
       ...(scenario.transforms === undefined ? [] : [scenario.transforms]),
     ],
     {
-      env: { ...env, E2E_GATE: gate },
+      env: { ...baseEnv, E2E_GATE: gate },
     },
   )
   provider.stderr?.pipe(fs.createWriteStream(path.join(logDir, 'provider.stderr.log')))
@@ -162,19 +195,39 @@ export async function runScenario(scenario: Scenario, keys: NodeKeys): Promise<S
       for (const key of scenario.nodes) {
         const logFile = path.join(logDir, `weaved-${key}${boot === 1 ? '' : `-${boot}`}.log`)
         // oxlint-disable-next-line no-await-in-loop -- Authenticate each node before starting the next.
-        await startNode(nodes[key], logFile, startedNodes, env)
+        await startNode(nodes[key], logFile, startedNodes, weavedEnv)
       }
     }
     fs.writeFileSync(gate, 'go\n')
   }
   const args = ['--profile', profile, '--patch', patch]
+  const originalNodeConfigs = new Map<string, string>()
+  const jointOptions = scenario.joint
   try {
+    if (
+      jointOptions !== undefined &&
+      (jointOptions.direnvBin !== undefined || jointOptions.nodeConfigAppend !== undefined)
+    ) {
+      for (const key of scenario.nodes) {
+        const node = nodes[key]
+        const file = configOf(node)
+        if (fs.existsSync(file)) originalNodeConfigs.set(file, fs.readFileSync(file, 'utf8'))
+        writeNodeConfig(node, {
+          url: sigilUrl(SIGIL_PORT),
+          description: `field e2e node ${node.alias}`,
+          machine: 'e2e-lab',
+          ...(jointOptions.direnvBin === undefined ? {} : { direnvBin: jointOptions.direnvBin }),
+        })
+        if (jointOptions.nodeConfigAppend !== undefined)
+          fs.appendFileSync(file, jointOptions.nodeConfigAppend)
+      }
+    }
     await waitPort(PROVIDER_PORT, 'provider')
     if (scenario.turns !== undefined) {
       events = await driveSdk({
         command: CONTEXT.dsh,
         args,
-        env,
+        env: controllerEnv,
         cwd,
         logDir,
         turns: [{ prompt: scenario.task }, ...scenario.turns],
@@ -205,7 +258,7 @@ export async function runScenario(scenario: Scenario, keys: NodeKeys): Promise<S
       try {
         dsh = start(CONTEXT.dsh, [...args, '--json', scenario.task], {
           cwd,
-          env,
+          env: controllerEnv,
           stdio: ['ignore', stdout, stderr],
           timeout: 90_000,
           killSignal: 'SIGKILL',
@@ -228,6 +281,7 @@ export async function runScenario(scenario: Scenario, keys: NodeKeys): Promise<S
     }
   } finally {
     await Promise.all([...startedNodes, provider].map(kill))
+    for (const [file, text] of originalNodeConfigs) fs.writeFileSync(file, text)
   }
 
   const liveRequests =

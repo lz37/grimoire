@@ -36,6 +36,17 @@ export interface ScenarioInput {
   readonly text: string
 }
 
+export interface JointOptions {
+  /** Permit explicit Scribe storage selection for this scenario. */
+  readonly scribe?: boolean
+  /** Operator-selected executable for workspace direnv activation. */
+  readonly direnvBin?: string
+  /** Environment passed only to this scenario's weaved node process. */
+  readonly nodeEnv?: (logDir: string) => Readonly<Record<string, string>>
+  /** TOML appended to the node config, such as node-resident MCP servers. */
+  readonly nodeConfigAppend?: string
+}
+
 export interface ScenarioTurn {
   readonly prompt: string
   readonly fresh?: true
@@ -62,6 +73,8 @@ export interface Scenario {
   readonly memory?: { readonly enabled?: boolean; readonly projects?: readonly object[] }
   /** Additional SDK prompts after the opening task; omitted for one-shot headless runs. */
   readonly turns?: readonly ScenarioTurn[]
+  /** Joint workflow settings that never apply to other scenarios. */
+  readonly joint?: JointOptions
   /** Opt-in prompt: forward only after the deterministic setup steps are consumed. */
   readonly live?: string
   /** Trusted scripted provider transform module, resolved by the harness. */

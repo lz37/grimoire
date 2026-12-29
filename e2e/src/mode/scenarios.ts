@@ -21,6 +21,7 @@ import { s18MemoryContext } from './scenarios/s18-memory-context.ts'
 import { s19MemoryLive } from './scenarios/s19-memory-live.ts'
 import { s20CrossNode } from './scenarios/s20-cross-node.ts'
 import { s20Resident } from './scenarios/s20-resident.ts'
+import { s21Joint } from './scenarios/s21-joint.ts'
 
 import type { Scenario } from './scenario.ts'
 
@@ -49,4 +50,5 @@ export const SCENARIOS: readonly Scenario[] = [
   s19MemoryLive,
   s20Resident,
   s20CrossNode,
+  s21Joint,
 ]

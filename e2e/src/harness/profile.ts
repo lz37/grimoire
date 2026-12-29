@@ -34,7 +34,11 @@ export async function ensureIdentity(node: Node, weaved: string, url: string): P
     const result = await runSync(
       weaved,
       ['init', '--sigil', url, '--name', node.alias, '--state-dir', state],
-      { timeout: 30_000, killSignal: 'SIGKILL' },
+      {
+        timeout: 30_000,
+        killSignal: 'SIGKILL',
+        env: { PATH: process.env.PATH, HOME: homeOf(node), SystemRoot: process.env.SystemRoot },
+      },
     )
     if (result.code !== 0) throw new Error(`weaved init failed: ${result.stderr}`)
   }

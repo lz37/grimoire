@@ -142,6 +142,21 @@ volume; it leaves the loaded image and archive in place. Use a different `--name
 state volume. The helper labels every resource it creates and refuses to modify a pre-existing
 container, network, or volume that has the same name without those labels.
 
+## Execution and storage
+
+The base image runs a separate, syscall-restricted `stdio` executor on x86_64 Linux. It needs
+neither a database nor a Docker socket. The native controller defaults to bubblewrap. For an
+external executor, choose the [Docker or Kubernetes variant](development/packaging.md#code-mode-backend-and-isolation)
+and load the matching kernel image. The controller checks the selected policy, protocol and
+executor before sending code. Keep the private state volume across restarts: it holds the
+controller's cleanup records, not a saved JavaScript heap.
+
+`web` and `headless` use the stock local stores. To opt in to PostgreSQL, select
+[`scribe` or `scribe-headless`](development/packaging.md#controller-profiles-and-modes) and
+configure the participating domains and sessions. Valkey is optional and cannot restore a
+missing database. Back up the controller state alongside PostgreSQL; see
+[Scribe recovery](../packages/dsh-scribe/README.md#ownership-and-recovery).
+
 `code_mode` requires the container's runtime policy to permit the packaged sandbox to start.
 By default, if the startup probe fails, the host logs the reason and omits the tool and its
 instructions. Ordinary Grimoire tools remain available. The same image accepts
