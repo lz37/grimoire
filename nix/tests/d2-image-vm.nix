@@ -73,6 +73,137 @@ in
       EMPTY_STATE = "/tmp/d2-state-empty"
       CANDIDATE_STATE = "/tmp/d2-state-candidate"
       JOURNEY_STATE = "/tmp/d2-state-journey"
+      WEB_PROBE = r"""
+      import http.cookiejar
+      import json
+      import re
+      import sys
+      import urllib.error
+      import urllib.parse
+      import urllib.request
+
+      def fail(message):
+          raise SystemExit("d2 web probe: " + message)
+
+      def read_entry(path):
+          try:
+              text = open(path, encoding="utf-8").read()
+          except OSError as error:
+              fail("cannot read controller output: " + type(error).__name__)
+          urls = [url for url in re.findall(r"dsh web: (http://\S+)", text) if "token=" in url]
+          if len(urls) != 1:
+              fail("expected one web entry URL")
+          return urls[0]
+
+      def fetch(opener, url, label):
+          try:
+              response = opener.open(url, timeout=30)
+          except Exception as error:
+              fail(label + " request failed: " + type(error).__name__)
+          with response:
+              status = response.status
+              content_type = response.headers.get("content-type", "")
+              body = response.read()
+          if status != 200:
+              fail(label + " returned " + str(status))
+          return content_type, body
+
+      entry = read_entry(sys.argv[1])
+      parsed = urllib.parse.urlsplit(entry)
+      if (
+          parsed.scheme != "http"
+          or parsed.hostname != "10.89.50.2"
+          or parsed.port != 3000
+          or parsed.path != "/"
+      ):
+          fail("unexpected web entry origin")
+      tokens = urllib.parse.parse_qs(parsed.query).get("token", [])
+      if len(tokens) != 1 or not tokens[0]:
+          fail("web entry URL has no single token")
+      base = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/", "", ""))
+      try:
+          urllib.request.urlopen(base, timeout=30)
+          fail("web index was served without authentication")
+      except urllib.error.HTTPError as error:
+          if error.code != 401:
+              fail("unauthenticated index returned " + str(error.code))
+      except Exception as error:
+          fail("unauthenticated index request failed: " + type(error).__name__)
+
+      jar = http.cookiejar.CookieJar()
+      opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+      try:
+          response = opener.open(entry, timeout=30)
+      except Exception as error:
+          fail("authenticated index request failed: " + type(error).__name__)
+      with response:
+          status = response.status
+          content_type = response.headers.get("content-type", "")
+          final_url = response.geturl()
+          html = response.read().decode("utf-8")
+      if status != 200 or not content_type.startswith("text/html"):
+          fail("index response is not HTML: " + str(status))
+      final = urllib.parse.urlsplit(final_url)
+      if final.query or final.path != "/" or len(jar) == 0:
+          fail("index exchange did not establish a clean session")
+      if '<div id="root"></div>' not in html or 'globalThis["__DSH_BOOT__"]' not in html:
+          fail("served HTML lacks the packaged app shell")
+      srcs = re.findall(r'<script\b[^>]*\bsrc="([^"]+)"', html, re.IGNORECASE)
+      app_srcs = [src for src in srcs if "/assets/" in src and src.endswith(".js")]
+      if not app_srcs:
+          fail("served HTML has no app bundle script")
+      app_url = urllib.parse.urljoin(final_url, app_srcs[0])
+      boot_match = re.search(
+          r'globalThis\["__DSH_BOOT__"\]\s*=\s*(\{.*?\})</script>', html, re.DOTALL
+      )
+      if boot_match is None:
+          fail("served HTML has no boot graph")
+      try:
+          boot = json.loads(boot_match.group(1))
+      except Exception as error:
+          fail("invalid boot graph: " + type(error).__name__)
+      entries = boot.get("entries") if isinstance(boot, dict) else None
+      if not isinstance(entries, list):
+          fail("boot graph has no entries")
+      grimoire = [
+          item
+          for item in entries
+          if isinstance(item, dict)
+          and item.get("id") == "dsh-grimoire"
+          and isinstance(item.get("url"), str)
+      ]
+      if len(grimoire) != 1:
+          fail("served boot graph lacks the Grimoire client entry")
+      plugin_url = urllib.parse.urljoin(final_url, grimoire[0]["url"])
+
+      app_type, app_js = fetch(opener, app_url, "app bundle")
+      if not app_type.startswith("text/javascript"):
+          fail("app bundle is not JavaScript: " + app_type)
+      if len(app_js) < 65536 or b"__DSH_BOOT__" not in app_js or b"__ModuleLoader__" not in app_js:
+          fail("app bundle lacks the packaged module loader")
+      plugin_type, plugin_js = fetch(opener, plugin_url, "Grimoire client bundle")
+      if not plugin_type.startswith("text/javascript"):
+          fail("Grimoire client bundle is not JavaScript: " + plugin_type)
+      if (
+          len(plugin_js) < 1024
+          or b"window.__ModuleLoader__.load" not in plugin_js
+          or b'id: "dsh-grimoire"' not in plugin_js
+      ):
+          fail("Grimoire client bundle lacks its registration")
+      print(
+          json.dumps(
+              {
+                  "auth_status": 401,
+                  "html_status": 200,
+                  "html_bytes": len(html),
+                  "app_js_status": 200,
+                  "app_js_bytes": len(app_js),
+                  "plugin_js_status": 200,
+                  "plugin_js_bytes": len(plugin_js),
+              }
+          )
+      )
+      """
 
       def put(node, path, text, mode=None):
           data = base64.b64encode(text.encode("utf-8")).decode("ascii")
@@ -284,6 +415,7 @@ in
 
       # Runtime config is written on the target, not into the store.
       machine.wait_for_unit("multi-user.target")
+      put(machine, "/tmp/d2-web-probe.py", WEB_PROBE, "0444")
       assert machine.succeed("stat -c '%a' /tmp").strip() == "1777"
       machine.succeed("systemctl stop weaved || true; systemctl reset-failed weaved || true")
       put(machine, "/srv/weaved-project/hello.txt", "hello from nixos node\n")
@@ -335,6 +467,11 @@ in
           "web --host 10.89.50.2 --port 3000 --trusted-host 10.89.50.2:3000",
       )
       wait_container_running("d2-reject")
+      machine.wait_until_succeeds("grep -q 'dsh web: http://' /tmp/d2-reject.out", timeout=60)
+      web = json.loads(machine.succeed(f"{PYTHON} /tmp/d2-web-probe.py /tmp/d2-reject.out"))
+      assert web["auth_status"] == 401 and web["html_status"] == 200, web
+      assert web["app_js_status"] == 200 and web["plugin_js_status"] == 200, web
+      assert web["app_js_bytes"] > 65536 and web["plugin_js_bytes"] > 1024, web
       time.sleep(3)
       machine.succeed("systemctl reset-failed weaved || true; systemctl start weaved")
       machine.wait_until_succeeds("test -s /var/lib/weaved/identity.toml", timeout=30)

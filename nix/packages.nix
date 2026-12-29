@@ -12,6 +12,13 @@ inputs: {
     ;
   inherit (pkgs) lib;
   nix2container = inputs.nix2container.packages.${system}.nix2container;
+  nativeMaterials = lib.fileset.toSource {
+    root = ../scripts/portable;
+    fileset = lib.fileset.unions [
+      ../scripts/portable/native-notices.mjs
+      ../scripts/portable/licenses/libvips
+    ];
+  };
   # dsh otherwise warns on a failed plugin and runs with its native tools.
   # Only the packaged controller requires Grimoire or a selected Scribe entry;
   # absent required ids are ignored.
@@ -20,6 +27,14 @@ inputs: {
       postInstall =
         (old.postInstall or "")
         + ''
+            ${lib.getExe node} --input-type=module - "$out" <<'JS'
+            import { writeFileSync } from 'node:fs';
+            import { pruneRuntime } from '${../scripts/portable/prune-runtime.mjs}';
+            import { vipsNotices } from '${nativeMaterials}/native-notices.mjs';
+            const runtime = process.argv[2];
+            pruneRuntime(runtime + '/node_modules');
+            writeFileSync(runtime + '/libvips-notices.md', vipsNotices(runtime).join('\n') + '\n');
+          JS
           substituteInPlace "$out/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js" \
             --replace-fail 'const requiredStartupEntryIds = new Set([' \
                            'const requiredStartupEntryIds = new Set(["dsh-grimoire", "dsh-scribe",'
@@ -64,6 +79,7 @@ inputs: {
         ;
       inherit (rust) familiarKernel;
     };
+  notices = import ./notices.nix {inherit pkgs rust node;};
   controller = mkController [];
   controllerDocker = mkController [pkgs.docker-client];
   controllerKubernetes = mkController [pkgs.kubectl];
@@ -71,6 +87,7 @@ inputs: {
     import ./image.nix (
       {
         inherit pkgs nix2container;
+        notices = notices.controller;
         description = "OCI image of the standalone Grimoire controller";
       }
       // args
@@ -95,5 +112,6 @@ in {
   grimoire-kernel-image = import ./kernel-image.nix {
     inherit pkgs nix2container;
     kernel = rust.familiarKernel;
+    notices = notices.kernel;
   };
 }

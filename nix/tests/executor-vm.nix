@@ -10,8 +10,12 @@
   docker = backend == "docker";
   image = packages.grimoire-kernel-image;
   controller = packages."grimoire-controller-${backend}";
+  variant = packages."grimoire-image-${backend}";
   copy = "${image.copyTo}/bin/copy-to";
   ref = image.imageRefUnsafe;
+  variantCopy = "${variant.copyTo}/bin/copy-to";
+  variantRef = variant.imageRefUnsafe;
+  variantPort = 43122;
   providerRows = port: displayName: [
     {
       id = "llm-pi-ai";
@@ -121,6 +125,43 @@
       ++ providerRows 43120 "Disposable VM provider"
     )
   );
+  mkVariantPatch = name: variantCodeMode:
+    pkgs.writeText name (
+      builtins.toJSON (
+        [
+          {
+            id = "dsh-grimoire";
+            config = {
+              trusted = [];
+              codeMode = variantCodeMode;
+            };
+          }
+        ]
+        ++ providerRows variantPort "Packaged variant image provider"
+      )
+    );
+  variantPatch = mkVariantPatch "executor-variant.patch.yml" codeMode;
+  variantRefusalPatch = mkVariantPatch "executor-variant-refusal.patch.yml" (
+    codeMode
+    // {
+      ${backend} =
+        codeMode.${backend}
+        // (
+          if docker
+          then {host = "unix:///run/grimoire-unavailable.sock";}
+          else {namespace = "other";}
+        );
+    }
+  );
+  # Only the variant's job_kill needs arguments supplied after its barrier.
+  provider = pkgs.runCommand "executor-provider.py" {} ''
+    substitute ${./executor-provider.py} "$out" \
+      --replace-fail '            args = step.get("args", {})' \
+        '            args = step.get("args", {})
+                if "args_file" in step:
+                    with open(step["args_file"], encoding="utf-8") as handle:
+                        args = json.load(handle)'
+  '';
   localPatch = pkgs.writeText "executor-local.patch.yml" (
     builtins.toJSON (
       [
@@ -188,7 +229,7 @@ in
         pkgs.kubectl
         pkgs.valkey
       ];
-      environment.etc."executor-provider.py".source = ./executor-provider.py;
+      environment.etc."executor-provider.py".source = provider;
       users.groups.operator = {};
       users.users.operator = {
         isSystemUser = true;
@@ -250,9 +291,14 @@ in
       ''
         backend = "${backend}"
         image_ref = "${ref}"
+        variant_ref = "${variantRef}"
+        variant_port = ${toString variantPort}
+        variant_patch = "${variantPatch}"
+        variant_refusal_patch = "${variantRefusalPatch}"
         machine.wait_for_unit("multi-user.target")
         machine.succeed("ip address add 10.89.50.1/32 dev lo")
         machine.succeed("${copy} docker-archive:/tmp/kernel.tar:${ref}")
+        machine.succeed("${variantCopy} docker-archive:/tmp/controller.tar:${variantRef}")
       ''
       + builtins.readFile ./executor.py
       + lib.optionalString (!docker) (
@@ -264,5 +310,6 @@ in
             codeMode
             ;
         }
-      );
+      )
+      + builtins.readFile ./executor-variant.py;
   }

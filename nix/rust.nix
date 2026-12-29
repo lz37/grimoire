@@ -11,11 +11,11 @@
       inherit channel targets;
       profile = "minimal";
     };
-  rust = toolchain [];
+  rustNative = toolchain [];
   rustWasm = toolchain ["wasm32-unknown-unknown"];
   rustPlatform = pkgs.makeRustPlatform {
-    cargo = rust;
-    rustc = rust;
+    cargo = rustNative;
+    rustc = rustNative;
   };
   cargoDeps = rustPlatform.importCargoLock {lockFile = ../Cargo.lock;};
   rustFiles = fileset.unions [
@@ -49,7 +49,12 @@
       };
     };
 in {
-  inherit cargoDeps rustFiles rustWasm;
+  inherit
+    cargoDeps
+    rustFiles
+    rustNative
+    rustWasm
+    ;
   inherit (rustPlatform) cargoSetupHook;
   familiarKernel = mkBinary "familiar-kernel";
   weaved = mkBinary "weaved";

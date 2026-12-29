@@ -2,14 +2,19 @@
   pkgs,
   nix2container,
   controller,
+  notices,
   name ? "grimoire",
   description ? "OCI image of the standalone Grimoire controller",
 }: let
+  source = "https://github.com/lz37/grimoire";
   uid = 10001;
   gid = 10001;
   state = "/var/lib/grimoire";
   root = pkgs.runCommand "${name}-image-root" {} ''
     mkdir -p "$out/etc/grimoire" "$out/bin" "$out${state}" "$out/tmp"
+    mkdir -p "$out/usr/share/licenses"
+    cp -R ${notices}/. "$out/usr/share/licenses/grimoire"
+    install -m 0444 ${../scripts/portable/licenses/hindsight.txt} "$out/usr/share/licenses/hindsight-client.txt"
     echo 'grimoire:x:${toString uid}:${toString gid}:Grimoire:${state}:/bin/sh' > "$out/etc/passwd"
     echo 'grimoire:x:${toString gid}:' > "$out/etc/group"
     ln -s ${pkgs.bash}/bin/bash "$out/bin/bash"
@@ -46,6 +51,11 @@ in
         "--port"
         "3000"
       ];
+      Labels = {
+        "org.opencontainers.image.source" = source;
+        "org.opencontainers.image.title" = name;
+        "org.opencontainers.image.description" = description;
+      };
       Env = [
         "DSH_HOME=${state}"
         "HOME=${state}"

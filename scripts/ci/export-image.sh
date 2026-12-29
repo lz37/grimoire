@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 <output-directory>" >&2
+  echo "usage: $0 <output-directory> [image-name]" >&2
 }
 
 fail() {
@@ -10,12 +10,13 @@ fail() {
   exit 1
 }
 
-if [[ $# -ne 1 ]]; then
+if [[ $# -ne 1 && $# -ne 2 ]]; then
   usage
   exit 2
 fi
 
 output_dir=$1
+selected_name=${2:-}
 repo_root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$repo_root"
 
@@ -28,13 +29,28 @@ command -v nix >/dev/null 2>&1 || fail "nix is required"
 command -v jq >/dev/null 2>&1 || fail "jq is required"
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required"
 
+products_file="$repo_root/scripts/ci/products.json"
+[[ -f "$products_file" ]] || fail "missing product catalog: $products_file"
+
 if [[ -e "$output_dir" ]]; then
   if [[ ! -d "$output_dir" || -L "$output_dir" ]]; then
     fail "output path is not a real directory: $output_dir"
   fi
-  if [[ -n "$(find "$output_dir" -mindepth 1 -print -quit)" ]]; then
+fi
+
+if [[ -z "$selected_name" ]]; then
+  # Formal delivery keeps its single-archive layout and metadata files.
+  if [[ -e "$output_dir" && -n "$(find "$output_dir" -mindepth 1 -print -quit)" ]]; then
     fail "output directory must be empty: $output_dir"
   fi
+else
+  [[ "$selected_name" =~ ^[a-z0-9][a-z0-9._-]*$ ]] ||
+    fail "unexpected image product name: $selected_name"
+  selected_attr=$(
+    jq -er --arg name "$selected_name" '.images[$name] // empty' "$products_file"
+  ) || fail "unknown image product: $selected_name"
+  [[ "$selected_attr" =~ ^[a-z0-9][a-z0-9._-]*$ ]] ||
+    fail "unexpected image attribute in catalog: $selected_attr"
 fi
 mkdir -p -- "$output_dir"
 
@@ -43,7 +59,11 @@ if [[ -n "${COMMIT:-}" ]]; then
 fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/grimoire-ci-export.XXXXXX")
+export_tmp=
 cleanup() {
+  if [[ -n "$export_tmp" ]]; then
+    rm -f -- "$export_tmp"
+  fi
   rm -rf -- "$tmp"
 }
 trap cleanup EXIT
@@ -51,12 +71,45 @@ trap cleanup EXIT
 candidate="$tmp/candidate"
 bash "$repo_root/scripts/ci/prepare-candidate.sh" "$candidate" >/dev/null
 
+if [[ -n "$selected_name" ]]; then
+  image=$(nix build --no-link --print-out-paths --no-update-lock-file --option accept-flake-config true \
+    "path:$candidate#packages.x86_64-linux.${selected_attr}")
+
+  bash "$repo_root/scripts/ci/check-artifacts.sh" \
+    --product "${selected_name}=${image}" >/dev/null
+
+  image_name=$(nix eval --raw --no-update-lock-file --option accept-flake-config true \
+    "path:$candidate#packages.x86_64-linux.${selected_attr}.imageName")
+  image_ref=$(nix eval --raw --no-update-lock-file --option accept-flake-config true \
+    "path:$candidate#packages.x86_64-linux.${selected_attr}.imageRefUnsafe")
+  [[ "$image_name" == "$selected_name" ]] ||
+    fail "catalog name ${selected_name} disagrees with image name ${image_name}"
+  [[ "${image_ref%%:*}" == "$selected_name" ]] ||
+    fail "unexpected image reference: $image_ref"
+
+  export_tmp="$output_dir/.${selected_name}.oci.tar.tmp.$$"
+  rm -f -- "$export_tmp"
+  echo "[ci] exporting ${image_ref} to ${output_dir}/${selected_name}.oci.tar"
+  nix run --no-update-lock-file --option accept-flake-config true \
+    "path:$candidate#packages.x86_64-linux.${selected_attr}.copyTo" \
+    -- "oci-archive:${export_tmp}:${selected_name}"
+  bash "$repo_root/scripts/ci/check-artifacts.sh" \
+    --oci "${selected_name}=${export_tmp}" >/dev/null
+  mv -- "$export_tmp" "$output_dir/${selected_name}.oci.tar"
+  export_tmp=
+  echo "[ci] exported single-manifest OCI archive at ${output_dir}/${selected_name}.oci.tar"
+  exit 0
+fi
+
+base_attr=$(jq -er '.images["grimoire"] // empty' "$products_file") ||
+  fail "catalog is missing the grimoire image"
+
 weaved=$(nix build --no-link --print-out-paths --no-update-lock-file --option accept-flake-config true \
   "path:$candidate#packages.x86_64-linux.weaved")
 controller=$(nix build --no-link --print-out-paths --no-update-lock-file --option accept-flake-config true \
   "path:$candidate#packages.x86_64-linux.grimoire-controller")
 image=$(nix build --no-link --print-out-paths --no-update-lock-file --option accept-flake-config true \
-  "path:$candidate#packages.x86_64-linux.grimoire-image")
+  "path:$candidate#packages.x86_64-linux.${base_attr}")
 
 bash "$repo_root/scripts/ci/check-artifacts.sh" \
   --weaved "$weaved" \
@@ -64,9 +117,9 @@ bash "$repo_root/scripts/ci/check-artifacts.sh" \
   --image "$image" >/dev/null
 
 image_name=$(nix eval --raw --no-update-lock-file --option accept-flake-config true \
-  "path:$candidate#packages.x86_64-linux.grimoire-image.imageName")
+  "path:$candidate#packages.x86_64-linux.${base_attr}.imageName")
 image_ref=$(nix eval --raw --no-update-lock-file --option accept-flake-config true \
-  "path:$candidate#packages.x86_64-linux.grimoire-image.imageRefUnsafe")
+  "path:$candidate#packages.x86_64-linux.${base_attr}.imageRefUnsafe")
 [[ "$image_name" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || fail "unexpected image name: $image_name"
 [[ "$image_ref" =~ ^[a-z0-9][a-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
   fail "unexpected image reference: $image_ref"
@@ -74,7 +127,7 @@ image_ref=$(nix eval --raw --no-update-lock-file --option accept-flake-config tr
 image_tar="$output_dir/image.tar"
 echo "[ci] exporting ${image_ref} to ${image_tar}"
 nix run --no-update-lock-file --option accept-flake-config true \
-  "path:$candidate#packages.x86_64-linux.grimoire-image.copyTo" \
+  "path:$candidate#packages.x86_64-linux.${base_attr}.copyTo" \
   -- "docker-archive:${image_tar}:${image_ref}"
 
 printf '%s\n' "$image_name" >"$output_dir/image-name.txt"
