@@ -21,6 +21,13 @@ function route({ adapter, targetKinds }: ToolContract) {
       return { scope: 'multiple', omitted: 'visible nodes; [] invalid' }
     case 'wait.settle':
       return { scope: 'per job', omitted: 'agent default per job; no target for children' }
+    case 'code_mode.run':
+      return { scope: 'session', omitted: 'explicit targets inside program' }
+    case 'transfer.run':
+      return { scope: 'two endpoints', omitted: 'both required' }
+    case 'reload.reply':
+      return { scope: 'addressed request', omitted: 'identity from current agent' }
+    case 'subagent.fork':
     case 'subagent.start':
       return { scope: 'child policy', omitted: 'no inherited default' }
     default:
@@ -32,10 +39,15 @@ function route({ adapter, targetKinds }: ToolContract) {
 }
 
 function provider({ adapter, targetKinds }: ToolContract): string {
-  if (adapter === 'subagent.start') return 'dsh child manager'
+  if (adapter.startsWith('subagent.')) return 'dsh child manager'
+  if (adapter === 'target.reload') return 'host or node; shared-resource consent'
+  if (adapter === 'reload.reply') return 'host pending requests'
   if (adapter.startsWith('default_target.')) return 'agent access store'
   if (adapter === 'node.info') return 'synthetic global identity | host registry'
   if (adapter === 'node.list') return 'host registry'
+  if (adapter === 'code_mode.run') return 'controller-managed kernel'
+  if (adapter === 'transfer.run') return 'controller and pinned node endpoints'
+  if (adapter.startsWith('memory.')) return 'host memory service'
   if (adapter === 'wait.settle') return 'host wait coordinator'
   if (adapter === 'job.list') return 'controller and node jobs; host merge for fanout'
   if (adapter === 'workspace.list') return 'filtered workspace bindings'
@@ -65,9 +77,10 @@ function effect(adapter: string): string | undefined {
       return 'apply=true by default; false previews'
     case 'lsp.request':
       return 'arbitrary server method'
-    case 'mcp.reload':
-    case 'lsp.reload':
+    case 'target.reload':
       return 'accepted reload outlives caller wait'
+    case 'reload.reply':
+      return 'final consent may start the pending reload'
     case 'shell.run':
       return 'foreground budget or background job receipt'
     case 'wait.settle':

@@ -1,6 +1,8 @@
 import { AGENT_ACCESS_DOMAIN, AGENT_ACCESS_TABLE } from '#dsh-grimoire/storage/agents'
+import { RELEASE_DOMAIN, RELEASE_TABLE } from '#dsh-grimoire/storage/releases'
 
 import type { AgentAccessRecord, AgentTableLike } from '#dsh-grimoire/storage/agents'
+import type { ReleaseRecord, ReleaseTableLike } from '#dsh-grimoire/storage/releases'
 
 export function managedStorage(
   records: Map<string, AgentAccessRecord>,
@@ -29,8 +31,30 @@ export function managedStorage(
       return next
     },
   }
+  const releases = new Map<string, ReleaseRecord>()
+  const journal: ReleaseTableLike = {
+    get: (key) => releases.get(key),
+    entries: () => releases.entries(),
+    async put(key, row) {
+      releases.set(key, row)
+    },
+    async delete(key) {
+      return releases.delete(key)
+    },
+    async update(key, transform) {
+      const row = transform(releases.get(key))
+      releases.set(key, row)
+      return row
+    },
+  }
   const storageDomain = {
     async open(spec: { name: string }) {
+      if (spec.name === RELEASE_DOMAIN) {
+        return {
+          name: spec.name,
+          table: (name: string) => (name === RELEASE_TABLE ? journal : undefined),
+        }
+      }
       if (spec.name !== AGENT_ACCESS_DOMAIN) throw new Error(`no test storage for ${spec.name}`)
       return {
         name: spec.name,

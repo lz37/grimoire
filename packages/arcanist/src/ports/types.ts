@@ -4,6 +4,7 @@ import type {
   McpResourcesResult,
   McpResult,
   ReadPage,
+  ReloadPreviewResult,
   RequestBinding,
   ResultListResult,
   ResultReadResult,
@@ -155,6 +156,14 @@ export interface HostMcpReloadOutcome {
  * MCP plane at all, so a `global` MCP call refuses rather than addressing a node.
  */
 export interface HostMcpPort {
+  /** All consumers share a runtime, but its live resources belong to concrete Agents. */
+  forAgent?(agent: string): HostMcpPort
+  releaseAgent?(agent: string): void
+  previewReload?(
+    agent: string,
+    server: string | undefined,
+    wait: { readonly signal: AbortSignal; readonly timeout: number },
+  ): Promise<ReloadPreviewResult>
   list(server?: string, selector?: readonly string[]): Promise<McpListResult>
   resources(server: string, selector?: readonly string[]): Promise<McpResourcesResult>
   resource(
@@ -170,7 +179,10 @@ export interface HostMcpPort {
   ): Promise<HostMcpToolDescription>
   reload(
     server: string | undefined,
-    options: { readonly timeout: number },
+    options: {
+      readonly timeout: number
+      readonly consent?: { agent: string; revision: string; signal: AbortSignal; admit(): void }
+    },
   ): Promise<readonly HostMcpReloadOutcome[]>
   /**
    * Run one tool.
@@ -262,6 +274,9 @@ export interface WorkspaceSummary {
 
 /** One node as the model sees it. */
 export interface NodeInfo {
+  readonly defaultWorkdir?: string
+  readonly shellLimits?: import('sigil').ShellLimits
+  readonly shells?: readonly string[]
   readonly name: string
   readonly online: boolean
   readonly machine?: string

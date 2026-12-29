@@ -56,6 +56,9 @@ export type AdmitShell = (origin: ShellOrigin, args: ValidatedArgs) => ShellInvo
 
 const MAX_WAITING_PER_SHELL = 64
 
+/** A committed reload's reset is an intentional receipt, not an unknown loss. */
+const RELOAD_RESET = 'the shell was reloaded'
+
 function releaseSession(owner: Owner, route: Route, linkFor: LinkFor | undefined): void {
   const session = route.session
   if (session === undefined) return
@@ -438,6 +441,42 @@ export class ShellSessions {
 
   constructor(linkFor?: LinkFor) {
     this.#linkFor = linkFor
+  }
+
+  /**
+   * Stop commands queued before a private Shell reset from reaching the new
+   * baseline. The session itself is only retired once the reset is confirmed.
+   */
+  fenceReload(target: string, owner?: string, reason = RELOAD_RESET): void {
+    for (const [id, current] of this.#owners) {
+      if (owner !== undefined && id !== owner) continue
+      if (current.stop.signal.aborted) continue
+      ;(current.resets ??= new Map()).set(target, { reason })
+    }
+  }
+
+  /**
+   * A reload confirmed a reset: retire the old session and require a fresh
+   * workdir decision. The reset is acknowledged state loss, never an uncertain
+   * command completion.
+   */
+  resetReload(target: string, owner?: string, reason = RELOAD_RESET): void {
+    for (const [id, current] of this.#owners) {
+      if (owner !== undefined && id !== owner) continue
+      if (current.stop.signal.aborted) continue
+      const reset: Reset = { reason }
+      ;(current.resets ??= new Map()).set(target, reset)
+      const previous = current.routes.get(target)
+      if (previous === undefined) continue
+      releaseSession(current, previous, this.#linkFor)
+      current.routes.set(target, {
+        nodeId: previous.nodeId,
+        generation: previous.generation,
+        ...(previous.registration === undefined ? {} : { registration: previous.registration }),
+        rebuilding: reset,
+        known: previous.known,
+      })
+    }
   }
 
   claim(id: string, instance: object): void {

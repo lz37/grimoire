@@ -51,6 +51,7 @@ export interface CallContext {
   readonly execution?: ExecutionWindow
   /** A live command channel needs a dispatch fence even when it requests display output. */
   readonly bridge?: {
+    readonly shellTarget?: string
     readonly budget: ProgramBudget
     readonly checkOrigin: () => void
     /** Definition access owns its evidence, not the direct or SDK file surfaces. */
@@ -91,6 +92,7 @@ export interface CallContext {
 
 /** The port set the adapter builds once per plugin. */
 export interface Runtime {
+  readonly reload?: import('#arcanist/operations/reload').ReloadPort
   readonly present?: (
     target: import('#arcanist/domain/target').ResolvedTarget | undefined,
     files: import('#arcanist/domain/errors').Json | undefined,

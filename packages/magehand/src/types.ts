@@ -4,7 +4,10 @@ export const TARGETCALL = 'targetcall'
 /** Fixed native entry aliases; all three names are the same injection entry. */
 export const TARGETCALL_ALIASES = ['__targetcall', 'tgtcl'] as const
 
-/** Built-in capability families routed by `targetcall <family> <verb>`. */
+/**
+ * Built-in capability families routed by `targetcall <family> <verb>`; `reload`
+ * routes as `targetcall reload <layer> ...`.
+ */
 export const BUILTIN_FAMILIES = [
   'result',
   'memory',
@@ -14,6 +17,7 @@ export const BUILTIN_FAMILIES = [
   'job',
   'node',
   'ws',
+  'reload',
 ] as const
 
 export type BuiltinFamily = (typeof BUILTIN_FAMILIES)[number]
@@ -32,6 +36,11 @@ export interface CommandEntry {
   readonly name: string
   readonly description: string
   readonly schema: Record<string, unknown>
+  /**
+   * Canonical MCP argument names explicitly required by the server's input
+   * schema. Absent when the summary cannot state them unconditionally.
+   */
+  readonly required?: readonly string[]
   /** Builtin family; absent identifies an MCP or LSP entry. */
   readonly family?: BuiltinFamily
 }
@@ -95,6 +104,7 @@ export type CommandRoute = {
       readonly tool: string
     }
   | { readonly kind: 'lsp'; readonly method: string }
+  | { readonly kind: 'reload'; readonly layer: string }
   | { readonly kind: 'builtin'; readonly topic: string }
   | { readonly kind: 'list' }
   | {

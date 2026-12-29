@@ -129,7 +129,9 @@ export function script(test: Case, options: PlanOptions = {}) {
 
   function reload(target: string, server: string, timeout = 10_000) {
     const state = target === 'global' ? 'restarted running' : 'running'
-    step('mcp_reload', { target, server, timeout_ms: timeout }, [`${server}: ${state}`])
+    step('reload', { target, component: 'mcp', server, timeout_ms: timeout }, [
+      `${server}: ${state}`,
+    ])
   }
 
   function open(name: string) {

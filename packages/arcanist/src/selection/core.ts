@@ -341,6 +341,7 @@ export function readWorkspaceCatalog(
 
 /** One tool a host runtime enumerated, as the catalog layout takes it. */
 export interface McpToolFact {
+  readonly required?: readonly string[]
   /** Tool name as the server's catalog spells it. */
   readonly name: string
   /** The server's own description, when it wrote one. */

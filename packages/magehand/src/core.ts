@@ -20,6 +20,7 @@ export type Destination =
   | { kind: 'alias'; name: string }
   | { kind: 'mcp'; layer: string; server: string; tool: string }
   | { kind: 'lsp'; method: string }
+  | { kind: 'reload'; layer: string }
   | { kind: 'entry'; family: BuiltinFamily; verb: string; layer?: string }
 
 type Parsed = {
@@ -80,15 +81,17 @@ export async function prepare(
       json ||= parsed.json
       if (!parsed.help) return { kind: 'invoke', entry, input: parsed.input, json }
     }
-    const name =
-      plan.kind === 'alias'
+    const reload = plan.kind === 'reload'
+    const name = reload
+      ? 'reload'
+      : plan.kind === 'alias'
         ? plan.name
         : kind === 'builtin'
           ? `${entry.family ?? plan.kind} ${entry.name}`
           : aliases[0]
     const metadata = JSON.stringify({
       name,
-      kind,
+      kind: reload ? 'reload' : kind,
       layer,
       method,
       ...(kind === 'builtin' ? {} : { aliases }),
@@ -96,7 +99,7 @@ export async function prepare(
       server: entry.server,
       tool: entry.name,
       description: entry.description,
-      ...(kind === 'builtin' ? { family: entry.family } : {}),
+      ...(kind === 'builtin' && !reload ? { family: entry.family } : {}),
     })
     return { kind: 'output', stdout: core.command_help(metadata, schema, mode, json) }
   } finally {

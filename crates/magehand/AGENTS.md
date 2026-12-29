@@ -17,6 +17,9 @@ host owns the live catalog, authorization and dispatch.
   or `--`.
 - Builtin families are `result`, `memory`, `skill`, `command`, `job`, `node`,
   and `ws`, routed as `targetcall <family> <verb> [--layer <target>] [options]`.
+  `reload` is its own route, `targetcall reload <layer> [options]`: the layer
+  (`ws`, `node`, or `global`) is required, there is no default or redirection,
+  and `target`/`layer` flags remain reserved route state.
   The layer selector is reserved route state, never business input; target-bound
   entries reject a second `target`/`layer` in flags or JSON.
 - Keep schema-driven parsing and help on the WASM side and in unit tests. Use

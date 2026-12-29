@@ -242,8 +242,15 @@ export class CommandScope {
       const target = targets[i]
       this.#checkLayer(target)
       for (const { server, tools } of servers) {
-        for (const { name, description } of tools) {
-          entries.push({ target, server, name, description: description ?? '', schema: {} })
+        for (const { name, description, required } of tools) {
+          entries.push({
+            target,
+            server,
+            name,
+            description: description ?? '',
+            schema: {},
+            ...(required === undefined || required.length === 0 ? {} : { required }),
+          })
         }
       }
     }
@@ -254,6 +261,9 @@ export class CommandScope {
     call.signal.throwIfAborted()
     this.check()
     const layers = this.#layers.filter((target) => this.#visible(target))
+    if (route?.kind === 'reload') {
+      return new MageHand(builtinEntries(this.#core, 'reload', 'reload', layers, false))
+    }
     if (route?.kind === 'entry') {
       if (route.family === 'host') {
         return new MageHand(this.#hostEntries(call), undefined, undefined, (family, verb) =>

@@ -275,7 +275,6 @@ export function shellSource(
           {
             ...common,
             timeout_ms: input.timeoutMs,
-            ...(input.description === undefined ? {} : { description: input.description }),
           },
         )
         if (!('facts' in answer)) {

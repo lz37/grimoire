@@ -1,6 +1,6 @@
-import fs from 'node:fs'
 import path from 'node:path'
 
+import { readNdjson } from '../../harness/events.ts'
 import { isResultPath, parseResultReadHint } from '../../harness/result-hints.ts'
 import { providerToolText } from '../../harness/surface.ts'
 import { NODES, ROOT_A } from '../config.ts'
@@ -37,7 +37,11 @@ export const s5Mcp: Scenario = {
     { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://text', selector: ['2-3'] } },
     { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://third' } },
     { tool: 'mcp_res', args: { server: 'e2e', uri: 'memo://blob' } },
-    { tool: 'mcp_reload', args: { server: 'e2e', timeout_ms: 20000 } },
+    { tool: 'reload', args: { component: 'mcp', server: 'e2e', timeout_ms: 20000 } },
+    {
+      tool: 'mcp_tool_call',
+      args: { server: 'e2e', tool: 'echo', arguments: { text: 'after-reload' }, timeout_ms: 10000 },
+    },
     { text: 'mcp complete' },
   ],
   check({ rows, traceDir, logDir }) {
@@ -62,6 +66,7 @@ export const s5Mcp: Scenario = {
       third,
       blob,
       reload,
+      afterReload,
     ] = rows
     const checks: Check[] = []
     checks.push([
@@ -198,15 +203,29 @@ export const s5Mcp: Scenario = {
       `mcp blob resource is summarised, not inlined: ${blob.result.slice(0, 300)}`,
     ])
     checks.push([
-      reload.status === 'completed' && reload.result.includes('e2e: running'),
-      `mcp_reload restarts the server it names: ${reload.result.slice(0, 200)}`,
+      reload.status === 'completed' && /^e2e: running\r?$/mu.test(reload.result),
+      `reload restarts the MCP server it names: ${reload.result.slice(0, 200)}`,
     ])
-    const trace = fs.existsSync(path.join(traceDir, 'mcp-trace.ndjson'))
-      ? fs.readFileSync(path.join(traceDir, 'mcp-trace.ndjson'), 'utf8')
-      : ''
     checks.push([
-      trace.includes('"method":"initialize"') && trace.includes('"method":"tools/call"'),
-      'node-side: the MCP child received initialize and tools/call',
+      afterReload.status === 'completed' && afterReload.result.includes('echo: after-reload'),
+      `the restarted MCP server answers a call: ${afterReload.result.slice(0, 200)}`,
+    ])
+    const wire = readNdjson<{
+      message?: { method?: string; params?: { arguments?: { text?: string } } }
+    }>(path.join(traceDir, 'mcp-trace.ndjson'))
+    const starts: number[] = []
+    wire.forEach((entry, index) => {
+      if (entry.message?.method === 'initialize') starts.push(index)
+    })
+    const firstCall = wire.findIndex((entry) => entry.message?.method === 'tools/call')
+    const newCall = wire.findIndex(
+      (entry) =>
+        entry.message?.method === 'tools/call' &&
+        entry.message.params?.arguments?.text === 'after-reload',
+    )
+    checks.push([
+      starts.length === 2 && starts[0] < firstCall && firstCall < starts[1] && starts[1] < newCall,
+      'node-side: the MCP service reinitialized once before the post-reload call',
     ])
     return checks
   },

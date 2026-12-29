@@ -313,7 +313,7 @@ describe('tool contract catalog', () => {
       minimum: 1,
       maximum: 600000,
     })
-    expect(schemaAt(contract('mcp_reload'), ['timeout_ms'])).toMatchObject({
+    expect(schemaAt(contract('reload'), ['timeout_ms'])).toMatchObject({
       type: 'integer',
       minimum: 1,
       maximum: 2_147_478_647,
@@ -373,14 +373,13 @@ describe('tool contract catalog', () => {
       lsp_implementation: 30_000,
       lsp_ls: 30_000,
       lsp_references: 30_000,
-      lsp_reload: 60_000,
       lsp_rename: 30_000,
       lsp_rename_file: 30_000,
       lsp_request: 30_000,
       lsp_stat: 30_000,
       lsp_symbols: 30_000,
       lsp_type_definition: 30_000,
-      mcp_reload: 60_000,
+      reload: 60_000,
       mcp_tool_call: 120_000,
       shell: 120_000,
       transfer: 600_000,
@@ -394,7 +393,7 @@ describe('tool contract catalog', () => {
       expect(entry.parameters.required).not.toContain('timeout_ms')
     }
     expect(actual).toEqual(expected)
-    for (const name of ['mcp_reload', 'mcp_tool_call', 'shell', 'ws_close']) {
+    for (const name of ['reload', 'mcp_tool_call', 'shell', 'ws_close']) {
       const timeout = schemaAt(contract(name), ['timeout_ms'])
       expect(timeout).toMatchObject({ minimum: 1, maximum: 2_147_478_647 })
     }

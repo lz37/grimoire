@@ -157,6 +157,23 @@ function namesOf(row: { readonly tools: readonly { readonly name: string }[] }):
 }
 
 describe('createHostMcpPort catalog', () => {
+  it('omits unrepresentable required keys without losing neighboring tools', async () => {
+    const linked = await linkServer('alpha', (server) => {
+      server.registerTool('odd', { inputSchema: z.object({ '': z.string() }) }, async () => ({
+        content: [],
+      }))
+      registerEcho(server)
+    })
+    const { port } = await host([linked])
+    const { servers } = await port.list('alpha')
+    const tools = new Map(servers[0].tools.map((tool) => [tool.name, tool.required]))
+    expect(tools).toEqual(
+      new Map<string, readonly string[] | undefined>([
+        ['odd', undefined],
+        ['echo', ['message']],
+      ]),
+    )
+  })
   it('walks every configured server freshly and pages one catalog document', async () => {
     const alpha = await linkServer('alpha', (server) => {
       registerEcho(server)
@@ -169,6 +186,9 @@ describe('createHostMcpPort catalog', () => {
     const result = await port.list()
     expect(result.servers.map((row) => row.server)).toEqual(['alpha', 'beta'])
     expect(namesOf(result.servers[0])).toEqual(['echo', 'second', 'third'])
+    expect(result.servers[0].tools[0].required).toEqual(['message'])
+    expect(result.page.text).toContain('required: message; Echo the arguments')
+    expect(result.servers[0].tools[1].required).toBeUndefined()
     expect(namesOf(result.servers[1])).toEqual(['echo'])
     expect(result.servers[0]).toMatchObject({ total: 3 })
     expect(result.servers[1]).toMatchObject({ total: 1 })
@@ -961,6 +981,26 @@ describe('createHostMcpPort describe', () => {
 })
 
 describe('createHostMcpPort reload', () => {
+  it('bounds previews independently of shared initialization and never admits a late reload', async () => {
+    const gate = Promise.withResolvers<HostMcpRuntime>()
+    const port = createHostMcpPort({ runtime: gate.promise })
+    const stop = new AbortController()
+    await expect(
+      port.previewReload(AGENT, 'alpha', { signal: stop.signal, timeout: 10 }),
+    ).rejects.toMatchObject({
+      code: 'timeout',
+      data: { reason: 'not_dispatched' },
+    })
+    const waiting = port.previewReload(AGENT, 'alpha', { signal: stop.signal, timeout: 5000 })
+    stop.abort()
+    await expect(waiting).rejects.toMatchObject({ code: 'cancelled' })
+    const { runtime, linked } = await restartableHost([{ name: 'alpha', register: registerEcho }])
+    gate.resolve(runtime)
+    await expect(port.list('alpha')).resolves.toMatchObject({
+      servers: [{ server: 'alpha', total: 1 }],
+    })
+    expect(linked.started()).toEqual(['alpha'])
+  })
   it('keeps pending changes out of the catalog and its pagination', async () => {
     const { port, runtime } = await host([await linkServer('alpha', registerEcho)])
     const original = await port.list(undefined, ['1-2'])

@@ -269,7 +269,7 @@ describe('Agent workspace release', () => {
     // The replacement Agent reuses the id and opens the same workspace while the
     // release is still on the wire. The gate must not let that open overtake it.
     let opened = false
-    const opening = releaser.beforeOpen('agent-1', 'alpha').then(() => {
+    const opening = Promise.resolve(releaser.beforeUse('agent-1', 'alpha')).then(() => {
       opened = true
     })
     await Promise.resolve()
@@ -283,7 +283,7 @@ describe('Agent workspace release', () => {
     expect(calls).toHaveLength(1)
 
     // A later replacement has nothing to wait for.
-    await expect(releaser.beforeOpen('agent-1', 'alpha')).resolves.toBeUndefined()
+    expect(await releaser.beforeUse('agent-1', 'alpha')).toBeUndefined()
   })
 
   it('does not gate an open on a node the disposed Agent owes nothing', async () => {
@@ -294,7 +294,7 @@ describe('Agent workspace release', () => {
     const releaser = createAgentWorkspaceReleaser({ hub, log: () => {} })
 
     void releaser.release('agent-1')
-    await expect(releaser.beforeOpen('agent-1', 'beta')).resolves.toBeUndefined()
+    expect(await releaser.beforeUse('agent-1', 'beta')).toBeUndefined()
     answer.resolve(emptyRelease('agent-1'))
     await releaser.settle()
   })
@@ -305,7 +305,7 @@ describe('Agent workspace release', () => {
 
     await releaser.release('agent-1')
     expect(calls).toEqual([])
-    await expect(releaser.beforeOpen('agent-1', 'alpha')).rejects.toMatchObject({
+    await expect(releaser.beforeUse('agent-1', 'alpha')).rejects.toMatchObject({
       code: 'node_offline',
     })
   })
@@ -332,7 +332,7 @@ describe('Agent workspace release', () => {
     expect(calls).toHaveLength(1)
 
     // The entry is gone, so the replacement Agent opens without waiting.
-    await expect(releaser.beforeOpen('agent-1', 'alpha')).resolves.toBeUndefined()
+    expect(await releaser.beforeUse('agent-1', 'alpha')).toBeUndefined()
   })
 
   it('retries a transient refusal with a bounded backoff', async () => {
@@ -357,7 +357,7 @@ describe('Agent workspace release', () => {
       // The gate stays closed while the retry is owed: an open must not slip
       // between a refused release and the one that succeeds.
       let opened = false
-      const opening = releaser.beforeOpen('agent-1', 'alpha').then(() => {
+      const opening = Promise.resolve(releaser.beforeUse('agent-1', 'alpha')).then(() => {
         opened = true
       })
       await Promise.resolve()
@@ -390,7 +390,7 @@ describe('Agent workspace release', () => {
       await unknownReleaser.release('agent-1')
       await vi.advanceTimersByTimeAsync(WORKSPACE_RELEASE_RETRY_MIN_MS * 4)
       expect(unknown.calls).toHaveLength(1)
-      await expect(unknownReleaser.beforeOpen('agent-1', 'alpha')).resolves.toBeUndefined()
+      expect(await unknownReleaser.beforeUse('agent-1', 'alpha')).toBeUndefined()
 
       // A node that answered its workspace list is a completed release even
       // when one cleanup did not confirm: asking again would not change it.
@@ -404,7 +404,7 @@ describe('Agent workspace release', () => {
       await releaser.release('agent-1')
       await vi.advanceTimersByTimeAsync(WORKSPACE_RELEASE_RETRY_MIN_MS * 4)
       expect(calls).toHaveLength(1)
-      await expect(releaser.beforeOpen('agent-1', 'alpha')).resolves.toBeUndefined()
+      expect(await releaser.beforeUse('agent-1', 'alpha')).toBeUndefined()
     } finally {
       vi.useRealTimers()
     }
@@ -419,7 +419,7 @@ describe('Agent workspace release', () => {
     await vi.waitFor(() => {
       expect(calls).toHaveLength(1)
     })
-    const waiting = releaser.beforeOpen('agent-1', 'alpha')
+    const waiting = releaser.beforeUse('agent-1', 'alpha')
     // The plugin is going away and the hub is about to fail this request, so
     // the entry is dropped instead of leaving the open waiting for a reconnect
     // that could never reach this instance.
@@ -523,7 +523,7 @@ describe('Durable Agent workspace release outbox', () => {
     expect(table.records.has(key)).toBe(true)
 
     let opened = false
-    const opening = releaser.beforeOpen('agent-1', 'alpha').then(() => {
+    const opening = Promise.resolve(releaser.beforeUse('agent-1', 'alpha')).then(() => {
       opened = true
     })
     answer.resolve(emptyRelease('agent-1'))
@@ -580,7 +580,7 @@ describe('Durable Agent workspace release outbox', () => {
     const first = createAgentWorkspaceReleaser({ hub, log: () => {} })
 
     // The open passed before storage attached; the stored row is older than it.
-    await first.beforeOpen('agent-1', 'alpha')
+    await first.beforeUse('agent-1', 'alpha')
     await first.attachStorage(storeOf(table))
     expect(calls).toEqual([])
     expect(table.records.get(key)).toMatchObject({ paused: true })
@@ -616,7 +616,7 @@ describe('Durable Agent workspace release outbox', () => {
     expect(calls).toEqual([])
 
     const signal = new AbortController()
-    const opening = releaser.beforeOpen('agent-1', 'alpha', signal.signal)
+    const opening = releaser.beforeUse('agent-1', 'alpha', signal.signal)
     signal.abort()
     await expect(opening).rejects.toMatchObject({ code: 'cancelled' })
   })
@@ -635,7 +635,7 @@ describe('Durable Agent workspace release outbox', () => {
     expect(lines.some((line) => line.includes('delete refused'))).toBe(true)
 
     const signal = new AbortController()
-    const opening = first.beforeOpen('agent-1', 'alpha', signal.signal)
+    const opening = first.beforeUse('agent-1', 'alpha', signal.signal)
     signal.abort()
     await expect(opening).rejects.toMatchObject({ code: 'cancelled' })
     first.shutdown()
@@ -668,7 +668,7 @@ describe('Durable Agent workspace release outbox', () => {
     await Promise.resolve()
     expect(calls).toHaveLength(1)
     expect(lines.some((line) => line.includes('paused'))).toBe(true)
-    await expect(releaser.beforeOpen('agent-1', 'alpha')).resolves.toBeUndefined()
+    expect(await releaser.beforeUse('agent-1', 'alpha')).toBeUndefined()
   })
 
   it('shuts a restore down safely when storage detaches mid-write', async () => {
@@ -679,7 +679,7 @@ describe('Durable Agent workspace release outbox', () => {
     table.putGate = putGate.promise
     const { hub, calls } = hubOf([meta('alpha')], async () => emptyRelease('agent-1'))
     const releaser = createAgentWorkspaceReleaser({ hub, log: () => {} })
-    await releaser.beforeOpen('agent-1', 'alpha')
+    await releaser.beforeUse('agent-1', 'alpha')
     const store = storeOf(table)
 
     const attaching = releaser.attachStorage(store)
@@ -688,7 +688,7 @@ describe('Durable Agent workspace release outbox', () => {
     await Promise.all([attaching, detaching])
     expect(calls).toEqual([])
     expect(store.attached).toBe(false)
-    await expect(releaser.beforeOpen('agent-1', 'alpha')).resolves.toBeUndefined()
+    expect(await releaser.beforeUse('agent-1', 'alpha')).toBeUndefined()
   })
 
   it('starts reachable nodes without waiting for offline durable nodes', async () => {
@@ -782,7 +782,7 @@ describe('Durable release ordering and teardown', () => {
     await Promise.resolve()
     expect(table.writes.filter((write) => write.endsWith(betaKey))).toEqual([])
     const signal = new AbortController()
-    const opening = releaser.beforeOpen('agent-1', 'beta', signal.signal)
+    const opening = releaser.beforeUse('agent-1', 'beta', signal.signal)
     signal.abort()
     await expect(opening).rejects.toMatchObject({ code: 'cancelled' })
 
@@ -802,7 +802,7 @@ describe('Durable release ordering and teardown', () => {
     await vi.waitFor(() => {
       expect(table.records.size).toBe(0)
     })
-    await expect(releaser.beforeOpen('agent-1', 'beta')).resolves.toBeUndefined()
+    expect(await releaser.beforeUse('agent-1', 'beta')).toBeUndefined()
   })
 
   it('keeps the open gate closed when a durable pause write fails', async () => {
@@ -826,7 +826,7 @@ describe('Durable release ordering and teardown', () => {
     expect(table.records.get(key)).toMatchObject({ paused: false })
     expect(lines.some((line) => line.includes('pause write failed'))).toBe(true)
     const signal = new AbortController()
-    const opening = releaser.beforeOpen('agent-1', 'alpha', signal.signal)
+    const opening = releaser.beforeUse('agent-1', 'alpha', signal.signal)
     signal.abort()
     await expect(opening).rejects.toMatchObject({ code: 'cancelled' })
     releaser.shutdown()
@@ -855,7 +855,7 @@ describe('Durable release ordering and teardown', () => {
     node.status = 'online'
     const cold = boot(fake.hub)
     const abort = new AbortController()
-    const opening = cold.beforeOpen('agent-1', 'alpha', abort.signal)
+    const opening = cold.beforeUse('agent-1', 'alpha', abort.signal)
     table.putFailure = new Error('pause refused')
     await cold.attachStorage(storeOf(table))
     await cold.settle()
@@ -870,7 +870,7 @@ describe('Durable release ordering and teardown', () => {
     const restored = boot(next.hub)
     table.putFailure = undefined
     const order: string[] = []
-    const admitted = restored.beforeOpen('agent-1', 'alpha').then(() => {
+    const admitted = Promise.resolve(restored.beforeUse('agent-1', 'alpha')).then(() => {
       order.push('open')
     })
     await restored.attachStorage(storeOf(table))
@@ -883,7 +883,7 @@ describe('Durable release ordering and teardown', () => {
     await restored.detachStorage()
     restored.storageUnavailable()
     const controller = new AbortController()
-    const detached = restored.beforeOpen('agent-1', 'alpha', controller.signal)
+    const detached = restored.beforeUse('agent-1', 'alpha', controller.signal)
     controller.abort()
     await expect(detached).rejects.toMatchObject({ code: 'cancelled' })
     restored.shutdown()
@@ -901,7 +901,7 @@ describe('Durable release ordering and teardown', () => {
     const table = new TestReleaseTable()
     await host.attachStorage(storeOf(table))
     await host.release('agent-1')
-    await expect(host.beforeOpen('agent-1', 'alpha')).rejects.toMatchObject({
+    await expect(host.beforeUse('agent-1', 'alpha')).rejects.toMatchObject({
       code: 'upstream_error',
     })
     expect(table.records.size).toBe(0)
@@ -914,13 +914,13 @@ describe('Durable release ordering and teardown', () => {
     const table = new TestReleaseTable([[key, releaseRecord('agent-1', 'id-alpha', 'alpha')]])
     const { hub, calls } = hubOf([meta('alpha')], async () => emptyRelease('agent-1'))
     const releaser = createAgentWorkspaceReleaser({ hub, log: () => {} })
-    await releaser.beforeOpen('agent-1', 'alpha')
+    await releaser.beforeUse('agent-1', 'alpha')
     table.keyPutFailures.set(key, new Error('pause refused'))
 
     await releaser.attachStorage(storeOf(table))
     expect(table.records.get(key)).toMatchObject({ paused: false })
     expect(calls).toEqual([])
-    await expect(releaser.beforeOpen('agent-1', 'alpha')).rejects.toMatchObject({
+    await expect(releaser.beforeUse('agent-1', 'alpha')).rejects.toMatchObject({
       code: 'upstream_error',
     })
 
@@ -929,7 +929,7 @@ describe('Durable release ordering and teardown', () => {
     await releaser.attachStorage(storeOf(table))
     expect(table.records.get(key)).toMatchObject({ paused: true })
     expect(calls).toEqual([])
-    await expect(releaser.beforeOpen('agent-1', 'alpha')).resolves.toBeUndefined()
+    expect(await releaser.beforeUse('agent-1', 'alpha')).toBeUndefined()
   })
 
   it('drains conflict pauses during shutdown and after an opening domain arrives', async () => {
@@ -943,8 +943,8 @@ describe('Durable release ordering and teardown', () => {
     table.keyPutGates.set(alphaKey, alphaGate.promise)
     const fake = hubOf([meta('alpha'), meta('beta')], async () => emptyRelease('agent-1'))
     const releaser = createAgentWorkspaceReleaser({ hub: fake.hub, log: () => {} })
-    await releaser.beforeOpen('agent-1', 'alpha')
-    await releaser.beforeOpen('agent-1', 'beta')
+    await releaser.beforeUse('agent-1', 'alpha')
+    await releaser.beforeUse('agent-1', 'beta')
 
     const attaching = releaser.attachStorage(storeOf(table))
     expect(table.putStarts.toSorted()).toEqual([alphaKey, betaKey].toSorted())
@@ -960,8 +960,8 @@ describe('Durable release ordering and teardown', () => {
       [betaKey, releaseRecord('agent-1', 'id-beta', 'beta')],
     ])
     const second = createAgentWorkspaceReleaser({ hub: fake.hub, log: () => {} })
-    await second.beforeOpen('agent-1', 'alpha')
-    await second.beforeOpen('agent-1', 'beta')
+    await second.beforeUse('agent-1', 'alpha')
+    await second.beforeUse('agent-1', 'beta')
     second.shutdown()
     await second.attachStorage(storeOf(opening))
     expect(opening.records.get(alphaKey)).toMatchObject({ paused: true })
@@ -981,7 +981,7 @@ describe('Durable release ordering and teardown', () => {
     await releaser.detachStorage()
     await releaser.release('agent-1')
     expect(calls).toHaveLength(2)
-    await expect(releaser.beforeOpen('agent-1', 'alpha')).resolves.toBeUndefined()
+    expect(await releaser.beforeUse('agent-1', 'alpha')).toBeUndefined()
   })
 
   it('rechecks the alias and pending release after a waited delete completes', async () => {
@@ -1007,7 +1007,7 @@ describe('Durable release ordering and teardown', () => {
       await Promise.resolve()
 
       let opened = false
-      const opening = releaser.beforeOpen('agent-1', 'shared').then(() => {
+      const opening = Promise.resolve(releaser.beforeUse('agent-1', 'shared')).then(() => {
         opened = true
       })
       rows[0] = { nodeId: 'id-y', name: 'shared', status: 'online' }
@@ -1074,7 +1074,7 @@ describe('Durable release replacement and no-storage paths', () => {
         `delete:${betaKey}`,
       ])
     })
-    await expect(releaser.beforeOpen('agent-1', 'beta')).resolves.toBeUndefined()
+    expect(await releaser.beforeUse('agent-1', 'beta')).toBeUndefined()
 
     const second = releaser.release('agent-1')
     expect(second).not.toBe(first)
@@ -1106,7 +1106,7 @@ describe('Durable release replacement and no-storage paths', () => {
     await releaser.release('agent-1')
     expect(calls).toHaveLength(1)
     expect(table.records.get(key)).toMatchObject({ paused: true })
-    await expect(releaser.beforeOpen('agent-1', 'alpha')).resolves.toBeUndefined()
+    expect(await releaser.beforeUse('agent-1', 'alpha')).toBeUndefined()
   })
 
   it('does not bypass retry backoff after the commit starts an overloaded attempt', async () => {
@@ -1143,7 +1143,7 @@ describe('Durable release replacement and no-storage paths', () => {
     const { hub, calls } = hubOf([meta('alpha', 'offline')], async () => emptyRelease('agent-1'))
     const releaser = createAgentWorkspaceReleaser({ hub, log: () => {} })
 
-    await expect(releaser.beforeOpen('agent-1', 'alpha')).resolves.toBeUndefined()
+    expect(await releaser.beforeUse('agent-1', 'alpha')).toBeUndefined()
     await releaser.attachStorage(storeOf(table))
     expect(table.records.get(key)).toMatchObject({ paused: false })
     expect(calls).toEqual([])

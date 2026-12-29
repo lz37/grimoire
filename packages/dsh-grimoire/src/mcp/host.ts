@@ -103,6 +103,13 @@ export interface HostMcpAdapterOptions {
 
 /** The port this adapter answers; assignable to the core's neutral one. */
 export interface HostMcpAdapter {
+  forAgent(agent: string): HostMcpAdapter
+  previewReload(
+    agent: string,
+    server: string | undefined,
+    wait: { readonly signal: AbortSignal; readonly timeout: number },
+  ): Promise<ReturnType<HostMcpRuntime['previewReload']>>
+  releaseAgent(agent: string): void
   /**
    * One page of every selected server's catalogue.
    *
@@ -354,8 +361,25 @@ function summaryOf(tool: McpTool): McpToolSummary {
   const row = recordOf(tool)
   const name = row?.['name']
   const description = row?.['description']
+  const schema = recordOf(row?.['inputSchema'])
+  const required = schema?.required
+  const properties = recordOf(schema?.properties)
+  const simple =
+    schema &&
+    schema.type === 'object' &&
+    properties &&
+    !['$ref', 'oneOf', 'allOf', 'anyOf', 'if'].some((key) => Object.hasOwn(schema, key))
   return {
     name: typeof name === 'string' ? name : '',
+    ...(simple &&
+    Array.isArray(required) &&
+    required.length &&
+    required.every(
+      (key): key is string =>
+        typeof key === 'string' && key.length > 0 && Object.hasOwn(properties, key),
+    )
+      ? { required }
+      : {}),
     ...(typeof description === 'string' ? { description } : {}),
   }
 }
@@ -595,156 +619,202 @@ export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapte
     }
   }
 
-  const port: HostMcpAdapter = {
-    async list(server?: string, selector?: readonly string[]): Promise<McpListResult> {
-      const runtime = await started
-      const names =
-        server === undefined
-          ? runtime
-              .listServers()
-              .filter((row) => row.status === 'running')
-              .map((row) => row.name)
-          : [server]
-      const pending = () =>
-        runtime
-          .pendingConfig()
-          .filter(
-            (change) =>
-              server === undefined || change.server === undefined || change.server === server,
+  const agents = new Map<string, HostMcpAdapter>()
+  function portFor(owner?: string): HostMcpAdapter {
+    return {
+      forAgent(id) {
+        const existing = agents.get(id)
+        if (existing) return existing
+        const bound = portFor(id)
+        agents.set(id, bound)
+        return bound
+      },
+      releaseAgent(id) {
+        if (agents.delete(id))
+          void started.then(
+            (runtime) => runtime.releaseAgent(id),
+            () => undefined,
           )
-      const catalogs = await Promise.all(
-        names.map(async (name) => ({
-          server: name,
-          tools: await runtime.listTools(name),
-        })),
-      ).catch((error: unknown) => {
-        if (!(error instanceof CoreError)) throw error
-        const changes = pending()
-        if (!changes.length) throw error
-        throw new CoreError(error.code, error.message, {
-          ...recordOf(error.data),
-          pending_config: changes,
+      },
+      async previewReload(id, server, { signal, timeout }) {
+        // A preview can time out while initial connections are still starting.
+        // It never owns that shared startup or leaves a deferred restart behind.
+        const expired = Promise.withResolvers<never>()
+        const reject = (code: 'timeout' | 'cancelled') =>
+          expired.reject(
+            new CoreError(code, 'Global MCP preview stopped before admission', {
+              reason: 'not_dispatched',
+            }),
+          )
+        const abort = () => reject('cancelled')
+        const timer = setTimeout(() => reject('timeout'), timeout)
+        signal.addEventListener('abort', abort, { once: true })
+        if (signal.aborted) abort()
+        try {
+          return (await Promise.race([expired.promise, started])).previewReload(id, server)
+        } finally {
+          signal.removeEventListener('abort', abort)
+          clearTimeout(timer)
+        }
+      },
+      async list(server?: string, selector?: readonly string[]): Promise<McpListResult> {
+        const runtime = await started
+        const names =
+          server === undefined
+            ? runtime
+                .listServers()
+                .filter((row) => row.status === 'running')
+                .map((row) => row.name)
+            : [server]
+        const pending = () =>
+          runtime
+            .pendingConfig()
+            .filter(
+              (change) =>
+                server === undefined || change.server === undefined || change.server === server,
+            )
+        const catalogs = await Promise.all(
+          names.map(async (name) => ({
+            server: name,
+            tools: await runtime.use(owner ?? '', name, false, () => runtime.listTools(name)),
+          })),
+        ).catch((error: unknown) => {
+          if (!(error instanceof CoreError)) throw error
+          const changes = pending()
+          if (!changes.length) throw error
+          throw new CoreError(error.code, error.message, {
+            ...recordOf(error.data),
+            pending_config: changes,
+          })
         })
-      })
-      const page = readMcpCatalog(
-        catalogs.map((catalog) => ({
+        const page = readMcpCatalog(
+          catalogs.map((catalog) => ({
+            server: catalog.server,
+            tools: catalog.tools.map(summaryOf),
+          })),
+          selector,
+        )
+        const servers: McpServerTools[] = catalogs.map((catalog, index) => ({
           server: catalog.server,
-          tools: catalog.tools.map(summaryOf),
-        })),
-        selector,
-      )
-      const servers: McpServerTools[] = catalogs.map((catalog, index) => ({
-        server: catalog.server,
-        // The covered rows are the layout's decision, in document order.
-        tools: page.rows[index].map((tool) => summaryOf(catalog.tools[tool])),
-        total: catalog.tools.length,
-      }))
-      const changes = pending()
-      return {
-        servers,
-        page: page.page,
-        ...(changes.length ? { pending_config: changes } : {}),
-      }
-    },
+          // The covered rows are the layout's decision, in document order.
+          tools: page.rows[index].map((tool) => summaryOf(catalog.tools[tool])),
+          total: catalog.tools.length,
+        }))
+        const changes = pending()
+        return {
+          servers,
+          page: page.page,
+          ...(changes.length ? { pending_config: changes } : {}),
+        }
+      },
 
-    async resources(server: string, selector?: readonly string[]): Promise<McpResourcesResult> {
-      const runtime = await started
-      const listing = await runtime.listResources(server)
-      // The layout sorts and windows the rows; these facts only say what the
-      // server enumerated, so the covered indices stay the renderer's answer.
-      const page = readMcpResources(
-        [
+      async resources(server: string, selector?: readonly string[]): Promise<McpResourcesResult> {
+        const runtime = await started
+        const listing = await runtime.use(owner ?? '', server, false, () =>
+          runtime.listResources(server),
+        )
+        // The layout sorts and windows the rows; these facts only say what the
+        // server enumerated, so the covered indices stay the renderer's answer.
+        const page = readMcpResources(
+          [
+            {
+              server,
+              resources: listing.resources.map((row) => addressFactOf(row, false)),
+              templates: listing.templates.map((row) => addressFactOf(row, true)),
+            },
+          ],
+          selector,
+        )
+        const servers: McpServerResources[] = [
           {
             server,
-            resources: listing.resources.map((row) => addressFactOf(row, false)),
-            templates: listing.templates.map((row) => addressFactOf(row, true)),
+            resources: page.resources[0].map((index) => listing.resources[index]),
+            // A template is a row of the same document, so it is listed exactly
+            // when the window covered it.
+            templates: page.templates[0].map((index) => listing.templates[index]),
+            total: listing.resources.length,
           },
-        ],
-        selector,
-      )
-      const servers: McpServerResources[] = [
-        {
-          server,
-          resources: page.resources[0].map((index) => listing.resources[index]),
-          // A template is a row of the same document, so it is listed exactly
-          // when the window covered it.
-          templates: page.templates[0].map((index) => listing.templates[index]),
-          total: listing.resources.length,
-        },
-      ]
-      return { servers, page: page.page }
-    },
+        ]
+        return { servers, page: page.page }
+      },
 
-    async resource(
-      server: string,
-      uri: string,
-      selector?: readonly string[],
-      options?: HostMcpResourceOptions,
-    ): Promise<McpResult> {
-      const runtime = await started
-      const answer = await runtime.readResource(server, uri)
-      // Static: the runtime hands back the server's own answer and this page is
-      // the shared layout's decision, so the result carries no `id` at all.
-      const result = pagedResource(answer, server, selector)
-      const program = programOf(answer, options?.programBytes)
-      return program === undefined ? result : { ...result, program }
-    },
+      async resource(
+        server: string,
+        uri: string,
+        selector?: readonly string[],
+        options?: HostMcpResourceOptions,
+      ): Promise<McpResult> {
+        const runtime = await started
+        const answer = await runtime.use(owner ?? '', server, true, () =>
+          runtime.readResource(server, uri),
+        )
+        // Static: the runtime hands back the server's own answer and this page is
+        // the shared layout's decision, so the result carries no `id` at all.
+        const result = pagedResource(answer, server, selector)
+        const program = programOf(answer, options?.programBytes)
+        return program === undefined ? result : { ...result, program }
+      },
 
-    async describe(
-      server: string,
-      tool: string,
-      selector?: readonly string[],
-    ): Promise<HostMcpToolDescription> {
-      const runtime = await started
-      const entry = await runtime.describeTool(server, tool)
-      const sdk = await renderSchema(server, entry, 'direct')
-      // The document is schema-ts's own text; this only reads one page of it,
-      // so the node and the host page the same bytes with the same driver.
-      const page = readLinePage(sdk, selector, READ_CAPABILITIES['mcp.tool_describe'])
-      return { tool: entry, page }
-    },
+      async describe(
+        server: string,
+        tool: string,
+        selector?: readonly string[],
+      ): Promise<HostMcpToolDescription> {
+        const runtime = await started
+        const entry = await runtime.use(owner ?? '', server, false, () =>
+          runtime.describeTool(server, tool),
+        )
+        const sdk = await renderSchema(server, entry, 'direct')
+        // The document is schema-ts's own text; this only reads one page of it,
+        // so the node and the host page the same bytes with the same driver.
+        const page = readLinePage(sdk, selector, READ_CAPABILITIES['mcp.tool_describe'])
+        return { tool: entry, page }
+      },
 
-    async call(
-      server: string,
-      tool: string,
-      args: Readonly<Record<string, unknown>>,
-      callOptions: HostMcpCallOptions,
-    ): Promise<McpResult> {
-      // Refused before the upstream runs: an answer this deployment cannot store
-      // is one no continuation could ever read, so producing it is waste.
-      if (results === undefined) {
-        throw new CoreError('gone', 'no host result provider is mounted', {
-          reason: 'result_unavailable',
-        })
-      }
-      const agent = callOptions.agent
-      if (typeof agent !== 'string' || agent.length === 0) {
-        throw new CoreError('bad_frame', 'a host MCP call must name the calling Agent', {
-          reason: 'invalid_arguments',
-          field: 'agent',
-        })
-      }
-      const runtime = await started
-      // The runtime owns both budgets: the timeout and the caller's signal
-      // cancel the upstream request itself rather than only this wait.
-      const answer = await runtime.callTool(server, tool, args, {
-        timeout: callOptions.timeout,
-        ...(callOptions.signal === undefined ? {} : { signal: callOptions.signal }),
-      })
-      return bounded(results, agent, answer, callOptions.programBytes)
-    },
+      async call(
+        server: string,
+        tool: string,
+        args: Readonly<Record<string, unknown>>,
+        callOptions: HostMcpCallOptions,
+      ): Promise<McpResult> {
+        // Refused before the upstream runs: an answer this deployment cannot store
+        // is one no continuation could ever read, so producing it is waste.
+        if (results === undefined) {
+          throw new CoreError('gone', 'no host result provider is mounted', {
+            reason: 'result_unavailable',
+          })
+        }
+        const agent = callOptions.agent
+        if (typeof agent !== 'string' || agent.length === 0) {
+          throw new CoreError('bad_frame', 'a host MCP call must name the calling Agent', {
+            reason: 'invalid_arguments',
+            field: 'agent',
+          })
+        }
+        const runtime = await started
+        // The runtime owns both budgets: the timeout and the caller's signal
+        // cancel the upstream request itself rather than only this wait.
+        const answer = await runtime.use(agent, server, true, () =>
+          runtime.callTool(server, tool, args, {
+            timeout: callOptions.timeout,
+            ...(callOptions.signal === undefined ? {} : { signal: callOptions.signal }),
+          }),
+        )
+        return bounded(results, agent, answer, callOptions.programBytes)
+      },
 
-    async reload(
-      server: string | undefined,
-      options: HostMcpReloadOptions,
-    ): Promise<readonly McpReloadOutcome[]> {
-      const runtime = await started
-      try {
-        return await runtime.reload(server, options)
-      } catch (error) {
-        throw withGlobalTarget(error)
-      }
-    },
+      async reload(
+        server: string | undefined,
+        options: HostMcpReloadOptions,
+      ): Promise<readonly McpReloadOutcome[]> {
+        const runtime = await started
+        try {
+          return await runtime.reload(server, options)
+        } catch (error) {
+          throw withGlobalTarget(error)
+        }
+      },
+    }
   }
-  return port
+  return portFor()
 }

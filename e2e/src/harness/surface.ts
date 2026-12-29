@@ -79,6 +79,8 @@ const markers = [
   'workspace_unknown',
   'workspace_ambiguous',
   'target_denied',
+  '`pending` is not completion',
+  '`reload_reply`',
 ]
 interface Schema {
   readonly properties?: Record<string, unknown>
@@ -202,6 +204,10 @@ export function checkRequest(
     !tools.has('result_read') && !tools.has('result_ls'),
     `${mode}: retired result tools must not be exposed`,
   )
+  assert(
+    !tools.has('mcp_reload') && !tools.has('lsp_reload'),
+    `${mode}: retired reload tools must not be exposed`,
+  )
   if (!remote) {
     assert(!tools.has('code_mode'), `${mode}: unexpected Grimoire executor`)
     for (const name of names) {
@@ -300,6 +306,12 @@ export function checkRequest(
   for (const name of names) {
     assert(!requiredOf(name).includes('timeout_ms'), `remote ${name} must not require timeout_ms`)
   }
+  assert.deepEqual(requiredOf('reload'), [], 'reload defaults to all on the selected target')
+  assert.deepEqual(
+    requiredOf('reload_reply').toSorted(),
+    ['decision', 'request'],
+    'reload_reply requires only decision and request',
+  )
   assert.deepEqual(requiredOf('shell').toSorted(), ['command'], 'shell requires only command')
   const shellFields = (tools.get('shell')?.parameters ?? tools.get('shell')?.input_schema)
     ?.properties

@@ -50,7 +50,18 @@ export interface RuntimePorts {
   readonly hostTools?: HostTools
   readonly kernelTimeoutMs?: number
   readonly jobFinished?: JobNotification
+  readonly reloadNotice?: (owner: string, instance: object, text: string) => boolean
+  readonly sameTree?: (left: string, right: string) => boolean
   readonly transferLink?: (nodeId: string) => TransferLink | undefined
+  /**
+   * Hold a new Agent-attributed direct-link use behind a release this host
+   * still owes the node. `node` is the registry alias.
+   */
+  readonly beforeAgentUse?: (
+    agent: string,
+    node: string,
+    signal: AbortSignal,
+  ) => Promise<void> | undefined
   readonly publishOutput?: (
     call: CallContext,
     body: string,
@@ -123,6 +134,14 @@ export interface Arcanist {
   claimShellAgent(agentId: string, instance: object): void
   releaseShellAgent(agentId: string, instance?: object): void
   disposeShellAgents(): void
+  /**
+   * One Agent incarnation's retained resource usage is confirmed removed.
+   *
+   * Re-evaluates pending reload proposals for that Agent: an old incarnation
+   * is no longer reply-eligible, and a live incarnation is only re-previewed.
+   * Safe to call repeatedly or after the proposal is gone.
+   */
+  releaseConfirmed(agentId: string, instance?: object): void
   /** Physically bound, authorized candidates before project identity verification. */
   memoryTargets(agentId: string): MemoryBinding[]
   /** Revalidate an already captured target without redirecting an in-flight operation. */

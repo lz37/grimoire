@@ -178,14 +178,26 @@ export class MirroringRpc implements RpcPort {
       link?.supports(CAPABILITY_SHELL_RESULT_RECOVERY)
     const request = (wire: unknown, deadlineMs: number): Promise<Result> => {
       const submission = saveInterrupted ? this.#dispatch?.submitShell(deadlineMs) : undefined
-      if (method !== METHOD_WORKSPACE_OPEN) this.#dispatch?.markDispatched()
+      // Direct-link sends and anonymous requests have no host release wait;
+      // every host-gated request marks in beforeSend after its recheck.
+      if (method !== METHOD_WORKSPACE_OPEN && (link !== undefined || agent === undefined))
+        this.#dispatch?.markDispatched()
       const auto = shell?.auto && method === METHOD_SHELL_RUN && deadlineMs > 5000
       if (auto) wire = { ...recordOf(wire), handoff: true }
+      const dispatch = this.#dispatch
+      const beforeSend =
+        dispatch === undefined
+          ? undefined
+          : () => {
+              dispatch.check()
+              dispatch.markDispatched()
+            }
       const requestOptions = {
         ...(binding === undefined ? {} : { binding }),
         deadlineMs,
         signal: shell?.signal ?? options.signal ?? this.#call.signal,
         ...(agent === undefined ? {} : { agent }),
+        ...(beforeSend === undefined ? {} : { beforeSend }),
         onEvent: options.onEvent,
       }
       if (link !== undefined) {
@@ -214,20 +226,7 @@ export class MirroringRpc implements RpcPort {
           }
         })()
       }
-      return this.#inner.request<Result>(
-        node,
-        method,
-        wire,
-        method === METHOD_WORKSPACE_OPEN && this.#dispatch !== undefined
-          ? {
-              ...requestOptions,
-              beforeSend: () => {
-                this.#dispatch?.check()
-                this.#dispatch?.markDispatched()
-              },
-            }
-          : requestOptions,
-      )
+      return this.#inner.request<Result>(node, method, wire, requestOptions)
     }
     let result: Result
     try {

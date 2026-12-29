@@ -17,6 +17,7 @@ import { checkMemory, memoryTargets } from '#arcanist/runtime/memory'
 import { Presentations } from '#arcanist/runtime/present'
 import { ResultIndex } from '#arcanist/runtime/result-index'
 import { MirroringRpc } from '#arcanist/runtime/rpc'
+import { Sending } from '#arcanist/runtime/sending'
 import { ShellSessions } from '#arcanist/runtime/shell-sessions'
 import { createTargetStages } from '#arcanist/runtime/target-stages'
 import { runTransfer } from '#arcanist/runtime/transfer-job'
@@ -298,6 +299,8 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
   const targetStages = createTargetStages(catalog)
   const shells = new ShellSessions(ports.shellLink)
   const controller = new UnseenServant(ports.jobFinished, ports.publishOutput)
+  const sending = new Sending(ports, catalog, (id) => controller.instance(id), shells)
+  catalog.onRemoved(() => sending.revalidate())
   const toolSpecs = createContractTools(
     CONTRACTS.filter((contract) => !contract.adapter.startsWith('subagent.')),
     targetStages,
@@ -355,7 +358,14 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
       node: nodeSource(ports.registry),
       workspace: workspacePort(rpc, bindings, ports, call, record, dispatch),
       fs: fsPort(rpc, bindings, ports, versions, call, record, dispatch),
-      mcp: mcpPort(rpc, bindings, fanout, ports.hostMcp, register),
+      mcp: mcpPort(
+        rpc,
+        bindings,
+        fanout,
+        ports.hostMcp?.forAgent?.(call.agentId) ?? ports.hostMcp,
+        register,
+      ),
+      reload: sending.capture(call, dispatch),
       lsp: lspPort(rpc, bindings, fanout, register),
       global: globalSource(ports.global, call, versions),
       results: resultSource(rpc, call.agentId, results, ports.hostResults, call.program?.maxBytes),
@@ -448,16 +458,25 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
     toolSpecs,
     contextFor,
     claimShellAgent(id, instance) {
+      const previous = controller.instance(id)
+      if (previous && previous !== instance) sending.release(id, previous)
       controller.claim(id, instance)
       shells.claim(id, instance)
     },
     releaseShellAgent(id, instance) {
       const owner = controller.instance(id)
-      if (owner && (instance === undefined || owner === instance)) presentations.release(owner)
+      if (owner && (instance === undefined || owner === instance)) {
+        presentations.release(owner)
+        sending.release(id, owner)
+      }
       controller.release(id, instance)
       shells.release(id, instance)
     },
+    releaseConfirmed(agentId, instance) {
+      sending.releaseConfirmed(agentId, instance)
+    },
     disposeShellAgents() {
+      sending.dispose()
       controller.dispose()
       shells.close()
     },

@@ -29,6 +29,7 @@ import {
   METHOD_MCP_RESTART,
   METHOD_MCP_START,
   METHOD_MCP_STOP,
+  METHOD_RELOAD_COMMIT,
   METHOD_RESULT_LIST,
   METHOD_RESULT_READ,
   METHOD_RESULT_RELEASE,
@@ -84,6 +85,8 @@ export const DEADLINE_BY_METHOD: Readonly<Record<string, number>> = {
   [METHOD_MCP_STOP]: 60_000,
   [METHOD_MCP_RESTART]: 60_000,
   [METHOD_MCP_RELOAD]: 60_000,
+  // Accepted reload work outlives the caller's wait; this bounds observation only.
+  [METHOD_RELOAD_COMMIT]: 600_000,
   [METHOD_LSP_CAPABILITIES]: 30_000,
   [METHOD_LSP_CODE_ACTIONS]: 30_000,
   [METHOD_LSP_DEFINITION]: 30_000,

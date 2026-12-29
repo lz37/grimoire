@@ -12,9 +12,10 @@ import { CoreError } from 'arcanist'
 
 import { normalizeMcpConfig, resolveMcpLaunch } from '#dsh-grimoire/mcp/config'
 import { closeConnection, networkTransportFactory } from '#dsh-grimoire/mcp/transport'
+import { McpUsage } from '#dsh-grimoire/mcp/usage'
 
 import type { FailureCode, Json } from 'arcanist'
-import type { ConfigChange } from 'sigil'
+import type { ConfigChange, ReloadPreviewResult } from 'sigil'
 
 import type { McpServerDefinition } from '#dsh-grimoire/mcp/config'
 import type { McpTransportFactory } from '#dsh-grimoire/mcp/transport'
@@ -111,6 +112,7 @@ export interface McpResourceListing {
 
 /** How one `mcp_reload` caller is bounded. */
 export interface McpReloadOptions {
+  readonly consent?: { agent: string; revision: string; signal: AbortSignal; admit(): void }
   /**
    * Required caller wait budget in milliseconds, at least 1.
    *
@@ -137,6 +139,9 @@ export type McpReloadAction = 'started' | 'restarted' | 'removed'
 
 /** The runtime a later host `McpSource` drives. */
 export interface HostMcpRuntime {
+  previewReload(agent: string, server?: string): ReloadPreviewResult
+  releaseAgent(agent: string): void
+  use<T>(agent: string, server: string, retain: boolean, run: () => Promise<T>): Promise<T>
   /** Observe a trusted mapping without connecting. Return only new notices. */
   observeConfig(config: unknown): readonly McpConfigChange[]
   /** Current unapplied differences, independent of server health. */
@@ -332,6 +337,7 @@ function serviceFailure(reason: string, server: string, error: unknown): CoreErr
 
 /** One runtime; constructed only by {@link createHostMcpRuntime}. */
 class McpRuntime implements HostMcpRuntime {
+  readonly #usage = new McpUsage()
   readonly #applied: Map<string, McpServerDefinition>
   #observed: Map<string, McpServerDefinition> | CoreError
   readonly #connectTimeout: number
@@ -371,6 +377,13 @@ class McpRuntime implements HostMcpRuntime {
       return before instanceof CoreError ? [] : this.pendingConfig()
     }
     const after = this.#observed
+    for (const server of new Set([
+      ...(before instanceof CoreError ? [] : before.keys()),
+      ...after.keys(),
+    ])) {
+      if (before instanceof CoreError || !isDeepStrictEqual(before.get(server), after.get(server)))
+        this.#usage.changed(server)
+    }
     return this.pendingConfig().filter(
       ({ server }) =>
         before instanceof CoreError ||
@@ -438,8 +451,10 @@ class McpRuntime implements HostMcpRuntime {
       }
       client.onclose = () => {
         const current = this.#slots.get(name)
-        if (current?.kind === 'running' && current.client === client)
+        if (current?.kind === 'running' && current.client === client) {
+          this.#usage.disconnect(name)
           this.#slots.set(name, { kind: 'closed' })
+        }
       }
     } catch (error) {
       await client.close().catch(() => undefined)
@@ -654,12 +669,25 @@ class McpRuntime implements HostMcpRuntime {
     return jsonValue(result)
   }
 
-  async reload(
-    server: string | undefined,
-    options: McpReloadOptions,
-  ): Promise<readonly McpReloadOutcome[]> {
-    const { timeout } = options
-    requireTimeout(timeout)
+  releaseAgent(agent: string) {
+    this.#usage.release(agent)
+  }
+
+  use<T>(agent: string, server: string, retain: boolean, run: () => Promise<T>) {
+    return this.#usage.run(server, this.#client(server), agent, retain, run)
+  }
+
+  previewReload(agent: string, server?: string) {
+    const { names } = this.#selection(server)
+    if (names.some((name) => this.#reloads.has(name))) {
+      throw new CoreError('precondition_failed', 'Selected MCP server is already reloading', {
+        reason: 'reload_busy',
+      })
+    }
+    return this.#usage.snapshot(names, agent, false)
+  }
+
+  #selection(server: string | undefined) {
     // Disposal is final even when a trusted mapping update is queued.
     if (this.#closed) {
       throw new CoreError('mcp_unavailable', 'the MCP runtime is closed', {
@@ -677,7 +705,26 @@ class McpRuntime implements HostMcpRuntime {
     ) {
       this.#unknown(server, this.#names(observed))
     }
-    const names = server === undefined ? this.#names(observed) : [server]
+    return { names: server === undefined ? this.#names(observed) : [server], observed }
+  }
+
+  async reload(
+    server: string | undefined,
+    options: McpReloadOptions,
+  ): Promise<readonly McpReloadOutcome[]> {
+    const { timeout, consent } = options
+    requireTimeout(timeout)
+    const { names, observed } = this.#selection(server)
+    if (consent) {
+      consent.signal.throwIfAborted()
+      const snapshot = this.#usage.snapshot(names, consent.agent, true)
+      if (snapshot.revision !== consent.revision || names.some((name) => this.#reloads.has(name))) {
+        throw new CoreError('precondition_failed', 'Global MCP configuration or usage changed', {
+          reason: 'reload_revision_changed',
+        })
+      }
+      consent.admit()
+    }
     const work = names.map((name) => this.#reloadOne(name, observed.get(name)))
     return this.#withinBudget(work, server, timeout)
   }
@@ -745,6 +792,7 @@ class McpRuntime implements HostMcpRuntime {
   }
 
   async #performReload(name: string, definition?: McpServerDefinition): Promise<McpReloadOutcome> {
+    this.#usage.disconnect(name)
     const slot = this.#slots.get(name)
     const action = !definition ? 'removed' : slot?.kind === 'running' ? 'restarted' : 'started'
     if (slot?.kind === 'running') {

@@ -1,10 +1,10 @@
 # Language servers
 
-Fifteen flat tools talk to language servers running on the selected node, inside one workspace. None of them ever starts a server on the dsh host. A workspace's servers come from exactly one file, `.lsp.json`.
+Fourteen flat tools talk to language servers running on the selected node, inside one workspace. None of them ever starts a server on the dsh host. A workspace's servers come from exactly one file, `.lsp.json`.
 
-## The fifteen tools
+## The fourteen tools
 
-Every `lsp_*` tool accepts only a workspace target, `ws:<workspace>`; omitting `target` is allowed only when this Agent's default target is a workspace. A `global` or `node:` target is refused as `target_invalid` (`kind_not_allowed`) before any request is sent. Every call accepts an optional `timeout_ms` in **milliseconds**, between 5000 and 300000 when supplied. The default is 30000 ms for ordinary calls and 60000 ms for `lsp_diagnostics` and `lsp_reload`. An explicit `null`, zero, negative, fractional, out-of-range, or overflowing value is rejected, not converted or replaced.
+Every `lsp_*` tool accepts only a workspace target, `ws:<workspace>`; omitting `target` is allowed only when this Agent's default target is a workspace. A `global` or `node:` target is refused as `target_invalid` (`kind_not_allowed`) before any request is sent. Every call accepts an optional `timeout_ms` in **milliseconds**, between 5000 and 300000 when supplied. The default is 30000 ms for ordinary calls and 60000 ms for `lsp_diagnostics`. An explicit `null`, zero, negative, fractional, out-of-range, or overflowing value is rejected, not converted or replaced. Configuration reload is the separate `reload` tool (`component: "lsp"`), with its own `timeout_ms` default of 60000 ms and range `1`–`2147478647`; see [Reloading targets](index.md#reloading-targets).
 
 | Tool                  | Arguments                                                                                          | Does                                                                    |
 | --------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
@@ -22,9 +22,8 @@ Every `lsp_*` tool accepts only a workspace target, `ws:<workspace>`; omitting `
 | `lsp_rename`          | `target?`, `path`, `line`, `column?` or `symbol?`, `new_name`, `apply?`, `timeout_ms?`             | Rename a symbol and its references; `apply: false` previews.            |
 | `lsp_rename_file`     | `target?`, `path`, `new_name`, `apply?`, `timeout_ms?`                                             | Move a file and rewrite imports; `apply: false` previews.               |
 | `lsp_request`         | `target?`, `query`, `payload?`, `path?`, `line?`, `column?`, `symbol?`, `timeout_ms?`              | Send one raw LSP method with a JSON payload.                            |
-| `lsp_reload`          | `target?`, `server?`, `timeout_ms?`                                                                | Re-read LSP configuration and restart one server, or every server.      |
 
-`path` follows the file rules: relative for a `ws:` target (the only target these tools accept). `server` is optional where it appears and narrows the call to one configured server; omitting it lets the node choose among the servers that match the path, or act on all servers for `lsp_reload`.
+`path` follows the file rules: relative for a `ws:` target (the only target these tools accept). `server` is optional where it appears and narrows the call to one configured server; omitting it lets the node choose among the servers that match the path.
 
 ### Selectors
 
@@ -36,7 +35,7 @@ Every tool that answers with a document takes the same line selector over the Ma
 
 `lsp_ls`, `lsp_stat`, `lsp_capabilities`, `lsp_diagnostics`, `lsp_definition`, `lsp_implementation`, `lsp_type_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, and `lsp_code_actions` all page the rendered answer as text. A location, diagnostic, symbol, code-action, or server-table row is one logical document line and may fold into several display lines; `folded:` counts those display lines. No tool carries a separate item-count field; a section heading states its own count. A page that leaves lines unread carries `next_selector`, and the continuation names the same flat tool with the request to repeat.
 
-Each tool's structured value is the RPC result object, whose `page` carries the rendered document shown as text; `lsp_ls` returns the workspace status result with its `page`. `lsp_request` has no selector. It runs its method once; when the reply crosses the inline budget the whole document is sealed in the caller's result store, and the answer carries a trusted read receipt for later pages. `lsp_rename`, `lsp_rename_file`, and `lsp_reload` return receipts and take no selector.
+Each tool's structured value is the RPC result object, whose `page` carries the rendered document shown as text; `lsp_ls` returns the workspace status result with its `page`. `lsp_request` has no selector. It runs its method once; when the reply crosses the inline budget the whole document is sealed in the caller's result store, and the answer carries a trusted read receipt for later pages. `lsp_rename` and `lsp_rename_file` return receipts and take no selector.
 
 `lsp_stat` and `lsp_capabilities` page the current live state, so their document can change between calls; a sealed `lsp_request` reply is immutable. Neither kind of page ever creates a stored result.
 
@@ -56,7 +55,7 @@ Every answering flat tool returns the RPC result object itself as its structured
 }
 ```
 
-`text` is the rendered Markdown the model reads (with line numbers unless `raw`). `first_line`, `last_line`, `total_lines`, `truncated`, and optional `next_selector` describe the page, not a second answer. `lsp_request` is the exception: its `page` may also be sealed in the result store with a trusted read receipt. `lsp_ls` returns `workspace.status` with `view: "lsp"`, so its result is the workspace status object with a `page`; `lsp_stat` and `lsp_capabilities` add their own structured fields beside `page` (below). `lsp_rename`, `lsp_rename_file`, and `lsp_reload` return receipts and have no page or selector.
+`text` is the rendered Markdown the model reads (with line numbers unless `raw`). `first_line`, `last_line`, `total_lines`, `truncated`, and optional `next_selector` describe the page, not a second answer. `lsp_request` is the exception: its `page` may also be sealed in the result store with a trusted read receipt. `lsp_ls` returns `workspace.status` with `view: "lsp"`, so its result is the workspace status object with a `page`; `lsp_stat` and `lsp_capabilities` add their own structured fields beside `page` (below). `lsp_rename` and `lsp_rename_file` return receipts and have no page or selector.
 
 ### list and stat
 
@@ -409,36 +408,40 @@ The call runs the method exactly once and answers `{ workspace, server, method, 
 - Later pages call `read` with `target: "result"` using the receipt; the method is never replayed for a page, so a call count does not increase and a stateful method does not run twice. Pages remain visible only to the stable Agent that created the result, regardless of current source-target permission, model, or default target; the source provider still checks original ownership.
 - A reply that cannot be stored whole — past the result store's retention — is `overloaded` with `data.reason: "result_too_large"`; it is never saved truncated. A protocol error stays an error rather than becoming a successful page.
 
-### reload
+### Reloading language servers
 
 ```json
-{ "target": "ws:proj", "timeout_ms": 30000 }
-{ "target": "ws:proj", "server": "pyright", "timeout_ms": 30000 }
+{ "target": "ws:proj", "component": "lsp", "timeout_ms": 60000 }
+{ "target": "ws:proj", "component": "lsp", "server": "pyright", "timeout_ms": 60000 }
 ```
 
-`lsp_reload` re-reads `.lsp.json` and reconciles the named server, every server when `server` is omitted or `"*"`. It returns `{ workspace, servers: [{ server, status, error? }] }` — one receipt per reconciled entry, with a per-server `error` when reconciliation failed — and has no page or selector.
+Language-server configuration is not reloaded through an `lsp_*` tool. Use `reload` on the workspace with `component: "lsp"`, passing an exact `server` or omitting it for every server of the workspace; `"*"` and blank names are rejected. `component: "lsp"` is valid only on a `ws:` target, and `server` is accepted only with `component: "mcp"` or `"lsp"`. `timeout_ms` defaults to 60000 ms (range `1`–`2147478647`).
+
+`reload` re-reads `.lsp.json` and reconciles changed, added, removed, and disabled entries. A completed or partial result returns `{ target, status: "completed" | "partial", outcomes: [...] }`; an LSP outcome is `{ component: "lsp", server, status, error? }` with status `restarted`, `stopped`, `unchanged`, or `failed`. It has no page or selector. A failed server does not roll back other services, and `partial` means at least one outcome failed. When other Agents are using the selected server, the call returns `{ status: "pending", request, expires_in_ms }` until they approve with `reload_reply`; see [Reloading targets](index.md#reloading-targets).
 
 ```json
 {
-  "workspace": "proj",
-  "servers": [
-    { "server": "pyright", "status": "running" },
+  "target": "ws:proj",
+  "status": "partial",
+  "outcomes": [
+    { "component": "lsp", "server": "pyright", "status": "restarted" },
     {
+      "component": "lsp",
       "server": "ts",
-      "status": "stopped",
+      "status": "failed",
       "error": { "code": "upstream_error", "message": "server exited" }
     }
   ]
 }
 ```
 
-- `timeout_ms` is optional and defaults to 60000 ms. It is the caller's wait budget in milliseconds, not a cancellation token: an accepted reload continues after expiry, which answers `timeout` with `data.reason: "lsp_reload_in_progress"`. A concurrent reload of the same server joins the accepted attempt instead of starting a second one. After a timeout, observe with `lsp_stat` rather than sending another reload.
+- `timeout_ms` is the caller's wait budget in milliseconds, not a cancellation token: an accepted reload continues after expiry, which answers `timeout` with `data.reason: "reload_in_progress"`. While a selected server is switching, still serving requests, or draining, another overlapping reload answers `precondition_failed` with `reload_busy`; a configuration change made during a reload can remain pending after it finishes. A malformed file keeps the previous configuration and processes. After a timeout, observe with `lsp_stat` rather than sending another reload. Reloading only `component: "lsp"` never resolves the workspace environment.
 
 ## Configuration: `.lsp.json`
 
 A workspace's servers are exactly what this file declares. The undotted `lsp.json` is never read, even when `.lsp.json` is absent. There is no built-in server table and nothing is merged in from elsewhere.
 
-Creating, replacing or deleting `.lsp.json` in an open workspace changes the pending configuration, not the running servers. Check `lsp_stat` or `ws_stat`, then use `lsp_reload` on the affected workspace and server. A malformed file does not replace the last applied definitions. There is no node or host LSP configuration.
+Creating, replacing or deleting `.lsp.json` in an open workspace changes the pending configuration, not the running servers. Check `lsp_stat` or `ws_stat`, then use `reload` on the workspace with `component: "lsp"` and an exact `server` (or omit it for all servers). A malformed file does not replace the last applied definitions. There is no node or host LSP configuration.
 
 ```json
 {
@@ -469,12 +472,12 @@ Creating, replacing or deleting `.lsp.json` in an open workspace changes the pen
 
 - `rootMarkers` only filters applicability. Markers are looked for in the opened root: never in a parent and never below it. A marker may be a one-level glob such as `*.cabal` or `*.sln` matched against the root's own entries; a pattern that would have to descend matches nothing. An absolute marker or a `..` segment is invalid.
 - A relative `command` is resolved from the workspace root; a bare command is found through the node's `PATH`. The node never downloads or installs a server; a missing binary is reported when something tries to start it.
-- `initOptions` and `settings` must be objects. A bad field is a configuration error naming the file: on `ws_open` it fails the open, and on `lsp_reload` the previous configuration and processes stay.
+- `initOptions` and `settings` must be objects. A bad field is a configuration error naming the file: on `ws_open` it fails the open, and on `reload` with `component: "lsp"` the previous configuration and processes stay.
 
 ## Lifecycle
 
 - `ws_open` starts no language-server process.
-- `lsp_reload` stops the old server after the new configuration parses; an invalid reload keeps the old configuration and processes.
+- `reload` with `component: "lsp"` stops the old server after the new configuration parses; an invalid reload keeps the old configuration and processes.
 - Each configured server has at most one process per node and workspace, shared by all Agents rather than duplicated per Agent.
 - `lsp_ls` and `lsp_stat` observe the current slots and start nothing.
 - `lsp_diagnostics`, `lsp_capabilities`, `lsp_symbols`, `lsp_code_actions`, `lsp_rename`, `lsp_rename_file`, and `lsp_request` need an answer from a server, so a matching server that is not running is started first.
@@ -516,22 +519,22 @@ When an enabled provider finds a new LSP configuration example, a workspace `ws_
 
 ## Common errors
 
-| Code                    | Meaning                                                                                                                                                   |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `target_invalid`        | Malformed target, no target and no default, or a kind these tools do not accept (only `ws:`).                                                             |
-| `target_denied`         | The workspace is outside this Agent's permissions.                                                                                                        |
-| `target_required`       | The call resolved no workspace.                                                                                                                           |
-| `path_invalid`          | A navigation call names neither `column` nor `symbol`, or the path is unusable.                                                                           |
-| `bad_frame`             | The timeout is outside 5000–300000 milliseconds (or not an integer), or the selector mixes units or pairs `raw` with `folded:`.                           |
-| `lsp_unavailable`       | The server is not available to answer; `data.reason` says why.                                                                                            |
-| `upstream_error`        | The configuration is invalid, or a server failed; the file is named.                                                                                      |
-| `overloaded`            | An `lsp_request` reply cannot be stored whole; `data.reason: "result_too_large"`.                                                                         |
-| `timeout` / `cancelled` | The query deadline elapsed, or the call was cancelled. An accepted `lsp_reload` that outlived its budget answers `timeout` with `lsp_reload_in_progress`. |
+| Code                    | Meaning                                                                                                                                            |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `target_invalid`        | Malformed target, no target and no default, or a kind these tools do not accept (only `ws:`).                                                      |
+| `target_denied`         | The workspace is outside this Agent's permissions.                                                                                                 |
+| `target_required`       | The call resolved no workspace.                                                                                                                    |
+| `path_invalid`          | A navigation call names neither `column` nor `symbol`, or the path is unusable.                                                                    |
+| `bad_frame`             | The timeout is outside 5000–300000 milliseconds (or not an integer), or the selector mixes units or pairs `raw` with `folded:`.                    |
+| `lsp_unavailable`       | The server is not available to answer; `data.reason` says why.                                                                                     |
+| `upstream_error`        | The configuration is invalid, or a server failed; the file is named.                                                                               |
+| `overloaded`            | An `lsp_request` reply cannot be stored whole; `data.reason: "result_too_large"`.                                                                  |
+| `timeout` / `cancelled` | The query deadline elapsed, or the call was cancelled. Reload timeout reasons are described under [Reloading targets](index.md#reloading-targets). |
 
 ## Limits
 
 - Every LSP operation is workspace-only; `global` and bare `node:` targets have no language servers.
-- Every call accepts an optional `timeout_ms` in milliseconds between 5000 and 300000 when supplied: 30000 ms by default for ordinary calls, 60000 ms for `lsp_diagnostics` and `lsp_reload`.
+- Every `lsp_*` call accepts an optional `timeout_ms` in milliseconds between 5000 and 300000 when supplied: 30000 ms by default for ordinary calls, 60000 ms for `lsp_diagnostics`. Configuration reload uses `reload` (`component: "lsp"`), with its own `timeout_ms` default of 60000 ms and range `1`–`2147478647`.
 - Diagnostics waits at most 1000 ms for its version; the call's own deadline still applies.
 - `lsp_ls` and `lsp_stat` start nothing. Navigation and hover ask only servers already tracking the document; every other answering call, including `lsp_request`, may start a matching server.
 - `lsp_request` executes once; pages after the inline window read the sealed result and never re-run the method.

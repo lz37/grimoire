@@ -7,10 +7,14 @@ import { fields } from '../review/blame.ts'
 import type { Shape } from 'e2e/harness/arguments'
 import type { ToolRow } from 'e2e/harness/events'
 
-const legacyTools: Readonly<Record<string, true>> = { result_read: true, result_ls: true }
+const legacyTools: Readonly<Record<string, true>> = {
+  result_read: true,
+  result_ls: true,
+  mcp_reload: true,
+  lsp_reload: true,
+}
 
-// Legacy result tools stay named for comparison with a frozen 42-tool arm;
-// every other declaration still has to come from the current public catalog.
+// Keep retired tool names in recorded comparisons, not in the live catalog.
 export function toolLabel(tool: string) {
   return Object.hasOwn(legacyTools, tool) ? tool : catalogTool(tool)
 }
@@ -101,6 +105,10 @@ const publicFieldNames = [
   'target',
   'server',
   'tool',
+  'component',
+  'request',
+  'decision',
+  'retry_after_ms',
   'arguments',
   'timeout',
   'timeout_ms',
@@ -174,6 +182,22 @@ export function isFeedback(row: ToolRow) {
     row.input.server === 'blame' &&
     row.input.tool === 'blame'
   )
+}
+
+/** Inspect a recorded MCP reload. Only the exact feedback-server route proves the targeted restart. */
+export function feedbackReloadState({
+  tool,
+  input,
+  result,
+}: ToolRow): 'attempted' | 'running' | undefined {
+  const legacy = tool === 'mcp_reload' // Historical artifact replay only.
+  if ((!legacy && tool !== 'reload') || !object(input)) return undefined
+  const { component, server } = input
+  if (!legacy && component !== undefined && component !== 'all' && component !== 'mcp') {
+    return undefined
+  }
+  if (server !== 'blame' || (!legacy && component !== 'mcp')) return 'attempted'
+  return /^blame: running\r?$/mu.test(result) ? 'running' : 'attempted'
 }
 
 export function feedbackReceipt(row: ToolRow) {

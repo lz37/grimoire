@@ -477,6 +477,7 @@ describe('LSP advice delivery', () => {
     expect(text).toContain('Create `node=alpha workspace=proj path=.lsp.json`')
     expect(text).toContain('examples copied from the bundled OMP preset table')
     expect(text).toContain('never downloads or installs')
+    expect(text).toContain('`reload` `{target: "ws:proj", component: "lsp", timeout_ms: 60000}`')
     expect(text).not.toContain('swiftlint')
     expect(fieldsOf(advisory).mode).toBe('create-file')
     // The structured half is the same block the message prints.

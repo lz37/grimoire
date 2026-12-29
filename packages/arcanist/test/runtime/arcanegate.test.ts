@@ -75,7 +75,12 @@ function relay(
   }
 }
 
-async function harness(source: Relay, destination: Relay, policy = allowed) {
+async function harness(
+  source: Relay,
+  destination: Relay,
+  policy = allowed,
+  beforeAgentUse?: RuntimePorts['beforeAgentUse'],
+) {
   const access = new MemoryAgentAccessStore()
   await access.registerManaged(worker, policy)
   const catalog = new WorkspaceCatalog()
@@ -125,6 +130,7 @@ async function harness(source: Relay, destination: Relay, policy = allowed) {
       async delete() {},
     },
     wait: unusedWait,
+    ...(beforeAgentUse === undefined ? {} : { beforeAgentUse }),
     image: {
       async read() {
         throw new Error('transfer must not use the image port')
@@ -189,7 +195,7 @@ function sourceOf(entries: readonly { readonly path: string; readonly body: Buff
       }
       case 'chunk': {
         pulls.push(action.offset)
-        const { body } = entries[next - 1]!
+        const { body } = entries[next - 1]
         return {
           kind: 'chunk',
           chunk: {
@@ -298,6 +304,37 @@ function pausedWrite() {
 }
 
 describe('reciprocal transfer coordinator', () => {
+  it('holds direct transfer opens behind the usage gate and rechecks endpoint identity', async () => {
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const source = sourceOf(small)
+    const destination = destinationOf()
+    const env = await harness(source, destination, allowed, async (agent, nodeAlias, signal) => {
+      expect(agent).toBe(worker)
+      expect(['read-node', 'write-node']).toContain(nodeAlias)
+      expect(signal.aborted).toBe(false)
+      entered.resolve()
+      await release.promise
+    })
+    const completion = env.prepare().run(env.run.signal)
+    await entered.promise
+    expect(source.methods).toEqual([])
+    expect(destination.methods).toEqual([])
+    env.catalog.upsert('write-node', 'write-id', {
+      name: 'destination',
+      path: 'C:\\src',
+      registration: 'write-generation-2',
+    })
+    release.resolve()
+    const report = await completion
+    expect(report.receipt).toMatchObject({
+      status: 'failed',
+      failed: { code: 'precondition_failed', reason: 'stale_registration' },
+    })
+    expect(source.methods).toEqual([])
+    expect(destination.methods).toEqual([])
+  })
+
   it('rejects either missing grant or capability before sending either endpoint anything', async () => {
     for (const workspace of ['source', 'destination']) {
       const source = sourceOf(small)
@@ -459,7 +496,7 @@ describe('reciprocal transfer coordinator', () => {
         expect(report.receipt.unknown).toMatchObject({ path: 'second', code: 'node_offline' })
         expect(report.receipt.reconcile).toContain('Inspect the destination')
       }
-      expect(destination.committed.get('first')).toEqual(small[0]!.body)
+      expect(destination.committed.get('first')).toEqual(small[0].body)
       expect(destination.committed.has('second')).toBe(loss)
       expect(destination.aborts).toBe(1)
     }

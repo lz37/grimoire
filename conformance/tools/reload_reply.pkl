@@ -1,0 +1,32 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "reload_reply"
+  adapter = "reload.reply"
+  description =
+    "Answer a `reload` request addressed to you. Reject and defer require a reason. Defer is not consent: answer again when ready."
+  parameters {
+    ["request"] = Tool.string("Request ID from the `reload` notice")
+    ["decision"] =
+      Tool.enumeration("Your decision", new Listing {
+        "approve"
+        "reject"
+        "defer"
+      })
+    ["reason"] = Tool.string("Brief reason for rejection or deferral")
+    ["retry_after_ms"] =
+      Tool.boundedInteger(
+        "Estimated delay in ms for defer only; does not extend expiry",
+        1,
+        Tool.budgetMaxMs,
+      )
+  }
+  required {
+    "request"
+    "decision"
+  }
+}
+
+output {
+  value = tool
+}

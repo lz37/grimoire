@@ -301,22 +301,6 @@ export const lspRequest: Operation = async (args, ctx) => {
   return ctx.lsp.query(lspScope(ctx), 'request', input)
 }
 
-/**
- * `lsp.reload`: reconcile one server, or every server with `*`/omitted.
- *
- * The timeout is the caller's wait budget (or the contract default on omission), not a cancellation token:
- * an expiry (and a concurrent `lsp_reload_in_progress`) surfaces as the node's
- * own error, so a timed-out call is never rendered as a completed reload.
- */
-export const lspReload: Operation = async (args, ctx) => {
-  const server = optionalString(args, 'server')
-  const input: LspInput = {
-    ...(server === undefined ? {} : { server }),
-    deadlineMs: deadlineMsOf(args),
-  }
-  return ctx.lsp.query(lspScope(ctx), 'reload', input)
-}
-
 /** The flat LSP adapters, keyed by the contract adapter names that select them. */
 export const lspOperations: OperationTable = {
   'lsp.list': lspList,
@@ -333,5 +317,4 @@ export const lspOperations: OperationTable = {
   'lsp.rename': lspRename,
   'lsp.rename_file': lspRenameFile,
   'lsp.request': lspRequest,
-  'lsp.reload': lspReload,
 }

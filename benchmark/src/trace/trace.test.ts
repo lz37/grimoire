@@ -44,8 +44,8 @@ const absent = {
 const reload = {
   ...absent,
   callId: 'c',
-  tool: 'mcp_reload',
-  input: { target, server: 'blame' },
+  tool: 'reload',
+  input: { target, component: 'mcp', server: 'blame' },
   result: 'blame: running',
 }
 const listed = { ...absent, callId: 'd', result: '3:| blame | blame | Report feedback |' }
@@ -625,6 +625,8 @@ await test('a missing review is reported separately from completed pairs', (t) =
 await test('historical re-score ignores stale summary and claimed feedback without inventing attribution or zero costs', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-history-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const oldReload = { ...reload, tool: 'mcp_reload', input: { target, server: 'blame' } }
+  const recorded = [absent, oldReload, listed, rejected, delivered]
   for (const variant of ['before', 'after']) {
     fs.writeFileSync(`${dir}/cli-${variant}-solve.json`, JSON.stringify({ ...solve, variant }))
     fs.writeFileSync(
@@ -632,7 +634,7 @@ await test('historical re-score ignores stale summary and claimed feedback witho
       JSON.stringify({
         ...review,
         variant,
-        rows: variant === 'before' ? review.rows.slice(0, -1) : review.rows,
+        rows: variant === 'before' ? recorded.slice(0, -1) : recorded,
         reload: { reloaded: false, received: true },
       }),
     )

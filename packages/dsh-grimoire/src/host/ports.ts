@@ -1,5 +1,5 @@
 import { imagePort } from 'arcanist'
-import { METHOD_FS_EDIT, METHOD_FS_WRITE, METHOD_WORKSPACE_OPEN } from 'sigil'
+import { METHOD_FS_EDIT, METHOD_FS_WRITE, SigilError } from 'sigil'
 
 import { dshImageStore } from '#dsh-grimoire/host/attachments'
 import { storageGlobalPort } from '#dsh-grimoire/storage/global'
@@ -50,11 +50,7 @@ export interface HostPortOptions {
    */
   readonly hostMcp?: HostMcpPort
   /**
-   * The Agent-lease fan-out the `workspace.open` gate consults.
-   *
-   * A disposed Agent's id can be reused before its release reaches the node,
-   * and the node keys a lease by that string alone. The gate holds the open
-   * behind the pending release so the two cannot cross in either order.
+   * A pending release owns the previous incarnation's node usage until acknowledged.
    */
   readonly releases: AgentWorkspaceReleaser
   /** Transport and wakeups for Arcanist's wait coordinator. */
@@ -79,6 +75,7 @@ function projectNode(hub: SigilHub, meta: NodeMeta): NodeInfo {
     // The full notes, not the listing summary: a named read gets the prose.
     description: hub.registry.description(meta.name),
     agentsRoot: hub.registry.agentsRoot(meta.node_id),
+    ...hub.registry.shellFacts(meta.node_id),
     capabilities: [...meta.capabilities],
   }
 }
@@ -114,18 +111,27 @@ function registryPort(hub: SigilHub): NodeRegistryPort {
 export function buildPorts(ctx: Context, hub: SigilHub, options: HostPortOptions): RuntimePorts {
   const rpc: RpcPort = {
     async request(node, method, params, requestOptions) {
-      // An open labelled with an Agent acquires that Agent's holder. It must not
-      // overtake a release the same id still owes this node, or the release
-      // would drop the lease the open is about to record.
-      if (method === METHOD_WORKSPACE_OPEN && requestOptions?.agent !== undefined) {
-        await options.releases.beforeOpen(requestOptions.agent, node, requestOptions.signal)
+      // Node MCP, LSP and document sync also acquire usage outside workspace.open.
+      let remaining = requestOptions?.deadlineMs
+      if (requestOptions?.agent !== undefined) {
+        const start = performance.now()
+        const hold = options.releases.beforeUse(
+          requestOptions.agent,
+          node,
+          requestOptions.signal,
+          remaining,
+        )
+        if (hold !== undefined) await hold
         requestOptions.beforeSend?.()
+        if (remaining !== undefined) {
+          remaining -= Math.floor(performance.now() - start)
+          if (remaining <= 0)
+            throw new SigilError('timeout', 'Expired before dispatch', { delivery: 'unsent' })
+        }
       }
       return hub.request(node, method, wireParams(method, params, options.formatOnWrite), {
         ...(requestOptions?.binding === undefined ? {} : { binding: requestOptions.binding }),
-        ...(requestOptions?.deadlineMs === undefined
-          ? {}
-          : { deadlineMs: requestOptions.deadlineMs }),
+        ...(remaining === undefined ? {} : { deadlineMs: remaining }),
         ...(requestOptions?.signal === undefined ? {} : { signal: requestOptions.signal }),
         ...(requestOptions?.agent === undefined ? {} : { agent: requestOptions.agent }),
         ...(requestOptions?.onEvent === undefined ? {} : { onEvent: requestOptions.onEvent }),
@@ -134,6 +140,7 @@ export function buildPorts(ctx: Context, hub: SigilHub, options: HostPortOptions
   }
   return {
     access: options.access,
+    beforeAgentUse: options.releases.beforeUse,
     rpc,
     registry: registryPort(hub),
     global: storageGlobalPort(ctx),

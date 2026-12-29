@@ -7,24 +7,17 @@ import { isRecord } from '#arcanist/domain/json'
 // line separators and bidi overrides. Escape those even in copyable arguments.
 const unsafe = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}]/gu
 
-/** Reload suggestion budgets come from the Pkl contract defaults, never a local copy. */
-function reloadTimeout(name: 'lsp_reload' | 'mcp_reload'): number {
-  const schema = CONTRACTS.find((contract) => contract.name === name)?.parameters.properties
-    .timeout_ms
-  if (schema?.type !== 'integer' || schema.default === undefined) {
-    throw new Error(`contract ${name} declares no default timeout`)
-  }
-  return schema.default
+const reload = CONTRACTS.find(({ adapter }) => adapter === 'target.reload')
+const timeout = reload?.parameters.properties.timeout_ms
+if (reload === undefined || timeout?.type !== 'integer' || timeout.default === undefined) {
+  throw new Error('contract target.reload declares no default timeout')
 }
-
-const RELOAD_TIMEOUT = {
-  lsp: reloadTimeout('lsp_reload'),
-  mcp: reloadTimeout('mcp_reload'),
-} as const
+const RELOAD_NAME = reload.name
+const RELOAD_TIMEOUT_MS = timeout.default
 
 /** The reload wait budget the Pkl contract declares for its omitted-timeout default. */
-export function reloadTimeoutMs(family: 'lsp' | 'mcp'): number {
-  return RELOAD_TIMEOUT[family]
+export function reloadTimeoutMs(): number {
+  return RELOAD_TIMEOUT_MS
 }
 
 function inlineJson(value: string | object): string {
@@ -70,14 +63,12 @@ export function configChangesText(target: string, changes: unknown): string {
       typeof server === 'string' &&
       (family === 'mcp' ? isNodeName(server) : server.length > 0)
     ) {
-      const args = {
-        target,
-        server,
-        timeout_ms: reloadTimeoutMs(family === 'mcp' ? 'mcp' : 'lsp'),
+      const fact = `${family} ${kind}: ${display(server)} (not applied).`
+      if (server === '*' || !server.trim()) lines.push(fact)
+      else {
+        const args = { target, component: family, server, timeout_ms: RELOAD_TIMEOUT_MS }
+        lines.push(`${fact} To apply: ${RELOAD_NAME} ${inlineJson(args)}`)
       }
-      lines.push(
-        `${family} ${kind}: ${display(server)} (not applied). To apply: ${family}_reload ${inlineJson(args)}`,
-      )
     }
   }
   return lines.length ? `[config changed] target=${display(target)}\n${lines.join('\n')}` : ''

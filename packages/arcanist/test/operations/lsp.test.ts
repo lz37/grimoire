@@ -11,7 +11,6 @@ import {
   lspList,
   lspOperations,
   lspReferences,
-  lspReload,
   lspRename,
   lspRenameFile,
   lspRequest,
@@ -442,35 +441,6 @@ describe('lsp operations', () => {
     expect(query).not.toHaveBeenCalled()
   })
 
-  it('reloads one server or every server with the caller deadline', async () => {
-    const { ctx, query } = recording()
-
-    await lspReload({ server: 'ra', timeout_ms: 300000 }, ctx)
-    await lspReload({ timeout_ms: 5000 }, ctx)
-
-    expect(query).toHaveBeenNthCalledWith(1, scope, 'reload', {
-      server: 'ra',
-      deadlineMs: 300_000,
-    })
-    expect(query).toHaveBeenNthCalledWith(2, scope, 'reload', { deadlineMs: 5_000 })
-  })
-
-  it('propagates a timed-out reload instead of reporting a completed one', async () => {
-    const timeout = Object.assign(new Error('reload in progress'), {
-      code: 'timeout',
-      data: { reason: 'lsp_reload_in_progress' },
-    })
-    const query = vi.fn(async () => {
-      throw timeout
-    })
-    const ctx = context({ lsp: { list: vi.fn(), query } })
-
-    await expect(lspReload({ server: 'ra', timeout_ms: 5000 }, ctx)).rejects.toMatchObject({
-      code: 'timeout',
-      data: { reason: 'lsp_reload_in_progress' },
-    })
-  })
-
   it('requires a workspace target before any source call', async () => {
     const list = vi.fn(async () => produced)
     const query = vi.fn(async () => produced)
@@ -511,11 +481,6 @@ describe('lsp operations', () => {
       deadlineMs: 60_000,
     })
 
-    const reload = validateArguments(contract('lsp_reload').parameters, {})
-    expect(reload.timeout_ms).toBe(60000)
-    await lspReload(reload, ctx)
-    expect(query).toHaveBeenLastCalledWith(scope, 'reload', { deadlineMs: 60_000 })
-
     const explicit = validateArguments(contract('lsp_stat').parameters, { timeout_ms: 12000 })
     expect(explicit.timeout_ms).toBe(12000)
   })
@@ -548,7 +513,6 @@ describe('lsp operations', () => {
       'lsp.implementation',
       'lsp.list',
       'lsp.references',
-      'lsp.reload',
       'lsp.rename',
       'lsp.rename_file',
       'lsp.request',

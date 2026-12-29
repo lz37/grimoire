@@ -9,6 +9,14 @@ function jsonText(value: unknown): string {
   return `${rendered ?? 'null'}\n`
 }
 
+function listingSummary(description: string, required: readonly string[] | undefined): string {
+  const names = required === undefined ? [] : required
+  const text = collapse(description)
+  if (names.length === 0) return text
+  const need = `required: ${names.join(', ')}`
+  return text.length > 0 ? `${need}; ${text}` : need
+}
+
 export function renderListings(listings: readonly CommandListing[], json: boolean): string {
   if (json) {
     return jsonText(
@@ -25,6 +33,9 @@ export function renderListings(listings: readonly CommandListing[], json: boolea
               ? { method: view.method, tool: view.entry.name }
               : { family: view.entry.family, tool: view.entry.name }),
           description: collapse(view.entry.description),
+          ...(view.entry.required === undefined || view.entry.required.length === 0
+            ? {}
+            : { required: [...view.entry.required] }),
           ...(listing.ambiguous ? { ambiguous: true } : {}),
         }
       }),
@@ -33,8 +44,8 @@ export function renderListings(listings: readonly CommandListing[], json: boolea
   if (listings.length === 0) return ''
   return `${listings
     .map((listing) => {
-      const description = collapse(listing.view.entry.description)
-      return description.length > 0 ? `${listing.name}  ${description}` : listing.name
+      const summary = listingSummary(listing.view.entry.description, listing.view.entry.required)
+      return summary.length > 0 ? `${listing.name}  ${summary}` : listing.name
     })
     .join('\n')}\n`
 }

@@ -1,5 +1,8 @@
 import {
+  CAPABILITY_SCOPED_RELOAD,
   CAPABILITY_SHELL_SESSION_BASH,
+  METHOD_RELOAD_COMMIT,
+  METHOD_RELOAD_PREVIEW,
   METHOD_SHELL_RELEASE,
   METHOD_SHELL_RUN,
   METHOD_SHELL_START,
@@ -19,7 +22,7 @@ import { createArcanist } from '#arcanist/runtime/compose'
 import { rpcFixture } from '../support/rpc.js'
 import { unusedWait } from '../support/wait.js'
 
-import type { RequestBinding, ShellRunResult } from 'sigil'
+import type { ReloadCommitResult, ReloadPreviewResult, RequestBinding, ShellRunResult } from 'sigil'
 
 import type { Arcanist, RuntimePorts, ShellLink } from '#arcanist/runtime/types'
 import type { CallContext } from '#arcanist/tools/spec'
@@ -67,13 +70,27 @@ function answer({ method, params }: Request): unknown {
   return result
 }
 
-function fixture(options: Pick<RuntimePorts, 'shellCommands'> = {}) {
+function fixture(options: Pick<RuntimePorts, 'shellCommands' | 'beforeAgentUse'> = {}) {
   const access = new MemoryAgentAccessStore()
   access.registerRoot('agent')
   access.registerRoot('child')
   const requests: Request[] = []
   let reply = answer
   let registration = 'workspace-1'
+  const reload: { preview: ReloadPreviewResult; commit: ReloadCommitResult } = {
+    preview: {
+      revision: 'reload-1',
+      configuration: 'cfg-1',
+      affected: [],
+      notify_agents: [],
+    },
+    commit: {
+      registration_id: 'workspace-1',
+      affected: [],
+      notify_agents: [],
+      outcomes: [{ component: 'shell', status: 'reset' }],
+    },
+  }
   const link = (generation: number, resident: boolean): ShellLink => {
     const rpc = rpcFixture((_node, method, params, requestOptions) => {
       if (!isRecord(params)) throw new Error('shell RPC expects an object')
@@ -85,12 +102,16 @@ function fixture(options: Pick<RuntimePorts, 'shellCommands'> = {}) {
         binding: requestOptions?.binding,
       }
       requests.push(request)
+      if (method === METHOD_RELOAD_PREVIEW) return reload.preview
+      if (method === METHOD_RELOAD_COMMIT) return reload.commit
       return reply(request)
     })
     return {
       generation,
       lifetime: new AbortController().signal,
-      supports: (feature) => resident && feature === CAPABILITY_SHELL_SESSION_BASH,
+      supports: (feature) =>
+        resident &&
+        (feature === CAPABILITY_SHELL_SESSION_BASH || feature === CAPABILITY_SCOPED_RELOAD),
       request: (method, params, { agent, binding, deadlineMs, signal }) =>
         rpc.request('alpha', method, params, { agent, binding, deadlineMs, signal }),
     }
@@ -165,6 +186,8 @@ function fixture(options: Pick<RuntimePorts, 'shellCommands'> = {}) {
     access,
     requests,
     call,
+    reload,
+    invoke,
     run: (args: object, context?: CallContext) =>
       invoke('shell', { target: 'node:alpha', ...args }, context),
     reconnect(generation: number, resident = true) {
@@ -557,5 +580,127 @@ describe('foreground shell authority', () => {
       expect(params).not.toHaveProperty('session')
       expect(params).not.toHaveProperty('fresh')
     }
+  })
+
+  it('fences queued shell bridge preparation across a selective reset and acknowledges loss', async () => {
+    const entered = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    let opens = 0
+    const h = fixture({
+      async shellCommands() {
+        if (++opens === 2) {
+          entered.resolve()
+          await gate.promise
+        }
+        return undefined
+      },
+    })
+    await h.run({ command: 'initialize' })
+    const oldSession = h.requests[0]?.params.session
+    const pending = h.run({ command: 'old-relative' })
+    await entered.promise
+    const reloaded = await h.invoke('reload', {
+      target: 'node:alpha',
+      component: 'shell',
+      timeout_ms: 2_000,
+    })
+    expect(reloaded.isError).toBeUndefined()
+    expect(h.requests.filter(({ method }) => method === METHOD_RELOAD_COMMIT)).toHaveLength(1)
+    gate.resolve()
+    expect((await pending).value).toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: REASON_SHELL_QUEUE_STALE },
+    })
+    expect(h.requests.some(({ params }) => params.command === 'old-relative')).toBe(false)
+    expect(h.requests.some(({ method }) => method === METHOD_SHELL_RELEASE)).toBe(true)
+    const lost = await h.run({ command: 'omitted-workdir' })
+    expect(lost.value).toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: REASON_SHELL_STATE_LOST },
+    })
+    expect(lost.text).toContain('the shell was reloaded')
+    const rebuilt = await h.run({ command: 'explicit-workdir', workdir: '/work' })
+    expect(rebuilt.isError).toBeUndefined()
+    expect(rebuilt.value).toMatchObject({
+      session: { workdir: '/work', reset: 'the shell was reloaded' },
+    })
+    const runs = h.requests.filter(({ method }) => method === METHOD_SHELL_RUN)
+    expect(runs.at(-1)?.params.session).not.toBe(oldSession)
+  })
+
+  it('retires every workspace holder shell route on an acknowledged full reload', async () => {
+    const h = fixture()
+    await h.registerWorkspace('workspace-1')
+    const child = {}
+    h.core.claimShellAgent('child', child)
+    const childCall: CallContext = { ...h.call, agentId: 'child', agentInstance: child }
+    await h.run({ target: 'ws:repo', command: 'agent-state' })
+    await h.run({ target: 'ws:repo', command: 'child-state' }, childCall)
+    const before = h.requests
+      .filter(({ method }) => method === METHOD_SHELL_RUN)
+      .map(({ params }) => String(params.session))
+    h.reload.commit = {
+      registration_id: 'workspace-2',
+      affected: [],
+      notify_agents: ['child'],
+      outcomes: [
+        { component: 'env', status: 'reset' },
+        { component: 'shell', status: 'reset' },
+      ],
+    }
+    const reloaded = await h.invoke('reload', {
+      target: 'ws:repo',
+      component: 'all',
+      timeout_ms: 2_000,
+    })
+    expect(reloaded.isError).toBeUndefined()
+    expect(h.requests.filter(({ method }) => method === METHOD_SHELL_RELEASE)).toHaveLength(2)
+    const lostRuns = await Promise.all([
+      h.run({ target: 'ws:repo', command: 'omitted-agent' }, h.call),
+      h.run({ target: 'ws:repo', command: 'omitted-child' }, childCall),
+    ])
+    for (const lost of lostRuns) {
+      expect(lost.value).toMatchObject({
+        code: 'precondition_failed',
+        data: { reason: REASON_SHELL_STATE_LOST },
+      })
+      expect(lost.text).toContain('the workspace registration changed')
+    }
+    const rebuilt = await h.run({ target: 'ws:repo', command: 'rebuild', workdir: '.' })
+    expect(rebuilt.isError).toBeUndefined()
+    const runs = h.requests.filter(({ method }) => method === METHOD_SHELL_RUN)
+    const last = runs.at(-1)
+    expect(last?.binding).toMatchObject({ registration: 'workspace-2' })
+    expect(before).not.toContain(last?.params.session)
+  })
+
+  it('holds direct shell admission behind the host usage gate and rechecks binding', async () => {
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    let calls = 0
+    const h = fixture({
+      async beforeAgentUse(agent, nodeAlias, signal) {
+        calls += 1
+        expect(agent).toBe('agent')
+        expect(nodeAlias).toBe('alpha')
+        expect(signal.aborted).toBe(false)
+        entered.resolve()
+        await release.promise
+      },
+    })
+    await h.registerWorkspace('workspace-1')
+    const pending = h.run({ target: 'ws:repo', command: 'must-not-run' })
+    await entered.promise
+    expect(h.requests).toEqual([])
+    await h.registerWorkspace('workspace-2')
+    release.resolve()
+    const outcome = await pending
+    expect(outcome.isError).toBe(true)
+    expect(outcome.value).toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_registration' },
+    })
+    expect(h.requests).toEqual([])
+    expect(calls).toBe(1)
   })
 })

@@ -74,7 +74,11 @@ describe('workflow prompt', () => {
     expect(text).toContain('defaults to 10000')
     expect(text).toContain('defaults to 120000 ms')
     expect(text).toContain('to 60000 ms')
-    expect(text).toContain('30 seconds (60 for diagnostics and reload)')
+    expect(text).toContain('30 seconds (60 for diagnostics)')
+    expect(text).toContain('`component: "shell"` resets only your persistent shell')
+    expect(text).toContain('`pending` is not completion')
+    expect(text).toContain("copy the notice's `request` into `reload_reply` with `decision`")
+    expect(text).not.toMatch(/\b(?:mcp_reload|lsp_reload)\b/u)
     expect(text).toContain('defaults to 30000 ms')
     expect(text).not.toContain('result_read')
     expect(text).not.toContain('result_ls')
@@ -113,6 +117,8 @@ describe('workflow prompt', () => {
         return { ...contract, name: 'open_named_workspace' }
       if (contract.adapter === 'code_mode.run') return { ...contract, name: 'js_run' }
       if (contract.adapter === 'transfer.run') return { ...contract, name: 'copy_between' }
+      if (contract.adapter === 'target.reload') return { ...contract, name: 'refresh_target' }
+      if (contract.adapter === 'reload.reply') return { ...contract, name: 'reply_to_refresh' }
       return contract
     })
     const text = buildWorkflowSection(renamed, renamed)
@@ -121,6 +127,8 @@ describe('workflow prompt', () => {
       '`js_run` `{code, description?, timeout_ms?, wait_ms?, run_in_background?, reset?}`',
     )
     expect(text).toContain('`copy_between({from, to})`')
+    expect(text).toContain('Use `refresh_target` on the selected target')
+    expect(text).toContain('into `reply_to_refresh` with `decision`')
     expect(() => buildWorkflowSection([...CONTRACTS, { name: 'read' }])).toThrow(
       'duplicate Grimoire tool: read',
     )

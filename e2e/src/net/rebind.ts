@@ -1,4 +1,10 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+
+import { valueOf } from '../harness/events.ts'
+import { parseJsonObject } from '../harness/scripted.ts'
+import { waitLog } from '../harness/wait.ts'
 
 import {
   assertDescribed,
@@ -10,6 +16,7 @@ import {
   providerResults,
   waitForRun,
 } from './assertions.ts'
+import { shellQuote } from './child-proof.ts'
 import { assertStarts, script, serve, workspaceConfig } from './kit.ts'
 import { nodeTarget } from './profile.ts'
 
@@ -28,6 +35,25 @@ const shared = 'shared'
  */
 export async function x2Rebind(test: Case) {
   const childTask = 'X2 child task: reload workspace only'
+  const pendingFile = path.join(test.dir, 'reload-pending')
+  const releaseFile = path.join(test.dir, 'reload-wait-release')
+  const guardJob = {
+    target: nodeTarget,
+    shell: 'sh',
+    workdir: test.dir,
+    command: `until [ -f ${shellQuote(releaseFile)} ]; do sleep 0.05; done`,
+    run_in_background: true,
+    timeout_ms: 40_000,
+  }
+  const reloadArgs = {
+    target: workspace,
+    component: 'mcp',
+    server: shared,
+    reason: 'Apply the new workspace endpoint',
+    timeout_ms: 10_000,
+  }
+  const rebind = { target: workspace, server: shared, node: nodeTarget, releaseFile }
+  test.transforms = true
   const hostPeer = await serve(test, 'host_x2', 'json', async () => {
     if (test.reconnect) await test.reconnect()
   })
@@ -102,7 +128,12 @@ export async function x2Rebind(test: Case) {
       assert.equal(row.status, 'completed')
       assert(row.result.includes('[config changed] target=ws:proj'), row.result.slice(0, 300))
       assert(row.result.includes('mcp modified: shared'), row.result.slice(0, 300))
-      assert(row.result.includes('mcp_reload'), row.result.slice(0, 300))
+      assert(
+        row.result.includes(
+          'To apply: reload {"target":"ws:proj","component":"mcp","server":"shared","timeout_ms":60000}',
+        ),
+        row.result.slice(0, 300),
+      )
     },
     1200,
   )
@@ -164,6 +195,14 @@ export async function x2Rebind(test: Case) {
       assertOldInflightOutcome(row.result, oldPeer.marker, oldPeer.trace, receipt.id)
     },
   )
+  let approvedRequest: string | undefined
+  plan.transform('reload_reply', 'approveRebind', rebind, (row) => {
+    assert.equal(row.status, 'completed', row.result.slice(0, 300))
+    const answer = valueOf(row)
+    assert(answer?.status === 'approved' && typeof answer.request === 'string')
+    assert.deepEqual(row.input, { request: answer.request, decision: 'approve' })
+    approvedRequest = answer.request
+  })
   plan.step('wait', { subagents: ['$CHILD_ID'], timeout_ms: 20_000 }, (row) => {
     assert.equal(row.status, 'completed', row.result.slice(0, 300))
   })
@@ -262,8 +301,13 @@ export async function x2Rebind(test: Case) {
     arguments: { gate: 'child-barrier', text: 'child-barrier' },
     timeout_ms: 10_000,
   })
-  plan.childStep('mcp_reload', { target: workspace, server: shared, timeout_ms: 10_000 })
-  plan.childStep('mcp_ls', { target: workspace, server: shared })
+  plan.childStep('shell', guardJob)
+  plan.childStep('reload', reloadArgs)
+  plan.childTransform('wait', 'waitRebind', { ...rebind, pendingFile })
+  // A different notice may interrupt the first wait. Only the matching reload
+  // completion lets the child move on to the catalog, never an approval receipt.
+  plan.childTransform('wait', 'waitRebind', rebind)
+  plan.childTransform('mcp_ls', 'listRebound', rebind)
   plan.childStep('mcp_tool_describe', { target: workspace, server: shared, tool: 'inspect' })
   const childInspect = {
     text: 'child-new',
@@ -339,17 +383,9 @@ export async function x2Rebind(test: Case) {
       ),
       'child-barrier reply',
     )
-    const reloaded = await waitForRun(
-      run,
-      newPeer.waitFor(
-        (e) =>
-          e.event === 'request' && (e.method === 'server/discover' || e.method === 'initialize'),
-        'new workspace server start',
-      ),
-      'new workspace server start',
-    )
-    assert(reloaded.at > oldReq.at, 'new workspace service started before old call request')
-    oldPeer.release('ws-old-call')
+    await waitForRun(run, waitLog(pendingFile, 'pending ', 'child reload'), 'child reload pending')
+    assert.equal(newPeer.receipts.length, 0, 'new server contacted before approval')
+    assert.equal(oldPeer.release('ws-old-call'), 1, 'old MCP call was not still in flight')
     const oldOutcome = await waitForRun(
       run,
       oldPeer.waitFor(
@@ -360,7 +396,18 @@ export async function x2Rebind(test: Case) {
       ),
       'ws-old-call outcome',
     )
-    assert.equal(oldOutcome.event === 'abort' || oldOutcome.event === 'reply', true)
+    assert.equal(oldOutcome.event, 'reply', 'the old call must drain on its original server')
+    const reloaded = await waitForRun(
+      run,
+      newPeer.waitFor(
+        (e) =>
+          e.event === 'request' && (e.method === 'server/discover' || e.method === 'initialize'),
+        'new workspace server start',
+      ),
+      'new workspace server start',
+    )
+    assert(reloaded.at > oldReq.at, 'new workspace service started before old call request')
+    assert(reloaded.at >= oldOutcome.at, 'new server started before the old call drained')
     await waitForRun(
       run,
       nodePeer.waitFor(
@@ -385,12 +432,22 @@ export async function x2Rebind(test: Case) {
     )
     rows = await run
   } catch (error) {
+    fs.writeFileSync(releaseFile, '')
     test.abort?.()
     await run.catch(() => {})
     throw error
   }
   const child = providerResults(test, true)
-  assert.equal(child.length, 6, 'missing X2 child results')
+  assert.equal(child.length, 9, 'missing X2 child results')
+  const jobId = /^started (\S+) \(/mu.exec(child[1].content)?.[1]
+  assert(jobId, 'missing guard job receipt')
+  const pending = parseJsonObject(child[2].content)
+  assert.equal(pending.status, 'pending')
+  assert.equal(pending.request, approvedRequest, 'approval was not for the child reload')
+  const wait = {
+    tool: 'wait',
+    args: { jobs: [{ target: nodeTarget, id: jobId }], timeout_ms: 12_000 },
+  }
   const childExpected = [
     {
       tool: 'mcp_tool_call',
@@ -402,7 +459,10 @@ export async function x2Rebind(test: Case) {
         timeout_ms: 10_000,
       },
     },
-    { tool: 'mcp_reload', args: { target: workspace, server: shared, timeout_ms: 10_000 } },
+    { tool: 'shell', args: guardJob },
+    { tool: 'reload', args: reloadArgs },
+    wait,
+    wait,
     { tool: 'mcp_ls', args: { target: workspace, server: shared } },
     {
       tool: 'mcp_tool_describe',
@@ -435,15 +495,14 @@ export async function x2Rebind(test: Case) {
     assert.deepEqual(result.args, expected.args, `child result ${index} arguments`)
   }
   assert.equal(child[0].content.trim(), `${nodePeer.marker} gate:child-barrier:child-barrier`)
-  assert(child[1].content.includes(`${shared}: running`), child[1].content.slice(0, 200))
-  assert(child[2].content.includes('| shared | inspect |'))
-  assert(child[3].content.includes(`${newPeer.marker} inspect`))
-  assert.deepEqual(JSON.parse(child[4].content), {
+  assert(child[5].content.includes('| shared | inspect |'))
+  assert(child[6].content.includes(`${newPeer.marker} inspect`))
+  assert.deepEqual(JSON.parse(child[7].content), {
     marker: newPeer.marker,
     tool: 'inspect',
     arguments: childInspect,
   })
-  assert.deepEqual(JSON.parse(child[5].content), {
+  assert.deepEqual(JSON.parse(child[8].content), {
     marker: nodePeer.marker,
     tool: 'inspect',
     arguments: { text: 'child-node' },

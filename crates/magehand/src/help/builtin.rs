@@ -7,6 +7,7 @@ use crate::{TARGETCALL, TARGETCALL_ALIASES};
 
 const MCP_USAGE: &str = "mcp <layer> <server> <tool> [options]";
 const LSP_USAGE: &str = "lsp <method> [options]";
+const RELOAD_USAGE: &str = "reload <layer> [options]";
 const LS_USAGE: &str = "ls [--json]";
 const FAMILY_USAGE: &str = "<family> <verb> [--layer <target>] [options]";
 const MCP_HELP: &str = "help mcp <layer> <server> <tool>";
@@ -22,7 +23,7 @@ struct ListedCommand {
   description: &'static str,
 }
 
-const COMMANDS: [ListedCommand; 5] = [
+const COMMANDS: [ListedCommand; 6] = [
   ListedCommand {
     name: "ls",
     description: "List available commands and their aliases",
@@ -38,6 +39,10 @@ const COMMANDS: [ListedCommand; 5] = [
   ListedCommand {
     name: "lsp",
     description: "Call an LSP tool by method name",
+  },
+  ListedCommand {
+    name: "reload",
+    description: "Reload services or your shell on one visible layer: ws, node, or global",
   },
   ListedCommand {
     name: "<family> <verb>",
@@ -140,7 +145,13 @@ fn main_help(json: bool) -> String {
   let description = format!(
     "Run {TARGETCALL} MCP, LSP, and built-in tools from a shell using the capability granted to this shell."
   );
-  let mut usage = usage_forms(&["<command> [options]", MCP_USAGE, LSP_USAGE, FAMILY_USAGE]);
+  let mut usage = usage_forms(&[
+    "<command> [options]",
+    MCP_USAGE,
+    LSP_USAGE,
+    RELOAD_USAGE,
+    FAMILY_USAGE,
+  ]);
   if json {
     usage.push(format!("{TARGETCALL} {LS_USAGE}"));
     usage.push(format!("{TARGETCALL} help [command]"));
@@ -199,6 +210,11 @@ fn main_help(json: bool) -> String {
   writeln!(
     output,
     "Built-in calls use '{TARGETCALL} <family> <verb> [--layer <target>] [options]'."
+  )
+  .unwrap();
+  writeln!(
+    output,
+    "Reload chooses one layer explicitly: '{TARGETCALL} reload <layer> ...' (ws, node, or global)."
   )
   .unwrap();
   output
@@ -277,6 +293,10 @@ pub fn builtin(topic: &str, json: bool) -> String {
       "Call an LSP tool by method name.",
       vec![LSP_USAGE.to_string()],
     ),
+    "reload" => (
+      "Reload services or your shell on one explicitly chosen visible layer.",
+      vec![RELOAD_USAGE.to_string()],
+    ),
     _ => unreachable!("unknown builtin help topic: {topic}"),
   };
   let refs = forms.iter().map(String::as_str).collect::<Vec<_>>();
@@ -291,7 +311,7 @@ pub fn builtin(topic: &str, json: bool) -> String {
       usage: &usage,
       commands: None,
       options: None,
-      layers: (topic == "mcp").then_some(["ws", "node", "global"]),
+      layers: (topic == "mcp" || topic == "reload").then_some(["ws", "node", "global"]),
       aliases: None,
     });
   }
@@ -304,9 +324,21 @@ pub fn builtin(topic: &str, json: bool) -> String {
       output.push_str("The short listing is one alias per line: <name>  <description>.\n");
     }
     "help" => output.push_str(concat!(
-      "Show main help, builtin topic help (ls, help, mcp, lsp, or a family), or one\n",
+      "Show main help, builtin topic help (ls, help, mcp, lsp, reload, or a family), or one\n",
       "command's schema-derived help. Add --json for a structured document.\n",
     )),
+    "reload" => {
+      output.push_str(concat!(
+        "Choose one layer explicitly: ws, node, or global. There is no default layer.\n",
+        "ws selects this shell's workspace, node selects its node, and global selects the host.\n",
+        "Pass --component, --server, --reason, and --timeout_ms as named arguments.\n",
+      ));
+      writeln!(
+        output,
+        "\nRun '{TARGETCALL} reload <layer> --help' for one layer's arguments."
+      )
+      .unwrap();
+    }
     "mcp" | "lsp" => {
       let (text, lookup) = if topic == "mcp" {
         (

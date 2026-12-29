@@ -496,9 +496,10 @@ describe('host plane', () => {
         )
         expect(JSON.stringify(start.host.logs)).not.toContain(marker)
         const refused = await failure(
-          tool(start.host, start.agent, 'mcp_reload'),
+          tool(start.host, start.agent, 'reload'),
           {
             target: 'global',
+            component: 'mcp',
             server: 'spawned',
             timeout_ms: 5000,
           },
@@ -538,9 +539,10 @@ describe('host plane', () => {
         )
         expect(restart).not.toHaveBeenCalled()
         const error = await failure(
-          tool(host, agent, 'mcp_reload'),
+          tool(host, agent, 'reload'),
           {
             target: 'global',
+            component: 'mcp',
             server: 'spawned',
             timeout_ms: 5000,
           },
@@ -584,7 +586,7 @@ describe('host plane', () => {
       {
         type: 'text',
         text: expect.stringMatching(
-          /\[config changed\] target=global\nmcp added: books .*mcp_reload/,
+          /\[config changed\] target=global\nmcp added: books .*reload .*"component":"mcp"/,
         ),
       },
     ])
@@ -703,11 +705,11 @@ describe('host plane', () => {
       {
         type: 'text',
         text: expect.stringContaining(
-          'lsp added: TypeScript Language Server (not applied). To apply: lsp_reload {"target":"ws:proj","server":"TypeScript Language Server","timeout_ms":60000}',
+          'lsp added: TypeScript Language Server (not applied). To apply: reload {"target":"ws:proj","component":"lsp","server":"TypeScript Language Server","timeout_ms":60000}',
         ),
       },
     ])
-    const unsafeReload = `lsp_reload ${JSON.stringify({ target: 'ws:proj', server: unsafe, timeout_ms: 60000 })}`
+    const unsafeReload = `reload ${JSON.stringify({ target: 'ws:proj', component: 'lsp', server: unsafe, timeout_ms: 60000 })}`
     const noticeText = (notice ?? [])
       .map((block) => (block.type === 'text' ? block.text : ''))
       .join('\n')

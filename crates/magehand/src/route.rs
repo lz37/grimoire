@@ -69,6 +69,12 @@ pub enum Plan<'a> {
     help: bool,
     offset: usize,
   },
+  Reload {
+    layer: &'a str,
+    json: bool,
+    help: bool,
+    offset: usize,
+  },
   List {
     json: bool,
     help: bool,
@@ -153,6 +159,7 @@ pub fn plan<'a>(program: &'a str, args: &'a [String]) -> Result<Plan<'a>, String
   match first {
     "ls" => plan_ls(args, index + 1, json),
     "help" => plan_help(args, index + 1, json),
+    "reload" => plan_reload(args, index + 1, json),
     "mcp" | "lsp" => plan_explicit(first, args, index + 1, json),
     _ if BUILTIN_FAMILIES.contains(&first) => plan_family(first, args, index + 1, json),
     _ if is_unix_alias(first) => Ok(Plan::Alias {
@@ -351,6 +358,22 @@ fn plan_help<'a>(args: &'a [String], start: usize, leading_json: bool) -> Result
   };
   let topic = *topic;
 
+  if topic == "reload" {
+    if layer.is_some() {
+      return Err("--layer is not valid for 'help reload'".to_string());
+    }
+    if let Some(extra) = rest.first() {
+      return Err(format!(
+        "unexpected argument '{extra}' for '{TARGETCALL} help reload'"
+      ));
+    }
+    return Ok(Plan::Builtin {
+      topic,
+      json,
+      help: true,
+      offset: args.len(),
+    });
+  }
   if BUILTIN_FAMILIES.contains(&topic) {
     return match rest {
       [] => {
@@ -440,6 +463,38 @@ fn plan_help<'a>(args: &'a [String], start: usize, leading_json: bool) -> Result
   })
 }
 
+fn plan_reload<'a>(args: &'a [String], start: usize, mut json: bool) -> Result<Plan<'a>, String> {
+  let expected = "reload expects <layer>: ws, node, or global";
+  let mut offset = start;
+  let layer = loop {
+    let raw = args.get(offset).ok_or(expected)?.as_str();
+    offset += 1;
+    match token(raw) {
+      Token::Json => json = true,
+      Token::Help => {
+        return Ok(Plan::Builtin {
+          topic: "reload",
+          json: json || args[offset..].iter().any(|arg| arg == "--json"),
+          help: true,
+          offset: args.len(),
+        });
+      }
+      _ if raw.starts_with('-') => {
+        return Err(format!(
+          "reload expects <layer> before options; got '{raw}'"
+        ));
+      }
+      _ => break raw,
+    }
+  };
+  Ok(Plan::Reload {
+    layer,
+    json,
+    help: false,
+    offset,
+  })
+}
+
 fn plan_explicit<'a>(
   topic: &'a str,
   args: &'a [String],
@@ -518,6 +573,11 @@ pub fn input_marker<'a>(program: &str, args: &'a [String]) -> Option<InputMarker
       ..
     }
     | Plan::Lsp {
+      offset,
+      help: false,
+      ..
+    }
+    | Plan::Reload {
       offset,
       help: false,
       ..

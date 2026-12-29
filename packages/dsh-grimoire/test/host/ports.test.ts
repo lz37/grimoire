@@ -244,6 +244,32 @@ describe('workspace.open lease gate', () => {
     expect(routed.map((call) => call.method)).toEqual(['workspace.release', 'workspace.open'])
   })
 
+  it('keeps a replacement MCP consumer behind the previous session release even without a lease', async () => {
+    const answer = Promise.withResolvers<WorkspaceReleaseResult>()
+    const { hub, routed } = hubOf(() => answer.promise)
+    const releases = createAgentWorkspaceReleaser({ hub, log: () => {} })
+    const port = portsOf(hub, releases)
+    const usage: string[] = []
+    releases.onUsageReleased((agent, node) => usage.push(`${agent}@${node}`))
+    void releases.release('restored')
+    const pending = port.rpc.request(
+      'alpha',
+      'mcp.call',
+      { server: 'shared' },
+      { agent: 'restored' },
+    )
+    await port.rpc.request('alpha', 'mcp.call', { server: 'other' }, { agent: 'other' })
+    expect(routed.map(({ method }) => method)).toEqual(['workspace.release', 'mcp.call'])
+    expect(usage).toEqual([])
+    answer.resolve({ agent: 'restored', workspaces: [] })
+    await pending
+    expect(routed.map(({ method }) => method)).toEqual([
+      'workspace.release',
+      'mcp.call',
+      'mcp.call',
+    ])
+    expect(usage).toEqual(['restored@id-alpha'])
+  })
   it('rechecks the grant after a blocking release and before sending the open', async () => {
     const answer = Promise.withResolvers<WorkspaceReleaseResult>()
     const { hub, routed } = hubOf(() => answer.promise)

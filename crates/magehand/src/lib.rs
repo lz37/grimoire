@@ -25,6 +25,6 @@ pub const TARGETCALL: &str = "targetcall";
 pub const TARGETCALL_ALIASES: [&str; 2] = ["__targetcall", "tgtcl"];
 pub const TARGETCALL_BIN_ENV: &str = "TARGETCALL_BIN";
 pub const TARGETCALL_SOCKET_ENV: &str = "TARGETCALL_SOCKET";
-pub const BUILTIN_FAMILIES: [&str; 8] = [
-  "result", "memory", "skill", "command", "host", "job", "node", "ws",
+pub const BUILTIN_FAMILIES: [&str; 9] = [
+  "result", "memory", "skill", "command", "host", "job", "node", "ws", "reload",
 ];

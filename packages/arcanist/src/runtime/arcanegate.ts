@@ -178,6 +178,7 @@ export function prepareTransfer(input: TransferInput, options: TransferOptions):
     run(active) {
       if (started) throw new Error('a prepared transfer cannot be run twice')
       started = true
+      const gated = from.route.hasAgentUseGate || to.route.hasAgentUseGate
       return runTransfer({
         from,
         to,
@@ -191,6 +192,21 @@ export function prepareTransfer(input: TransferInput, options: TransferOptions):
         gitignore,
         include,
         exclude,
+        ...(gated
+          ? {
+              gate: (gateSignal: AbortSignal) => {
+                const endpoints = [from, to]
+                const nodes = [...new Set(endpoints.map((peer) => peer.target.node))]
+                const holds = nodes.flatMap((node) => {
+                  const peer = endpoints.find((endpoint) => endpoint.target.node === node)
+                  if (peer === undefined || peer.link.lifetime.aborted) return []
+                  const hold = peer.route.holdAgentUse(node, gateSignal)
+                  return hold === undefined ? [] : [hold]
+                })
+                return holds.length === 0 ? undefined : Promise.all(holds).then(() => undefined)
+              },
+            }
+          : {}),
       })
     },
   }
@@ -209,6 +225,7 @@ interface Execution {
   readonly gitignore: boolean
   readonly include: string[]
   readonly exclude: string[]
+  readonly gate?: (signal: AbortSignal) => Promise<void> | undefined
 }
 
 function checkEndpoints(
@@ -283,6 +300,12 @@ async function runTransfer(run: Execution): Promise<TransferReport> {
   })
 
   try {
+    const gate = run.gate
+    if (gate !== undefined) {
+      check()
+      const held = gate(signal)
+      if (held !== undefined) await held
+    }
     const sourceBudget = check()
     sourceOpen = true
     const opened = await transferSource(

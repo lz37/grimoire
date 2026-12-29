@@ -322,9 +322,8 @@ describe('LSP configuration advice', () => {
     const written = await callResult(write, writeArgs, execFor(agent))
     expect(written.advisories).toEqual([])
 
-    // The flat contract has no workspace reload; a close and re-open is the
-    // equivalent lifecycle, and it must not repeat the delivered group either.
-    await close.execute({ target: 'ws:proj', timeout: 5_000 }, execFor(agent))
+    // Closing and reopening the same workspace does not repeat the delivered group.
+    await close.execute({ target: 'ws:proj', timeout_ms: 5_000 }, execFor(agent))
     const reopened = await callResult(open, openArgs(), execFor(agent))
     expect(reopened.advisories).toEqual([])
     expect(agent.injected).toHaveLength(0)

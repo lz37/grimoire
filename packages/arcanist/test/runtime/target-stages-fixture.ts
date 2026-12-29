@@ -36,6 +36,9 @@ export function catalogWithRepo(): WorkspaceCatalog {
 }
 
 export interface ComposedRuntimeOptions {
+  readonly reload?: Pick<RuntimePorts, 'sameTree' | 'reloadNotice' | 'shellLink'> & {
+    readonly global?: Pick<HostMcpPort, 'previewReload' | 'reload'>
+  }
   readonly read?: (node: string, agent?: string) => Promise<string>
   readonly hostResults?: HostResultPort
   readonly shellResultId?: string
@@ -255,7 +258,10 @@ export function composedRuntime(
     registry,
     global,
     memory: options.memory,
-    hostMcp,
+    hostMcp: { ...hostMcp, ...options.reload?.global },
+    sameTree: options.reload?.sameTree,
+    reloadNotice: options.reload?.reloadNotice,
+    shellLink: options.reload?.shellLink,
     hostResults,
     image: {
       async read() {
@@ -272,7 +278,7 @@ export function composedRuntime(
     name: string,
     args: object,
     agentId: string,
-    overrides: Partial<Pick<CallContext, 'program' | 'signal'>> = {},
+    overrides: Partial<Pick<CallContext, 'program' | 'signal' | 'agentInstance' | 'bridge'>> = {},
   ) => {
     const spec = specs.get(name)
     if (spec === undefined) throw new Error(`missing spec ${name}`)

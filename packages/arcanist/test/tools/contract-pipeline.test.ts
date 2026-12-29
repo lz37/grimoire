@@ -342,7 +342,7 @@ describe('validateArguments', () => {
 })
 
 describe('failure projection', () => {
-  it.each(['fs.write', 'shell.run', 'mcp.tool_call', 'lsp.reload', 'mcp.reload'])(
+  it.each(['fs.write', 'shell.run', 'mcp.tool_call', 'target.reload'])(
     'does not replay %s or trust a dispatch claim in the error body',
     async (adapter) => {
       for (const delivery of ['unsent', 'sent'] as const) {
@@ -372,13 +372,13 @@ describe('failure projection', () => {
     },
   )
 
-  it.each(['lsp', 'mcp'])(
-    'reports accepted %s reload even when waiting timed out',
-    async (family) => {
+  it.each(['reload_in_progress', 'mcp_reload_in_progress'])(
+    'reports accepted reload after %s',
+    async (reason) => {
       const outcome = await executeContract(
-        contract(`${family}.reload`),
+        contract('target.reload'),
         async () => {
-          throw new CoreError('timeout', 'wait ended', { reason: `${family}_reload_in_progress` })
+          throw new CoreError('timeout', 'wait ended', { reason })
         },
         {},
         makeContext(),

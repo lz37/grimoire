@@ -140,7 +140,7 @@ export function renderHint(input: {
   }
   lines.push(
     '',
-    `After writing it, reload that workspace with \`lsp_reload\`: \`{target: ${JSON.stringify(`ws:${workspace}`)}, server: "*", timeout: ${reloadTimeoutMs('lsp')}}\` — nothing is started now, and servers start lazily on the next matching write, edit or LSP call.`,
+    `After writing it, apply the LSP configuration with \`reload\` \`{target: ${JSON.stringify(`ws:${workspace}`)}, component: "lsp", timeout_ms: ${reloadTimeoutMs()}}\`. Set \`server\` to an exact configured name to reload only that server.`,
   )
   return lines.join('\n')
 }

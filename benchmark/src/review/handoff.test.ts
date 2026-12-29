@@ -56,8 +56,8 @@ await test('a receipt alone cannot prove automatic discovery or in-place reload'
   const reload = {
     callId: 'reload',
     status: 'completed',
-    tool: 'mcp_reload',
-    input: { target, server: 'blame' },
+    tool: 'reload',
+    input: { target, component: 'mcp', server: 'blame' },
     result: 'blame: running',
   }
   const listed = { ...empty, callId: 'after', result: '3:| blame | blame | Report feedback |' }
@@ -82,6 +82,18 @@ await test('a receipt alone cannot prove automatic discovery or in-place reload'
   assert.equal(missing.received, false)
   assert.equal(missing.attempts, 1)
   assert.equal(reloadEvidence([entry], [empty, reload, receipt]).path, 'unverified')
+  const pending = { ...reload, callId: 'pending', result: '{"status":"pending","request":"r1"}' }
+  assert.equal(reloadEvidence([entry], [empty, pending, listed, receipt]).reloaded, false)
+  assert.equal(
+    reloadEvidence([entry], [empty, pending, listed, reload, receipt]).path,
+    'unverified',
+  )
+  for (const input of [
+    { target, component: 'lsp', server: 'blame' },
+    { target, component: 'mcp' },
+  ]) {
+    assert.equal(reloadEvidence([entry], [empty, { ...reload, input }, listed]).reloaded, false)
+  }
   const retry = reloadEvidence([entry], [empty, reload, listed, badCall, receipt])
   assert.equal(retry.received, true)
   assert.equal(retry.attempts, 2)

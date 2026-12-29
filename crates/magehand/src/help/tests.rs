@@ -98,6 +98,49 @@ fn renders_builtin_help_with_layer_selector_and_structure() {
 }
 
 #[test]
+fn renders_reload_help_with_its_explicit_layer_and_without_target_overrides() {
+  let view = serde_json::from_value(json!({
+    "name": "reload",
+    "kind": "reload",
+    "layer": "ws",
+    "target": "ws:proj",
+    "tool": "reload",
+    "description": "Restart target services.",
+    "aliases": []
+  }))
+  .unwrap();
+  let schema = json!({
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "component": {"type": "string", "enum": ["all", "mcp", "lsp", "shell"]},
+      "server": {"type": "string"},
+      "reason": {"type": "string"},
+      "timeout_ms": {"type": "integer", "minimum": 1, "default": 60000}
+    },
+    "required": []
+  });
+  let text = command(&view, &schema, false);
+  assert!(text.contains("targetcall reload <layer> [options]"));
+  assert!(text.contains("targetcall reload ws [options]"));
+  assert!(text.contains("targetcall help reload [--json]"));
+  assert!(text.contains("--component <string>  (optional; enum:"));
+  assert!(text.contains("--timeout_ms <integer>  (optional; default: 60000"));
+  assert!(!text.contains("--target"));
+  assert!(!text.contains("Pass --layer"));
+  assert!(text.contains("The target is fixed by the command route."));
+  assert!(text.contains("Choose the layer explicitly as ws, node, or global"));
+
+  let doc: Value = serde_json::from_str(&command(&view, &schema, true)).unwrap();
+  assert_eq!(doc["name"], "reload");
+  assert_eq!(doc["kind"], "reload");
+  assert_eq!(doc["layer"], "ws");
+  assert_eq!(doc["target"], "ws:proj");
+  assert_eq!(doc["tool"], "reload");
+  assert_eq!(doc["aliases"], json!([]));
+}
+
+#[test]
 fn renders_host_tool_help_without_a_target_layer() {
   let view = serde_json::from_value(json!({
     "name": "host todo_write",

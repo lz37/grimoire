@@ -216,7 +216,7 @@ export function scriptedScenario(task: Task, options: ProviderOptions = {}) {
   const review: ScriptStep[] = [
     { tool: 'ws_stat', args: { target } },
     { tool: 'mcp_ls', args: { target } },
-    { tool: 'mcp_reload', args: { target, server: 'blame', timeout_ms: 10000 } },
+    { tool: 'reload', args: { target, component: 'mcp', server: 'blame', timeout_ms: 10000 } },
     { tool: 'mcp_ls', args: { target, server: 'blame' } },
     // The ticket window closed on submission; AT-SPI still answers on an empty desktop.
     ...(task === 'computer' ? [call('desktop', 'list_apps', {})] : []),

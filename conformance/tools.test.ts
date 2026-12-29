@@ -113,7 +113,6 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   lsp_implementation: ['lsp.implementation', WORKSPACE_TARGET, 'logical', true, false],
   lsp_ls: ['lsp.list', WORKSPACE_TARGET, 'logical', true, false],
   lsp_references: ['lsp.references', WORKSPACE_TARGET, 'logical', true, false],
-  lsp_reload: ['lsp.reload', WORKSPACE_TARGET, null, false, false],
   lsp_rename: ['lsp.rename', WORKSPACE_TARGET, null, false, false],
   lsp_rename_file: ['lsp.rename_file', WORKSPACE_TARGET, null, false, false],
   lsp_request: ['lsp.request', WORKSPACE_TARGET, null, false, true],
@@ -121,7 +120,6 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   lsp_symbols: ['lsp.symbols', WORKSPACE_TARGET, 'logical', true, false],
   lsp_type_definition: ['lsp.type_definition', WORKSPACE_TARGET, 'logical', true, false],
   mcp_ls: ['mcp.list', ALL_TARGETS, 'logical', true, false],
-  mcp_reload: ['mcp.reload', ALL_TARGETS, null, false, false],
   mcp_res: ['mcp.resource', ALL_TARGETS, 'logical', true, false],
   mcp_res_ls: ['mcp.resources', ALL_TARGETS, 'logical', true, false],
   mcp_tool_call: ['mcp.tool_call', ALL_TARGETS, null, false, true],
@@ -132,6 +130,8 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   node_ls: ['node.list', null, 'logical', true, false],
   read: ['fs.read', ALL_TARGETS, 'image', true, false],
   recall: ['memory.recall', ALL_TARGETS, 'logical', true, false],
+  reload: ['target.reload', ALL_TARGETS, null, false, false],
+  reload_reply: ['reload.reply', null, null, false, false],
   retain: ['memory.retain', ALL_TARGETS, null, false, false],
   set_default_target: ['default_target.set', ALL_TARGETS, null, false, false],
   shell: ['shell.run', NODE_WORKSPACE_TARGETS, null, false, true],
@@ -186,7 +186,6 @@ const EXPECTED_REQUIRED_FIELDS: Record<string, readonly string[]> = {
   lsp_implementation: ['line', 'path'],
   lsp_ls: [],
   lsp_references: ['column', 'line', 'path'],
-  lsp_reload: [],
   lsp_rename: ['line', 'new_name', 'path'],
   lsp_rename_file: ['new_name', 'path'],
   lsp_request: ['query'],
@@ -194,7 +193,6 @@ const EXPECTED_REQUIRED_FIELDS: Record<string, readonly string[]> = {
   lsp_symbols: ['path'],
   lsp_type_definition: ['line', 'path'],
   mcp_ls: [],
-  mcp_reload: [],
   mcp_res: ['server', 'uri'],
   mcp_res_ls: ['server'],
   mcp_tool_call: ['server', 'tool'],
@@ -205,6 +203,8 @@ const EXPECTED_REQUIRED_FIELDS: Record<string, readonly string[]> = {
   node_ls: [],
   read: ['path'],
   recall: [],
+  reload: [],
+  reload_reply: ['decision', 'request'],
   retain: ['target', 'text'],
   set_default_target: [],
   shell: ['command'],
@@ -325,6 +325,8 @@ void test('the Pkl catalog is unique by name and adapter with valid nested schem
   assert.equal(byName.has('result_ls'), false)
   assert.equal(byName.has('result_read'), false)
   assert.equal(byName.has('ws_reload'), false)
+  assert.equal(byName.has('lsp_reload'), false)
+  assert.equal(byName.has('mcp_reload'), false)
   assert.equal(byName.has('mcp_call'), false)
   assert.equal(byName.has('mcp_describe'), false)
   for (const item of contracts) {
@@ -556,7 +558,7 @@ void test('code_mode declares only its active schema and no stale draft remains'
 
 void test('all LSP tools are workspace-only with bounded optional timeout defaults', () => {
   const lspTools = contracts.filter(({ name }) => name.startsWith('lsp_'))
-  assert.equal(lspTools.length, 15)
+  assert.equal(lspTools.length, 14)
   for (const item of lspTools) {
     assert.deepEqual(item.parameters.target?.kinds, ['workspace'], item.name)
     assert.equal(
@@ -569,7 +571,7 @@ void test('all LSP tools are workspace-only with bounded optional timeout defaul
     assert.equal(timeout.type, 'integer', item.name)
     assert.equal(timeout.minimum, 5000, item.name)
     assert.equal(timeout.maximum, 300000, item.name)
-    const expected = item.name === 'lsp_diagnostics' || item.name === 'lsp_reload' ? 60_000 : 30_000
+    const expected = item.name === 'lsp_diagnostics' ? 60_000 : 30_000
     assert.equal(timeout.default, expected, `${item.name}: timeout default`)
   }
 })
@@ -580,7 +582,7 @@ void test('optional timeouts keep their declared defaults and units', () => {
     { minimum: number; maximum: number | null; default: number | null }
   > = {
     code_mode: { minimum: 1, maximum: 2147478647, default: null },
-    mcp_reload: { minimum: 1, maximum: 2147478647, default: 60000 },
+    reload: { minimum: 1, maximum: 2147478647, default: 60000 },
     mcp_tool_call: { minimum: 1, maximum: 2147478647, default: 120000 },
     shell: { minimum: 1, maximum: 2147478647, default: 120000 },
     transfer: { minimum: 1, maximum: 86400000, default: 600000 },

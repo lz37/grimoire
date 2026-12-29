@@ -114,25 +114,10 @@ export async function mcpToolCall(args: ValidatedArgs, ctx: OperationContext): P
   })
 }
 
-/**
- * Reload one MCP server, or every configured server when none is named.
- *
- * The node reconciles its trusted configuration; the host reconciles the fixed
- * trusted plugin map. On both planes `timeout_ms` bounds only this caller's wait:
- * accepted reload work continues and a later call joins the same server job.
- */
-export async function mcpReload(args: ValidatedArgs, ctx: OperationContext): Promise<Produced> {
-  const server = optionalString(args, 'server')
-  const timeout = requiredNumber(args, 'timeout_ms')
-  if (ctx.target?.kind === 'global') return ctx.mcp.hostReload(server, timeout)
-  return ctx.mcp.reload(operationScope(ctx), server, timeout)
-}
-
 export const mcpOperations: OperationTable = {
   'mcp.list': mcpList,
   'mcp.resources': mcpResources,
   'mcp.resource': mcpResource,
   'mcp.tool_describe': mcpToolDescribe,
   'mcp.tool_call': mcpToolCall,
-  'mcp.reload': mcpReload,
 }

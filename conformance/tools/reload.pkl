@@ -1,0 +1,34 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "reload"
+  adapter = "target.reload"
+  description =
+    "Restart target services. Default all: global MCP; node MCP and your `shell`; workspace environment, MCP, LSP and persistent shells. A single `shell` reset is private. If others are affected, supply a reason. On pending, expect a decision notice; do not repeat accepted work."
+  parameters {
+    ["target"] = Tool.target
+    ["component"] =
+      Tool.enumeration("One component, or all (default)", new Listing {
+        "all"
+        "mcp"
+        "lsp"
+        "shell"
+      })
+    ["server"] = Tool.string("Exact server for mcp or lsp; omit for all servers of that component")
+    ["reason"] =
+      Tool.string("Brief explanation for affected agents; required only on shared impact")
+    ["timeout_ms"] = (
+      Tool.boundedInteger(
+        "Caller deadline in ms; accepted work continues after expiry",
+        1,
+        Tool.budgetMaxMs,
+      )
+    ) {
+      default = 60000
+    }
+  }
+}
+
+output {
+  value = tool
+}

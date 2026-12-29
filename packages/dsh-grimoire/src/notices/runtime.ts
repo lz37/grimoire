@@ -36,6 +36,8 @@ interface NoticeHost {
 }
 
 export interface NodeNotices {
+  readonly reloadNotice: (owner: string, instance: object, text: string) => boolean
+  readonly sameTree: (left: string, right: string) => boolean
   readonly controllerFinished: (owner: string, instance: object | undefined, text: string) => void
   readonly notifyTarget: (target: ResolvedTarget, text: string) => void
   readonly configChanged: (target: ResolvedTarget, changes: unknown) => void
@@ -61,6 +63,19 @@ export function installNotices(host: NoticeHost, arcanist: Arcanist): NodeNotice
       log.warn(`sigil: cannot deliver message to agent ${target.id}: ${describeError(error)}`)
       return false
     }
+  }
+
+  const rootOf = (id: string): Agent | undefined => {
+    let agent = ctx.agents.get(SessionId(id))
+    const seen = new Set<Agent>()
+    while (agent && !seen.has(agent)) {
+      seen.add(agent)
+      const { origin, parentSession } = agent.session.header
+      if (origin !== 'subagent') return agent
+      if (!parentSession) return undefined
+      agent = ctx.agents.get(parentSession)
+    }
+    return undefined
   }
 
   const notifyTarget = (target: ResolvedTarget, text: string): void => {
@@ -167,6 +182,15 @@ export function installNotices(host: NoticeHost, arcanist: Arcanist): NodeNotice
   return {
     notifyTarget,
     configChanged,
+    sameTree(left, right) {
+      const root = rootOf(left)
+      return !!root && root === rootOf(right)
+    },
+    reloadNotice(owner, instance, text) {
+      if (!active || !modeAgents.has(owner)) return false
+      const agent = ctx.agents.get(SessionId(owner))
+      return !!agent && agent === instance && deliver(agent, 'inject', text)
+    },
     controllerFinished(owner, instance, text) {
       if (!active || !modeAgents.has(owner)) return
       const agent = ctx.agents.get(SessionId(owner))

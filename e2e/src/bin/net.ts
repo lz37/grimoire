@@ -194,14 +194,18 @@ async function reject(test: Case, kind: 'implicit' | 'explicit' | 'mixed') {
     '[config changed] target=global',
     'invalid configuration',
   ])
-  plan.step('mcp_reload', { target: 'global', server: 'forbidden', timeout_ms: timeout }, (row) => {
-    for (const word of ['forbidden', field, 'node:', 'ws:'])
-      assert(row.result.includes(word), `${kind}: missing ${word} in reload refusal`)
-    assert(
-      !row.result.includes('stdio-receipt') && !row.result.includes('/forbidden-endpoint'),
-      `${kind}: configuration value leaked`,
-    )
-  })
+  plan.step(
+    'reload',
+    { target: 'global', component: 'mcp', server: 'forbidden', timeout_ms: timeout },
+    (row) => {
+      for (const word of ['forbidden', field, 'node:', 'ws:'])
+        assert(row.result.includes(word), `${kind}: missing ${word} in reload refusal`)
+      assert(
+        !row.result.includes('stdio-receipt') && !row.result.includes('/forbidden-endpoint'),
+        `${kind}: configuration value leaked`,
+      )
+    },
+  )
   await plan.verify()
   assert.equal(fs.readFileSync(receipt, 'utf8'), 'started\n', `${kind}: dsh launched the command`)
 }
@@ -219,7 +223,7 @@ async function faults(test: Case, target: string) {
     workspaceConfig(test, 'proj', config)
     plan.open('proj')
   }
-  plan.step('mcp_reload', { target, server: 'denied', timeout_ms: timeout }, (row) =>
+  plan.step('reload', { target, component: 'mcp', server: 'denied', timeout_ms: timeout }, (row) =>
     assert.match(row.result, /unauthorized|denied access|auth_failed|authentication failed|401/iu),
   )
   plan.bulk(target, 'good', good.marker)
@@ -384,7 +388,7 @@ async function discover(test: Case) {
   plan.open('proj')
   plan.echo(workspace, 'base', 'existing_project ')
   plan.echo(workspace, 'base', 'existing_project ', 1200)
-  const hint = ['[config changed] target=ws:proj', 'mcp added: fresh', 'mcp_reload']
+  const hint = ['[config changed] target=ws:proj', 'mcp added: fresh', 'To apply: reload ']
   plan.step('ws_stat', { target: workspace }, hint)
   plan.step('mcp_ls', { target: workspace }, (row) => {
     assert.equal(row.status, 'completed')

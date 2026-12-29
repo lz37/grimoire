@@ -380,6 +380,8 @@ export function apply(ctx: Context, config?: Config): void {
   installAgentPlane(host, arcanist)
   const notices = installNotices(host, arcanist)
   host.controllerFinished = notices.controllerFinished
+  host.reloadNotice = notices.reloadNotice
+  host.sameTree = notices.sameTree
   installMcpConfigUpdates(host, config, notices.configChanged)
   host.delegation = delegation
   ctx.effect(() => () => delegation.close())
@@ -427,6 +429,8 @@ function resolveCodeMode(
 /** Everything one plugin instance owns, named once so the phases can share it. */
 interface Host {
   controllerFinished?: NodeNotices['controllerFinished']
+  reloadNotice?: NodeNotices['reloadNotice']
+  sameTree?: NodeNotices['sameTree']
   readonly ctx: Context
   readonly log: Logger
   readonly hub: SigilHub
@@ -874,6 +878,8 @@ function installArcanist(
     codeMode: host.codeModeEnabled ? (call, input) => kernels!.run(call, input) : undefined,
     kernelTimeoutMs: limits.timeoutMs,
     jobFinished: (owner, instance, text) => host.controllerFinished?.(owner, instance, text),
+    reloadNotice: (owner, instance, text) => host.reloadNotice?.(owner, instance, text) ?? false,
+    sameTree: (left, right) => host.sameTree?.(left, right) ?? false,
     transferLink: (nodeId) => hub.linkFor(nodeId),
     publishOutput: (call, body, inlineBytes) =>
       new RunOutput(arcanist, call, host.results).publish(body, true, inlineBytes),
@@ -959,6 +965,7 @@ function installArcanist(
     arcanist.forgetWorkspace(nodeId, workspace, registration)
   }
   releases.onReleased(releaseMirror)
+  releases.onUsageReleased((owner) => arcanist.releaseConfirmed(owner))
   return { arcanist, lspAdvice, contextPush, memory, releaseMode }
 }
 

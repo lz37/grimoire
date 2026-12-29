@@ -4,6 +4,7 @@ import { valid } from '../review/blame.ts'
 
 import { providerError, sdkFailure } from './inference.ts'
 import {
+  feedbackReloadState,
   isFeedback,
   outcome,
   PUBLIC_FIELDS,
@@ -82,7 +83,7 @@ function control(row: ObservedRow, workspace: Projection): string {
       ? 'node=' + match[1] + ' workspace=' + workspace.alias(match[2]) + ' path=/work '
       : ''
   }
-  if (tool === 'mcp_reload') return /^blame: running\b/mu.exec(result)?.[0] ?? ''
+  if (feedbackReloadState(row) === 'running') return 'blame: running'
   if (tool !== 'mcp_ls' && tool !== 'ws_stat') return ''
   const markers =
     /\[config changed\] target=ws:[a-z0-9._-]+\nmcp added: blame \(not applied\)|\| [a-z0-9._-]+ \| \/work \||\| open \| 1 \||\| blame \| blame \||No MCP tools\.|\| (?:desktop|owner) \| /gu
@@ -121,6 +122,13 @@ function redact(
         if (key === 'target') routing[key] = workspace.target(route)
         else routing[key] = routes.has(route) ? route : 'other'
       }
+    }
+    if (tool === 'reload' && input.component !== undefined) {
+      const { component } = input
+      routing.component =
+        component === 'all' || component === 'mcp' || component === 'lsp' || component === 'shell'
+          ? component
+          : 'other'
     }
     if (tool === 'ws_open' && typeof input.path === 'string')
       routing.path = input.path === '/work' ? '/work' : '<other>'

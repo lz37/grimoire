@@ -110,7 +110,8 @@ export const s6Lsp: Scenario = {
       tool: 'read',
       args: { target: 'result', path: '$RESULT_PATH', selector: '$NEXT_SELECTOR' },
     },
-    { tool: 'lsp_reload', args: { server: 'e2e', timeout_ms: 20000 } },
+    { tool: 'reload', args: { component: 'lsp', server: 'e2e', timeout_ms: 20000 } },
+    { tool: 'lsp_diagnostics', args: { path: 'src/sample.rs', timeout_ms: 30000 } },
     { text: 'lsp complete' },
   ],
   check({ rows, traceDir, logDir }) {
@@ -139,6 +140,7 @@ export const s6Lsp: Scenario = {
       firstRead,
       secondRead,
       reload,
+      afterReload,
     ] = rows
     const checks: Check[] = []
     checks.push([
@@ -283,8 +285,14 @@ export const s6Lsp: Scenario = {
       `the second read serves the exact tail of the same document: ${secondRead.result.slice(0, 120)} … ${secondRead.result.slice(-120)}`,
     ])
     checks.push([
-      reload.status === 'completed' && reload.result.includes('e2e ('),
-      `lsp_reload restarts the server it names: ${reload.result.slice(0, 200)}`,
+      reload.status === 'completed' && /^e2e: running\r?$/mu.test(reload.result),
+      `reload restarts the LSP server it names: ${reload.result.slice(0, 200)}`,
+    ])
+    checks.push([
+      afterReload.status === 'completed' &&
+        afterReload.result.includes('## e2e (4 diagnostics)') &&
+        afterReload.result.includes('未知标识符 café'),
+      `the restarted LSP server answers diagnostics: ${afterReload.result.slice(0, 200)}`,
     ])
 
     const traceFile = path.join(traceDir, 'lsp-trace.ndjson')
@@ -303,9 +311,12 @@ export const s6Lsp: Scenario = {
       open1 !== undefined && open1.includes('😀漢'),
       'node-side: the server received the document text',
     ])
-    const largeCalls = readNdjson<TraceEntry>(traceFile).filter(
-      (entry) => entry.message?.method === 'e2e/large',
-    )
+    const wire = readNdjson<TraceEntry>(traceFile)
+    const largeCalls = wire.filter((entry) => entry.message?.method === 'e2e/large')
+    checks.push([
+      wire.filter((entry) => entry.message?.method === 'initialize').length === 2,
+      'node-side: the LSP initialized once before and once after reload',
+    ])
     checks.push([
       largeCalls.length === 1,
       `reading both stored pages never replays the raw request: ${largeCalls.length} e2e/large call(s)`,

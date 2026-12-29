@@ -73,6 +73,13 @@ function validateEntry(entry: CommandEntry): void {
   if (!isSchemaRecord(entry.schema)) {
     throw new Error(`command entry '${entry.name}' schema must be an object`)
   }
+  if (
+    entry.required !== undefined &&
+    (!Array.isArray(entry.required) ||
+      !entry.required.every((name) => typeof name === 'string' && name.length > 0))
+  ) {
+    throw new Error(`command entry '${entry.name}' required must be non-empty argument names`)
+  }
 }
 
 function programName(command: string): string {
@@ -195,6 +202,8 @@ export class MageHand {
               return this.#findMcp(route.layer, route.server, route.tool)
             case 'lsp':
               return this.#findLsp(route.method)
+            case 'reload':
+              return this.#findReload(route.layer)
             case 'entry':
               return this.#findBuiltin(route.family, route.verb, route.layer)
           }
@@ -374,6 +383,23 @@ export class MageHand {
     if (candidates.length > 1) {
       const targets = candidates.map((view) => view.entry.target).join(', ')
       throw new CommandUsageError(`ambiguous LSP tool '${method}': ${targets}`)
+    }
+    return candidates[0]
+  }
+
+  #findReload(layer: string): CommandView {
+    if (layer !== 'ws' && layer !== 'node' && layer !== 'global') {
+      throw new CommandUsageError(`invalid layer '${layer}'; expected ws, node, or global`)
+    }
+    const candidates = this.#views.filter(
+      (view) => view.kind === 'builtin' && view.entry.family === 'reload' && view.layer === layer,
+    )
+    if (candidates.length === 0) {
+      throw new CommandUsageError(`no reload is available at layer '${layer}' in this shell`)
+    }
+    if (candidates.length > 1) {
+      const targets = candidates.map((view) => view.entry.target).join(', ')
+      throw new CommandUsageError(`ambiguous reload at layer '${layer}': ${targets}`)
     }
     return candidates[0]
   }

@@ -151,6 +151,20 @@ export class Dispatch {
     }
   }
 
+  /** Whether direct-link usage on this route has a host release gate. */
+  get hasAgentUseGate(): boolean {
+    return this.#ports.beforeAgentUse !== undefined
+  }
+
+  /**
+   * Hold direct-link usage behind the host's outstanding release, then recheck
+   * identity. Absent a wait, returns synchronously without a microtask so
+   * baseline admission timing is unchanged.
+   */
+  holdAgentUse(node: string, signal: AbortSignal): Promise<void> | undefined {
+    return this.#ports.beforeAgentUse?.(this.#call.agentId, node, signal)?.then(() => this.check())
+  }
+
   async executeMemory(request: MemoryRequest): Promise<MemoryResult> {
     const memory = this.#memory
     if (memory === undefined) throw memoryUnavailable()
@@ -337,6 +351,13 @@ export class Dispatch {
       this.check()
       const origin = this.origin
       if (adapter === 'shell.run' && this.#admitShell !== undefined && origin?.nodeId) {
+        const link = this.#ports.shellLink?.(origin.nodeId)
+        const connected = link !== undefined && !link.lifetime.aborted
+        const pinned = this.#target
+        if (connected && pinned !== undefined && pinned.kind !== 'global') {
+          const hold = this.holdAgentUse(pinned.node, this.#call.signal)
+          if (hold !== undefined) await hold
+        }
         this.shell = this.#admitShell({ ...origin, nodeId: origin.nodeId }, args)
         const turn = this.shell.enter()
         // An uncontended call must reach the budget before admission can be sealed.

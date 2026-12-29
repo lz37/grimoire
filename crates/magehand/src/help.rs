@@ -42,6 +42,7 @@ enum Route {
   Builtin {
     family: String,
   },
+  Reload,
 }
 
 impl View {
@@ -77,6 +78,15 @@ impl View {
           ));
         }
         usages.push(format!("{TARGETCALL} help {family} {verb} [--json]"));
+        usages
+      }
+      Route::Reload => {
+        let layer = self.layer.as_deref().unwrap_or("<layer>");
+        let mut usages = vec![format!("{TARGETCALL} reload <layer> [options]")];
+        if layer != "<layer>" {
+          usages.push(format!("{TARGETCALL} reload {layer} [options]"));
+        }
+        usages.push(format!("{TARGETCALL} help reload [--json]"));
         usages
       }
     };
@@ -346,6 +356,17 @@ impl Serialize for CommandHelp<'_> {
         map.serialize_entry("tool", &view.tool)?;
         map.serialize_entry("aliases", &[] as &[String])?;
       }
+      Route::Reload => {
+        map.serialize_entry("kind", "reload")?;
+        if let Some(layer) = &view.layer {
+          map.serialize_entry("layer", layer)?;
+        }
+        if let Some(target) = &view.target {
+          map.serialize_entry("target", target)?;
+        }
+        map.serialize_entry("tool", &view.tool)?;
+        map.serialize_entry("aliases", &[] as &[String])?;
+      }
     }
     map.serialize_entry("usage", &self.usages)?;
     map.serialize_entry("description", &view.description)?;
@@ -392,9 +413,11 @@ pub fn command(view: &View, schema: &Value, json: bool) -> String {
   }
   output.push(b'\n');
   let builtin = matches!(view.route, Route::Builtin { .. });
-  let fixed_target = matches!(view.route, Route::Lsp { .. }) || (builtin && view.target.is_some());
+  let reload = matches!(view.route, Route::Reload);
+  let fixed_target =
+    matches!(view.route, Route::Lsp { .. } | Route::Reload) || (builtin && view.target.is_some());
   let layer_selector = builtin && view.target.is_some();
-  if has_boolean || has_array || has_object || fixed_target || layer_selector {
+  if has_boolean || has_array || has_object || fixed_target || layer_selector || reload {
     output.extend_from_slice(b"Notes:\n");
     for (enabled, note) in [
       (
@@ -413,6 +436,10 @@ pub fn command(view: &View, schema: &Value, json: bool) -> String {
       (
         layer_selector,
         "Pass --layer <target> immediately after the verb to select an authorized layer; target and layer are not business arguments.",
+      ),
+      (
+        reload,
+        "Choose the layer explicitly as ws, node, or global; there is no default layer.",
       ),
     ] {
       if enabled {

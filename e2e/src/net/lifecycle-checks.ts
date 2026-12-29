@@ -122,18 +122,18 @@ export function verifyLifecycle(input: LifecycleCheckInput): {
     foreground.result,
   )
 
-  const freshShell = rowFor(rows, 'new-cwd=')
+  const continued = rowFor(rows, 'new-cwd=')
   record(
     checks,
-    'child.inherits-but-new-shell-is-fresh',
-    freshShell.status === 'completed' &&
-      freshShell.result.includes(
-        `new-cwd=${path.join(dir, 'node', 'root', 'proj')} exported= daemon= end`,
+    'child.inherits-and-persistent-shell-retains-export',
+    continued.status === 'completed' &&
+      continued.result.includes(
+        `new-cwd=${path.join(dir, 'node', 'root', 'proj')} exported=shell-only daemon= end`,
       ) &&
-      freshShell.result.includes(
+      continued.result.includes(
         `child-cwd=${path.join(dir, 'node', 'root', 'proj', 'sub')} project=from-direnv daemon= exported=shell-only end`,
       ),
-    freshShell.result,
+    continued.result,
   )
 
   const nodeAbs = rowFor(rows, 'node-abs-cwd=')
@@ -141,7 +141,7 @@ export function verifyLifecycle(input: LifecycleCheckInput): {
   const nodeAbsPath = storedPathOf(nodeAbs.result) ?? storedPathOf(nodePreview)
   record(
     checks,
-    'node-absolute-workdir.uses-project-env-keeps-node-auth',
+    'node-absolute-workdir.uses-node-baseline-inside-workspace',
     nodeAbs.status === 'completed' &&
       inputValue(nodeAbs, 'target') === TARGET &&
       nodeAbsPath !== undefined &&
@@ -149,7 +149,7 @@ export function verifyLifecycle(input: LifecycleCheckInput): {
         `read with read { target: "result", path: ${JSON.stringify(nodeAbsPath)}`,
       ) &&
       nodePreview.includes(
-        `node-abs-cwd=${path.join(dir, 'node', 'root', 'proj')} project=from-direnv daemon= spoof=node:spoofed-by-direnv`,
+        `node-abs-cwd=${path.join(dir, 'node', 'root', 'proj')} project= daemon= spoof=`,
       ),
     nodePreview.slice(-500),
   )
@@ -161,7 +161,7 @@ export function verifyLifecycle(input: LifecycleCheckInput): {
       nodeAbsRead.status === 'completed' &&
       inputValue(nodeAbsRead, 'target') === 'result' &&
       nodeAbsRead.result.includes(
-        `node-abs-cwd=${path.join(dir, 'node', 'root', 'proj')} project=from-direnv daemon= spoof=node:spoofed-by-direnv`,
+        `node-abs-cwd=${path.join(dir, 'node', 'root', 'proj')} project= daemon= spoof=`,
       ),
     nodeAbsRead?.result ?? 'missing',
   )

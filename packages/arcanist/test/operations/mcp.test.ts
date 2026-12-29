@@ -4,7 +4,6 @@ import { CONTRACTS } from '#arcanist/contracts/catalog'
 import { CoreError } from '#arcanist/domain/errors'
 import {
   mcpList,
-  mcpReload,
   mcpResource,
   mcpResources,
   mcpToolCall,
@@ -449,68 +448,6 @@ describe('mcpToolCall', () => {
       'validated argument timeout_ms is not a number',
     )
     expect(hostCall).not.toHaveBeenCalled()
-  })
-})
-
-describe('mcpReload', () => {
-  it('reloads the named workspace server with the caller wait budget', async () => {
-    const control = vi.fn(ok)
-    const reload = vi.fn(ok)
-    const ctx = context(project, {
-      bindings: bindingsHolding('dev'),
-      mcp: mcpWith({ control, reload }),
-    })
-
-    await mcpReload({ server: 'files', timeout_ms: 5000 }, ctx)
-
-    expect(reload).toHaveBeenCalledWith(
-      { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
-      'files',
-      5000,
-    )
-    expect(control).not.toHaveBeenCalled()
-  })
-
-  it('acts on every configured server when none is named', async () => {
-    const reload = vi.fn(ok)
-    const ctx = context(dev, { mcp: mcpWith({ reload }) })
-
-    await mcpReload({ timeout_ms: 5000 }, ctx)
-
-    expect(reload).toHaveBeenCalledWith(
-      { node: 'dev', workspace: undefined, root: undefined },
-      undefined,
-      5000,
-    )
-    expect(reload.mock.calls[0]).toHaveLength(3)
-  })
-
-  it('routes a global reload only to the host single-flight runtime', async () => {
-    const reload = vi.fn(ok)
-    const hostReload = vi.fn(ok)
-    const ctx = context(host, { mcp: mcpWith({ reload, hostReload }) })
-
-    await mcpReload({ server: 'files', timeout_ms: 2500 }, ctx)
-
-    expect(hostReload).toHaveBeenCalledWith('files', 2500)
-    expect(reload).not.toHaveBeenCalled()
-  })
-
-  it('applies the Pkl MCP reload default only when timeout is omitted', async () => {
-    const contract = CONTRACTS.find((entry) => entry.name === 'mcp_reload')
-    if (contract === undefined) throw new Error('missing mcp_reload contract')
-    const omitted = validateArguments(contract.parameters, {})
-    expect(omitted.timeout_ms).toBe(60_000)
-    const reload = vi.fn(ok)
-    const ctx = context(dev, { mcp: mcpWith({ reload }) })
-
-    await mcpReload(omitted, ctx)
-
-    expect(reload).toHaveBeenCalledWith(
-      { node: 'dev', workspace: undefined, root: undefined },
-      undefined,
-      60_000,
-    )
   })
 })
 

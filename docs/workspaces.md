@@ -97,10 +97,10 @@ target=ws:proj node=dev workspace=proj path=/home/dev/proj (running) lifecycle=o
 - The sequence is fixed: the bind succeeds, every configured MCP server is asked to start, then the node's own `workspace.status` is read and its decorated projection becomes the answer. The body therefore reports the state the open led to, not a snapshot taken before the servers started.
 - With at least one configured server, the result always carries one synchronous `mcp_startup` advisory naming each server's running or failed outcome. It is its own Markdown block, separated from the body by a blank line; a startup failure, including a start request that fails or hits its deadline, never rolls back the open. Language servers still start lazily.
 - If the status observation itself fails, the open still succeeded and the lease is held. The first line keeps the same `target=ws:<actual bound name>` and the known node, workspace, path, lifecycle, holder count, and configured services; then a second line says `open succeeded; current status was not obtained: <reason>`. `status` is omitted rather than presenting the pre-start snapshot or inventing `running`/`degraded`, and the `mcp_startup` advisory, context push, and surrounding newline boundaries are preserved.
-- A node's `[environment]` selects at most one project-environment source: `native` (the default, nothing resolved), `direnv`, or `mise`. Both managers cannot be enabled together. The node resolves the environment when it creates a binding. Repeating `ws_open` on an existing lease does not refresh it. To pick up project-environment edits from the tool surface, close the last lease and reopen the workspace. A failed resolution does not install a new binding.
+- A node's `[environment]` selects at most one project-environment source: `native` (the default, nothing resolved), `direnv`, or `mise`. Both managers cannot be enabled together. The node resolves the environment when it creates a binding. Repeating `ws_open` on an existing lease does not refresh it. To pick up project-environment edits from the tool surface, close the last lease and reopen the workspace, or use `reload` with `component: "all"` on the workspace. A failed resolution does not install a new binding.
 - The selected manager must export through its own trusted path (`direnv export json` or `mise env --json` in the workspace root). An untrusted `.envrc` or mise config is refused with a diagnostic that names the manager and asks a human to review and trust it; `ws_open` never accepts trust, runs `direnv allow`/`mise trust`, or installs tools. `ws_open` invokes mise with auto-install and hooks disabled and never treats an inherited CI environment as trust.
 - Exported variables and deletions are applied to later shell, LSP, MCP and command-bridge children of that binding. A null export removes a variable from inherited/base environments; Windows variable names are matched case-insensitively and `PATH` uses the same rule. Explicit tool/MCP environment values still win.
-- Editing `.envrc`, `mise.toml`, `.mise.toml`, `mise.local.toml`, `.tool-versions`, `.miserc.toml` or `mise.lock` is reported as a pending `environment` config change without applying it. A successful reload that exports the same variables does not retire a live persistent shell or bridge; an effective change (add, override, delete or `PATH`) retires them, reports the reset on the next call, and applies to the next call. A failed reload keeps the previous environment. Reloading only an MCP or LSP service does not resolve the environment. Already-started independent jobs keep their launch environment.
+- Editing `.envrc`, `mise.toml`, `.mise.toml`, `mise.local.toml`, `.tool-versions`, `.miserc.toml` or `mise.lock` is reported as a pending `environment` config change without applying it. A `reload` with `component: "all"` on the workspace re-resolves the environment; on success it installs the result, rotates the workspace registration, and resets every persistent workspace shell (its outcomes report `env: reset` and `shell: reset`), even when the exported variables are unchanged. If environment resolution fails, the reload returns an error and the previous environment and shells stay; a `partial` result can still install the new environment and reset shells while one service reports `failed`. Reloading only `mcp` or `lsp` does not resolve the environment. Already-started independent jobs keep their launch environment.
 - File access never registers a workspace implicitly. `read`, `write`, `edit`, `delete`, `glob`, and `grep` work on absolute paths without one.
 - Environment values are never written to logs or diagnostics; errors name the source and bounded manager stderr only.
 
@@ -166,16 +166,16 @@ Identity, path, overall status, environment, and lease state stay complete; unre
 
 In addition to project-environment files, a workspace watches two service definitions in its root, including files created after `ws_open`:
 
-| File        | Declares                          | Started by                                                                   |
-| ----------- | --------------------------------- | ---------------------------------------------------------------------------- |
-| `.lsp.json` | Language servers (`servers` map). | A matching `write`/`edit`, or `lsp_diagnostics`; reloaded with `lsp_reload`. |
-| `.mcp.json` | MCP servers (`mcpServers` map).   | `ws_open`; after idle reclaim or failure, `mcp_reload`.                      |
+| File        | Declares                          | Started by                                                                                    |
+| ----------- | --------------------------------- | --------------------------------------------------------------------------------------------- |
+| `.lsp.json` | Language servers (`servers` map). | A matching `write`/`edit`, or `lsp_diagnostics`; reloaded with `reload` (`component: "lsp"`). |
+| `.mcp.json` | MCP servers (`mcpServers` map).   | `ws_open`; after idle reclaim or failure, `reload` (`component: "mcp"`).                      |
 
-Both are documented where their tools are: `docs/lsp.md` and the MCP section below. Neither file has a fallback name, a second search location, or a built-in entry list. There is no workspace reload tool: configuration reload is `lsp_reload` for language servers and `mcp_reload` for MCP servers, each with its own target and `timeout_ms`.
+Both are documented where their tools are: `docs/lsp.md` and the MCP section below. Neither file has a fallback name, a second search location, or a built-in entry list. There is no `ws_reload` tool: one `reload` tool reconciles MCP and LSP components on the affected target, and `component: "all"` also refreshes the environment. See [Reloading targets](index.md#reloading-targets).
 
 A `[config changed]` notice reports pending definitions, **not** available tools. Editing a file does not start a process, connect to a new address or refresh an idle timer. Check `ws_stat`, `mcp_ls` or `lsp_stat` for pending changes alongside the current state, separate from numbered pages. A malformed file leaves existing services alone; correct it first. Restoring the applied definition clears the hint. If the watcher is unavailable, check status explicitly.
 
-Use the affected `target` and `server` with `mcp_reload` or `lsp_reload`. Both take `timeout_ms` in milliseconds. A newer change made during a reload can remain pending after it finishes. Other holders of the same workspace share this state. Closing the last lease ends observation.
+- Apply pending definitions with `reload` on the affected target, using `component: "mcp"` or `"lsp"` and an exact `server` (or omit `server` for every server of that component). `timeout_ms` is optional, defaults to `60000`, and bounds only the caller's wait. A newer change made during a reload can remain pending after it finishes. Other holders of the same workspace share this state. Closing the last lease ends observation.
 
 ## The open context push
 
@@ -207,7 +207,7 @@ Failures never fail the open. A node that drops offline during the push, a rule 
 
 ## MCP servers
 
-The six MCP tools are `mcp_ls`, `mcp_tool_describe`, `mcp_tool_call`, `mcp_res_ls`, `mcp_res`, and `mcp_reload`. All six accept `global`, `node:<node>`, or `ws:<workspace>`; a `global` call runs on the host plane, node and workspace calls run on weaved.
+- The five MCP tools are `mcp_ls`, `mcp_tool_describe`, `mcp_tool_call`, `mcp_res_ls`, and `mcp_res`. All five accept `global`, `node:<node>`, or `ws:<workspace>`; a `global` call runs on the host plane, node and workspace calls run on weaved. MCP configuration is reconciled with `reload` (`component: "mcp"`).
 
 A workspace's `.mcp.json` declares a `mcpServers` map. The project needs neither `.lsp.json` nor a matching node or host entry:
 
@@ -246,12 +246,12 @@ Node-resident servers are declared in `weaved.toml` and start with the node; hos
   "servers": [
     {
       "server": "files",
-      "tools": [{ "name": "read_file", "description": "Read one file" }],
+      "tools": [{ "name": "read_file", "required": ["path"], "description": "Read one file" }],
       "total": 40
     }
   ],
   "page": {
-    "text": "1:| Server | Tool | Description |\n2:| --- | --- | --- |\n3:| files | read_file | Read one file |",
+    "text": "1:| Server | Tool | Description |\n2:| --- | --- | --- |\n3:| files | read_file | required: path; Read one file |",
     "first_line": 1,
     "last_line": 3,
     "total_lines": 42,
@@ -261,7 +261,7 @@ Node-resident servers are declared in `weaved.toml` and start with the node; hos
 }
 ```
 
-- `mcp_ls` answers one Markdown table across every selected server — `| Server | Tool | Description |`, ordered by server then tool name — with the `workspace` it answered for and the document's page. `servers` reports the rows that page served and each server's `total` tool count; nothing is capped at a fixed item count.
+- `mcp_ls` answers compact tool summaries, not full schemas: one Markdown table across every selected server — `| Server | Tool | Description |`, ordered by server then tool name — with the `workspace` it answered for and the document's page. When a tool explicitly declares unconditional top-level required arguments, its row's Description cell begins `required: <names>` (followed by `; <description>` when a description exists), and its structured `tools` row carries `required`. Absence of `required` does not imply that a complex schema needs no arguments; use `mcp_tool_describe` for the full schema and call shape. `servers` reports the rows that page served and each server's `total` tool count; nothing is capped at a fixed item count. `pending_config` may accompany the current state when definitions are waiting for `reload`.
 - `server` is optional and narrows the catalog to one server; omitting it lists every server on the target. The default list never expands resources.
 - The selector pages the rendered catalog, so it does not need `server`. The default page is `folded:1-2000`, `raw` drops line numbers, and an unread page carries `next_selector`.
 
@@ -271,7 +271,7 @@ Use `mcp_res_ls` with one `server` for the resource catalog. It answers one `| S
 { "target": "ws:proj", "server": "files", "tool": "read_file" }
 ```
 
-`mcp_tool_describe` returns the tool's model-facing Markdown document: a generated TypeScript type, an `mcp_tool_call({ ... })` fragment with its optional millisecond `timeout_ms` (default `120000`), and the raw `inputSchema` in a JSON fence. Its selector is a line range over that document: omitting it asks for `folded:1-2000`, and a partial page carries `next_selector`. The wire envelope also carries the original tool object, but the model only receives the document. Large schemas are never inlined into a listing. Global descriptions are rendered by the same schema code compiled to WASM, so the same catalog produces the same text on either plane. `mcp_ls` discovers server and tool names; a known server and tool can be described without a prior listing. On `node:` and `ws:` targets, `mcp_tool_describe` uses the current catalog when available and fetches only the named running server's tool catalog on first describe or after invalidation; concurrent cold describes share one fetch. It never starts the server or falls back to another target, and an unknown tool remains `path_invalid` with `data.reason: "mcp_unknown_tool"`. Global describes already enumerate the server's current tools.
+`mcp_tool_describe` returns the tool's model-facing Markdown document: a generated TypeScript type, an `mcp_tool_call({ ... })` fragment with its optional millisecond `timeout_ms` (default `120000`), and the raw `inputSchema` in a JSON fence. Its selector is a line range over that document: omitting it asks for `folded:1-2000`, and a partial page carries `next_selector`. The wire envelope also carries the original tool object, but the model only receives the document. Large schemas are never inlined into a listing. Global descriptions are rendered by the same schema code compiled to WASM, so the same catalog produces the same text on either plane. `mcp_ls` discovers compact server and tool summaries; a known server and tool can be described without a prior listing. On `node:` and `ws:` targets, `mcp_tool_describe` uses the current catalog when available and fetches only the named running server's tool catalog on first describe or after invalidation; concurrent cold describes share one fetch. It never starts the server or falls back to another target, and an unknown tool remains `path_invalid` with `data.reason: "mcp_unknown_tool"`. Global describes already enumerate the server's current tools.
 
 ```json
 {
@@ -293,28 +293,28 @@ Use `mcp_res_ls` with one `server` for the resource catalog. It answers one `| S
 
 The selector is a line range over that document with the default `folded:1-2000`; `raw` drops the numbering. Unread text carries `next_selector`, and the continuation reuses the original request URI. Resource reads never create a stored result or return a result reference; `mcp_tool_call`, `shell`, `code_mode`, `transfer`, and `lsp_request` execution output can cross the inline budget or form a background job result and become a stored result on the selected provider, read through `read` with `target: "result"`.
 
-`ws_open` performs the initial start for configured workspace servers. Ordinary MCP calls never implicitly restart a stopped or idle-reclaimed server; they answer `mcp_unavailable`, and `mcp_reload` is the recovery entrypoint. Releasing a network server closes the connection, not the remote process. If a call loses its response, check its effects before retrying; it is not automatically replayed. Prompts, MCP tasks, and sampling are not exposed.
+`ws_open` performs the initial start for configured workspace servers. Ordinary MCP calls never implicitly restart a stopped or idle-reclaimed server; they answer `mcp_unavailable`, and `reload` with `component: "mcp"` is the recovery entrypoint. Releasing a network server closes the connection, not the remote process. If a call loses its response, check its effects before retrying; it is not automatically replayed. Prompts, MCP tasks, and sampling are not exposed.
 
-### mcp_reload
+### Reloading MCP servers
 
 ```json
-{ "target": "ws:proj", "server": "files", "timeout_ms": 30000 }
-{ "target": "node:dev", "timeout_ms": 30000 }
+{ "target": "ws:proj", "component": "mcp", "server": "files", "timeout_ms": 30000 }
+{ "target": "ws:proj", "component": "mcp", "timeout_ms": 30000 }
+{ "target": "node:dev", "component": "mcp", "timeout_ms": 30000 }
+{ "target": "global", "component": "mcp", "server": "docs", "timeout_ms": 30000 }
 ```
 
-`mcp_reload` re-reads the target's MCP configuration and reconciles changed, added, removed, and disabled entries: a stopped server starts, a running server restarts. `server` is optional; omitting it acts on every configured server of that target. `timeout_ms` is optional and defaults to `60000` ms; an explicit invalid value is rejected. It is the caller's wait budget, not a cancellation token: an accepted reload continues after expiry, which answers `timeout` with `data.reason: "mcp_reload_in_progress"`.
-
-Reload is single-flight per target and server. A concurrent call that reads the same configuration waits for the accepted attempt instead of starting a second restart. A differing newer configuration read while an attempt is in flight is accepted as a follow-up; it is never recorded as applied while only the older attempt runs. After a timeout, observe with `mcp_ls` or `ws_stat` rather than sending another reload.
+`reload` with `component: "mcp"` re-reads the target's MCP configuration and reconciles changed, added, removed, and disabled entries: a stopped server starts, a running server restarts, and a removed server closes and is deleted. `server` is optional and must be an exact name when supplied; omitting it acts on every server of that target. `component` defaults to `all`; `server` is rejected unless `component` is `mcp` or `lsp`, and `"*"` is not a wildcard. `target: "global"` uses the trusted plugin map; node targets re-read `[mcp.servers]` in `weaved.toml`; workspace targets re-read `.mcp.json`. `timeout_ms` defaults to `60000` ms (range `1`–`2147478647`). It is the caller's wait budget, not a cancellation token: an accepted reload continues after expiry, which answers `timeout` with `data.reason: "reload_in_progress"` (global MCP may use `mcp_reload_in_progress`). A completed or partial result returns `{ target, status, outcomes }`; a shared-impact approval returns `{ status: "pending", request, expires_in_ms }`; see [Reloading targets](index.md#reloading-targets) for the target matrix, approval with `reason` and `reload_reply`, busy/retry behavior, and partial outcomes. After a timeout, observe with `mcp_ls` or `ws_stat` rather than sending another reload.
 
 ### Idle reclaim
 
 `[mcp] idle_ms` defaults to `900000` (15 minutes); `0` disables reclaim. A node stops workspace servers nobody used for that long. Listing, describing, calling, reading resources, and reloading all count as use; a server with a call in flight is never reclaimed, and its idle window restarts when that call answers. Node/global MCP servers have no idle TTL.
 
-After a reclaim, listing or calling that server answers `mcp_unavailable` with `data.reason: "idle_stopped"` until `mcp_reload` starts it again. The node also sends one unsolicited notification, `mcp_idle_stopped`, carrying `{ workspace, server, idle_ms }`. The plugin delivers it once as a labelled message to every live Agent; it never restarts the server on the model's behalf.
+After a reclaim, listing or calling that server answers `mcp_unavailable` with `data.reason: "idle_stopped"` until `reload { target: "ws:<workspace>", component: "mcp", server: "<server>" }` starts it again. The node also sends one unsolicited notification, `mcp_idle_stopped`, carrying `{ workspace, server, idle_ms }`. The plugin delivers it once as a labelled message to every live Agent; it never restarts the server on the model's behalf.
 
 ## Ordering
 
-Calls that change one node's workspace catalog (`ws_open`, `ws_close`) are serialized per node, so two of them never race. `ws_ls` and `ws_stat` are ordinary reads. MCP and LSP reloads are single-flight per target and server.
+Calls that change one node's workspace catalog (`ws_open`, `ws_close`) are serialized per node, so two of them never race. `ws_ls` and `ws_stat` are ordinary reads. Overlapping MCP and LSP reloads do not run together: a conflicting reload answers `precondition_failed` with `reload_busy`.
 
 ## Errors
 
@@ -335,4 +335,4 @@ Calls that change one node's workspace catalog (`ws_open`, `ws_close`) are seria
 - `ws_open` takes an absolute path; the other tools take an alias or a node filter.
 - `ws_close` names exactly one workspace and accepts an optional millisecond `timeout_ms` (default `10000`).
 - A workspace-relative path never escapes its root: a parent segment or an absolute path is refused with `path_invalid`.
-- There is no `ws_reload`; `lsp_reload` and `mcp_reload` are the two configuration reloads.
+- There is no `ws_reload`; the single `reload` tool handles `component: "mcp"` and `"lsp"` configuration reloads (and `"all"` also refreshes the workspace environment). The old `mcp_reload` and `lsp_reload` tools are retired with no aliases, and `reload_reply` is a direct tool only.

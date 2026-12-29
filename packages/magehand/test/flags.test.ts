@@ -576,3 +576,118 @@ describe('MageHand builtin route parsing', () => {
     expect(calls).toHaveLength(0)
   })
 })
+
+describe('MageHand reload route parsing', () => {
+  const reloadSchema = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      component: { type: 'string', enum: ['all', 'mcp', 'lsp', 'shell'] },
+      server: { type: 'string' },
+      reason: { type: 'string' },
+      timeout_ms: { type: 'integer', minimum: 1, maximum: 2147478647, default: 60000 },
+    },
+    required: [],
+  }
+  const ws: CommandEntry = {
+    family: 'reload',
+    target: 'ws:proj',
+    name: 'reload',
+    description: 'Restart target services.',
+    schema: reloadSchema,
+  }
+  const node: CommandEntry = {
+    ...ws,
+    target: 'node:dev',
+  }
+  const catalog = new MageHand([ws, node])
+
+  it('parses named flags and -j on the selected layer only', async () => {
+    const calls: Call[] = []
+    const invoke: CommandInvoke = async (entry, input) => {
+      calls.push({ entry, input })
+      return { value: { status: 'completed', target: entry.target, outcomes: [] }, text: 'ok' }
+    }
+    const result = await catalog.execute(
+      'targetcall',
+      [
+        'reload',
+        'ws',
+        '--component',
+        'lsp',
+        '--server',
+        'ts',
+        '--reason',
+        'update toolchain',
+        '--timeout_ms',
+        '5000',
+      ],
+      invoke,
+    )
+    expect(result.exit_code).toBe(0)
+    expect(calls).toEqual([
+      {
+        entry: ws,
+        input: {
+          component: 'lsp',
+          server: 'ts',
+          reason: 'update toolchain',
+          timeout_ms: 5000,
+        },
+      },
+    ])
+
+    const json = await catalog.execute(
+      'targetcall',
+      ['reload', 'node', '-j', '{"component":"mcp","server":"ops"}', '--json'],
+      invoke,
+    )
+    expect(json.exit_code).toBe(0)
+    expect(calls.at(-1)?.entry).toBe(node)
+    expect(JSON.parse(json.stdout)).toMatchObject({
+      status: 'completed',
+      target: 'node:dev',
+      outcomes: [],
+    })
+  })
+
+  it('rejects missing or invalid layers and fixed target overrides', async () => {
+    for (const [args, message] of [
+      [['reload'], 'reload expects <layer>'],
+      [
+        ['reload', '--component', 'mcp'],
+        "reload expects <layer> before options; got '--component'",
+      ],
+      [['reload', 'ws', 'extra'], "unexpected argument 'extra'"],
+      [
+        ['reload', 'ws', '--layer', 'node:dev'],
+        "argument 'layer' is reserved by the command route",
+      ],
+      [['reload', 'ws', '--target', 'node:dev'], "argument 'target' is fixed by the command route"],
+      [
+        ['reload', 'ws', '-j', '{"target":"node:dev"}'],
+        "argument 'target' is fixed by the command route",
+      ],
+      [['reload', 'ws', '--component', 'env'], '--component must be one of'],
+      [['reload', 'ws', '--timeout_ms', '0'], "argument 'timeout_ms' must be at least 1"],
+      [['reload', 'ws', '--server'], '--server expects a value'],
+    ] as const) {
+      const calls: Call[] = []
+      const result = await catalog.execute('targetcall', args, async (entry, input) => {
+        calls.push({ entry, input })
+        return { value: input, text: 'ok' }
+      })
+      expect(result.exit_code).toBe(2)
+      expect(result.stdout).toBe('')
+      expect(result.stderr).toContain(message)
+      expect(calls).toHaveLength(0)
+    }
+    const invalid = await catalog.execute(
+      'targetcall',
+      ['reload', 'global', '--component', 'mcp'],
+      async () => ({ value: {}, text: 'ok' }),
+    )
+    expect(invalid.exit_code).toBe(2)
+    expect(invalid.stderr).toContain("no reload is available at layer 'global'")
+  })
+})

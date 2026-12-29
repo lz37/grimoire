@@ -22,10 +22,7 @@ export const parentSteps = [
         `printf 'fg-cwd=%s project=%s daemon=%s spoof=%s\\n' "$PWD" "\${LIFECYCLE_PROJECT_MARKER:-}" "\${LIFECYCLE_DAEMON_ONLY:-}" "\${GRIMOIRE_TARGET:-}"\n` +
         `cd sub\n` +
         `export LIFECYCLE_EXPORTED=shell-only\n` +
-        `(\n` +
-        `  for i in $(seq 1 200); do test -e ROOT_SH/fg-observed && break; sleep 0.05; done\n` +
-        `  if test -e ROOT_SH/fg-observed; then printf 'child-cwd=%s project=%s daemon=%s exported=%s end\\n' "$PWD" "\${LIFECYCLE_PROJECT_MARKER:-}" "\${LIFECYCLE_DAEMON_ONLY:-}" "\${LIFECYCLE_EXPORTED:-}" > child-marker.txt; fi\n` +
-        `) </dev/null >/dev/null 2>&1 &`,
+        `bash -c 'printf "child-cwd=%s project=%s daemon=%s exported=%s end\\n" "$PWD" "\${LIFECYCLE_PROJECT_MARKER:-}" "\${LIFECYCLE_DAEMON_ONLY:-}" "\${LIFECYCLE_EXPORTED:-}"' > child-marker.txt`,
     },
   },
   {
@@ -36,10 +33,9 @@ export const parentSteps = [
       shell: 'bash',
       timeout_ms: 10000,
       command:
-        `printf 'observed\\n' > ROOT_SH/fg-observed\n` +
-        `for i in $(seq 1 160); do test -f sub/child-marker.txt && break; sleep 0.05; done\n` +
+        `test -s sub/child-marker.txt && ` +
         `printf 'new-cwd=%s exported=%s daemon=%s end\\n' "$PWD" "\${LIFECYCLE_EXPORTED:-}" "\${LIFECYCLE_DAEMON_ONLY:-}"\n` +
-        `cat sub/child-marker.txt 2>/dev/null || true`,
+        `cat sub/child-marker.txt`,
     },
   },
   {

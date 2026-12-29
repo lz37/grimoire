@@ -46,11 +46,8 @@ export function asMcpIdleStop(notice: NodeNotice): McpIdleStop | undefined {
 /**
  * The one message one reclaim becomes.
  *
- * It names what happened and the exact call that undoes it, because the model
- * reading this has no other way to learn the node reclaimed anything. The tool
- * names and fields are the ones the model's surface actually exposes: `mcp` with
- * `action: "start"` over a node, workspace and server, and `workspace` with the
- * node and name when that workspace has to be listed or reopened first.
+ * It names what happened and how to restart just the reclaimed server, or how
+ * to find and reopen its workspace if that target is no longer available.
  * @param node - registry name of the node that reclaimed the server.
  * @param stop - the reclaim, as the notice described it.
  * @returns the message body an agent receives.
@@ -60,7 +57,7 @@ export function mcpIdleStoppedText(node: string, stop: McpIdleStop): string {
     `${MCP_IDLE_STOPPED_LABEL} node ${node} stopped MCP server "${stop.server}" in workspace ` +
     `"${stop.workspace}" after ${stop.idleMs} ms without a request. Its tools answer ` +
     `\`mcp_unavailable\` with reason \`idle_stopped\` until it is started again: call ` +
-    `\`mcp_reload { target: ${JSON.stringify(`ws:${stop.workspace}`)}, server: ${JSON.stringify(stop.server)}, timeout: ${reloadTimeoutMs('mcp')} }\`. ` +
+    `\`reload { target: ${JSON.stringify(`ws:${stop.workspace}`)}, component: "mcp", server: ${JSON.stringify(stop.server)}, timeout_ms: ${reloadTimeoutMs()} }\`. ` +
     `If that workspace is no longer open, find it with \`ws_ls\` and reopen it with ` +
     `\`ws_open { target: ${JSON.stringify(`node:${node}`)}, path: "..." }\`.`
   )

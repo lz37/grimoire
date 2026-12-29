@@ -501,6 +501,56 @@ describe('MageHand discovery output', () => {
     expect(JSON.parse(leading.stdout)).toEqual(rows)
   })
 
+  it('shows canonical MCP required names from summaries without fetching schemas', async () => {
+    let resolved = 0
+    const required: CommandEntry = {
+      target: 'global',
+      server: 'github',
+      name: 'create_issue',
+      description: 'Create an issue',
+      schema: {},
+      required: ['repository', 'title'],
+    }
+    const optional: CommandEntry = {
+      target: 'global',
+      server: 'github',
+      name: 'ping',
+      description: 'Ping the server',
+      schema: {},
+    }
+    const empty: CommandEntry = {
+      target: 'global',
+      server: 'github',
+      name: 'status',
+      description: 'Show status',
+      schema: {},
+      required: [],
+    }
+    const catalog = new MageHand([required, optional, empty], async () => {
+      resolved += 1
+      throw new Error('listing must not resolve a schema')
+    })
+    const text = await catalog.execute('targetcall', ['ls'], recorder().invoke)
+    expect(text.exit_code).toBe(0)
+    expect(text.stdout).toContain(
+      'mcp__github_create_issue  required: repository, title; Create an issue',
+    )
+    expect(text.stdout).toContain('mcp__github_ping  Ping the server')
+    expect(text.stdout).toContain('mcp__github_status  Show status')
+
+    const json = await catalog.execute('targetcall', ['ls', '--json'], recorder().invoke)
+    const rows = JSON.parse(json.stdout) as Array<Record<string, unknown>>
+    expect(rows.find((row) => row.name === 'mcp__github_create_issue')).toMatchObject({
+      required: ['repository', 'title'],
+    })
+    expect(rows.find((row) => row.name === 'mcp__github_ping')).not.toHaveProperty('required')
+    expect(rows.find((row) => row.name === 'mcp__github_status')).not.toHaveProperty('required')
+    expect(resolved).toBe(0)
+    expect(() => new MageHand([{ ...required, required: [''] }])).toThrow(
+      'required must be non-empty argument names',
+    )
+  })
+
   it('marks ambiguous short aliases in listings', async () => {
     const catalog = new MageHand([
       { target: 'ws:a', server: 'fs', name: 'read', description: 'Read A', schema: {} },
@@ -1050,6 +1100,222 @@ describe('MageHand targetcall entry names and builtin families', () => {
       expect(out.stderr).toContain(message)
       expect(run.calls).toHaveLength(0)
     }
+  })
+})
+
+describe('MageHand unified reload command', () => {
+  const reloadSchema = schema(
+    {
+      component: {
+        type: 'string',
+        enum: ['all', 'mcp', 'lsp', 'shell'],
+        description: 'One component, or all (default)',
+      },
+      server: { type: 'string', description: 'Exact server for mcp or lsp' },
+      reason: { type: 'string' },
+      timeout_ms: {
+        type: 'integer',
+        description: 'Caller wait in ms',
+        default: 60000,
+        minimum: 1,
+        maximum: 2147478647,
+      },
+    },
+    [],
+  )
+  const reloadEntry = (target: string, description = 'Restart target services.'): CommandEntry => ({
+    family: 'reload',
+    target,
+    name: 'reload',
+    description,
+    schema: reloadSchema,
+  })
+
+  it('requires an explicit visible layer and dispatches the selected reload entry', async () => {
+    expect(
+      classify('targetcall', ['reload', 'ws', '--component', 'lsp', '--server', 'ts']),
+    ).toEqual({
+      kind: 'reload',
+      layer: 'ws',
+      json: false,
+      help: false,
+      offset: 2,
+    })
+
+    const ws = reloadEntry('ws:proj')
+    const node = reloadEntry('node:dev')
+    const global = reloadEntry('global')
+    const catalog = new MageHand([ws, node, global])
+    const run = recorder()
+    const selected = await catalog.execute(
+      'targetcall',
+      [
+        'reload',
+        'ws',
+        '--component',
+        'lsp',
+        '--server',
+        'ts',
+        '--reason',
+        'update',
+        '--timeout_ms',
+        '5000',
+      ],
+      run.invoke,
+    )
+    expect(selected.exit_code).toBe(0)
+    expect(run.calls).toEqual([
+      {
+        entry: ws,
+        input: {
+          component: 'lsp',
+          server: 'ts',
+          reason: 'update',
+          timeout_ms: 5000,
+        },
+      },
+    ])
+    const asJson = await catalog.execute(
+      'targetcall',
+      ['reload', 'node', '--json', '--component', 'mcp'],
+      run.invoke,
+    )
+    expect(asJson.exit_code).toBe(0)
+    expect(JSON.parse(asJson.stdout)).toMatchObject({
+      ok: true,
+      tool: 'reload',
+      input: { component: 'mcp' },
+    })
+    expect(run.calls.at(-1)?.entry).toBe(node)
+    await catalog.execute('targetcall', ['reload', 'global', '--component', 'mcp'], run.invoke)
+    expect(run.calls.at(-1)?.entry).toBe(global)
+
+    const nodeOnly = new MageHand([node, global])
+    const noWorkspace = await nodeOnly.execute(
+      'targetcall',
+      ['reload', 'ws', '--component', 'mcp'],
+      recorder().invoke,
+    )
+    expect(noWorkspace.exit_code).toBe(2)
+    expect(noWorkspace.stdout).toBe('')
+    expect(noWorkspace.stderr).toContain("no reload is available at layer 'ws'")
+
+    const invalid = await catalog.execute(
+      'targetcall',
+      ['reload', 'other', '--component', 'mcp'],
+      recorder().invoke,
+    )
+    expect(invalid.exit_code).toBe(2)
+    expect(invalid.stderr).toContain("invalid layer 'other'; expected ws, node, or global")
+
+    const competing = new MageHand([reloadEntry('ws:a', 'A'), reloadEntry('ws:b', 'B')])
+    const ambiguous = await competing.execute(
+      'targetcall',
+      ['reload', 'ws', '--component', 'mcp'],
+      recorder().invoke,
+    )
+    expect(ambiguous.exit_code).toBe(2)
+    expect(ambiguous.stderr).toContain("ambiguous reload at layer 'ws'")
+    expect(ambiguous.stderr).toContain('ws:a')
+    expect(ambiguous.stderr).toContain('ws:b')
+  })
+
+  it('rejects malformed reload invocations and fixed target or layer overrides', async () => {
+    const catalog = new MageHand([reloadEntry('ws:proj')])
+    for (const [args, message] of [
+      [['reload'], 'reload expects <layer>'],
+      [
+        ['reload', '--component', 'lsp'],
+        "reload expects <layer> before options; got '--component'",
+      ],
+      [['reload', 'ws', 'extra'], "unexpected argument 'extra'"],
+      [
+        ['reload', 'ws', '--layer', 'node:dev'],
+        "argument 'layer' is reserved by the command route",
+      ],
+      [['reload', 'ws', '--target', 'global'], "argument 'target' is fixed by the command route"],
+      [['reload', 'ws', '--component', 'env'], '--component must be one of'],
+      [['reload', 'ws', '--timeout_ms', '0'], "argument 'timeout_ms' must be at least 1"],
+      [['reload', 'ws', '--timeout_ms', 'abc'], '--timeout_ms expects integer'],
+      [['reload', 'ws', '--server'], '--server expects a value'],
+      [
+        ['reload', 'ws', '-j', '{"target":"global"}'],
+        "argument 'target' is fixed by the command route",
+      ],
+      [
+        ['reload', 'ws', '-j', '{"layer":"ws"}'],
+        "argument 'layer' is reserved by the command route",
+      ],
+    ] as const) {
+      const run = recorder()
+      const out = await catalog.execute('targetcall', args, run.invoke)
+      expect(out.exit_code).toBe(2)
+      expect(out.stdout).toBe('')
+      expect(out.stderr).toContain(message)
+      expect(run.calls).toHaveLength(0)
+    }
+  })
+
+  it('renders reload command and topic help without invoking the tool', async () => {
+    const catalog = new MageHand([reloadEntry('ws:proj')])
+    const invoke = recorder().invoke
+    const text = await catalog.execute('targetcall', ['reload', 'ws', '--help'], invoke)
+    expect(text.exit_code).toBe(0)
+    expect(text.stdout).toContain('targetcall reload <layer> [options]')
+    expect(text.stdout).toContain('targetcall reload ws [options]')
+    expect(text.stdout).toContain('targetcall help reload [--json]')
+    expect(text.stdout).toContain('--component <string>  (optional; enum:')
+    expect(text.stdout).toContain('--timeout_ms <integer>  (optional; default: 60000')
+    expect(text.stdout).not.toContain('--target')
+    expect(text.stdout).toContain('The target is fixed by the command route.')
+    expect(text.stdout).toContain('Choose the layer explicitly as ws, node, or global')
+
+    const json = await catalog.execute('targetcall', ['reload', 'ws', '--help', '--json'], invoke)
+    const help = JSON.parse(json.stdout) as {
+      arguments: Record<string, unknown>
+      schema: { properties: Record<string, unknown> }
+    }
+    expect(help).toMatchObject({
+      name: 'reload',
+      kind: 'reload',
+      layer: 'ws',
+      target: 'ws:proj',
+      tool: 'reload',
+    })
+    expect(Object.keys(help.arguments)).toEqual(['component', 'server', 'reason', 'timeout_ms'])
+    expect(help.schema.properties).not.toHaveProperty('target')
+    expect(help.schema.properties).not.toHaveProperty('layer')
+
+    const topic = await catalog.execute('targetcall', ['help', 'reload'], invoke)
+    expect(topic.exit_code).toBe(0)
+    expect(topic.stdout).toContain('targetcall reload <layer> [options]')
+    expect(topic.stdout).toContain('ws, node, or global')
+    const topicJson = await catalog.execute('targetcall', ['help', 'reload', '--json'], invoke)
+    expect(JSON.parse(topicJson.stdout)).toMatchObject({
+      name: 'reload',
+      layers: ['ws', 'node', 'global'],
+    })
+    const direct = await catalog.execute('targetcall', ['reload', '--help'], invoke)
+    expect(direct.stdout).toBe(topic.stdout)
+  })
+
+  it('removes the old reload names and never exposes reload_reply', async () => {
+    const catalog = new MageHand([globalGithub, lspHover])
+    const invoke = recorder().invoke
+    for (const name of ['lsp_reload', 'mcp_reload', 'reload_reply']) {
+      const out = await catalog.execute(name, [], invoke)
+      expect(out.exit_code).toBe(2)
+      expect(out.stdout).toBe('')
+      expect(out.stderr).toContain(`unknown command '${name}'`)
+    }
+    const lspReload = await catalog.execute('targetcall', ['lsp', 'reload'], invoke)
+    expect(lspReload.exit_code).toBe(2)
+    expect(lspReload.stderr).toContain("no LSP tool 'reload' is available")
+    const helpReply = await catalog.execute('targetcall', ['help', 'reload_reply'], invoke)
+    expect(helpReply.exit_code).toBe(2)
+    expect(helpReply.stderr).toContain("unknown command 'reload_reply'")
+    expect(catalog.names).not.toContain('reload')
+    expect(catalog.names).not.toContain('reload_reply')
   })
 })
 

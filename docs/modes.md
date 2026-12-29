@@ -208,7 +208,7 @@ Global MCP servers are declared only in the trusted `dsh-grimoire` plugin `mcp` 
 }
 ```
 
-The host connects at plugin start and keeps its connections without an idle TTL, even with no node online. An update to just this map delivered by the plugin host reports pending changes; use `mcp_reload` with `target: "global"`, `server` and an optional `timeout_ms` in milliseconds (default `60000`) to apply one. It uses the latest trusted map, not a reread of a file. Restarting the plugin is a new startup. The model-writable global files and any host `.mcp.json` are never configuration sources. See `docs/workspaces.md` for endpoint and credential rules.
+The host connects at plugin start and keeps its connections without an idle TTL, even with no node online. An update to just this map delivered by the plugin host reports pending changes; use `reload` with `target: "global"`, `component: "mcp"`, an optional exact `server`, and an optional `timeout_ms` in milliseconds (default `60000`) to apply one. Omitting `server` reconciles every global MCP server; `component: "all"` has the same effect on `global`, while `lsp` and `shell` are rejected there. If other Agents are using a selected server, supply a `reason` and answer approvals with the direct `reload_reply` tool; see [Reloading targets](index.md#reloading-targets). It uses the latest trusted map, not a reread of a file. Restarting the plugin is a new startup. The model-writable global files and any host `.mcp.json` are never configuration sources. See `docs/workspaces.md` for endpoint and credential rules.
 
 ## Selectors
 

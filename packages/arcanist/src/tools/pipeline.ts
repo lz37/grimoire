@@ -322,8 +322,8 @@ function recoveryFor(adapter: string, error: unknown, failure: CoreError): Execu
   }
   if (
     failure.code === 'timeout' &&
-    (adapter === 'mcp.reload' || adapter === 'lsp.reload') &&
-    data?.reason === adapter.replace('.', '_') + '_in_progress'
+    adapter === 'target.reload' &&
+    (data?.reason === 'reload_in_progress' || data?.reason === 'mcp_reload_in_progress')
   )
     return 'in_progress'
   if (failure.code === 'timeout' || failure.code === 'cancelled') {

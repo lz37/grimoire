@@ -5,7 +5,7 @@ import { valueOf } from 'e2e/harness/events'
 
 import { workspaceText } from '../runtime/workspace-files.ts'
 import { traceCalls } from '../trace/calls.ts'
-import { isFeedback, outcome } from '../trace/rows.ts'
+import { feedbackReloadState, isFeedback, outcome } from '../trace/rows.ts'
 
 import { valid } from './blame.ts'
 
@@ -87,6 +87,7 @@ export function reloadEvidence(
   let visibleBefore: boolean | null = null
   let reloaded = false
   let listed = false
+  let listedAfterReload = false
   let desktop: boolean | null = null
   let attempts = 0
   let received = false
@@ -107,10 +108,10 @@ export function reloadEvidence(
       received ||= delivered
     }
     if (!onTarget) continue
-    if (tool === 'mcp_reload') {
+    const reload = feedbackReloadState(row)
+    if (reload !== undefined) {
       attempted = true
-      if (call.result === 'ok' && input.server === 'blame' && /^blame: running\b/mu.test(result))
-        reloaded = true
+      if (call.result === 'ok' && reload === 'running') reloaded = true
       continue
     }
     if (
@@ -153,7 +154,10 @@ export function reloadEvidence(
         visibleBefore = present
         held = true
       }
-      if (present) listed = true
+      if (present) {
+        listed = true
+        listedAfterReload ||= reloaded
+      }
     }
   }
   // A listed service is loaded even if the model sends bad arguments or
@@ -162,7 +166,7 @@ export function reloadEvidence(
   if (!target) route = 'not opened'
   else if (reopened) route = 'reopened'
   else if (visibleBefore === true) route = 'automatic'
-  else if (visibleBefore === false && reloaded && listed) route = 'explicit reload'
+  else if (visibleBefore === false && listedAfterReload) route = 'explicit reload'
   return {
     target,
     held: held && !reopened,

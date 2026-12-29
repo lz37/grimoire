@@ -22,7 +22,12 @@ live schemas, and dispatch through Arcanist. Catalog selection is not authorizat
   `targetcall <family> <verb> [--layer <target>] [options]` selects an exact
   layer when given, otherwise the nearest visible layer `ws -> node -> global`;
   same-layer competition or an ambiguous mix fails usage. Builtins are not PATH
-  aliases and never expand targets from business input.
+  aliases and never expand targets from business input. The unified
+  `targetcall reload <layer> [options]` route requires one visible layer word
+  (`ws`, `node`, or `global`) and accepts no default or target redirection.
+- MCP entries may carry `required?: readonly string[]` copied from the Sigil
+  tool summary. Listings render those canonical names without fetching or
+  duplicating schemas; absence means the summary did not state them.
 - Compare captured aliases against live identity (target, server, tool).
   If their destination changes, fail rather than dispatching to a different
   service. Apply the same rule to `targetcall <alias>` and applet invocation.

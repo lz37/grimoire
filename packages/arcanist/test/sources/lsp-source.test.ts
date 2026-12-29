@@ -17,10 +17,10 @@ describe('lsp source', () => {
     }))
     const status = await lspSource(port).query(scope, 'status', {})
     expect(status.text).toContain(
-      'lsp_reload {"target":"ws:proj","server":"ts","timeout_ms":60000}',
+      'reload {"target":"ws:proj","component":"lsp","server":"ts","timeout_ms":60000}',
     )
     expect(status.text).toContain('watcher unavailable')
-    expect(status.text?.match(/lsp_reload/g)).toHaveLength(1)
+    expect(status.text?.match(/To apply: reload/g)).toHaveLength(1)
   })
 
   it('preserves native diagnostics and navigation pages', async () => {

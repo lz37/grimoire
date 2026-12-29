@@ -412,6 +412,91 @@ fn routes_host_discovery_help_and_calls_without_a_layer() {
   }
 }
 
+#[test]
+fn routes_reload_layer_operand_and_help() {
+  assert_eq!(
+    plan(
+      "targetcall",
+      &args(&[
+        "--json",
+        "reload",
+        "ws",
+        "--component",
+        "lsp",
+        "--server",
+        "ts"
+      ])
+    )
+    .unwrap(),
+    Plan::Reload {
+      layer: "ws",
+      json: true,
+      help: false,
+      offset: 3,
+    }
+  );
+  assert_eq!(
+    plan(
+      "targetcall",
+      &args(&["reload", "--json", "global", "--component", "mcp"])
+    )
+    .unwrap(),
+    Plan::Reload {
+      layer: "global",
+      json: true,
+      help: false,
+      offset: 3,
+    }
+  );
+  for program in ["targetcall", "__targetcall", "tgtcl"] {
+    assert_eq!(
+      plan(program, &args(&["reload", "node", "--help"])).unwrap(),
+      Plan::Reload {
+        layer: "node",
+        json: false,
+        help: false,
+        offset: 2,
+      }
+    );
+  }
+  assert_eq!(
+    plan("targetcall", &args(&["reload", "--help"])).unwrap(),
+    Plan::Builtin {
+      topic: "reload",
+      json: false,
+      help: true,
+      offset: 2,
+    }
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["reload", "--json", "--help"])).unwrap(),
+    Plan::Builtin {
+      topic: "reload",
+      json: true,
+      help: true,
+      offset: 3,
+    }
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["help", "reload"])).unwrap(),
+    Plan::Builtin {
+      topic: "reload",
+      json: false,
+      help: true,
+      offset: 2,
+    }
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["help", "reload", "--json"])).unwrap(),
+    Plan::Builtin {
+      topic: "reload",
+      json: true,
+      help: true,
+      offset: 3,
+    }
+  );
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn host_calls_expose_an_explicit_input_marker_only_for_business_input() {
@@ -437,6 +522,12 @@ fn host_calls_expose_an_explicit_input_marker_only_for_business_input() {
     )
     .is_none()
   );
+  let reload = args(&["reload", "ws", "-j", "@reload.json"]);
+  let marker = input_marker("targetcall", &reload).unwrap();
+  assert_eq!(marker.index, 3);
+  assert_eq!(marker.path, Some("reload.json"));
+  assert!(marker.explicit);
+  assert!(input_marker("targetcall", &args(&["reload", "ws", "--help", "@missing"])).is_none());
 }
 
 #[test]
@@ -534,6 +625,30 @@ fn reports_route_level_usage_errors() {
     "lsp expects <method>"
   );
   assert_eq!(
+    plan("targetcall", &args(&["reload"])).unwrap_err(),
+    "reload expects <layer>: ws, node, or global"
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["reload", "--component", "lsp"])).unwrap_err(),
+    "reload expects <layer> before options; got '--component'"
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["reload", "-"])).unwrap_err(),
+    "reload expects <layer> before options; got '-'"
+  );
+  assert_eq!(
+    plan("targetcall", &args(&["help", "reload", "ws"])).unwrap_err(),
+    "unexpected argument 'ws' for 'targetcall help reload'"
+  );
+  assert_eq!(
+    plan(
+      "targetcall",
+      &args(&["help", "reload", "--layer", "global"])
+    )
+    .unwrap_err(),
+    "--layer is not valid for 'help reload'"
+  );
+  assert_eq!(
     plan("targetcall", &args(&["memory"])).unwrap_err(),
     "memory expects <verb>"
   );
@@ -623,6 +738,18 @@ fn serializes_planned_shapes() {
       "json": false,
       "help": false,
       "offset": 4
+    })
+  );
+  let argv = args(&["reload", "ws", "--component", "lsp"]);
+  let reload = plan("targetcall", &argv).unwrap();
+  assert_eq!(
+    serde_json::to_value(reload).unwrap(),
+    json!({
+      "kind": "reload",
+      "layer": "ws",
+      "json": false,
+      "help": false,
+      "offset": 2
     })
   );
   let argv = args(&["result", "read"]);

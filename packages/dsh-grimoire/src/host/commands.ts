@@ -123,7 +123,11 @@ export class ShellCommands {
       hostContext: parent.hostContext,
       signal: lifetime.signal,
       log: parent.log,
-      bridge: { budget, checkOrigin: () => scope.check() },
+      bridge: {
+        budget,
+        checkOrigin: () => scope.check(),
+        shellTarget: target.workspace ? `ws:${target.workspace}` : `node:${target.node}`,
+      },
     }
     let initial: MageHand | undefined
     // Ordinary shell commands and the canonical CLI still work without aliases.

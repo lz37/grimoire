@@ -89,6 +89,9 @@ const routes: Readonly<Record<ContractFamily, Readonly<Record<string, Route>>>> 
     ls: { adapter: 'workspace.status', description: "List the shell's workspace, if any." },
     info: { adapter: 'workspace.status', targets: 'ws' },
   },
+  reload: {
+    reload: { adapter: 'target.reload', targets: 'all' },
+  },
 }
 
 function isResource(family: ContractFamily): family is ResourceFamily {

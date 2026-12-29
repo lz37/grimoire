@@ -1,7 +1,10 @@
 import {
   CAPABILITY_COMMAND_BRIDGE,
+  CAPABILITY_SCOPED_RELOAD,
   METHOD_COMMAND_REPLY,
   METHOD_COMMAND_REVOKE,
+  METHOD_RELOAD_COMMIT,
+  METHOD_RELOAD_PREVIEW,
   NOTIFY_COMMAND_CANCELLED,
   NOTIFY_COMMAND_REQUEST,
 } from 'sigil'
@@ -212,6 +215,380 @@ it('lists only captured routes and refuses an early self-wait without sending a 
   } finally {
     peer.close()
     foreign.close()
+    await host.close()
+  }
+})
+
+function lastCommit(peer: FakeNode, budget: number) {
+  const params = peer.requests.findLast(({ method }) => method === METHOD_RELOAD_COMMIT)?.params
+  if (!params || typeof params !== 'object' || !('timeout_ms' in params))
+    throw new Error('missing reload commit budget')
+  // The preview and recheck share the caller's deadline with the commit.
+  expect(params.timeout_ms).toBeGreaterThan(0)
+  expect(params.timeout_ms).toBeLessThanOrEqual(budget)
+  return params
+}
+
+it('dispatches reload by an explicit layer through target.reload and refuses self reload before preview', async () => {
+  const keys = keypair()
+  const host = await startPlugin({
+    agents: ['owner', 'other'],
+    trusted: [{ name: 'alpha', key: keys.publicKey }],
+  })
+  const workspace = {
+    name: 'left',
+    path: '/home/test/left',
+    registration: '1',
+    status: 'running',
+    lifecycle: 'open',
+    holder_count: 1,
+    lsp: [],
+    mcp: [],
+  }
+  let shells = 0
+  const channels: string[] = []
+  let preview: Record<string, unknown> = {
+    revision: 'rev-1',
+    configuration: 'cfg-1',
+    affected: [],
+    notify_agents: [],
+  }
+  let commit: Record<string, unknown> = {
+    affected: [],
+    notify_agents: [],
+    outcomes: [],
+  }
+  const peer: FakeNode = connectFakeNode({
+    url: host.url,
+    keys,
+    capabilities: [CAPABILITY_COMMAND_BRIDGE, CAPABILITY_SCOPED_RELOAD],
+    answer(request) {
+      switch (request.method) {
+        case 'workspace.list':
+          return reply(peer, request, { workspaces: [workspace] })
+        case 'workspace.status':
+          return reply(peer, request, { ...workspace, page })
+        case 'mcp.list':
+          return reply(peer, request, { servers: [], page })
+        case 'shell.start': {
+          const id = `12-${++shells}`
+          channels.push(channelFrom(request))
+          return reply(peer, request, {
+            id,
+            resolved_as: 'bash',
+            workdir: shells === 1 ? workspace.path : '/home/test',
+          })
+        }
+        case METHOD_RELOAD_PREVIEW:
+          return reply(peer, request, preview)
+        case METHOD_RELOAD_COMMIT:
+          return reply(peer, request, commit)
+        default:
+          return reply(peer, request, {})
+      }
+    },
+  })
+  try {
+    await peer.welcome
+    const exec = toolExecution(host.agent('owner'))
+    expect(
+      await host.tool('owner', 'ws_ls')!.execute({ target: 'node:alpha' }, exec),
+    ).toMatchObject({ isError: false })
+    for (const target of ['ws:left', 'node:alpha']) {
+      expect(
+        await host
+          .tool('owner', 'shell')!
+          .execute({ target, command: 'run', run_in_background: true }, exec),
+      ).toMatchObject({ isError: false })
+    }
+    const wsRun = client(peer, channels[0])
+    const nodeRun = client(peer, channels[1])
+    const reloadRequests = () =>
+      peer.requests.filter(
+        ({ method }) => method === METHOD_RELOAD_PREVIEW || method === METHOD_RELOAD_COMMIT,
+      )
+
+    const beforeRefusals = reloadRequests().length
+    for (const args of [
+      ['reload', 'ws', '--component', 'shell'],
+      ['reload', 'ws'],
+      ['reload', 'ws', '--component', 'all', '--reason', 'refresh project'],
+    ]) {
+      const refused = await wsRun(args)
+      expect(refused.exit_code).toBe(1)
+      expect(refused.stdout).toBe('')
+      expect(refused.stderr).toContain('cannot reload itself')
+    }
+    for (const args of [
+      ['reload', 'node', '--component', 'shell'],
+      ['reload', 'node', '--component', 'all'],
+    ]) {
+      const refused = await nodeRun(args)
+      expect(refused.exit_code).toBe(1)
+      expect(refused.stdout).toBe('')
+      expect(refused.stderr).toContain('cannot reload itself')
+    }
+    expect(reloadRequests()).toHaveLength(beforeRefusals)
+
+    for (const [args, message] of [
+      [['reload', 'ws', '--component', 'lsp', '--server', '*'], 'Specify an exact server'],
+      [['reload', 'ws', '--component', 'all', '--server', 'ts'], 'Specify an exact server'],
+      [['reload', 'node', '--component', 'lsp'], 'has no lsp component'],
+      [['reload', 'global', '--component', 'shell'], 'has no shell component'],
+    ] as const) {
+      const invalid = await wsRun(args)
+      expect(invalid.exit_code).toBe(1)
+      expect(invalid.stdout).toBe('')
+      expect(invalid.stderr).toContain(message)
+    }
+    expect(reloadRequests()).toHaveLength(beforeRefusals)
+
+    const help = await wsRun(['reload', 'ws', '--help', '--json'])
+    expect(help.exit_code).toBe(0)
+    const document = JSON.parse(help.stdout) as {
+      readonly arguments: Record<string, unknown>
+      readonly schema: { readonly properties: Record<string, unknown> }
+    }
+    expect(document).toMatchObject({
+      name: 'reload',
+      kind: 'reload',
+      layer: 'ws',
+      target: 'ws:left',
+      tool: 'reload',
+    })
+    expect(Object.keys(document.arguments)).toEqual(['component', 'server', 'reason', 'timeout_ms'])
+    expect(document.schema.properties).not.toHaveProperty('target')
+    expect(document.schema.properties).not.toHaveProperty('layer')
+    const textHelp = await wsRun(['reload', 'ws', '--help'])
+    expect(textHelp.stdout).toContain('targetcall reload ws [options]')
+    expect(textHelp.stdout).toContain('--timeout_ms <integer>  (optional; default: 60000')
+
+    preview = { revision: 'rev-1', configuration: 'cfg-1', affected: [], notify_agents: [] }
+    commit = {
+      affected: [],
+      notify_agents: [],
+      outcomes: [{ component: 'lsp', server: 'ts', status: 'restarted' }],
+    }
+    const lsp = await wsRun([
+      'reload',
+      'ws',
+      '--component',
+      'lsp',
+      '--server',
+      'ts',
+      '--timeout_ms',
+      '5000',
+    ])
+    expect(lsp).toMatchObject({ exit_code: 0, stderr: '' })
+    expect(lsp.stdout).toContain('ts: running')
+    expect(
+      peer.requests.filter(({ method }) => method === METHOD_RELOAD_PREVIEW).at(-1)?.params,
+    ).toMatchObject({ workspace: 'left', component: 'lsp', server: 'ts' })
+    expect(lastCommit(peer, 5000)).toMatchObject({
+      workspace: 'left',
+      component: 'lsp',
+      server: 'ts',
+      revision: 'rev-1',
+    })
+    expect(
+      peer.requests.some(({ method }) => method === 'mcp.reload' || method === 'lsp.reload'),
+    ).toBe(false)
+
+    const json = await wsRun(['reload', 'ws', '--component', 'lsp', '--server', 'ts', '--json'])
+    expect(json.exit_code).toBe(0)
+    expect(JSON.parse(json.stdout)).toEqual({
+      target: 'ws:left',
+      status: 'completed',
+      outcomes: [{ component: 'lsp', status: 'restarted', server: 'ts' }],
+    })
+
+    commit = {
+      affected: [],
+      notify_agents: [],
+      outcomes: [
+        {
+          component: 'lsp',
+          server: 'ts',
+          status: 'failed',
+          error: { code: 'upstream_error', message: 'down' },
+        },
+      ],
+    }
+    const partial = await wsRun(['reload', 'ws', '--component', 'lsp', '--server', 'ts'])
+    expect(partial.exit_code).toBe(0)
+    expect(partial.stdout).toContain('ts: failed (upstream_error: down)')
+    const partialJson = await wsRun([
+      'reload',
+      'ws',
+      '--component',
+      'lsp',
+      '--server',
+      'ts',
+      '--json',
+    ])
+    expect(JSON.parse(partialJson.stdout)).toMatchObject({
+      target: 'ws:left',
+      status: 'partial',
+      outcomes: [{ component: 'lsp', server: 'ts', status: 'failed' }],
+    })
+
+    preview = { revision: 'rev-2', configuration: 'cfg-2', affected: [], notify_agents: [] }
+    commit = {
+      affected: [],
+      notify_agents: [],
+      outcomes: [{ component: 'mcp', server: 'ops', status: 'restarted' }],
+    }
+    const mcp = await nodeRun(['reload', 'node', '--component', 'mcp', '--server', 'ops'])
+    expect(mcp.exit_code).toBe(0)
+    expect(mcp.stdout).toContain('ops: running')
+    const previewParams = peer.requests
+      .filter(({ method }) => method === METHOD_RELOAD_PREVIEW)
+      .at(-1)?.params
+    expect(previewParams).toMatchObject({ component: 'mcp', server: 'ops' })
+    expect(previewParams).not.toHaveProperty('workspace')
+    expect(lastCommit(peer, 60000)).toMatchObject({
+      component: 'mcp',
+      server: 'ops',
+      revision: 'rev-2',
+    })
+
+    const unavailable = await nodeRun(['reload', 'ws', '--component', 'mcp'])
+    expect(unavailable.exit_code).toBe(2)
+    expect(unavailable.stderr).toContain("no reload is available at layer 'ws'")
+
+    const global = await nodeRun(['reload', 'global', '--component', 'mcp'])
+    expect(global.exit_code).toBe(0)
+    expect(global.stdout).toContain('reload global: completed')
+
+    preview = {
+      revision: 'rev-pending',
+      configuration: 'cfg-pending',
+      affected: [{ agent: 'other', impacts: [{ component: 'lsp', server: 'ts' }] }],
+      notify_agents: [],
+    }
+    const commitsBeforePending = peer.requests.filter(
+      ({ method }) => method === METHOD_RELOAD_COMMIT,
+    ).length
+    const other = host.agent('other')!
+    const injectedBefore = other.injected.length
+    const refusedReason = await wsRun(['reload', 'ws', '--component', 'lsp', '--server', 'ts'])
+    expect(refusedReason.exit_code).toBe(1)
+    expect(refusedReason.stdout).toBe('')
+    expect(refusedReason.stderr).toContain('brief reason')
+    expect(other.injected).toHaveLength(injectedBefore)
+    expect(peer.requests.filter(({ method }) => method === METHOD_RELOAD_COMMIT).length).toBe(
+      commitsBeforePending,
+    )
+
+    const pending = await wsRun([
+      'reload',
+      'ws',
+      '--component',
+      'lsp',
+      '--server',
+      'ts',
+      '--reason',
+      'update',
+      '--json',
+    ])
+    expect(pending.exit_code).toBe(0)
+    const pendingValue = JSON.parse(pending.stdout) as {
+      readonly status: unknown
+      readonly request: unknown
+      readonly expires_in_ms: unknown
+    }
+    expect(pendingValue.status).toBe('pending')
+    expect(typeof pendingValue.request).toBe('string')
+    expect(typeof pendingValue.expires_in_ms).toBe('number')
+    expect(peer.requests.filter(({ method }) => method === METHOD_RELOAD_COMMIT).length).toBe(
+      commitsBeforePending,
+    )
+    expect(JSON.stringify(other.injected.at(-1)?.content)).toContain('[reload request]')
+    expect(JSON.stringify(other.injected.at(-1)?.content)).toContain(String(pendingValue.request))
+
+    const old = await nodeRun(['lsp', 'reload'])
+    expect(old.exit_code).toBe(2)
+    expect(old.stderr).toContain("no LSP tool 'reload' is available")
+    for (const name of ['lsp_reload', 'mcp_reload', 'reload_reply']) {
+      const gone = await nodeRun([name])
+      expect(gone.exit_code).toBe(2)
+      expect(gone.stderr).toContain(`unknown command '${name}'`)
+    }
+  } finally {
+    peer.close()
+    await host.close()
+  }
+})
+
+it('shows canonical MCP required names in command listings from Sigil summaries', async () => {
+  const keys = keypair()
+  const host = await startPlugin({
+    agents: ['owner'],
+    trusted: [{ name: 'alpha', key: keys.publicKey }],
+  })
+  const tools = [
+    { name: 'search', description: 'Search code', required: ['query', 'limit'] },
+    { name: 'ping', description: 'Ping the server' },
+    { name: 'dynamic', description: 'Dynamic arguments' },
+  ]
+  let channel: string | undefined
+  const peer: FakeNode = connectFakeNode({
+    url: host.url,
+    keys,
+    capabilities: [CAPABILITY_COMMAND_BRIDGE],
+    answer(request) {
+      switch (request.method) {
+        case 'shell.start':
+          channel = channelFrom(request)
+          return reply(peer, request, {
+            id: '12-1',
+            resolved_as: 'bash',
+            workdir: '/home/test',
+          })
+        case 'mcp.list': {
+          const params = request.params as { workspace?: string } | undefined
+          return reply(peer, request, {
+            page,
+            servers:
+              params?.workspace === undefined
+                ? [{ server: 'ops', total: tools.length, tools }]
+                : [],
+          })
+        }
+        default:
+          return reply(peer, request, {})
+      }
+    },
+  })
+  try {
+    await peer.welcome
+    expect(
+      await host
+        .tool('owner', 'shell')!
+        .execute(
+          { target: 'node:alpha', command: 'run', run_in_background: true },
+          toolExecution(host.agent('owner')),
+        ),
+    ).toMatchObject({ isError: false })
+    const run = client(peer, channel!)
+    const text = await run(['ls'])
+    expect(text.exit_code).toBe(0)
+    expect(text.stdout).toContain('mcp__ops_search  required: query, limit; Search code')
+    expect(text.stdout).toContain('mcp__ops_ping  Ping the server')
+    expect(text.stdout).toContain('mcp__ops_dynamic  Dynamic arguments')
+
+    const json = await run(['ls', '--json'])
+    expect(json.exit_code).toBe(0)
+    const rows = JSON.parse(json.stdout) as Array<Record<string, unknown>>
+    expect(rows.find((row) => row.name === 'mcp__ops_search')).toMatchObject({
+      required: ['query', 'limit'],
+    })
+    expect(rows.find((row) => row.name === 'mcp__ops_ping')).not.toHaveProperty('required')
+    expect(rows.find((row) => row.name === 'mcp__ops_dynamic')).not.toHaveProperty('required')
+    for (const row of rows) expect(row).not.toHaveProperty('schema')
+    expect(peer.requests.filter(({ method }) => method === 'mcp.describe')).toEqual([])
+  } finally {
+    peer.close()
     await host.close()
   }
 })
@@ -444,6 +821,7 @@ it('protects global definition groups with file proofs from the current channel 
     trusted: [{ name: 'alpha', key: keys.publicKey }],
     services: {
       storageDomain: {
+        ...managedStorage(new Map()).storageDomain,
         get: (domain: string) =>
           domain === GLOBAL_FILES_DOMAIN
             ? {

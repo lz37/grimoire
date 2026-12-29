@@ -265,7 +265,12 @@ const reviewAbsent = row(
   { target: 'ws:lab' },
   '1:No MCP tools.\n\n[config changed] target=ws:lab\nmcp added: blame (not applied).',
 )
-const reviewReload = row('c', 'mcp_reload', { target: 'ws:lab', server: 'blame' }, 'blame: running')
+const reviewReload = row(
+  'c',
+  'reload',
+  { target: 'ws:lab', component: 'mcp', server: 'blame' },
+  'blame: running',
+)
 const reviewListed = row(
   'd',
   'mcp_ls',

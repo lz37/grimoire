@@ -84,7 +84,13 @@ export function nodeSource(registry: NodeRegistryPort): NodeSource {
       const page = readNodeDetail(info, selector)
       const target = formatTarget({ kind: 'node', node: name })
       return textProduced(
-        { ...identityOf(info), ...pageFields(page) },
+        {
+          ...identityOf(info),
+          ...(info.defaultWorkdir === undefined ? {} : { default_workdir: info.defaultWorkdir }),
+          ...(info.shells === undefined ? {} : { shells: [...info.shells] }),
+          ...(info.shellLimits ? { shell_limits: info.shellLimits } : {}),
+          ...pageFields(page),
+        },
         pageText(page, continuation(page, 'node_info', { target })),
       )
     },

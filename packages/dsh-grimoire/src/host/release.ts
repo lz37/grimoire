@@ -59,6 +59,8 @@ export interface AgentWorkspaceReleaser {
    * erasing a reopened replacement.
    */
   onReleased(listener: (nodeId: string, name: string, registration: string) => void): void
+  /** Confirmed release invalidates service usage even when other holders keep the workspace. */
+  onUsageReleased(listener: (agent: string, nodeId: string) => void): void
   /**
    * Wait for every release attempt still on the wire and every storage write
    * still in flight. Safe to call repeatedly.
@@ -72,17 +74,25 @@ export interface AgentWorkspaceReleaser {
    */
   shutdown(): void
   /**
-   * Hold one `workspace.open` behind the release a disposed Agent still owes
+   * Hold a labelled call behind the release a disposed Agent still owes
    * this node, and behind a storage restore that is still reading records.
+   * Returns synchronously if uncontended: a pending microtask here can let
+   * the script seal admission before any of its direct calls get a slot.
    *
-   * @param agentId - Agent the open is labelled with.
+   * @param agentId - Agent the call is labelled with.
    * @param node - registry name the request addresses.
    * @param signal - caller cancellation, honoured while waiting.
    * @throws SigilError `node_offline` when the node cannot accept the open
    *   anyway, `cancelled` on caller cancellation, and `timeout` when the
    *   release or restore is still pending after one transport budget.
    */
-  beforeOpen(agentId: string, node: string, signal?: AbortSignal): Promise<void>
+  beforeUse(
+    this: void,
+    agentId: string,
+    node: string,
+    signal?: AbortSignal,
+    budget?: number,
+  ): Promise<void> | undefined
   /**
    * One node identity was just admitted: retry whatever is parked on it.
    * @param nodeId - node identity the admitted link carries.
@@ -90,7 +100,7 @@ export interface AgentWorkspaceReleaser {
   nodeOnline(nodeId: string): void
   /**
    * Mark durable storage as restoring. Call synchronously before awaiting the
-   * storage open; `beforeOpen` and new release sends wait for the result.
+   * storage open; `beforeUse` and new release sends wait for the result.
    */
   beginStorageRestore(): void
   /**
@@ -189,6 +199,7 @@ export function createAgentWorkspaceReleaser(options: {
   const storageWrites = new Set<Promise<void>>()
   /** Hosts that drop a name once a release reports the workspace closed. */
   const releaseListeners = new Set<(nodeId: string, name: string, registration: string) => void>()
+  const usageListeners = new Set<(agent: string, nodeId: string) => void>()
   /**
    * Opens this instance allowed while durable storage was not yet restored.
    * A persisted row for such a key is a generation conflict: the open may have
@@ -605,6 +616,13 @@ export function createAgentWorkspaceReleaser(options: {
         await pauseEntry(entry, 'node answered with an invalid workspace release result')
         return
       }
+      for (const listener of usageListeners) {
+        try {
+          listener(entry.agent, entry.nodeId)
+        } catch (error) {
+          options.log(`sigil: release observer failed: ${describeError(error)}`)
+        }
+      }
       if (entry.journal !== 'memory') {
         if (entry.journal === 'uncommitted') {
           const committed = await commitEntry(entry)
@@ -813,46 +831,42 @@ export function createAgentWorkspaceReleaser(options: {
     releaseListeners.add(listener)
   }
 
-  const beforeOpen = async (agentId: string, node: string, signal?: AbortSignal): Promise<void> => {
-    const deadline = Date.now() + WORKSPACE_RELEASE_DEADLINE_MS
-    for (;;) {
-      if (closed) return
-      if (restoring !== undefined) {
-        await waitFor(restoring.promise, signal, 'workspace release recovery', deadline)
-        // Recheck identity and state after every yield: a wait may finish after
-        // the alias moved to another node identity or a restore failed.
-        continue
-      }
-      if (restoreError !== undefined) {
-        throw new SigilError('upstream_error', `workspace release recovery failed: ${restoreError}`)
-      }
-      const meta = options.hub.registry.findByName(node)
-      if (meta === undefined) return
-      const entry = pending.get(agentId)?.get(meta.node_id)
-      if (entry === undefined || entry.finished) {
-        // This open passed before durable storage was attached; a stored row
-        // for the same key is an older generation and must pause instead of
-        // replaying. An offline node never received it, so it is no conflict.
-        if (trackPreMountOpens && meta.status === 'online') {
-          preMountOpens.add(releaseKey(agentId, meta.node_id))
-        }
-        // A replacement Agent opening after disposal starts its own round; do
-        // not merge its later disposal into a round still waiting elsewhere.
-        rounds.delete(agentId)
-        return
-      }
-      if (meta.status !== 'online') {
-        // The open could not succeed on an unreachable node either, and waiting
-        // for a reconnect would turn a fast refusal into a hung tool call.
-        throw new SigilError('node_offline', `node ${node} is offline`)
-      }
-      await waitFor(
-        entry.done,
-        signal,
-        `workspace release for agent ${agentId} on ${node}`,
-        deadline,
+  const beforeUse = (
+    agentId: string,
+    node: string,
+    signal?: AbortSignal,
+    budget = WORKSPACE_RELEASE_DEADLINE_MS,
+  ): Promise<void> | undefined => {
+    if (closed) return
+    // Recheck the alias and restore after every wait, on one absolute deadline.
+    function hold(done: Promise<void>, what: string): Promise<void> {
+      const deadline = Date.now() + Math.min(budget, WORKSPACE_RELEASE_DEADLINE_MS)
+      return waitFor(done, signal, what, deadline).then(() =>
+        beforeUse(agentId, node, signal, deadline - Date.now()),
       )
     }
+    if (restoring !== undefined) return hold(restoring.promise, 'workspace release recovery')
+    if (restoreError !== undefined) {
+      return Promise.reject(
+        new SigilError('upstream_error', `workspace release recovery failed: ${restoreError}`),
+      )
+    }
+    const meta = options.hub.registry.findByName(node)
+    if (meta === undefined) return
+    const entry = pending.get(agentId)?.get(meta.node_id)
+    if (entry === undefined || entry.finished) {
+      // An older journal row must pause, not replay over a pre-mount open.
+      if (trackPreMountOpens && meta.status === 'online') {
+        preMountOpens.add(releaseKey(agentId, meta.node_id))
+      }
+      // A replacement Agent's later disposal must start a new round.
+      rounds.delete(agentId)
+      return
+    }
+    if (meta.status !== 'online') {
+      return Promise.reject(new SigilError('node_offline', `node ${node} is offline`))
+    }
+    return hold(entry.done, `workspace release for agent ${agentId} on ${node}`)
   }
 
   const storageUnavailable = (error?: unknown): void => {
@@ -1075,9 +1089,12 @@ export function createAgentWorkspaceReleaser(options: {
     release,
     settle,
     shutdown,
-    beforeOpen,
+    beforeUse,
     nodeOnline,
     onReleased,
+    onUsageReleased(listener) {
+      usageListeners.add(listener)
+    },
     beginStorageRestore,
     attachStorage,
     storageUnavailable,

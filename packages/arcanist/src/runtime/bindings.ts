@@ -104,6 +104,16 @@ export class WorkspaceCatalog {
   readonly #nodes = new Map<string, NodeWorkspaces>()
   /** Last whole-node revision issued per alias, surviving bucket deletion. */
   readonly #lastRevision = new Map<string, number>()
+  readonly #removed = new Set<() => void>()
+
+  /** Observe a confirmed workspace removal (close or identity replacement). */
+  onRemoved(listener: () => void): void {
+    this.#removed.add(listener)
+  }
+
+  #notifyRemoved(): void {
+    for (const listener of this.#removed) listener()
+  }
 
   /** Every remembered workspace, ordered by node name and then workspace name. */
   list(node?: string): WorkspaceCatalogEntry[] {
@@ -200,6 +210,12 @@ export class WorkspaceCatalog {
       if (!this.current(node, fence)) return
       if (fence.nodeId !== undefined && fence.nodeId !== nodeId) return
     }
+    const before = this.#nodes.get(node)
+    const names = new Set(infos.map(({ name }) => name))
+    const removedBefore =
+      before !== undefined && before.nodeId === nodeId
+        ? [...before.workspaces.keys()].some((name) => !names.has(name))
+        : before !== undefined && before.nodeId !== nodeId && before.workspaces.size > 0
     const workspaces = new Map<string, WorkspaceRecord>()
     for (const info of infos) {
       workspaces.set(info.name, {
@@ -212,6 +228,7 @@ export class WorkspaceCatalog {
       workspaces,
       revision: this.#nextRevision(node),
     })
+    if (removedBefore) this.#notifyRemoved()
   }
 
   /**
@@ -232,9 +249,11 @@ export class WorkspaceCatalog {
     if (record.workspaces.size === 0) {
       this.#nodes.delete(node)
       this.#nextRevision(node)
+      this.#notifyRemoved()
       return
     }
     record.revision = this.#nextRevision(node)
+    this.#notifyRemoved()
   }
 
   /**
@@ -248,21 +267,27 @@ export class WorkspaceCatalog {
    */
   removeByIdentity(nodeId: string, name: string, registration?: string): void {
     if (registration === undefined) return
+    let removed = false
     for (const [node, record] of this.#nodes) {
       if (record.nodeId !== nodeId) continue
       const entry = record.workspaces.get(name)
       if (entry === undefined || entry.registration !== registration) continue
       record.workspaces.delete(name)
+      removed = true
       if (record.workspaces.size === 0) {
         this.#nodes.delete(node)
         this.#nextRevision(node)
       } else record.revision = this.#nextRevision(node)
     }
+    if (removed) this.#notifyRemoved()
   }
 
   /** Drop everything a node reported, without recording a new listing. */
   clearNode(node: string): void {
-    if (this.#nodes.delete(node)) this.#nextRevision(node)
+    if (this.#nodes.delete(node)) {
+      this.#nextRevision(node)
+      this.#notifyRemoved()
+    }
   }
 
   /**
@@ -310,11 +335,14 @@ export class WorkspaceCatalog {
 
   /** Drop every listing that came from one node identity, wherever it is filed. */
   clearNodeId(nodeId: string): void {
+    let removed = false
     for (const [node, record] of this.#nodes) {
       if (record.nodeId !== nodeId) continue
       this.#nodes.delete(node)
       this.#nextRevision(node)
+      removed = true
     }
+    if (removed) this.#notifyRemoved()
   }
 
   /** Next whole-node revision for one alias; a deleted bucket never repeats it. */
