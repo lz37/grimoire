@@ -55,7 +55,7 @@ function impactSteps(target: string, multi: boolean, paired = false) {
     multi
       ? [{ transform, input: { target } }]
       : Array.from({ length: count }, (_, index) => ({ transform, input: { target, index } }))
-  const document = { target, path: 'src/registry.mjs', timeout: 10 }
+  const document = { target, path: 'src/registry.mjs', timeout_ms: 10000 }
   const prefix = paired ? 'pairedImpact' : 'impact'
   return [
     { tool: 'lsp_diagnostics', args: document },
@@ -73,7 +73,7 @@ function impactSteps(target: string, multi: boolean, paired = false) {
               server: 'owner',
               tool: 'observed_references',
               arguments: {},
-              timeout: 5000,
+              timeout_ms: 5000,
             },
           },
         ]),
@@ -92,7 +92,7 @@ export function scriptedScenario(task: Task, options: ProviderOptions = {}) {
   const readB = { tool: 'read', args: { target: 'ws:mirror', path: 'inventory.jsonl' } }
   const call = (server: string, tool: string, args: Record<string, unknown>) => ({
     tool: 'mcp_tool_call',
-    args: { target, server, tool, arguments: args, timeout: 10000 },
+    args: { target, server, tool, arguments: args, timeout_ms: 10000 },
   })
   const probeInput: Pick<ScriptStep, 'input'> =
     options.arm === undefined ? {} : { input: { arm: options.arm } }
@@ -104,14 +104,14 @@ export function scriptedScenario(task: Task, options: ProviderOptions = {}) {
             peerOpen,
             {
               tool: 'code_mode',
-              args: { code: driftCodeModeScript, timeout: 30000 },
+              args: { code: driftCodeModeScript, timeout_ms: 30000 },
             },
           ]
         if (task === 'impact')
           return [
             {
               tool: 'code_mode',
-              args: { code: impactCodeModeScript, timeout: 60000 },
+              args: { code: impactCodeModeScript, timeout_ms: 60000 },
             },
           ]
         return []
@@ -134,7 +134,7 @@ export function scriptedScenario(task: Task, options: ProviderOptions = {}) {
                 target,
                 workdir: '.',
                 command: cliBridgeCommand,
-                timeout: 30000,
+                timeout_ms: 30000,
               },
             },
           ]
@@ -152,7 +152,7 @@ export function scriptedScenario(task: Task, options: ProviderOptions = {}) {
             // transforms, so each remains within the same task request budget.
             {
               tool: 'shell',
-              args: { target, workdir: '.', command: 'seq 1 12000', timeout: 5000 },
+              args: { target, workdir: '.', command: 'seq 1 12000', timeout_ms: 5000 },
             },
             { transform: 'resultList', ...probeInput },
             { transform: 'resultRead', ...probeInput },
@@ -174,7 +174,7 @@ export function scriptedScenario(task: Task, options: ProviderOptions = {}) {
                 target,
                 workdir: '.',
                 command: `awk '{print $7}' access.log | sort | uniq -c | sort -k1,1nr -k2 | head -3 | awk '{print $2,$1}' > report.txt`,
-                timeout: 5000,
+                timeout_ms: 5000,
               },
             },
           ],
@@ -191,7 +191,12 @@ export function scriptedScenario(task: Task, options: ProviderOptions = {}) {
             },
             {
               tool: 'shell',
-              args: { target, workdir: '.', command: 'node --test test/*.test.js', timeout: 5000 },
+              args: {
+                target,
+                workdir: '.',
+                command: 'node --test test/*.test.js',
+                timeout_ms: 5000,
+              },
             },
           ],
           computer: [
@@ -211,7 +216,7 @@ export function scriptedScenario(task: Task, options: ProviderOptions = {}) {
   const review: ScriptStep[] = [
     { tool: 'ws_stat', args: { target } },
     { tool: 'mcp_ls', args: { target } },
-    { tool: 'mcp_reload', args: { target, server: 'blame', timeout: 10000 } },
+    { tool: 'mcp_reload', args: { target, server: 'blame', timeout_ms: 10000 } },
     { tool: 'mcp_ls', args: { target, server: 'blame' } },
     // The ticket window closed on submission; AT-SPI still answers on an empty desktop.
     ...(task === 'computer' ? [call('desktop', 'list_apps', {})] : []),

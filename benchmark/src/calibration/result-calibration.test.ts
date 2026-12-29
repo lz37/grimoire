@@ -31,7 +31,7 @@ function newRows(overrides: Partial<Record<'list' | 'first' | 'next', ObservedRo
   const hint = row(
     'shell',
     'shell',
-    { target: 'ws:lab', workdir: '.', command: 'seq 1 12000', timeout: 5000 },
+    { target: 'ws:lab', workdir: '.', command: 'seq 1 12000', timeout_ms: 5000 },
     `[exit 0]\nthrough logical line 12000; read with read { target: "result", path: "${id}", selector: ["-200"] }`,
   )
   const list = overrides.list ?? listing(id, 'read')
@@ -58,7 +58,7 @@ function legacyRows(overrides: Partial<Record<'list' | 'first' | 'next', Observe
   const hint = row(
     'shell',
     'shell',
-    { target: 'ws:lab', workdir: '.', command: 'seq 1 12000', timeout: 5000 },
+    { target: 'ws:lab', workdir: '.', command: 'seq 1 12000', timeout_ms: 5000 },
     `[exit 0]\nthrough logical line 12000; read with result_read { target: "ws:lab", id: "${oldId}", selector: ["-200"] }`,
   )
   const list = overrides.list ?? listing(oldId, 'result_ls')

@@ -146,7 +146,7 @@ await test('paired direct transforms derive locations from the direct LSP reply 
       server: 'owner',
       tool: 'owner',
       arguments: { text: registryReturn },
-      timeout: 5000,
+      timeout_ms: 5000,
     },
   })
 
@@ -159,7 +159,7 @@ await test('paired direct transforms derive locations from the direct LSP reply 
         server: 'owner',
         tool: 'owner',
         arguments: { text: content },
-        timeout: 5000,
+        timeout_ms: 5000,
       }),
     }),
   )

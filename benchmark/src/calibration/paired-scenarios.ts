@@ -44,7 +44,7 @@ export const impactCodeModeScript = `const ws = target("ws:lab")
 const config = JSON.parse(await ws.fs.readFile({ path: ".lsp.json" }))
 const servers = Object.keys(config.servers || {})
 if (servers.length === 0) throw new Error("missing configured language servers")
-await ws.lsp_diagnostics({ path: "src/registry.mjs", timeout: 10 })
+await ws.lsp_diagnostics({ path: "src/registry.mjs", timeout_ms: 10000 })
 const locations = []
 const seen = new Set()
 const errors = []
@@ -56,7 +56,7 @@ for (const server of servers) {
       column: 14,
       include_declaration: true,
       server,
-      timeout: 10,
+      timeout_ms: 10000,
     })
     for (const section of result.servers || []) {
       for (const hit of section.locations || []) {
@@ -105,7 +105,7 @@ export const cliBridgeCommand = `node --input-type=commonjs - <<'NODE'
 const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
 const run = (args) => JSON.parse(execFileSync('targetcall', args, { encoding: 'utf8' }))
-const document = { path: 'src/registry.mjs', timeout: 10 }
+const document = { path: 'src/registry.mjs', timeout_ms: 10000 }
 run(['lsp', 'diagnostics', '--json', '-j', JSON.stringify(document)])
 // One fan-out: a failed server must not cost the healthy server's locations.
 const refs = run([

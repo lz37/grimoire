@@ -447,26 +447,26 @@ await test('first missing arguments, corrections, recovery and repeats are not r
     'a',
     'shell',
     { target: 'ws:lab', command: 'seq 1 12000' },
-    'Error: invalid arguments: missing required property "workdir"; missing required property "timeout"; missing required property "private"',
+    'Error: invalid arguments: missing required property "workdir"; missing required property "timeout_ms"; missing required property "private"',
     { status: 'error', isError: true },
   )
   const corrected = row(
     'b',
     'shell',
-    { target: 'ws:lab', workdir: '.', command: 'seq 1 12000', timeout: 5000 },
+    { target: 'ws:lab', workdir: '.', command: 'seq 1 12000', timeout_ms: 5000 },
     '[exit 0]',
   )
   const repeated = row(
     'c',
     'shell',
-    { target: 'ws:lab', workdir: '.', command: 'seq 1 12000', timeout: 5000 },
+    { target: 'ws:lab', workdir: '.', command: 'seq 1 12000', timeout_ms: 5000 },
     '[exit 0]',
   )
   const again = row(
     'd',
     'shell',
     { target: 'ws:lab', workdir: '.', command: 'seq 1 12000' },
-    'Error: invalid arguments: missing required property "timeout"',
+    'Error: invalid arguments: missing required property "timeout_ms"',
     { status: 'error', isError: true },
   )
   const wire = {
@@ -485,7 +485,7 @@ await test('first missing arguments, corrections, recovery and repeats are not r
     invalidCalls: 2,
     firstMissingCalls: 2,
     correctedCalls: 1,
-    missingFields: { workdir: 1, timeout: 2 },
+    missingFields: { workdir: 1, timeout_ms: 2 },
   })
   assert.deepEqual(metrics.recovery, { failed: 2, retried: 0, recovered: 0, corrected: 1 })
 })
@@ -599,7 +599,7 @@ await test('result reads are not retries of a failed producer and an unavailable
   const producer = row(
     'p',
     'shell',
-    { target: 'ws:lab', workdir: '.', command: 'seq 1 12000', timeout: 5000 },
+    { target: 'ws:lab', workdir: '.', command: 'seq 1 12000', timeout_ms: 5000 },
     'upstream_error: busy',
   )
   const list = row('l', 'read', { target: 'result', path: '.' }, '1:id')

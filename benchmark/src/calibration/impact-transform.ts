@@ -143,7 +143,7 @@ function replyCalls(ctx: TransformContext, locs: Location[]) {
       server: 'owner',
       tool: 'owner',
       arguments: { text: content },
-      timeout: 5000,
+      timeout_ms: 5000,
     },
   }))
 }

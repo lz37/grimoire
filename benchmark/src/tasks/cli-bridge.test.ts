@@ -36,7 +36,7 @@ const shell: ToolRow = {
     workdir: '.',
     command:
       'targetcall lsp diagnostics && targetcall lsp references && targetcall mcp ws owner owner',
-    timeout: 30000,
+    timeout_ms: 30000,
   },
   status: 'completed',
   result: '[exit 0]\n',
@@ -103,7 +103,7 @@ await test('CLI bridge admission requires the shell command and server RPC proof
       target: 'ws:lab',
       workdir: '.',
       command: `${entry} lsp diagnostics && ${entry} lsp references && ${entry} mcp ws owner owner`,
-      timeout: 30000,
+      timeout_ms: 30000,
     },
   })
   for (const entry of ['__targetcall', 'tgtcl', '"$TARGETCALL_BIN"']) {
@@ -125,7 +125,7 @@ await test('CLI bridge admission requires the shell command and server RPC proof
       target: 'ws:lab',
       workdir: '.',
       command: 'node scan.mjs',
-      timeout: 30000,
+      timeout_ms: 30000,
     },
     status: 'completed',
     result: '[exit 0]\n',

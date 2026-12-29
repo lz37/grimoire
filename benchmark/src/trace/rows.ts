@@ -103,6 +103,7 @@ const publicFieldNames = [
   'tool',
   'arguments',
   'timeout',
+  'timeout_ms',
   'name',
   'path',
   'selector',
@@ -116,6 +117,8 @@ const publicFieldNames = [
   'description',
   'shell',
   'run_in_background',
+  'wait_ms',
+  'reason',
   'old_string',
   'new_string',
   'pattern',
@@ -202,7 +205,9 @@ const noDefaultTarget: Readonly<Record<string, true>> = {
   ws_ls: true,
   node_ls: true,
   job_ls: true,
+  transfer: true,
   subagent: true,
+  subagent_fork: true,
 }
 
 function committedDefaultTarget(row: ObservedRow): { target: string | null } | undefined {

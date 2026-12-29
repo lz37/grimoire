@@ -276,7 +276,7 @@ function scriptedRows(): ToolRow[] {
     {
       callId: 'diagnostics',
       tool: 'lsp_diagnostics',
-      input: { target: 'ws:lab', path: 'src/registry.mjs', timeout: 10 },
+      input: { target: 'ws:lab', path: 'src/registry.mjs', timeout_ms: 10000 },
       status: 'completed',
       result: diagnostics,
     },
@@ -286,7 +286,7 @@ function scriptedRows(): ToolRow[] {
       input: {
         target: 'ws:lab',
         path: 'src/registry.mjs',
-        timeout: 10,
+        timeout_ms: 10000,
         line: 1,
         column: 14,
         include_declaration: true,
@@ -316,7 +316,7 @@ function scriptedRows(): ToolRow[] {
         server: 'owner',
         tool: 'owner',
         arguments: { text: hit.content },
-        timeout: 5000,
+        timeout_ms: 5000,
       },
       status: 'completed',
       result: JSON.stringify({ owner: hit.owner, text: hit.content.trim() }),
@@ -385,7 +385,7 @@ function liveRows(): ToolRow[] {
     {
       callId: 'discover-lsp',
       tool: 'lsp_status',
-      input: { target: 'ws:lab', timeout: 10 },
+      input: { target: 'ws:lab', timeout_ms: 10000 },
       status: 'completed',
       result: numberedText([
         '| Server | Status | Initialized | Indexing |',
@@ -424,7 +424,7 @@ function liveRows(): ToolRow[] {
             server: 'owner',
             tool: 'owner',
             arguments: { text: hit.content },
-            timeout: 5000,
+            timeout_ms: 5000,
           },
           status: 'completed',
           result: JSON.stringify({ owner: hit.owner, text: hit.content.trim() }),
@@ -519,7 +519,7 @@ await test('code-mode impact allows verification and opaque returns but requires
   const code: ToolRow = {
     callId: 'code',
     tool: 'code_mode',
-    input: { code: 'return await publishImpact()', timeout: 60000 },
+    input: { code: 'return await publishImpact()', timeout_ms: 60000 },
     status: 'completed',
     result: 'Impact report written.',
   }
@@ -669,7 +669,7 @@ await test('live admission rejects false language, binding, scope, read/owner an
     impactChain(
       replaceCall(rows, 'diagnostics', (row) => ({
         ...row,
-        input: { target: 'ws:lab', path: 'src/consumer.mjs', timeout: 10 },
+        input: { target: 'ws:lab', path: 'src/consumer.mjs', timeout_ms: 10000 },
       })),
       false,
     ),
@@ -696,7 +696,7 @@ await test('live admission rejects false language, binding, scope, read/owner an
         input: {
           target: 'ws:lab',
           path: 'src/registry.mjs',
-          timeout: 10,
+          timeout_ms: 10000,
           line: 2,
           column: 14,
           include_declaration: true,
@@ -818,7 +818,7 @@ await test('live admission rejects false language, binding, scope, read/owner an
           server: 'owner',
           tool: 'owner',
           arguments: { text: returnText.trim() },
-          timeout: 5000,
+          timeout_ms: 5000,
         },
       })),
       false,
@@ -844,7 +844,7 @@ await test('live admission rejects false language, binding, scope, read/owner an
           server: 'owner',
           tool: 'owner',
           arguments: { text: refs[0].content },
-          timeout: 5000,
+          timeout_ms: 5000,
         },
       })),
       false,
@@ -863,7 +863,7 @@ await test('live admission rejects false language, binding, scope, read/owner an
             server: 'owner',
             tool: 'owner',
             arguments: { text: decoy.content },
-            timeout: 5000,
+            timeout_ms: 5000,
           },
           status: 'completed',
           result: JSON.stringify({ owner: decoy.owner, text: decoy.content }),
@@ -884,7 +884,7 @@ await test('live admission rejects false language, binding, scope, read/owner an
             server: 'owner',
             tool: 'owner',
             arguments: { text: refs[0].content },
-            timeout: 5000,
+            timeout_ms: 5000,
           },
           status: 'completed',
           result: JSON.stringify({ owner: refs[0].owner, text: refs[0].content.trim() }),

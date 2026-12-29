@@ -659,7 +659,7 @@ await test('code-mode drift uses real reads and disk output, even with opaque re
   const code: ToolRow = {
     callId: 'code',
     tool: 'code_mode',
-    input: { code: 'return await compareInventories()', timeout: 30000 },
+    input: { code: 'return await compareInventories()', timeout_ms: 30000 },
     status: 'completed',
     result: 'Published the A->B diff.',
   }

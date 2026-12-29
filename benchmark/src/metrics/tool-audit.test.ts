@@ -37,14 +37,14 @@ const newTools = [
     type: 'function',
     function: {
       name: 'shell',
-      parameters: schema(['target', 'workdir', 'command', 'timeout'], ['command']),
+      parameters: schema(['target', 'workdir', 'command', 'timeout_ms'], ['command']),
     },
   },
   {
     type: 'function',
     function: {
       name: 'lsp_hover',
-      parameters: schema(['target', 'path', 'timeout'], ['path']),
+      parameters: schema(['target', 'path', 'timeout_ms'], ['path']),
     },
   },
 ]
