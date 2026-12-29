@@ -2,14 +2,28 @@ inputs: {
   pkgs,
   system,
 }: let
+  tools = import ./toolchain.nix inputs {inherit pkgs system;};
   inherit
-    (import ./toolchain.nix inputs {inherit pkgs system;})
-    dsh
+    (tools)
     node
     pnpm
     rustToolchainFile
     wasmBindgen
     ;
+  # dsh otherwise warns on a failed plugin and runs with its native tools.
+  # Only the packaged controller requires Grimoire. Drop the substitution
+  # when dsh supports declaring required entries per profile.
+  dsh = tools.dsh.override {
+    runtime = tools.dsh.runtime.overrideAttrs (old: {
+      postInstall =
+        (old.postInstall or "")
+        + ''
+          substituteInPlace "$out/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js" \
+            --replace-fail 'const requiredStartupEntryIds = new Set([' \
+                           'const requiredStartupEntryIds = new Set(["dsh-grimoire",'
+        '';
+    });
+  };
   rust = import ./rust.nix {inherit inputs pkgs rustToolchainFile;};
   pnpmDeps = import ./pnpm-deps.nix {
     inherit pkgs pnpm;

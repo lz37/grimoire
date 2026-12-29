@@ -108,7 +108,7 @@ in
               f'bash = "{BASH}"\n'
           )
 
-      def patch_text(trusted_key=None, bad_key=False, host_row=True):
+      def patch_text(trusted_key=None, bad_key=False, host_row=True, code_mode=None):
           if bad_key:
               trusted = '      - name: vm-node\n        key: "ed25519:not-a-valid-key"\n'
           elif trusted_key is None:
@@ -132,6 +132,7 @@ in
               + "- id: dsh-grimoire\n"
               "  config:\n"
               + trusted_block
+              + (f"    codeMode: {{ enabled: {json.dumps(code_mode)} }}\n" if code_mode is not None else "")
               + "    lsp:\n"
               "      configHints: false\n"
               "- id: llm-pi-ai\n"
@@ -372,7 +373,7 @@ in
                   "target": "$OPEN_TARGET",
                   "workdir": ".",
                   "command": "printf 'shell-ok\\n'; pwd",
-                  "timeout": 30000,
+                  "timeout_ms": 30000,
               },
           },
           {
@@ -381,7 +382,7 @@ in
                   "target": "$OPEN_TARGET",
                   "workdir": ".",
                   "command": '"$TARGETCALL_BIN" node ls',
-                  "timeout": 30000,
+                  "timeout_ms": 30000,
               },
           },
           {
@@ -432,7 +433,7 @@ in
                   "target": "$OPEN_TARGET",
                   "workdir": ".",
                   "command": "seq 1 20000",
-                  "timeout": 30000,
+                  "timeout_ms": 30000,
               },
           },
           {
@@ -721,7 +722,7 @@ in
                   "target": "$OPEN_TARGET",
                   "workdir": ".",
                   "command": "bash check.sh",
-                  "timeout": 30000,
+                  "timeout_ms": 30000,
               },
           },
           {
@@ -739,18 +740,18 @@ in
                   "target": "$OPEN_TARGET",
                   "workdir": ".",
                   "command": "bash check.sh",
-                  "timeout": 30000,
+                  "timeout_ms": 30000,
               },
           },
-          {"tool": "code_mode", "args": {"code": code_probe, "timeout": 30000}},
-          {"tool": "code_mode", "args": {"code": code_reuse, "timeout": 30000}},
+          {"tool": "code_mode", "args": {"code": code_probe, "timeout_ms": 30000}},
+          {"tool": "code_mode", "args": {"code": code_reuse, "timeout_ms": 30000}},
           {
               "tool": "shell",
               "args": {
                   "target": "$OPEN_TARGET",
                   "workdir": ".",
                   "command": "printf 'ordinary-tool-ok\\n'",
-                  "timeout": 30000,
+                  "timeout_ms": 30000,
               },
           },
           {
@@ -759,7 +760,7 @@ in
                   "target": "$OPEN_TARGET",
                   "workdir": ".",
                   "command": "seq 1 20000",
-                  "timeout": 30000,
+                  "timeout_ms": 30000,
               },
           },
           {
@@ -773,7 +774,7 @@ in
           },
           {
               "tool": "wait",
-              "args": {"subagents": ["$CHILD_ID"], "timeout": 30000},
+              "args": {"subagents": ["$CHILD_ID"], "timeout_ms": 30000},
           },
           {"text": "D2 journey complete"},
       ]
@@ -819,6 +820,8 @@ in
       assert len(child_entries) == len(child_steps), (
           f"journey child requests: {len(child_entries)}"
       )
+      for entry in parent_entries + child_entries:
+          assert "code_mode" in entry["tool_names"] and entry["code_mode_guide"]
       p_results = [entry.get("last_tool", "") for entry in parent_entries[1:]]
       c_results = [entry.get("last_tool", "") for entry in child_entries[1:]]
       assert "node:vm-node" in p_results[0] and "online" in p_results[0], p_results[0][:500]
@@ -909,9 +912,8 @@ in
       machine.succeed("podman rm -f d2-resume >/dev/null")
       stop_provider()
 
-      # 8. Installed final image fails Code Mode closed when bwrap is masked by an
-      # empty unexecutable read-only file: code_mode_unavailable (never a bare
-      # executor), while normal authorized node tools still succeed.
+      # 8. An unexecutable bwrap hides the executor and its workflow. Even a
+      # stale tool call must not run code; authorized tools still work.
       masked_state = "/tmp/d2-state-masked"
       bwrap_mask = "/tmp/d2-bwrap-mask"
       make_state(masked_state)
@@ -922,7 +924,7 @@ in
           {"tool": "node_ls", "args": {}},
           {
               "tool": "code_mode",
-              "args": {"code": "return 'bare-executor-ran'", "timeout": 30000},
+              "args": {"code": "return 'bare-executor-ran'", "timeout_ms": 30000},
           },
           {"tool": "node_ls", "args": {}},
           {"text": "D2 masked complete"},
@@ -947,16 +949,31 @@ in
       assert len(entries) == len(masked_steps), len(entries)
       results = [entry.get("last_tool", "") for entry in entries[1:]]
       assert "node:vm-node" in results[0] and "online" in results[0], results[0][:500]
-      assert "code_mode_unavailable" in results[1], results[1][:800]
-      assert (
-          "bare-executor-ran" not in results[1]
-      ), "Code Mode must not run bare when bwrap is unavailable"
-      assert (
-          "bubblewrap" in results[1].lower() or "isolation" in results[1].lower()
-      ), results[1][:800]
+      for entry in entries:
+          assert "code_mode" not in entry["tool_names"]
+          assert not entry["code_mode_guide"] and not entry["code_mode_description"]
+          assert {"shell", "transfer", "job_ls"}.issubset(entry["tool_names"]) and entry["shell_guide"]
+      assert "bare-executor-ran" not in results[1], "unavailable Code Mode ran a script"
+      assert 'unknown tool "code_mode"' in results[1], results[1][:800]
+      assert "Code Mode disabled (auto)" in machine.succeed("cat /tmp/d2-masked.err")
       assert "node:vm-node" in results[2] and "online" in results[2], results[2][:500]
       assert "D2 masked complete" in machine.succeed("cat /tmp/d2-masked.out")
       machine.succeed("podman rm -f d2-masked >/dev/null")
+      stop_provider()
+
+      # dsh must not turn a required isolation failure into an ordinary native turn.
+      start_provider("required", {"steps": [{"text": "must not be requested"}]})
+      machine.succeed("touch /tmp/required-gate")
+      start_controller(
+          "d2-required", patch_text(public_key, code_mode=True), masked_state,
+          "headless --json d2-required", bwrap_mask=bwrap_mask,
+      )
+      assert wait_container_exit("d2-required", timeout=60) != 0
+      assert "Code Mode required but unavailable" in machine.succeed("cat /tmp/d2-required.err")
+      assert not any(
+          entry.get("kind") in ("request", "title") for entry in provider_entries("required")
+      ), "required isolation failure must stop startup before any model request"
+      machine.succeed("podman rm -f d2-required >/dev/null")
       stop_provider()
       machine.succeed(f"rm -rf {masked_state} {bwrap_mask}")
     '';

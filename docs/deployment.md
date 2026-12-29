@@ -93,7 +93,11 @@ personal home, or container engine socket. Use `podman stop grimoire-local` for 
 recreation with the same identity and sessions. A different empty volume starts a separate
 instance; do not reuse a live instance's volume or try an untrusted candidate on the only copy.
 
-`code_mode` also requires the container's runtime policy to permit the packaged sandbox to start.
-When it cannot, the tool refuses; ordinary Grimoire tools remain available. Do not add privileges,
-share host namespaces, or disable a security policy to run the executor. See
+`code_mode` requires the container's runtime policy to permit the packaged sandbox to start.
+By default, if the startup probe fails, the host logs the reason and omits the tool and its
+instructions. Ordinary Grimoire tools remain available. The same image accepts
+[`codeMode.enabled`](code-mode.md#host-configuration-and-requirements) in the operator patch:
+use `false` to skip the probe or `true` to stop the packaged controller before any model
+request if isolation is unavailable. Check stderr or the container log for the reason.
+Do not add privileges, share host namespaces, or disable a security policy to run the executor. See
 [Code Mode isolation](development/decisions/0005-code-mode-isolation.md) for the execution boundary.

@@ -312,6 +312,11 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         last_tool = latest_tool_text(messages)
+        instructions = "\n".join(
+            text_of(message.get("content"))
+            for message in messages
+            if message.get("role") in ("system", "developer")
+        )
         if not wait_for_file(GATE_PATH):
             record({"kind": "error", "request": current_request, "error": "gate timeout"})
             self.send_response(500)
@@ -347,6 +352,13 @@ class Handler(BaseHTTPRequestHandler):
                 "request": step_number,
                 "step": step,
                 "last_tool": last_tool,
+                "tool_names": [tool["function"]["name"] for tool in tools],
+                "code_mode_guide": bool(re.search(r"\b(code[ _]mode|kernel)\b", instructions, re.I)),
+                "code_mode_description": any(
+                    re.search(r"\bcode[ _]mode\b", tool["function"].get("description", ""), re.I)
+                    for tool in tools
+                ),
+                "shell_guide": "targetcall ls" in instructions,
                 "notices": notices,
                 "notice_text": notice_text,
                 "last_role": messages[-1].get("role") if messages and isinstance(messages[-1], dict) else None,
