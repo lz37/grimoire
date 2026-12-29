@@ -2,12 +2,12 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-import { CoreError } from 'arcanist'
+import { CoreError, PROGRAM_METHODS } from 'arcanist'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { parseFrame } from '#dsh-grimoire/kernel/frames'
-import { MAX_MESSAGE_BYTES } from '#dsh-grimoire/kernel/platform'
-import { KernelWorker } from '#dsh-grimoire/kernel/worker'
+import { MAX_MESSAGE_BYTES, REQUIRE_GUEST_SECCOMP } from '#dsh-grimoire/kernel/platform'
+import { KernelWorker, probeKernel } from '#dsh-grimoire/kernel/worker'
 
 import type { Json, ProgramRequest } from 'arcanist'
 
@@ -76,6 +76,20 @@ async function waitFor<T>(probe: () => T | undefined, timeout = 3000): Promise<T
     if (Date.now() >= deadline) throw new Error('timed out waiting for worker condition')
     // oxlint-disable-next-line no-await-in-loop -- polling requires a real delay between probes
     await delay(20)
+  }
+}
+
+function withFakeBwrap(script: string, body: (launcher: string) => void): void {
+  const dir = mkdtempSync(path.join(tmpdir(), 'kernel-probe-'))
+  const launcher = path.join(dir, 'bwrap')
+  const previous = process.env.PATH
+  try {
+    writeFileSync(launcher, script, { mode: 0o700 })
+    process.env.PATH = `${dir}${path.delimiter}${previous ?? ''}`
+    body(launcher)
+  } finally {
+    process.env.PATH = previous
+    rmSync(dir, { recursive: true, force: true })
   }
 }
 
@@ -166,6 +180,111 @@ return { text, ok: true }`,
       },
     )
     expect(second.value).toEqual([['tools'], 'function', 'undefined'])
+  })
+
+  it('forwards host and transfer calls from the real kernel without receivers', async () => {
+    const { worker } = makeWorker(64 * 1024 * 1024, 4, vi.fn(), {
+      ws: [],
+      node: [],
+      global: [],
+      result: [],
+      host: ['todo_write'],
+      hostGeneration: 'host-gen-1',
+      transfer: true,
+    })
+    const calls: ProgramRequest[] = []
+    const reply = await worker.run(
+      `const saved = host.todo_write
+       const listed = await host.tools()
+       const help = await host.describe({ name: 'todo_write' })
+       const todo = await host.todo_write({ todos: [{ id: 'one' }] })
+       const copied = await transfer({
+         from: { target: 'ws:linux', path: 'candidate' },
+         to: { target: 'ws:windows', path: 'incoming' },
+         overwrite: false,
+       })
+       return [listed, help, todo, copied]`,
+      5000,
+      signal(),
+      async (request): Promise<Json> => {
+        calls.push(request)
+        if (request.target === 'transfer') return { status: 'completed', files: 1 }
+        if (request.method === 'tools')
+          return { builtin: [{ name: 'todo_write', description: 'Update todos' }] }
+        if (request.method === 'describe')
+          return { name: 'todo_write', description: 'Update todos', parameters: { type: 'object' } }
+        return { ok: true }
+      },
+    )
+    expect(reply.error).toBeUndefined()
+    expect(reply.value).toEqual([
+      { builtin: [{ name: 'todo_write', description: 'Update todos' }] },
+      { name: 'todo_write', description: 'Update todos', parameters: { type: 'object' } },
+      { ok: true },
+      { status: 'completed', files: 1 },
+    ])
+    expect(calls.map(({ target, method }) => [target, method])).toEqual([
+      ['host', 'tools'],
+      ['host', 'describe'],
+      ['host', 'todo_write'],
+      ['transfer', 'transfer'],
+    ])
+    const hostHandle = calls[0]?.handle
+    expect(typeof hostHandle).toBe('number')
+    expect(hostHandle).toBeGreaterThan(0)
+    expect(calls[0]).toMatchObject({ generation: 'host-gen-1', args: {} })
+    expect(calls[1]).toMatchObject({ handle: hostHandle, generation: 'host-gen-1' })
+    expect(calls[2]).toMatchObject({
+      handle: hostHandle,
+      generation: 'host-gen-1',
+      args: { todos: [{ id: 'one' }] },
+    })
+    expect(calls[3]).toMatchObject({
+      generation: '',
+      args: {
+        from: { target: 'ws:linux', path: 'candidate' },
+        to: { target: 'ws:windows', path: 'incoming' },
+        overwrite: false,
+      },
+    })
+    expect(calls[3]?.args).not.toHaveProperty('target')
+
+    const stale: ProgramRequest[] = []
+    const next = await worker.run(
+      `const current = await host.todo_write({ todos: [] })
+       const old = await saved({ todos: [] })
+       return [current, old]`,
+      5000,
+      signal(),
+      async (request) => {
+        stale.push(request)
+        return request.args.todos !== undefined ? 'value' : null
+      },
+      undefined,
+      undefined,
+      {
+        ws: [],
+        node: [],
+        global: [],
+        result: [],
+        host: ['todo_write'],
+        hostGeneration: 'host-gen-2',
+        transfer: true,
+      },
+    )
+    expect(next.value).toEqual(['value', 'value'])
+    expect(stale).toHaveLength(2)
+    expect(stale[0]).toMatchObject({
+      target: 'host',
+      method: 'todo_write',
+      generation: 'host-gen-2',
+    })
+    expect(stale[1]).toMatchObject({
+      target: 'host',
+      method: 'todo_write',
+      generation: 'host-gen-1',
+    })
+    expect(stale[0]?.handle).not.toBe(stale[1]?.handle)
   })
 
   it('translates CoreError and unexpected invoke failures into typed reply errors', async () => {
@@ -465,6 +584,146 @@ return 3`,
     } finally {
       process.env.PATH = previous
     }
+  })
+
+  it('probes real isolated kernel confinement for the configured limits', () => {
+    expect(probeKernel(64 * 1024 * 1024, 4)).toBeUndefined()
+  })
+
+  it('rejects invalid kernel probe limits before launch', () => {
+    expect(() => probeKernel(0, 4)).toThrow(RangeError)
+    expect(() => probeKernel(1.5, 4)).toThrow(RangeError)
+    expect(() => probeKernel(64 * 1024 * 1024, 0)).toThrow(RangeError)
+    expect(() => probeKernel(64 * 1024 * 1024, 1.5)).toThrow(RangeError)
+  })
+
+  it('returns the isolation reason when bubblewrap is unavailable to the probe', () => {
+    const previous = process.env.PATH
+    process.env.PATH = ''
+    try {
+      const reason = probeKernel(64 * 1024 * 1024, 4)
+      expect(reason).toMatch(/bubblewrap|bwrap/u)
+    } finally {
+      process.env.PATH = previous
+    }
+  })
+
+  it('probes with only the shared init frame, an empty environment and EOF', () => {
+    const proof = REQUIRE_GUEST_SECCOMP
+      ? `printf '%s\\n' '{"kind":"confined","policy":"linux-x86_64-v1"}'\n`
+      : ''
+    withFakeBwrap(
+      `#!/bin/bash
+IFS= read -r init || exit 1
+printf '%s' "$init" > "$0.init"
+printf '%s' "\${PROBE_SECRET-}" > "$0.env"
+if IFS= read -r extra; then printf '%s' "$extra" > "$0.extra"; fi
+${proof}`,
+      (launcher) => {
+        const previous = process.env.PROBE_SECRET
+        process.env.PROBE_SECRET = 'inherited'
+        try {
+          expect(probeKernel(64 * 1024 * 1024, 7)).toBeUndefined()
+        } finally {
+          if (previous === undefined) delete process.env.PROBE_SECRET
+          else process.env.PROBE_SECRET = previous
+        }
+        expect(JSON.parse(readFileSync(`${launcher}.init`, 'utf8'))).toEqual({
+          kind: REQUIRE_GUEST_SECCOMP ? 'confined_init' : 'init',
+          methods: PROGRAM_METHODS,
+          concurrency: 7,
+        })
+        expect(readFileSync(`${launcher}.env`, 'utf8')).toBe('')
+        expect(existsSync(`${launcher}.extra`)).toBe(false)
+      },
+    )
+  })
+
+  if (process.arch === 'x64') {
+    it.each([
+      { name: 'missing', output: '' },
+      {
+        name: 'wrong',
+        output: `printf '%s\\n' '{"kind":"done","run":1,"value":1}'\n`,
+      },
+      {
+        name: 'extra',
+        output: `printf '%s\\n' '{"kind":"confined","policy":"linux-x86_64-v1"}'
+printf '%s\\n' 'extra'
+`,
+      },
+    ] as const)('rejects $name confinement confirmation from the probe', ({ output }) => {
+      withFakeBwrap(
+        `#!/bin/bash
+IFS= read -r init || exit 1
+${output}`,
+        () => {
+          const reason = probeKernel(64 * 1024 * 1024, 4)
+          expect(reason).toMatch(/confinement/u)
+        },
+      )
+    })
+  }
+
+  it('rejects an unsuccessful probe exit with its diagnostic', () => {
+    withFakeBwrap(
+      `#!/bin/bash
+IFS= read -r init || exit 1
+printf '%s\\n' 'familiar-kernel: address space limit failed' >&2
+exit 1
+`,
+      () => {
+        const reason = probeKernel(64 * 1024 * 1024, 4)
+        expect(reason).toMatch(/exited with code 1/u)
+        expect(reason).toContain('familiar-kernel: address space limit failed')
+      },
+    )
+  })
+
+  it('reports concise bwrap namespace failures from the probe', () => {
+    withFakeBwrap(
+      `#!/bin/bash
+IFS= read -r init || exit 1
+printf '%s\\n' 'bwrap: Creating new namespace failed: Operation not permitted' >&2
+for ((i = 0; i < 100000; i++)); do printf x >&2; done
+exit 1
+`,
+      () => {
+        const reason = probeKernel(64 * 1024 * 1024, 4)
+        expect(reason).toContain('bwrap: Creating new namespace failed: Operation not permitted')
+        expect(reason).toMatch(/output limit/u)
+        expect(reason?.length).toBeLessThan(600)
+      },
+    )
+  })
+
+  it('bounds probe time and terminates a stalled kernel', () => {
+    withFakeBwrap(
+      `#!/bin/bash
+IFS= read -r init || exit 1
+kill -STOP $$
+`,
+      () => {
+        expect(probeKernel(64 * 1024 * 1024, 4)).toMatch(/timed out/u)
+      },
+    )
+  }, 10_000)
+
+  it('bounds probe stdout and rejects oversized output', () => {
+    const proof = REQUIRE_GUEST_SECCOMP
+      ? `printf '%s\\n' '{"kind":"confined","policy":"linux-x86_64-v1"}'\n`
+      : ''
+    withFakeBwrap(
+      `#!/bin/bash
+IFS= read -r init || exit 1
+${proof}for ((i = 0; i < 100000; i++)); do printf x; done
+`,
+      () => {
+        const reason = probeKernel(64 * 1024 * 1024, 4)
+        expect(reason).toMatch(/output limit/u)
+        expect(reason?.length).toBeLessThan(600)
+      },
+    )
   })
 
   if (process.arch === 'x64') {

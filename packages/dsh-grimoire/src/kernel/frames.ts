@@ -138,6 +138,9 @@ export interface WireMethods {
   readonly result: readonly string[]
   readonly targets?: Readonly<Record<string, readonly string[]>>
   readonly tokens?: Readonly<Record<string, string>>
+  readonly host?: readonly string[]
+  readonly hostGeneration?: string
+  readonly transfer?: boolean
 }
 
 export type WireMessage =

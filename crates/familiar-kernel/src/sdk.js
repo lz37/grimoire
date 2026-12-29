@@ -22,7 +22,15 @@
   }
 
   /** @typedef {'global' | 'result' | 'ws' | 'node'} Kind */
-  /** @typedef {Record<Kind, string[]> & {targets: Record<string, string[]>, tokens: Record<string, string>}} Methods */
+  /**
+   * @typedef {Record<Kind, string[]> & {
+   *   targets: Record<string, string[]>,
+   *   tokens: Record<string, string>,
+   *   host?: string[],
+   *   hostGeneration?: string,
+   *   transfer?: boolean,
+   * }} Methods
+   */
   /**
    * @param {(address: string, generation: string) => object} bind
    * @param {(binding: object, method: string, args: object) => Promise<unknown>} call
@@ -96,10 +104,53 @@
       return freeze(receiver)
     }
 
+    let hostState
+    function currentHost() {
+      const current = active
+      if (hostState !== undefined && hostState.methods === current) return hostState.value
+      const generation = typeof current.hostGeneration === 'string' ? current.hostGeneration : ''
+      const binding = bind('host', generation)
+      const receiver = { __proto__: null }
+      const names = current.host || []
+      for (let i = 0; i < names.length; i++) {
+        const method = names[i]
+        if (typeof method !== 'string' || method === 'tools' || method === 'describe') continue
+        receiver[method] = (args) => call(binding, method, input(args))
+      }
+      receiver.tools = (args) => call(binding, 'tools', input(args))
+      receiver.describe = (args) => call(binding, 'describe', input(args))
+      // An explicit question still gets the controller's typed denial when it is not advertised.
+      if (!hasOwn(receiver, 'ask_user_question')) {
+        defineProperty(receiver, 'ask_user_question', {
+          __proto__: null,
+          value: (args) => call(binding, 'ask_user_question', input(args)),
+        })
+      }
+      hostState = { methods: current, value: freeze(receiver) }
+      return hostState.value
+    }
+    let transferBinding
+    function transfer(args) {
+      if (active.transfer !== true) throw new InvalidInput('transfer is not available')
+      if (transferBinding === undefined) transferBinding = bind('transfer', '')
+      return call(transferBinding, 'transfer', input(args))
+    }
+    function currentTransfer() {
+      return active.transfer === true ? transfer : undefined
+    }
+    let transferInstalled = false
+    function installTransfer() {
+      if (transferInstalled || active.transfer !== true) return
+      transferInstalled = true
+      defineProperty(globalThis, 'transfer', { __proto__: null, get: currentTransfer })
+    }
     defineProperty(globalThis, 'target', { __proto__: null, value: target })
+    defineProperty(globalThis, 'host', { __proto__: null, get: currentHost })
+    installTransfer()
     /** @param {Methods} next */
     function setMethods(next) {
       active = next
+      installTransfer()
     }
     return setMethods
   }

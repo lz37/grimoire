@@ -22,6 +22,12 @@ export interface ProgramMethods {
   readonly targets?: Readonly<Record<string, readonly string[]>>
   /** Opaque per-target generation tokens captured by receivers at creation. */
   readonly tokens?: Readonly<Record<string, string>>
+  /** Host session tools visible to the guest as `host.<name>`. */
+  readonly host?: readonly string[]
+  /** Opaque generation of the host tool registrations in this cell. */
+  readonly hostGeneration?: string
+  /** Native standalone `transfer()` is available in this host. */
+  readonly transfer?: boolean
 }
 
 const FS_METHODS: Record<string, readonly string[]> = {

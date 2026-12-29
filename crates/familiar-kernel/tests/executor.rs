@@ -527,6 +527,143 @@ fn receiver_generation_is_captured_at_creation_and_follows_handle() {
 }
 
 #[test]
+fn host_and_transfer_use_their_own_bindings_without_receivers() {
+  let mut worker = Worker::start(256, 16);
+  worker.send(json!({
+    "kind": "run",
+    "run": 1,
+    "timeout": 3000,
+    "code": "\
+      const listed = await host.tools();\
+      const help = await host.describe({name:'todo_write'});\
+      const todo = await host.todo_write({todos:[{id:'1'}]});\
+      const copied = await transfer({\
+        from:{target:'ws:a',path:'src'},\
+        to:{target:'ws:b',path:'dst'},\
+        overwrite:false\
+      });\
+      return [listed, help, todo, copied];",
+    "methods": {
+      "ws": [],
+      "node": [],
+      "global": [],
+      "result": [],
+      "host": ["todo_write"],
+      "hostGeneration": "host-gen-1",
+      "transfer": true
+    }
+  }));
+  let tools = worker.call(1, "host", "tools", json!({}));
+  assert_eq!(tools["generation"], "host-gen-1", "{tools}");
+  let host_handle = tools["handle"].clone();
+  worker.reply(
+    &tools,
+    json!({"builtin": [{"name": "todo_write", "description": "Update todos"}]}),
+  );
+  let describe = worker.call(1, "host", "describe", json!({"name": "todo_write"}));
+  assert_eq!(describe["handle"], host_handle, "{describe}");
+  assert_eq!(describe["generation"], "host-gen-1", "{describe}");
+  worker.reply(
+    &describe,
+    json!({"name": "todo_write", "description": "Update todos", "parameters": {"type": "object"}}),
+  );
+  let todo = worker.call(1, "host", "todo_write", json!({"todos": [{"id": "1"}]}));
+  assert_eq!(todo["handle"], host_handle, "{todo}");
+  assert_eq!(todo["generation"], "host-gen-1", "{todo}");
+  worker.reply(&todo, json!({"ok": true}));
+  let transferred = worker.call(
+    1,
+    "transfer",
+    "transfer",
+    json!({
+      "from": {"target": "ws:a", "path": "src"},
+      "to": {"target": "ws:b", "path": "dst"},
+      "overwrite": false
+    }),
+  );
+  assert_ne!(transferred["handle"], host_handle, "{transferred}");
+  assert_eq!(transferred["generation"], "", "{transferred}");
+  worker.reply(&transferred, json!({"status": "completed"}));
+  let done = worker.done(1);
+  assert_eq!(
+    done["value"],
+    json!([
+      {"builtin": [{"name": "todo_write", "description": "Update todos"}]},
+      {
+        "name": "todo_write",
+        "description": "Update todos",
+        "parameters": {"type": "object"}
+      },
+      {"ok": true},
+      {"status": "completed"}
+    ]),
+    "{done}"
+  );
+  worker.ready(1);
+
+  worker.send(json!({
+    "kind": "run",
+    "run": 2,
+    "timeout": 3000,
+    "code": "const saved = host.todo_write; await saved({todos:[]}); return 'saved';",
+    "methods": {
+      "ws": [],
+      "node": [],
+      "global": [],
+      "result": [],
+      "host": ["todo_write"],
+      "hostGeneration": "host-gen-1",
+      "transfer": true
+    }
+  }));
+  let saved = worker.call(2, "host", "todo_write", json!({"todos": []}));
+  assert_eq!(saved["generation"], "host-gen-1", "{saved}");
+  let saved_handle = saved["handle"].clone();
+  worker.reply(&saved, json!(null));
+  assert_eq!(worker.done(2)["value"], "saved");
+  worker.ready(2);
+
+  worker.send(json!({
+    "kind": "run",
+    "run": 3,
+    "timeout": 3000,
+    "code": "\
+      const next = await host.todo_write({todos:[]});\
+      await saved({todos:[]});\
+      return next;",
+    "methods": {
+      "ws": [],
+      "node": [],
+      "global": [],
+      "result": [],
+      "host": ["todo_write"],
+      "hostGeneration": "host-gen-2",
+      "transfer": true
+    }
+  }));
+  let fresh = worker.call(3, "host", "todo_write", json!({"todos": []}));
+  assert_eq!(fresh["generation"], "host-gen-2", "{fresh}");
+  assert_ne!(fresh["handle"], saved_handle, "{fresh}");
+  worker.reply(&fresh, json!("fresh"));
+  let old = worker.call(3, "host", "todo_write", json!({"todos": []}));
+  assert_eq!(old["generation"], "host-gen-1", "{old}");
+  assert_eq!(old["handle"], saved_handle, "{old}");
+  worker.reply(&old, json!("old"));
+  assert_eq!(worker.done(3)["value"], "fresh");
+  worker.ready(3);
+
+  let mut plain = Worker::start(256, 16);
+  let disabled = plain.run(
+    1,
+    "return [typeof transfer, typeof host.tools, typeof host.todo_write];",
+  );
+  assert_eq!(
+    disabled["value"],
+    json!(["undefined", "function", "undefined"])
+  );
+}
+
+#[test]
 fn tool_call_count_does_not_limit_a_cell_or_session() {
   let mut worker = Worker::start(256, 2);
   worker.start_run(1, "const w = target('ws:demo'); let sum = 0; for (let i = 0; i < 260; ++i) sum += await w.shell({command:String(i)}); return sum;", 5000);

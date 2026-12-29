@@ -19,6 +19,12 @@ pub(crate) struct Methods {
   targets: BTreeMap<String, Vec<String>>,
   #[serde(default)]
   tokens: BTreeMap<String, String>,
+  #[serde(default)]
+  host: Vec<String>,
+  #[serde(rename = "hostGeneration", default)]
+  host_generation: String,
+  #[serde(default)]
+  transfer: bool,
 }
 
 pub(crate) enum Input {

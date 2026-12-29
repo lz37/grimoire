@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 
 import { CoreError, PROGRAM_METHODS } from 'arcanist'
 
@@ -9,7 +9,7 @@ import {
   resolveIsolation,
 } from '#dsh-grimoire/kernel/platform'
 
-import type { ChildProcess } from 'node:child_process'
+import type { ChildProcess, SpawnSyncReturns } from 'node:child_process'
 
 import type { Json, ProgramRequest } from 'arcanist'
 
@@ -39,6 +39,7 @@ interface ActiveRun {
   readonly run: number
   readonly invoke: (request: ProgramRequest) => Promise<Json>
   readonly onChunk?: (text: string) => void
+  readonly onSent?: () => void
   readonly drain?: () => number
   readonly signal: AbortSignal
   readonly timer: NodeJS.Timeout
@@ -63,6 +64,8 @@ const CONFINEMENT_PROOF = Buffer.from('{"kind":"confined","policy":"linux-x86_64
 const CONFINEMENT_TIMEOUT = 5_000
 const CONFINEMENT_BUDGET_EXPIRED =
   'Run budget expired before required guest confinement was confirmed'
+const PROBE_OUTPUT_LIMIT = 64 * 1024
+const DIAGNOSTIC_LINE_LIMIT = 240
 
 function describeError(error: unknown): string {
   if (error instanceof Error) return error.message
@@ -91,6 +94,69 @@ function exitDescription(code: number | null, signal: string | null, stderr: str
   return detail.length > 0
     ? `Code Mode worker exited unexpectedly (${status}): ${detail}`
     : `Code Mode worker exited unexpectedly (${status})`
+}
+
+function validateKernelLimits(memoryBytes: number, concurrency: number): void {
+  if (!Number.isSafeInteger(memoryBytes) || memoryBytes < 1)
+    throw new RangeError('memoryBytes must be a positive integer')
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1)
+    throw new RangeError('concurrency must be a positive integer')
+}
+
+function initLine(methods: WireMethods, concurrency: number): string {
+  return JSON.stringify({
+    kind: REQUIRE_GUEST_SECCOMP ? 'confined_init' : 'init',
+    methods,
+    concurrency,
+  })
+}
+
+function probeFailure(result: SpawnSyncReturns<string>): string | undefined {
+  const { error, status, signal, stdout, stderr } = result
+  const code = error && 'code' in error ? error.code : undefined
+  const diagnostic = (reason: string) => {
+    const line = stderr?.trim().split(/\r?\n/u, 1)[0]
+    return line ? `${reason}: ${line.slice(0, DIAGNOSTIC_LINE_LIMIT)}` : reason
+  }
+  if (code === 'ETIMEDOUT') return diagnostic('kernel probe timed out')
+  if (code === 'ENOBUFS')
+    return diagnostic(`kernel probe exceeded the ${PROBE_OUTPUT_LIMIT} byte output limit`)
+  if (error && code !== 'EPIPE') return diagnostic(`kernel probe failed to run: ${error.message}`)
+  if (signal !== null) return diagnostic(`kernel probe terminated by signal ${signal}`)
+  // An early exit can break the init pipe. Prefer its more specific launch diagnostic.
+  if (status !== 0) return diagnostic(`kernel probe exited with code ${status ?? 'unknown'}`)
+  if (error) return diagnostic(error.message)
+  const expected = REQUIRE_GUEST_SECCOMP ? `${CONFINEMENT_PROOF.toString('utf8')}\n` : ''
+  if (stdout !== expected)
+    return REQUIRE_GUEST_SECCOMP
+      ? 'kernel probe did not confirm required guest confinement'
+      : 'kernel probe returned unexpected output'
+  return undefined
+}
+
+/**
+ * Verify synchronously that this host can launch the confined kernel, accept
+ * the shared init frame, and exit cleanly on EOF without receiving guest code.
+ * Returns undefined when confinement is proven, or a concise reason otherwise.
+ */
+export function probeKernel(memoryBytes: number, concurrency: number): string | undefined {
+  validateKernelLimits(memoryBytes, concurrency)
+  const isolation = resolveIsolation(memoryBytes)
+  if (!isolation.ok) return isolation.reason
+  const init = initLine(PROGRAM_METHODS, concurrency)
+  if (Buffer.byteLength(init) > MAX_MESSAGE_BYTES)
+    return 'init message exceeds the 16 MiB frame limit'
+  const result = spawnSync(isolation.launch.command, isolation.launch.args, {
+    cwd: '/',
+    env: {},
+    stdio: ['pipe', 'pipe', 'pipe'],
+    input: `${init}\n`,
+    encoding: 'utf8',
+    timeout: CONFINEMENT_TIMEOUT,
+    killSignal: 'SIGKILL',
+    maxBuffer: PROBE_OUTPUT_LIMIT,
+  })
+  return probeFailure(result)
 }
 
 /**
@@ -132,10 +198,7 @@ export class KernelWorker {
     onRelease?: (handles: readonly number[]) => void,
     methods: WireMethods = PROGRAM_METHODS,
   ) {
-    if (!Number.isSafeInteger(memoryBytes) || memoryBytes < 1)
-      throw new RangeError('memoryBytes must be a positive integer')
-    if (!Number.isSafeInteger(concurrency) || concurrency < 1)
-      throw new RangeError('concurrency must be a positive integer')
+    validateKernelLimits(memoryBytes, concurrency)
     this.#onExit = onExit
     this.#onRelease = onRelease
     this.#concurrency = concurrency
@@ -168,11 +231,7 @@ export class KernelWorker {
       }
     }
 
-    const init = JSON.stringify({
-      kind: REQUIRE_GUEST_SECCOMP ? 'confined_init' : 'init',
-      methods,
-      concurrency: this.#concurrency,
-    })
+    const init = initLine(methods, this.#concurrency)
     const rejected = this.#sendLine(init)
     if (rejected !== undefined) {
       this.#dead = true
@@ -196,6 +255,7 @@ export class KernelWorker {
     drain?: () => number,
     onChunk?: (text: string) => void,
     methods?: WireMethods,
+    onSent?: () => void,
   ): Promise<KernelReply> {
     if (typeof code !== 'string') throw new TypeError('code must be a string')
     if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout < 1)
@@ -253,6 +313,7 @@ export class KernelWorker {
     active = {
       run,
       invoke,
+      onSent,
       onChunk,
       drain,
       signal,
@@ -311,6 +372,7 @@ export class KernelWorker {
 
   #sendRun(active: ActiveRun, line: string): void {
     const rejected = this.#sendLine(line)
+    if (rejected === undefined) active.onSent?.()
     if (rejected !== undefined)
       this.#fail(active, `Code Mode transport failure: ${rejected}`, true, true)
   }
