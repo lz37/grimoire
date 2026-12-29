@@ -277,7 +277,7 @@ impl WorkspaceMcp {
             Arc::clone(&tap),
             notice,
             match config.transport {
-              crate::workspace::McpTransport::Stdio => self.environment.env.clone(),
+              crate::workspace::McpTransport::Stdio => self.environment.clone(),
               crate::workspace::McpTransport::Network(_) => Default::default(),
             },
         ) => Some(started),

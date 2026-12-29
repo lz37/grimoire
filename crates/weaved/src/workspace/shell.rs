@@ -1,4 +1,4 @@
-//! A shell's environment is a committed workspace snapshot, not a direnv hook.
+//! A shell's environment is a committed workspace snapshot, not a manager hook.
 
 use std::sync::OnceLock;
 
@@ -200,4 +200,38 @@ fn open_target<'a>(
     return Err(closing(name));
   }
   Ok(workspace)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn a_queued_node_shell_cannot_use_a_closed_workspace_environment() {
+    let root = std::fs::canonicalize(crate::test_support::temp_dir("shell-close-source")).unwrap();
+    let registry = Registry::new();
+    registry
+      .open(&WorkspaceOpenParams {
+        path: path::display(&root),
+        name: Some("project".into()),
+        direnv: None,
+        timeout_ms: None,
+      })
+      .expect("open the project");
+    let pinned = registry.node_shell_source(&root);
+    registry
+      .shell_admit(None, &root, Some(&pinned))
+      .expect("the environment is available before close")
+      .expect("the node shell borrows the project environment");
+
+    registry
+      .begin_close("project", ANONYMOUS_AGENT)
+      .expect("accept the workspace close");
+    let error = registry
+      .shell_admit(None, &root, Some(&pinned))
+      .err()
+      .expect("the queued call cannot fall back to the native environment");
+    assert_eq!(error.reason(), Some(REASON_SHELL_QUEUE_STALE));
+    assert_eq!(error.data.unwrap()["reset"], "workspace_closed");
+  }
 }

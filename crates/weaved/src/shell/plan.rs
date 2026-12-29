@@ -3,7 +3,6 @@
 //! Target, working-directory, environment and shell-family resolution all
 //! happen once here, before either path touches a process, spawn or job table.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -33,7 +32,7 @@ pub(crate) struct Launch {
   pub owner: ResultOwner,
   pub workspace: Option<WorkspaceLabel>,
   pub workdir: PathBuf,
-  pub environment: BTreeMap<String, String>,
+  pub environment: Environment,
   pub shell: ShellKind,
   pub program: PathBuf,
 }
@@ -64,7 +63,7 @@ pub(crate) fn resolve(
     owner,
     workspace: workspace_label,
     workdir: directory,
-    environment: environment.env,
+    environment,
     shell,
     program,
   })

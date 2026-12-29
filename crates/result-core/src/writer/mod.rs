@@ -196,6 +196,22 @@ impl<S: Storage> Stream<S> {
     Self::attach_with_created(store, handle, max_bytes, Some(created_s))
   }
 
+  /// Promote an open inline stream without interrupting its producers or folding bytes twice.
+  ///
+  /// # Errors
+  /// Returns the storage error if a durable writer cannot be obtained.
+  pub fn publish(&self) -> io::Result<String> {
+    let mut parts = lock(&self.parts);
+    if parts.end.is_some() || parts.sink.poisoned() {
+      return Err(io::Error::other("stream is no longer writable"));
+    }
+    if let Err(error) = parts.sink.spill(&self.store, &self.agent) {
+      parts.sink.fail(&self.store, &error);
+      return Err(error);
+    }
+    Ok(parts.sink.handle().expect("published stream").id.clone())
+  }
+
   /// The model-visible id, once this result has a file.
   pub fn id(&self) -> Option<String> {
     lock(&self.parts)

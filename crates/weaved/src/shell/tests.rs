@@ -8,7 +8,9 @@ use super::plan::{resolve_target, unavailable};
 use super::*;
 use crate::job::KILL_GRACE;
 use crate::stream::{NativeStream, ResultOwner, open_store};
-use crate::test_support::{alive, page, temp_dir};
+#[cfg(unix)]
+use crate::test_support::alive;
+use crate::test_support::{page, temp_dir};
 
 /// A result directory of this test's own: every stream is created inside it.
 fn streams() -> Arc<StreamStore> {
@@ -21,6 +23,7 @@ fn notices() -> Arc<Notices> {
 
 fn unbridged(task: StreamTask) -> Invocation {
   Invocation {
+    handoff: None,
     task,
     link: LinkContext::default(),
   }
@@ -28,6 +31,82 @@ fn unbridged(task: StreamTask) -> Invocation {
 
 #[cfg(target_os = "linux")]
 mod resident;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn a_removed_path_leaves_only_the_bridge_commands_searchable() {
+  let root = temp_dir("shell-bridge-unset-path");
+  let cwd_decoy = root.join(if cfg!(windows) {
+    "targetcall.exe"
+  } else {
+    "targetcall"
+  });
+  std::fs::write(&cwd_decoy, "not the bridge").unwrap();
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&cwd_decoy, std::fs::Permissions::from_mode(0o700)).unwrap();
+  }
+  let shells = Shells::detect();
+  let family = platform_default();
+  let program = shells
+    .path(family)
+    .expect("the native test shell is installed");
+  let probe = if cfg!(windows) {
+    "$env:PATH; (Get-Command targetcall -CommandType Application -ErrorAction Stop).Source"
+  } else {
+    "printf '%s\\n' \"$PATH\"; command -v targetcall"
+  };
+  let mut environment = Environment::default();
+  environment.unset.insert("PATH".into());
+  let (out, _frames) = mpsc::channel(2);
+  let link = magehand::Link::new(out);
+  let id = "unset-path-bridge";
+  let channel = link
+    .reserve_shell(Some(id))
+    .expect("reserve the test bridge");
+  let (mut wrapped, bridge) = command_for(
+    program,
+    family,
+    probe,
+    &root,
+    &environment,
+    Some(ShellCommands {
+      channel: id.to_string(),
+      names: Vec::new(),
+    }),
+    Some(channel),
+  )
+  .expect("prepare the native shell");
+  let bridge = bridge.expect("the native test platform provides a bridge");
+  let injection = bridge.injection();
+  let mut child = wrapped.spawn().expect("launch the native shell");
+  let mut out = child.stdout().take().unwrap();
+  let mut err = child.stderr().take().unwrap();
+  let mut stdout = String::new();
+  let mut stderr = String::new();
+  let (status, _, _) = tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::try_join!(
+      wait_leader(&mut *child),
+      out.read_to_string(&mut stdout),
+      err.read_to_string(&mut stderr)
+    )
+  })
+  .await
+  .expect("the shell probe exits")
+  .expect("read the shell probe");
+  assert!(status.success(), "{stderr}");
+  let mut lines = stdout.lines();
+  let search = std::env::split_paths(lines.next().expect("the effective PATH")).collect::<Vec<_>>();
+  assert_eq!(search, [injection.bin_dir]);
+  let discovered = std::fs::canonicalize(lines.next().expect("the discovered command")).unwrap();
+  assert_eq!(
+    discovered,
+    std::fs::canonicalize(injection.executable).unwrap()
+  );
+}
 
 fn with_bash(path: Option<&Path>) -> ShellConfig {
   ShellConfig {
@@ -179,8 +258,12 @@ fn an_absent_shell_names_what_the_node_has() {
 
 #[test]
 fn each_shell_gets_its_own_command_flag() {
-  assert_eq!(shell_flag(ShellKind::Bash), "-c");
-  assert_eq!(shell_flag(ShellKind::Pwsh), "-Command");
+  for (kind, flag) in [(ShellKind::Bash, "-c"), (ShellKind::Pwsh, "-Command")] {
+    let mut process = tokio::process::Command::new("shell");
+    shell_args(&mut process, kind, "echo a b");
+    let args: Vec<_> = process.as_std().get_args().collect();
+    assert!(args.ends_with(&[std::ffi::OsStr::new(flag), std::ffi::OsStr::new("echo a b")]));
+  }
 }
 
 // ---- background jobs: admission, the kill races, and the grace ----------
@@ -331,6 +414,7 @@ async fn a_shell_child_receives_the_resolved_direnv_environment() {
     direnv: true,
     direnv_bin: Some(script.to_string_lossy().into_owned()),
     direnv_timeout_ms: 1_000,
+    ..crate::config::EnvironmentConfig::default()
   });
   let info = registry
     .open(&sigil_protocol::rpc::workspace::WorkspaceOpenParams {
@@ -665,7 +749,7 @@ async fn a_kill_before_the_group_is_attached_still_reaches_it() {
     ShellKind::Bash,
     &command,
     &dir,
-    &std::collections::BTreeMap::new(),
+    &Environment::default(),
     None,
     None,
   )
@@ -774,6 +858,159 @@ async fn a_kill_after_the_leader_exited_still_reaches_the_draining_group() {
   assert!(
     !alive(child),
     "the group that kept the pipes open must be gone"
+  );
+}
+
+/// A promoted foreground job keeps its process tree through pipe drain: a
+/// descendant that outlives the already-reaped leader is still signalled by a
+/// kill in the drain window, rather than leaving the job with an empty tree.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_promoted_foreground_tree_is_killed_while_pipes_drain() {
+  use sigil_protocol::frame::Response;
+  use sigil_protocol::rpc::methods::{
+    METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_SHELL_HANDOFF, METHOD_SHELL_RUN, METHOD_WORKSPACE_OPEN,
+  };
+
+  use crate::exec::{Backend, Dispatcher, NodeBackend};
+  use crate::test_support::request;
+
+  let dir = std::fs::canonicalize(temp_dir("shell-handoff-drain")).expect("canonical dir");
+  let pids = dir.join("pids");
+  let marker = dir.join("termed");
+  let command = format!(
+    "( trap 'printf term > {marker}; exit 0' TERM; while :; do sleep 0.05; done ) & \
+         printf '%s %s\\n' \"$$\" \"$!\" > '{pids}'; exit 0",
+    marker = marker.display(),
+    pids = pids.display()
+  );
+  let backend = Arc::new(NodeBackend::new(Arc::new(Shells::detect())));
+  let watch = crate::observe::Watch::new();
+  let Terminal::Ok(_) = backend.execute(
+    &request(
+      "open",
+      METHOD_WORKSPACE_OPEN,
+      json!({"name": "project", "path": dir}),
+      5_000,
+    ),
+    &watch,
+  ) else {
+    panic!("workspace opens for the handoff fixture");
+  };
+  let (out, mut frames) = mpsc::channel(64);
+  let mut dispatcher = Dispatcher::new(out, backend.clone(), Arc::clone(&watch));
+  dispatcher.spawn(request(
+    "fg",
+    METHOD_SHELL_RUN,
+    json!({
+        "command": command,
+        "workspace": "project",
+        "workdir": ".",
+        "handoff": true,
+        "timeout_ms": 5_000,
+    }),
+    10_000,
+  ));
+
+  tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      match frames.recv().await.expect("a frame") {
+        WeavedToSigil::Event(event) if event.id == "fg" && event.stream == "shell_started" => {
+          break;
+        }
+        _ => {}
+      }
+    }
+  })
+  .await
+  .expect("the command announces shell_started");
+
+  dispatcher.spawn(request(
+    "handoff",
+    METHOD_SHELL_HANDOFF,
+    json!({"request": "fg"}),
+    5_000,
+  ));
+  let started = tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      match frames.recv().await.expect("a frame") {
+        WeavedToSigil::Response(Response::Ok { id, result }) if id == "fg" => break result,
+        WeavedToSigil::Response(Response::Err { id, error }) if id == "fg" => {
+          panic!("handoff answer failed: {error:?}")
+        }
+        _ => {}
+      }
+    }
+  })
+  .await
+  .expect("the promoted command answers with its job id");
+  let job_id = started["id"].as_str().expect("promoted job id").to_string();
+
+  let snapshot = |backend: &NodeBackend| {
+    let terminal = backend.execute(
+      &request("get", METHOD_JOB_GET, json!({"id": job_id.clone()}), 5_000),
+      &watch,
+    );
+    let Terminal::Ok(record) = terminal else {
+      panic!("job.get failed: {terminal:?}");
+    };
+    record
+  };
+
+  let (leader, child) = written_pids(&pids).await;
+  let mut draining = false;
+  for _ in 0..150 {
+    let record = snapshot(&backend);
+    if !alive(leader) && record["status"] == "stopping" {
+      draining = true;
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert!(
+    draining,
+    "the promoted job is in its drain window after the leader exits"
+  );
+  assert!(alive(child), "the descendant still holds the pipes open");
+  assert!(!marker.exists(), "nothing has signalled the group yet");
+
+  dispatcher.spawn(request(
+    "kill",
+    METHOD_JOB_KILL,
+    json!({"id": job_id.clone(), "reason": "drain"}),
+    5_000,
+  ));
+  for _ in 0..150 {
+    if marker.exists() {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  assert!(
+    marker.exists(),
+    "a kill during pipe drain must signal the promoted tree's descendants"
+  );
+
+  let mut settled = None;
+  for _ in 0..150 {
+    let record = snapshot(&backend);
+    if record["status"] == "killed" {
+      settled = Some(record);
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  let settled = settled.expect("the promoted job settles as killed");
+  assert_eq!(settled["detail"], "killed: drain");
+  for _ in 0..100 {
+    if !alive(child) {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  assert!(
+    !alive(child),
+    "the descendant that kept the pipes open must be gone"
   );
 }
 

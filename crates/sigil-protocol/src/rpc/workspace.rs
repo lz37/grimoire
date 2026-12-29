@@ -40,10 +40,10 @@ pub struct WorkspaceService {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvironmentStatus {
-  /// `direnv export json` succeeded and its environment is available to
+  /// The selected resolver succeeded and its environment is available to
   /// child processes of this workspace.
   Resolved,
-  /// No environment resolution ran: direnv is disabled, the workspace opted
+  /// No environment resolution ran: no manager is enabled, the workspace opted
   /// out, or the open explicitly skipped it.
   Skipped,
 }
@@ -59,9 +59,30 @@ impl EnvironmentStatus {
   }
 }
 
+/// Exactly one applied environment resolver per workspace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvironmentSource {
+  #[default]
+  Native,
+  Direnv,
+  Mise,
+}
+
+impl EnvironmentSource {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Native => "native",
+      Self::Direnv => "direnv",
+      Self::Mise => "mise",
+    }
+  }
+}
+
 /// The environment result carried by a workspace registration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct WorkspaceEnvironment {
+  pub source: EnvironmentSource,
   /// Whether direnv is active for this workspace.
   pub direnv: bool,
   pub status: EnvironmentStatus,
@@ -175,6 +196,7 @@ pub enum WorkspaceStatusView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigChangeFamily {
+  Environment,
   Mcp,
   Lsp,
 }

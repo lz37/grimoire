@@ -7,8 +7,10 @@ use super::result::Facts;
 use super::shared::DEFAULT_RESULT_BYTES;
 use super::shared::ProgramData;
 
-/// The node supports link-owned foreground Bash state on Linux.
-pub const CAPABILITY_SHELL_SESSION: &str = "shell_session";
+/// The default and explicit Bash invocations can retain foreground state.
+pub const CAPABILITY_SHELL_SESSION_BASH: &str = "shell_session_bash";
+/// The default and explicit PowerShell invocations can retain foreground state.
+pub const CAPABILITY_SHELL_SESSION_PWSH: &str = "shell_session_pwsh";
 
 /// Foreground Shell can seal a submission for recovery after a lost reply.
 pub const CAPABILITY_SHELL_RESULT_RECOVERY: &str = "shell_result_recovery";
@@ -92,6 +94,13 @@ pub struct ShellRunParams {
   pub workdir: Option<String>,
   /// Remaining command budget, including node-side waiting, in milliseconds.
   pub timeout_ms: u64,
+  /// Reserve a job slot and emit a shell_started event once the command owns its process.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  #[ts(optional, as = "Option<_>")]
+  pub handoff: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub description: Option<String>,
   /// Workspace `workdir` is relative to; absent keeps `workdir` absolute.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   #[ts(optional)]
@@ -246,4 +255,10 @@ pub struct ShellStartResult {
   pub id: String,
   /// Canonical target-native absolute working directory of the job.
   pub workdir: String,
+}
+
+/// Only the owning authenticated connection can promote its running request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ShellHandoffParams {
+  pub request: String,
 }

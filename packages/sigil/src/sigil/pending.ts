@@ -2,7 +2,9 @@ import { SigilError } from '#sigil/errors'
 import {
   METHOD_COMMAND_REPLY,
   METHOD_COMMAND_REVOKE,
+  METHOD_SHELL_HANDOFF,
   METHOD_SHELL_RELEASE,
+  METHOD_TRANSFER_ABORT,
 } from '#sigil/protocol.gen'
 
 import type { ProtocolError } from '#sigil/protocol.gen'
@@ -13,7 +15,9 @@ export function isCommandControl(method: string): boolean {
   return (
     method === METHOD_COMMAND_REPLY ||
     method === METHOD_COMMAND_REVOKE ||
-    method === METHOD_SHELL_RELEASE
+    method === METHOD_SHELL_HANDOFF ||
+    method === METHOD_SHELL_RELEASE ||
+    method === METHOD_TRANSFER_ABORT
   )
 }
 

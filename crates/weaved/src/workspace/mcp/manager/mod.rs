@@ -61,6 +61,7 @@ use super::config::McpServer;
 use super::tap::Tap;
 use super::{McpScope, McpWorkspace, REASON_STALE_REGISTRATION};
 use crate::notices::{NoticeContext, Notices};
+use crate::workspace::Environment;
 
 mod close;
 mod content;
@@ -101,7 +102,7 @@ pub(crate) type Connect = Arc<
       Arc<Resources>,
       Arc<Tap>,
       NoticeContext,
-      BTreeMap<String, String>,
+      Environment,
     ) -> BoxFuture<'static, Result<Started, ProtocolError>>
     + Send
     + Sync,
@@ -224,9 +225,18 @@ impl McpRuntime {
        resources: Arc<Resources>,
        tap: Arc<Tap>,
        notice: NoticeContext,
-       env: BTreeMap<String, String>| {
+       environment: Environment| {
         Box::pin(async move {
-          client::connect(&server, &root, catalog, resources, tap, notice, &env).await
+          client::connect(
+            &server,
+            &root,
+            catalog,
+            resources,
+            tap,
+            notice,
+            &environment,
+          )
+          .await
         })
       },
     )

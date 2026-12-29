@@ -299,7 +299,7 @@ describe('workspace source', () => {
       status: 'degraded',
       lifecycle: 'closing',
       holder_count: 0,
-      environment: { direnv: true, status: 'resolved' },
+      environment: { source: 'direnv', direnv: true, status: 'resolved' },
       lsp: [
         { server: 'zeta', status: 'running' },
         { server: 'alpha', status: 'degraded' },
@@ -332,7 +332,7 @@ describe('workspace source', () => {
       status: 'degraded',
       lifecycle: 'closing',
       holder_count: 0,
-      environment: { direnv: true, status: 'resolved' },
+      environment: { source: 'direnv', direnv: true, status: 'resolved' },
       lsp: wire.lsp,
       mcp: wire.mcp,
       total_lines: 11,

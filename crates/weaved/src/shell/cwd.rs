@@ -4,9 +4,9 @@
 //! resolved on the caller. The executing node checks, in order: its explicit
 //! `shells.default_workdir`, the execution user's valid HOME (then the system
 //! user directory), and its trusted non-root startup directory. An explicit
-//! configuration that is unusable is an error, not a reason to fall back; `/`
-//! is accepted only when it was configured explicitly as `/`, never through a
-//! symlink or another spelling that canonicalizes to the root.
+//! configuration that is unusable is an error, not a reason to fall back. A
+//! filesystem root is accepted only when configured explicitly, not through a
+//! link or another path that canonicalizes to the root.
 
 use std::path::{Path, PathBuf};
 
@@ -101,9 +101,9 @@ pub(crate) fn resolve_workdir(
 
 /// Canonical absolute working directory.
 pub(crate) fn directory(raw: &str) -> Result<PathBuf, ProtocolError> {
-  fs::path::validate(raw)?;
+  let path = fs::path::validate(raw)?;
   let canonical =
-    std::fs::canonicalize(raw).map_err(|error| fs::path::from_io(raw, "resolve", &error))?;
+    std::fs::canonicalize(path).map_err(|error| fs::path::from_io(raw, "resolve", &error))?;
   if !canonical.is_dir() {
     return Err(fs::path::invalid(
       format!("not a directory on this node: {raw}"),
@@ -128,7 +128,7 @@ fn configured_directory(raw: &str) -> Result<PathBuf, ProtocolError> {
 
 fn explicitly_requests_root(raw: &str) -> bool {
   let path = Path::new(raw);
-  path.is_absolute() && path.parent().is_none()
+  path.is_absolute() && is_root(path)
 }
 
 fn usable_directory(candidate: &Path, allow_root: bool) -> Option<PathBuf> {
@@ -150,7 +150,20 @@ fn usable_directory(candidate: &Path, allow_root: bool) -> Option<PathBuf> {
 }
 
 fn is_root(path: &Path) -> bool {
-  path.parent().is_none()
+  #[cfg(windows)]
+  {
+    // A verbatim UNC share may have a synthetic prefix but no separator.
+    path.components().all(|component| {
+      matches!(
+        component,
+        std::path::Component::Prefix(_) | std::path::Component::RootDir
+      )
+    })
+  }
+  #[cfg(not(windows))]
+  {
+    path.parent().is_none()
+  }
 }
 
 fn workdir_required(field: &str) -> ProtocolError {

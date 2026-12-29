@@ -41,11 +41,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use magehand::{Channel as CommandChannel, MageHand};
-#[cfg(windows)]
-use process_wrap::tokio::JobObject;
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
-#[cfg(unix)]
-use process_wrap::tokio::{ProcessGroup, ProcessSession};
 use serde_json::json;
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::frame::ShellInfo;
@@ -69,15 +65,19 @@ use crate::exec::{
 use crate::fs;
 use crate::job::{Job, JobManager};
 use crate::notices::Notices;
+use crate::process::{Tree, configure_tree, wait_leader};
 use crate::stream::{
   Channel, EndReason, ResultOwner, Stream, StreamStore, Tail, Verdict, valid_budget,
 };
-use crate::workspace::Registry;
+use crate::workspace::{Environment, Registry};
 
 mod cwd;
+pub(crate) mod handoff;
 mod plan;
+#[cfg(windows)]
+mod powershell;
 mod program;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) mod resident;
 
 pub use cwd::NodeCwd;
@@ -181,7 +181,7 @@ impl Shells {
     }
   }
 
-  #[cfg(target_os = "linux")]
+  #[cfg(any(target_os = "linux", windows))]
   pub(crate) fn supports_resident(&self) -> bool {
     resident::supported(self)
   }
@@ -255,7 +255,7 @@ pub const fn platform_default() -> ShellKind {
 /// Link-owned authority and the clocks captured when the node received a call.
 pub(crate) struct LinkContext {
   pub(crate) channel: Option<CommandChannel>,
-  #[cfg(target_os = "linux")]
+  #[cfg(any(target_os = "linux", windows))]
   pub(crate) sessions: Arc<resident::Sessions>,
   pub(crate) received: Instant,
 }
@@ -265,7 +265,7 @@ impl Default for LinkContext {
   fn default() -> Self {
     Self {
       channel: None,
-      #[cfg(target_os = "linux")]
+      #[cfg(any(target_os = "linux", windows))]
       sessions: Arc::default(),
       received: Instant::now(),
     }
@@ -274,6 +274,7 @@ impl Default for LinkContext {
 
 pub(crate) struct Invocation {
   pub task: StreamTask,
+  pub(crate) handoff: Option<handoff::Ready>,
   pub link: LinkContext,
 }
 
@@ -322,7 +323,7 @@ pub(crate) fn start_job(
 }
 
 async fn background(
-  Invocation { task, link }: Invocation,
+  Invocation { task, link, .. }: Invocation,
   shells: &Shells,
   workspaces: &Registry,
   jobs: &JobManager,
@@ -401,6 +402,12 @@ async fn background(
     Ok(reservation) => reservation,
     Err(error) => return Terminal::Err(error),
   };
+  if stop.is_stopped() {
+    return Terminal::Err(cancelled("cancelled"));
+  }
+  if started.elapsed() >= deadline {
+    return Terminal::Err(deadline_error(deadline));
+  }
   let child = match command.spawn() {
     Ok(child) => child,
     // Dropping the reservation returns the slot, the record it displaced and
@@ -458,61 +465,83 @@ async fn background(
 /// The command line of one shell invocation: the shell's own flag, the command,
 /// the resolved directory, piped output and the documented environment only.
 ///
-/// [`ChildGuard`] ends an abandoned command without making job-object destruction
-/// a kill on Windows, and [`configure_tree`] makes the child the leader of its own
-/// group (Unix) or the root of a job object (Windows), which is what an explicit
-/// stop signals.
+/// [`configure_tree`] owns the whole process tree before the child can run.
 fn command_for(
   program: &Path,
   shell: ShellKind,
   command: &str,
   workdir: &Path,
-  environment: &std::collections::BTreeMap<String, String>,
+  environment: &Environment,
   commands: Option<ShellCommands>,
   channel: Option<CommandChannel>,
 ) -> Result<(CommandWrap, Option<MageHand>), ProtocolError> {
+  #[cfg(windows)]
+  if shell == ShellKind::Cmd
+    && matches!(
+      workdir.components().next(),
+      Some(std::path::Component::Prefix(prefix))
+        if matches!(prefix.kind(), std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..))
+    )
+  {
+    return Err(fs::path::invalid(
+      "cmd does not support a UNC working directory; use pwsh or a drive path",
+      json!({"reason": fs::path::REASON_ILLEGAL_ON_TARGET, "path": fs::path::display(workdir)}),
+    ));
+  }
   let base = base_env();
+  let path_unset = environment.is_unset("PATH");
   let bridge = if let Some(commands) = commands {
-    let path = environment
-      .get("PATH")
-      .or_else(|| {
+    let path = environment.lookup("PATH").unwrap_or_else(|| {
+      if path_unset {
+        ""
+      } else {
         base
           .iter()
-          .find_map(|(name, value)| (name == "PATH").then_some(value))
-      })
-      .expect("base environment sets PATH");
+          .find_map(|(name, value)| (name == "PATH").then_some(value.as_str()))
+          .expect("base environment sets PATH")
+      }
+    });
     MageHand::prepare(commands, channel, path, env!("CARGO_PKG_NAME"))?
   } else {
     None
   };
   let mut wrapped = CommandWrap::with_new(program, |process| {
     process
-      .args([shell_flag(shell), command])
       .current_dir(workdir)
       .stdin(Stdio::null())
       .stdout(Stdio::piped())
       .stderr(Stdio::piped());
     process.env_clear();
     for (key, value) in base {
-      process.env(key, value);
+      if !environment.is_unset(&key) {
+        process.env(key, value);
+      }
     }
-    for (key, value) in environment {
-      process.env(key, value);
-    }
+    process.envs(&environment.env);
     if let Some(bridge) = &bridge {
       bridge.configure(process);
+      if path_unset {
+        // Expose the injected executables without introducing an empty PATH
+        // entry, which a shell can interpret as the working directory.
+        let path = std::env::join_paths([bridge.injection().bin_dir])
+          .expect("the bridge already joined its executable directory");
+        process.env("PATH", path);
+      }
     }
+    #[cfg(windows)]
+    if shell == ShellKind::Pwsh {
+      let startup = powershell::stage_command(process, environment, command);
+      shell_args(process, shell, startup);
+      return;
+    }
+    shell_args(process, shell, command);
   });
   configure_tree(&mut wrapped, bridge.is_some());
   Ok((wrapped, bridge))
 }
 
-/// Own a spawned tree until its leader's outcome is known.
-///
-/// Unlike `KillOnDrop + JobObject`, dropping this guard after a normal exit does
-/// not close a kill-on-close Windows job and kill descendants that may lawfully
-/// outlive the leader. Every abnormal or abandoned path stays armed; a path that
-/// has either observed a natural exit or already killed the tree disarms it.
+/// Keep the child owned until the supervisor has handled its normal or abnormal
+/// exit. Aborting the supervisor cannot leave its process running.
 struct ChildGuard {
   child: Box<dyn ChildWrapper>,
   armed: bool,
@@ -524,17 +553,6 @@ impl ChildGuard {
   }
 
   fn disarm(&mut self) {
-    self.armed = false;
-  }
-
-  fn finish(mut self, _natural_exit: bool, _killed: bool) {
-    // Unix has already signalled the numeric group through `Tree`; repeating
-    // that after reaping would only open a PGID-reuse window. Windows signals
-    // the still-owned job object here, then disarms the drop path.
-    #[cfg(windows)]
-    if !_natural_exit || _killed {
-      let _ = self.child.start_kill();
-    }
     self.armed = false;
   }
 }
@@ -561,19 +579,7 @@ impl Drop for ChildGuard {
   }
 }
 
-/// Wait for the leader of a wrapped command, not for everything it started.
-///
-/// The wrapper's own `wait` also reaps the command's whole group, which is the
-/// wrong question here: a group may lawfully outlive its leader, and a job must
-/// report `stopping` the moment the leader is gone instead of waiting for the last
-/// writer of its pipes. The group is [`Tree`]'s to clean up, so the leader's own
-/// wait is the one to use; tokio keeps its status, so a second call answers the
-/// same exit.
-async fn wait_leader(child: &mut dyn ChildWrapper) -> io::Result<ExitStatus> {
-  child.inner_mut().wait().await
-}
-
-/// The supervisor of one background job: reap the leader, clean up the group, and
+/// The supervisor of one background job: reap the leader, clean up the tree, and
 /// settle the record only after every pipe has reached EOF.
 ///
 /// A job outlives the link that started it, so this task is owned by the runtime,
@@ -590,7 +596,6 @@ async fn supervise(
   workspace: Option<plan::WorkspaceLabel>,
 ) {
   let status = wait_leader(&mut *child).await;
-  let natural_exit = status.is_ok();
   match &status {
     // The leader is gone but the group is not reclaimed yet: the job is
     // `stopping` for the whole drain window, and the group stays reachable so a
@@ -599,6 +604,18 @@ async fn supervise(
     // Reaping itself failed: nothing can be trusted to have exited cleanly.
     Err(_) => job.kill_group(),
   }
+  #[cfg(windows)]
+  let status = {
+    // The Job Object belongs to this command, not to detached descendants.
+    // Ending it before drainage also closes pipes a descendant kept open.
+    job.kill_group();
+    let reaped = crate::process::wait_tree(&mut *child, DRAIN_GRACE).await;
+    if reaped.is_ok() {
+      child.disarm();
+    }
+    drop(child);
+    status.and(reaped)
+  };
   // Every chunk must be in the record before the job is reported terminal.
   // The group is forgotten by `settle`, never here.
   let complete = pumps.drain().await && !job.incomplete();
@@ -645,7 +662,8 @@ async fn supervise(
       facts.total_lines,
     );
   }
-  child.finish(natural_exit, job.status() == JobStatus::Killed);
+  #[cfg(not(windows))]
+  child.disarm();
 }
 
 /// Read one pipe of a background job to EOF, folding it into the job's result.
@@ -703,9 +721,9 @@ async fn start(
     command: Duration::from_millis(params.timeout_ms.max(1)),
     deadline: Duration::from_millis(invocation.task.request.deadline_ms),
   };
-  #[cfg(target_os = "linux")]
+  #[cfg(any(target_os = "linux", windows))]
   if (params.fresh || params.session.is_some())
-    && params.shell.unwrap_or_else(platform_default) == ShellKind::Bash
+    && params.shell.unwrap_or_else(platform_default) == resident::KIND
     && shells.supports_resident()
   {
     return resident::run(
@@ -719,7 +737,11 @@ async fn start(
     )
     .await;
   }
-  let Invocation { task, link } = invocation;
+  let Invocation {
+    task,
+    link,
+    handoff,
+  } = invocation;
   let StreamTask { request, stop, .. } = task;
   let ShellRunParams {
     shell: requested_shell,
@@ -787,31 +809,63 @@ async fn start(
     Err(error) => return Terminal::Err(spawn_error(&program, &error)),
   };
   let mut child = ChildGuard::new(child);
-  let mut tree = Tree::new(&*child);
+  let mut tree = Some(Tree::new(&*child));
   let channel = bridge.map(|bridge| bridge.activate(&*child));
 
   let output = Foreground::new(streams, owner, max_bytes, program_bytes, result_submission);
   let stdout = child.stdout().take().expect("stdout is piped");
   let stderr = child.stderr().take().expect("stderr is piped");
   let mut pumped = output.pump(stdout, stderr);
+  if let Some(handoff) = &handoff {
+    handoff.install_tree(tree.take().expect("foreground process tree"));
+    handoff.started(shell, &output, &workdir, launch.workspace);
+  }
   let end = wait_for(&mut *child, &stop, budget, &mut pumped.ceiling).await;
   drop(channel);
 
-  match &end {
-    // The command exited on its own. A process it started may legitimately
-    // outlive it, so the group is left alone.
-    End::Exit(Ok(_)) => tree.disarm(),
-    // Anything else ends the command: kill the whole group, then reap the
-    // leader so nothing is left for init to collect. The group is already gone,
-    // so the guard is disarmed rather than sending a second signal.
-    _ => {
-      let _ = child.start_kill();
-      let _ = wait_leader(&mut *child).await;
-      tree.disarm();
+  #[cfg(windows)]
+  let end = {
+    if let Some(handoff) = &handoff {
+      handoff.leader_exited();
+      handoff.kill_tree();
+    } else if let Some(tree) = tree.as_mut() {
+      tree.kill();
     }
+    match crate::process::wait_tree(&mut *child, DRAIN_GRACE).await {
+      Ok(_) => {
+        child.disarm();
+        end
+      }
+      Err(error) if matches!(&end, End::Exit(Ok(_))) => End::Exit(Err(error)),
+      Err(_) => end,
+    }
+  };
+  #[cfg(not(windows))]
+  {
+    match &end {
+      // A Unix command's descendants may lawfully outlive its leader.
+      End::Exit(Ok(_)) => {}
+      _ => {
+        let _ = child.start_kill();
+        let _ = wait_leader(&mut *child).await;
+      }
+    }
+    match (&end, &handoff) {
+      (End::Exit(Err(_)), Some(handoff)) => handoff.kill_tree(),
+      (_, Some(handoff)) => handoff.leader_exited(),
+      _ => {
+        if let Some(tree) = tree.as_mut() {
+          tree.disarm();
+        }
+      }
+    }
+    child.disarm();
   }
-  child.disarm();
+  drop(child);
   let clean = pumped.drain().await;
+  if let Some(handoff) = &handoff {
+    handoff.finish_inline();
+  }
   output.answer(shell, end, clean, budget, None, stop.is_stopped())
 }
 
@@ -840,7 +894,7 @@ impl RunBudget {
     budget.saturating_sub(self.started.elapsed())
   }
 
-  #[cfg(target_os = "linux")]
+  #[cfg(any(target_os = "linux", windows))]
   async fn interrupt(
     self,
     stop: &StopSignal,
@@ -1010,7 +1064,7 @@ enum End {
   Stopped,
   /// The output crossed the stop threshold, so the command was ended.
   Ceiling,
-  #[cfg(target_os = "linux")]
+  #[cfg(any(target_os = "linux", windows))]
   Directory(PathBuf),
 }
 
@@ -1036,7 +1090,7 @@ impl End {
         REASON_OUTPUT_TOO_LARGE,
         "output too large: the command was stopped",
       ),
-      #[cfg(target_os = "linux")]
+      #[cfg(any(target_os = "linux", windows))]
       End::Directory(path) => fs::path::invalid(
         format!("cannot enter shell workdir: {}", path.display()),
         json!({"reason": "workdir_unavailable", "path": fs::path::display(&path)}),
@@ -1206,7 +1260,7 @@ fn result_unavailable_after_execution(
           "reason": "cancelled",
       }),
     ),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     End::Directory(path) => (
       format!("could not enter {}", path.display()),
       json!({ "code": "path_invalid", "reason": "workdir_unavailable" }),
@@ -1247,137 +1301,28 @@ fn with_output(data: serde_json::Value, stream: &Stream, facts: &Facts) -> serde
   serde_json::Value::Object(data)
 }
 
-/// Owns the process group of one command, and kills it when nobody else did.
-///
-/// The group itself is [`configure_tree`]'s doing; this guard is what signals it
-/// after the child is out of reach: `shell.run` holds one for the duration of the
-/// call (so a request dropped mid-command still ends the tree), and `shell.start`
-/// hands it to the job, where it lives under the same lock as the job's status so a
-/// kill and the group it raced cannot miss each other. A stop is two signals:
-/// SIGTERM, then SIGKILL once the job's grace has passed. Both name the group, not
-/// the leader, so a kill that lands after the leader exited still reaches the
-/// processes holding the pipes.
-///
-/// The child itself belongs to the supervisor, which is waiting on it, so a stop
-/// cannot go through the wrapper's `signal`: naming the group is what lets a kill
-/// land while nobody can hand over the child.
-#[derive(Debug, Default)]
-pub(crate) struct Tree {
-  #[cfg(unix)]
-  group: Option<i32>,
-  /// SIGTERM has gone out and the group has not been killed yet.
-  #[cfg(unix)]
-  terminating: bool,
-}
-
-impl Tree {
-  pub(crate) fn new(child: &dyn ChildWrapper) -> Self {
-    #[cfg(unix)]
-    {
-      // `ProcessGroup::leader` made the child the leader of its own group on
-      // the way to exec, so its pid is the group id `kill(-id)` addresses.
-      Self {
-        group: child.id().map(|pid| -(pid as i32)),
-        terminating: false,
-      }
-    }
-    #[cfg(not(unix))]
-    {
-      let _ = child;
-      // Windows has no numeric group for this guard to retain: ChildGuard
-      // keeps the wrapped child and its job object until the outcome decides
-      // whether an explicit tree kill is owed.
-      Self {}
-    }
-  }
-
-  /// SIGTERM the whole group, once.
-  ///
-  /// `true` means the signal went out and a SIGKILL is still owed; `false` means
-  /// there is no group to signal, or the request was already made.
-  pub(crate) fn terminate(&mut self) -> bool {
-    #[cfg(unix)]
-    if let Some(group) = self.group
-      && !self.terminating
-    {
-      self.terminating = true;
-      // SAFETY: kill(2) with a negative pid addresses a process group and
-      // touches no memory of ours.
-      unsafe {
-        libc::kill(group, libc::SIGTERM);
-      }
-      return true;
-    }
-    false
-  }
-
-  /// SIGKILL the whole group, once.
-  pub(crate) fn kill(&mut self) {
-    #[cfg(unix)]
-    if let Some(group) = self.group.take() {
-      // SAFETY: kill(2) with a negative pid addresses a process group and
-      // touches no memory of ours.
-      unsafe {
-        libc::kill(group, libc::SIGKILL);
-      }
-    }
-    #[cfg(unix)]
-    {
-      self.terminating = false;
-    }
-  }
-
-  /// Let the group outlive the request: the command exited by itself, or the job
-  /// it belonged to is settled and must not be signalled again.
-  pub(crate) fn disarm(&mut self) {
-    #[cfg(unix)]
-    {
-      self.group = None;
-      self.terminating = false;
-    }
-  }
-}
-
-#[cfg(unix)]
-impl Drop for Tree {
-  fn drop(&mut self) {
-    self.kill();
-  }
-}
-
-/// Make the child the root of a process tree a stop can signal as a whole.
-///
-/// The wrappers do the platform work: `ProcessGroup::leader` starts the child in a
-/// new group of its own (`setpgid` before exec, so its pid is the group id), and on
-/// Windows the job object owns every process the child starts, so ending the child
-/// ends the tree instead of only the leader.
-#[cfg(unix)]
-fn configure_tree(command: &mut CommandWrap, has_bridge: bool) {
-  if has_bridge {
-    command.wrap(ProcessSession);
-  } else {
-    command.wrap(ProcessGroup::leader());
-  }
-}
-
-#[cfg(windows)]
-fn configure_tree(command: &mut CommandWrap, _has_bridge: bool) {
-  // The job object replaces the old `CREATE_NEW_PROCESS_GROUP` flag and gives
-  // explicit stops one tree-wide `start_kill`. KillOnDrop is deliberately absent:
-  // ChildGuard owns that decision, so closing a naturally finished leader does
-  // not kill descendants through JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
-  command.wrap(JobObject);
-}
-
-#[cfg(not(any(unix, windows)))]
-fn configure_tree(_command: &mut CommandWrap, _has_bridge: bool) {}
-
-fn shell_flag(shell: ShellKind) -> &'static str {
+fn shell_args(process: &mut tokio::process::Command, shell: ShellKind, command: &str) {
+  #[cfg(windows)]
   match shell {
+    ShellKind::Cmd => {
+      // cmd is not a CRT argv parser. /S strips only these outer quotes and
+      // leaves the command's own quoting and redirections for cmd to parse.
+      process
+        .args(["/D", "/S", "/C"])
+        .raw_arg(format!("\"{command}\""));
+      return;
+    }
+    ShellKind::Pwsh => {
+      process.args(["-NoProfile", "-NonInteractive"]);
+    }
+    _ => {}
+  }
+  let flag = match shell {
     ShellKind::Bash | ShellKind::Sh | ShellKind::Zsh | ShellKind::Fish => "-c",
     ShellKind::Pwsh => "-Command",
     ShellKind::Cmd => "/C",
-  }
+  };
+  process.args([flag, command]);
 }
 
 /// The environment a command inherits: the documented basics only, read from the
@@ -1473,7 +1418,22 @@ fn resolve_one(shell: ShellKind, configured: Option<&str>) -> Option<PathBuf> {
     None => default_path(shell),
   };
   match candidate {
-    Some(path) if executable(&path) => Some(path),
+    Some(path) if executable(&path) => {
+      #[cfg(windows)]
+      if shell == ShellKind::Cmd && path.as_os_str().as_encoded_bytes().contains(&b'/') {
+        // CreateProcess accepts forward slashes in the executable path, but
+        // cmd scans its raw command line for switches, including argv[0].
+        return std::path::absolute(&path)
+          .inspect_err(|error| {
+            eprintln!(
+              "weaved: cannot normalize cmd shell path {}: {error}",
+              path.display()
+            );
+          })
+          .ok();
+      }
+      Some(path)
+    }
     Some(path) => {
       eprintln!(
         "weaved: {} shell is not executable at {}; advertising it as unavailable",
@@ -1521,6 +1481,7 @@ fn default_path(_shell: ShellKind) -> Option<PathBuf> {
 fn search_path(name: &str) -> Option<PathBuf> {
   let path = std::env::var_os("PATH")?;
   std::env::split_paths(&path)
+    .filter(|dir| dir.is_absolute())
     .map(|dir| dir.join(name))
     .find(|candidate| executable(candidate))
 }

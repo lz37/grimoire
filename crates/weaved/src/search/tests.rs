@@ -347,6 +347,30 @@ fn grep_include_narrows_the_files_it_reads() {
 }
 
 #[test]
+fn grep_filters_basename_and_braces_before_counting() {
+  let root = tree("search-include-extensions");
+  for file in ["first.ts", "src/a.js", "src/deep/b.jsx", "other.tsx"] {
+    write(root.join(file), "selected\n");
+  }
+  let mut params = grep_params(&root, "selected");
+  for (pattern, expected) in [
+    ("*.ts", vec!["first.ts"]),
+    ("*.{js,jsx}", vec!["src/a.js", "src/deep/b.jsx"]),
+    ("*.none", vec![]),
+  ] {
+    params.include = Some(pattern.into());
+    let result = run_grep(&params).expect("valid include");
+    let files: Vec<_> = grep_paths(&root, &result)
+      .into_iter()
+      .map(|row| row.0)
+      .collect();
+    assert_eq!(files, expected);
+  }
+  params.include = Some("!*.js".into());
+  assert_bad_frame(&run_grep(&params).expect_err("negative include"), "include");
+}
+
+#[test]
 fn grep_reads_one_named_file_even_when_it_is_hidden() {
   let root = tree("search-grep-single");
   let file = root.join(".hidden/h.rs");

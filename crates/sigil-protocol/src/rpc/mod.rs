@@ -113,6 +113,7 @@ pub mod result;
 pub mod search;
 pub mod shared;
 pub mod shell;
+pub mod transfer;
 pub mod workspace;
 
 #[cfg(test)]

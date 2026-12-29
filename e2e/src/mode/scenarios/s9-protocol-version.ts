@@ -44,7 +44,7 @@ export const s9ProtocolVersion: Scenario = {
         return { outcome: 'unparsed', raw: line, stderr: result.stderr }
       }
     }
-    return { accepted: await probe('4'), rejected: await probe('3') }
+    return { accepted: await probe('5'), rejected: await probe('4') }
   },
   async check({ during, logDir }) {
     const accepted = outcomeOf(during?.accepted)
@@ -54,15 +54,15 @@ export const s9ProtocolVersion: Scenario = {
     const checks: Check[] = [
       [
         accepted.outcome === 'accepted' && accepted.frame === 'challenge',
-        `protocol "4" is admitted (plugin answers ${accepted.frame ?? accepted.outcome})`,
+        `protocol "5" is admitted (plugin answers ${accepted.frame ?? accepted.outcome})`,
       ],
       [
         rejected.outcome === 'closed' && rejected.code === 4002,
-        `protocol "3" is closed 4002: ${JSON.stringify(rejected)}`,
+        `protocol "4" is closed 4002: ${JSON.stringify(rejected)}`,
       ],
       [
-        sent.includes('hello sent (protocol 4)') && sent.includes('authenticated'),
-        'weaved itself speaks protocol 4 and completes the handshake',
+        sent.includes('hello sent (protocol 5)') && sent.includes('authenticated'),
+        'weaved itself speaks protocol 5 and completes the handshake',
       ],
     ]
     return checks

@@ -84,6 +84,10 @@ cwd = "repos/proj"
 direnv = true
 direnv_bin = "/usr/bin/direnv"
 direnv_timeout_ms = 30000
+# Or choose mise instead; enabling both is a configuration error.
+# mise = true
+# mise_bin = "/usr/local/bin/mise"
+# mise_timeout_ms = 30000
 
 [shells]
 bash = "/bin/bash"
@@ -95,7 +99,7 @@ default_workdir = "/home/dev/proj"
 - `[shells] default_workdir` is an optional absolute directory a node uses when `shell.workdir` or `glob.path`/`grep.path` is omitted. It must name an existing directory; an explicitly configured `/` is allowed, while an invalid configured value or non-directory fails without fallback. If it is absent, a node resolves the executing user's effective HOME or system user directory, then a trusted non-root startup directory; it never reads the dsh host's HOME and never automatically falls back to `/`. When no valid directory exists, the caller must pass a workdir/path explicitly.
 - `global_shell` is the execution policy for `shell`: when it is `false` (the default), the resolved `workdir` must lie inside an open workspace, including when `workdir` was omitted and resolved by the node. A node that allows global shells sets it to `true`.
 - `[shells]` declares the families this node can run and their absolute paths, plus the optional `default_workdir`. A family that is missing or not executable is advertised as unavailable rather than replaced.
-- `[environment]` controls direnv for the node: whether it runs when a workspace opens, which binary to use, and its budget.
+- `[environment]` selects at most one project-environment source for the node: `native` (the default, nothing resolved), `direnv`, or `mise`. Setting both `direnv = true` and `mise = true` is a configuration error. `direnv_bin`/`direnv_timeout_ms` and `mise_bin`/`mise_timeout_ms` choose the optional absolute executable (searched on `PATH` when absent) and its 1–300000 ms budget (default `30000`). A native Windows node uses `mise` when enabled; Linux nodes support `direnv` and `mise`. The selected manager must export through its own trusted path; untrusted project configuration fails the workspace open with a diagnostic, and the node never trusts, authorizes, or installs tools on the caller's behalf. Applied variables and deletions go to later shell, LSP, MCP, and command-bridge children; environment values are never logged or returned. See [Workspaces](workspaces.md#ws_open).
 - `[mcp] idle_ms` applies only to workspace `.mcp.json` servers: it is how long an unused server may stay running before the node reclaims it, defaults to `900000`, and `0` never reclaims.
 - `[mcp.servers.<name>]` declares a node-resident MCP server. For stdio, use a non-empty `command` with optional `type = "stdio"`, `args`, `env` and `cwd`. Environment values expand `${VAR}` at start; a relative `cwd` resolves from the `weaved.toml` directory. For network endpoints, set `type = "http"` or `type = "sse"` and an absolute `url` instead; see `docs/workspaces.md` for header and transport rules. `enabled` defaults to `true`.
 - Node servers start with weaved and have no idle TTL. Changes to `[mcp.servers]` in the loaded `weaved.toml` are reported without opening a workspace or restarting anything. Check `mcp_ls` on `node:<node>`, then apply only the intended change with `mcp_reload` on the same target and server. Other settings are not hot-reloaded by this mechanism.
@@ -212,7 +216,7 @@ node identity and stored results, so the controller must trust the new key again
 - One weaved process binds one node identity. A reconnect with the same `node_id` replaces the old connection.
 - A different `node_id` that claims an alias still held by a live node is refused as `name_conflict` (close code `4007`).
 - Heartbeat: a ping every 20 seconds; 45 seconds without a pong marks the node offline, and requests still in flight fail with `node_offline`.
-- A version mismatch closes the connection with `version_mismatch` and is never retried automatically. The current wire version is `"4"`: a `"3"` host or node is refused at the handshake. Upgrade `weaved` and the host plugin together; mixed protocol versions are not supported.
+- A version mismatch closes the connection with `version_mismatch` and is never retried automatically. The current wire version is `"5"`: a `"4"` host or node is refused at the handshake. Protocol 5 requires the workspace environment-source and link-owned shell handoff fields. Upgrade `weaved` and the host plugin together; mixed protocol versions are not supported.
 - A node restart drops its workspaces, language servers, MCP servers, and jobs. Workspace names must be reopened, and old job ids answer `gone`.
 
 ## Devcontainers
@@ -226,7 +230,7 @@ A devcontainer is a provisioning layer, not a weaved backend: weaved is installe
 
 ## Platform boundaries
 
-- **Windows**: `job_kill` group ownership is not fully corrected, and real Windows acceptance is outstanding. `shell` and file calls work.
+- **Windows**: a native Windows node decides its own path rules (drive-letter absolute and drive-relative forms, UNC/device-path boundaries, reserved names, case, long paths, links, and replacement; unsupported forms are rejected explicitly, never guessed by the Linux controller), uses native process-tree supervision, one-shot `cmd`, and `pwsh` with foreground state retained across calls on supporting nodes. `targetcall` uses a native named pipe with the same caller ownership and revocation rules, and `transfer` uses the same bounded data path as other nodes. `.git` metadata, links/junctions, and case-insensitive collisions follow the target filesystem's rules and are reported rather than silently renamed. Windows is a node platform, not a supported Code Mode host: Code Mode still requires a Linux dsh host with bubblewrap. WSL is never substituted for a Windows shell or a Linux node.
 - **macOS**: no confinement layer remains; the platform-specific implementation was removed with the rest.
 - **Android / iOS**: `agents_root` is platform-defined. Without a writable filesystem the node tier does not exist, and callers see no `agents_root` rather than an error.
 

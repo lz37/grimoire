@@ -48,6 +48,7 @@ impl Fixture {
     request.agent = Some(agent.to_string());
     start(
       Invocation {
+        handoff: None,
         task: StreamTask {
           request,
           out: mpsc::channel(4).0,

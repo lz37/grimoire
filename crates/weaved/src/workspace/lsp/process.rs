@@ -19,19 +19,19 @@
 //! from any thread without a runtime ([`Process::kill`]), so a dropped handle can
 //! always end the tree even while the session's own thread is blocked on the wire.
 
-use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(windows))]
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Mutex, MutexGuard};
 
 use futures_util::io::{AsyncRead, AsyncWrite};
-#[cfg(windows)]
-use process_wrap::tokio::JobObject;
-#[cfg(unix)]
-use process_wrap::tokio::ProcessGroup;
-use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+use crate::process::configure_service;
+use crate::workspace::Environment;
 
 /// A started child, killable from any thread and reaped by whoever takes it.
 #[derive(Debug)]
@@ -80,7 +80,8 @@ impl Drop for Process {
 /// A bare name is a `PATH` lookup, exactly as a shell would do it; anything with
 /// a separator is a file, and a relative one is below the workspace root. Nothing
 /// is ever resolved through a shell, and nothing is downloaded.
-pub(crate) fn program(command: &str, root: &Path) -> PathBuf {
+#[cfg(not(windows))]
+fn program(command: &str, root: &Path) -> PathBuf {
   let named = Path::new(command);
   if named.is_absolute() {
     return named.to_path_buf();
@@ -108,22 +109,25 @@ pub(crate) fn start(
   command: &str,
   args: &[String],
   root: &Path,
-  environment: &BTreeMap<String, String>,
+  environment: &Environment,
 ) -> io::Result<ProcessPipes> {
+  #[cfg(windows)]
+  let program = crate::process::windows_program(command, root)?;
+  #[cfg(not(windows))]
   let program = program(command, root);
-  let mut wrap = CommandWrap::with_new(&program, |spawned| {
+  let mut wrap = CommandWrap::with_new(program.as_os_str(), |spawned| {
     spawned
       .args(args)
       .current_dir(root)
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
       .stderr(Stdio::null());
-    for (key, value) in environment {
-      spawned.env(key, value);
+    for key in &environment.unset {
+      spawned.env_remove(key);
     }
+    spawned.envs(&environment.env);
   });
-  configure_tree(&mut wrap);
-  wrap.wrap(KillOnDrop);
+  configure_service(&mut wrap);
   let mut child = wrap.spawn().map_err(|error| {
     io::Error::new(
       error.kind(),
@@ -143,27 +147,7 @@ pub(crate) fn start(
   ))
 }
 
-/// Make the child the leader of a new process group, so its subtree can be ended
-/// with one signal.
-#[cfg(unix)]
-fn configure_tree(wrap: &mut CommandWrap) {
-  wrap.wrap(ProcessGroup::leader());
-}
-
-/// Give the child its own Job Object, which owns its whole subtree: terminating the
-/// job ends everything the language server started.
-///
-/// No creation flags are added on top: the job's own ones are what make the job
-/// assignable, and nothing here needs the daemon's Ctrl-C kept out of the child.
-#[cfg(windows)]
-fn configure_tree(wrap: &mut CommandWrap) {
-  wrap.wrap(JobObject);
-}
-
-#[cfg(not(any(unix, windows)))]
-fn configure_tree(_wrap: &mut CommandWrap) {}
-
-#[cfg(test)]
+#[cfg(all(unix, test))]
 mod tests {
   use super::*;
 
@@ -190,7 +174,6 @@ mod tests {
 
   /// A child that ignores its stdin must still die when the guard ends it, and its
   /// reaping must not hang.
-  #[cfg(unix)]
   #[test]
   fn a_killed_child_is_reapable_and_leaves_nothing_behind() {
     let dir = crate::test_support::temp_dir("lsp-process");
@@ -202,7 +185,7 @@ mod tests {
       .expect("a runtime to start and reap the child in");
     runtime.block_on(async {
       let (process, _stdin, _stdout) =
-        start("sleep", &["30".to_string()], &dir, &BTreeMap::new()).expect("start sleep");
+        start("sleep", &["30".to_string()], &dir, &Environment::default()).expect("start sleep");
       process.kill();
       let mut child = process.take().expect("the child is still owned here");
       // A group that already died reports an error from `start_kill`; asking

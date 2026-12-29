@@ -31,6 +31,7 @@ macro_rules! classes {
             CommandReply,
             CommandRevoke,
             ShellRelease,
+            Transfer,
             Inline(InlineMethod),
             Stream(StreamMethod),
         }
@@ -42,7 +43,8 @@ macro_rules! classes {
                 match method {
                     Method::CommandReply => Class::CommandReply,
                     Method::CommandRevoke => Class::CommandRevoke,
-                    Method::ShellRelease => Class::ShellRelease,
+                    Method::ShellRelease | Method::ShellHandoff => Class::ShellRelease,
+                    Method::TransferSource | Method::TransferDestination | Method::TransferAbort => Class::Transfer,
                     $(Method::$inline => Class::Inline(InlineMethod::$inline),)*
                     $(Method::$stream => Class::Stream(StreamMethod::$stream),)*
                 }
@@ -54,7 +56,7 @@ macro_rules! classes {
 classes! {
     inline {
         NodePing,
-        FsStat, FsList, FsRead, FsWrite, FsEdit, FsDelete, FsDeleteGuarded,
+        FsStat, FsList, FsRead, FsWrite, FsEdit, FsApplyPatch, FsDelete, FsDeleteGuarded,
         JobList, JobGet, JobKill,
         ResultRead, ResultList, ResultRelease,
         WorkspaceOpen, WorkspaceReload, WorkspaceStatus, WorkspaceIdentity, WorkspaceList

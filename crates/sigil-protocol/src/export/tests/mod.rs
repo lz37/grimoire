@@ -19,8 +19,9 @@ use crate::rpc::command::{
 };
 use crate::rpc::fs::{
   DeleteFailure, DeleteGuard, DeletedEntry, DeletedKind, EntryKind, FsDeleteParams, FsDeleteResult,
-  FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsImageTransform, FsReadParams,
-  FsReadResult, FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, ImageMediaType,
+  FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsImageTransform, FsPatchParams,
+  FsReadParams, FsReadResult, FsStatParams, FsStatResult, FsWriteParams, FsWriteResult,
+  ImageMediaType, PatchApplied, PatchFailure, PatchOperation, PatchReport, PatchTarget,
   Precondition, ReadResolution, WriteOperation,
 };
 use crate::rpc::job::{
@@ -52,8 +53,8 @@ use crate::rpc::search::{
 };
 use crate::rpc::shared::{ProgramData, ProgramStatus, ReadPage};
 use crate::rpc::shell::{
-  ShellKind, ShellReleaseParams, ShellRunParams, ShellRunResult, ShellStartParams,
-  ShellStartResult, ShellState, ShellTail,
+  ShellHandoffParams, ShellKind, ShellReleaseParams, ShellRunParams, ShellRunResult,
+  ShellStartParams, ShellStartResult, ShellState, ShellTail,
 };
 use crate::rpc::workspace::{
   RequestBinding, WorkspaceCloseParams, WorkspaceIdentityResult, WorkspaceInfo, WorkspaceLifecycle,
@@ -76,6 +77,7 @@ mod fields;
 mod frames;
 mod output;
 mod table;
+mod transfer;
 
 use table::samples;
 
@@ -141,6 +143,7 @@ fn workspace_info() -> WorkspaceInfo {
       status: WorkspaceStatus::Stopped,
     }],
     environment: Some(WorkspaceEnvironment {
+      source: crate::rpc::workspace::EnvironmentSource::Direnv,
       direnv: true,
       status: EnvironmentStatus::Resolved,
     }),
@@ -210,6 +213,8 @@ const DEDICATED_TEST_DECLARATIONS: &[&str] = &[
   "LspProgressKind",
   "LspFileOperationKind",
   "ShellKind",
+  "PatchOperation",
+  "EnvironmentSource",
   "EnvironmentStatus",
   "WorkspaceStatus",
   "WorkspaceLifecycle",
@@ -217,6 +222,16 @@ const DEDICATED_TEST_DECLARATIONS: &[&str] = &[
   "ConfigChangeFamily",
   "ConfigChangeKind",
   "WorkspaceReleaseOutcome",
+  "TransferSide",
+  "TransferKind",
+  "TransferEntry",
+  "TransferSkip",
+  "TransferGitignore",
+  "TransferSourceAction",
+  "TransferSourceResult",
+  "TransferDestinationAction",
+  "TransferDestinationResult",
+  "TransferAbortResult",
   "JobStatus",
   "JobKillOutcome",
   "JobWaitMode",

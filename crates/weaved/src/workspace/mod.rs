@@ -54,13 +54,13 @@
 //! leases through the same path and admits the close of a workspace left with no
 //! holders in the same lock section.
 
+mod attunement;
 pub mod close;
 mod config_watch;
-pub mod environment;
 mod identity;
 pub mod lsp;
 pub mod mcp;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod shell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -70,7 +70,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use std::time::Duration;
 
 use serde_json::{Value, json};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) use shell::{ShellSource, ShellTarget, stale_shell_turn};
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::frame::Request;
@@ -83,8 +83,8 @@ use sigil_protocol::rpc::workspace::{
 };
 use tokio::sync::watch;
 
+pub use self::attunement::Environment;
 pub use self::close::{CloseJob, close, release};
-pub use self::environment::Environment;
 #[cfg(test)]
 pub use self::identity::REASON_DIRECTORY_CHANGED;
 pub use self::lsp::{LspRuntime, LspServer};
@@ -93,6 +93,7 @@ pub use self::mcp::{
   IdleStop, McpCloseReport, McpRuntime, McpScope, McpServer, McpWorkspace, NODE_SCOPE_NAME,
 };
 use crate::config::EnvironmentConfig;
+pub use crate::config::EnvironmentSource;
 use crate::fs::path;
 
 /// Observe a directory's physical identity and static Git remote without a
@@ -399,7 +400,7 @@ struct Workspace {
   mcp: Vec<McpServer>,
   /// Environment every child started here inherits.
   environment: Arc<Environment>,
-  #[cfg(target_os = "linux")]
+  #[cfg(any(target_os = "linux", windows))]
   shell_epochs: shell::ShellEpochs,
   /// Whether this registration accepts work, and who holds it.
   state: WorkspaceState,
@@ -428,6 +429,7 @@ impl Workspace {
       mcp: self.mcp.iter().map(McpServer::service).collect(),
       environment: Some(sigil_protocol::rpc::workspace::WorkspaceEnvironment {
         direnv: self.environment.direnv,
+        source: self.environment.source,
         status: self.environment.status,
       }),
     }
@@ -650,7 +652,7 @@ impl Registry {
       lsp: services.lsp,
       mcp: services.mcp,
       environment: Arc::new(environment),
-      #[cfg(target_os = "linux")]
+      #[cfg(any(target_os = "linux", windows))]
       shell_epochs: shell::ShellEpochs::default(),
       state: WorkspaceState::Open {
         holders: BTreeSet::from([agent.to_string()]),
@@ -663,6 +665,7 @@ impl Registry {
         Some(&name),
         workspace.registration,
         workspace.path.join(".mcp.json"),
+        workspace.environment.source,
       );
     }
     guard.insert(name, workspace);
@@ -872,7 +875,7 @@ impl Registry {
     name: &str,
     closers: &mut BTreeMap<(String, u64), Arc<CloseJob>>,
   ) -> CloseAdmission {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     workspace.shell_epochs.close();
     if let Some(watches) = self.watches.get() {
       watches.remove(name, &workspace.path);
@@ -977,12 +980,12 @@ impl Registry {
     }
     workspace.lsp = services.lsp;
     workspace.mcp = services.mcp;
-    let environment_changed = *workspace.environment != environment;
-    #[cfg(target_os = "linux")]
+    let environment_changed = !workspace.environment.same_effective(&environment);
+    #[cfg(any(target_os = "linux", windows))]
     workspace.shell_epochs.reload(environment_changed);
-    if environment_changed {
-      workspace.environment = Arc::new(environment);
-    }
+    // A same-export reload still installs the record so its source, status and
+    // config-file fingerprint advance without retiring a live shell.
+    workspace.environment = Arc::new(environment);
     // A reload is a new generation: the processes started from the previous
     // configuration belong to an identity that no longer describes the
     // workspace, so a later stop of the old one cannot end the new one's.
@@ -995,6 +998,7 @@ impl Registry {
         Some(&params.name),
         workspace.registration,
         workspace.path.join(".mcp.json"),
+        workspace.environment.source,
       );
     }
     Ok(Registration {
@@ -1220,7 +1224,10 @@ impl Registry {
     let guard = self.read();
     guard
       .iter()
-      .filter(|(_, workspace)| path::contains(Path::new(&workspace.display), candidate))
+      .filter(|(_, workspace)| {
+        matches!(workspace.state, WorkspaceState::Open { .. })
+          && path::contains(Path::new(&workspace.display), candidate)
+      })
       .max_by_key(|(_, workspace)| workspace.path.components().count())
       .map(|(name, workspace)| (name.clone(), workspace.environment.as_ref().clone()))
   }

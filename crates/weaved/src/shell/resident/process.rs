@@ -17,7 +17,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::pipe;
 use tokio::process::Child;
 
-use super::supervisor;
+use super::{CommandChannel, Environment, MageHand, Reply, supervisor};
 
 pub(super) const CONTROL_FD: RawFd = 3;
 pub(super) const SHELL_INPUT_FD: RawFd = 4;
@@ -34,14 +34,14 @@ pub(super) struct Process {
   input: pipe::Sender,
   output: pipe::Receiver,
   pidfd: AsyncFd<OwnedFd>,
-  pub(super) pid: libc::pid_t,
+  pid: libc::pid_t,
 }
 
 impl Process {
   pub(super) async fn start(
     program: &Path,
     workdir: &Path,
-    environment: &BTreeMap<String, String>,
+    environment: &Environment,
   ) -> io::Result<Self> {
     let (control, child_control) = StdUnixStream::pair()?;
     control.set_nonblocking(true)?;
@@ -81,10 +81,12 @@ impl Process {
     env.extend(
       base
         .iter()
+        .filter(|(key, _)| !environment.is_unset(key))
         .map(|(key, value)| (key.as_str(), value.as_str())),
     );
     env.extend(
       environment
+        .env
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str())),
     );
@@ -111,11 +113,15 @@ impl Process {
     })
   }
 
+  pub(super) fn activate(&self, bridge: MageHand) -> CommandChannel {
+    bridge.activate_session(self.pid)
+  }
+
   /// Ask Bash to evaluate one complete string. Output is tied to this call's
   /// pipe descriptors, not parsed for prompts, completion markers, or cwd.
   pub(super) async fn evaluate(
     &mut self,
-    outputs: &Outputs,
+    outputs: &mut Outputs,
     workdir: Option<&Path>,
     injection: Option<&Injection>,
     code: &str,
@@ -154,7 +160,7 @@ impl Process {
       .into_iter()
       .fold(0, |acc, digit| acc * 10 + i32::from(digit - b'0'));
     match kind {
-      b'E' if code <= 255 => Ok(Some(Reply::Exit(code))),
+      b'E' if code <= 255 => Ok(Some(Reply::Exit(ExitStatus::from_raw(code << 8)))),
       b'D' => Ok(Some(Reply::DirectoryFailed)),
       _ => Err(io::Error::other("invalid Bash completion frame")),
     }
@@ -202,11 +208,6 @@ impl Process {
   }
 }
 
-pub(super) enum Reply {
-  Exit(i32),
-  DirectoryFailed,
-}
-
 fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
   // SAFETY: the caller owns fd until fcntl has obtained an independent copy.
   let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, SHELL_OUTPUT_FD + 1) };
@@ -223,17 +224,19 @@ pub(super) struct Outputs {
   dir: PathBuf,
   out: PathBuf,
   err: PathBuf,
+  _keep: Option<[pipe::Sender; 2]>,
 }
 
 impl Outputs {
-  pub(super) fn new() -> io::Result<Self> {
+  pub(super) fn open() -> io::Result<(Self, [pipe::Receiver; 2])> {
     let dir = std::path::absolute(std::env::temp_dir())?
       .join(format!("weaved-shell-{}", uuid::Uuid::new_v4()));
     DirBuilder::new().mode(0o700).create(&dir)?;
-    let outputs = Self {
+    let mut outputs = Self {
       out: dir.join("out"),
       err: dir.join("err"),
       dir,
+      _keep: None,
     };
     for path in [&outputs.out, &outputs.err] {
       let name = CString::new(path.as_os_str().as_bytes())?;
@@ -242,15 +245,12 @@ impl Outputs {
         return Err(io::Error::last_os_error());
       }
     }
-    Ok(outputs)
-  }
-
-  pub(super) fn open(&self) -> io::Result<([pipe::Receiver; 2], [pipe::Sender; 2])> {
-    let out = pipe::OpenOptions::new().open_receiver(&self.out)?;
-    let err = pipe::OpenOptions::new().open_receiver(&self.err)?;
-    let out_keep = pipe::OpenOptions::new().open_sender(&self.out)?;
-    let err_keep = pipe::OpenOptions::new().open_sender(&self.err)?;
-    Ok(([out, err], [out_keep, err_keep]))
+    let out = pipe::OpenOptions::new().open_receiver(&outputs.out)?;
+    let err = pipe::OpenOptions::new().open_receiver(&outputs.err)?;
+    let out_keep = pipe::OpenOptions::new().open_sender(&outputs.out)?;
+    let err_keep = pipe::OpenOptions::new().open_sender(&outputs.err)?;
+    outputs._keep = Some([out_keep, err_keep]);
+    Ok((outputs, [out, err]))
   }
 }
 

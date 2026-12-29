@@ -257,6 +257,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     if (alias === undefined) return undefined
     const link: ShellLink = {
       generation,
+      lifetime: new AbortController().signal,
       supports: (capability) => capability === CAPABILITY_SHELL_RESULT_RECOVERY,
       request: (method, params, { agent, binding, deadlineMs, signal }) =>
         rpc.request(alias, method, params, { agent, binding, deadlineMs, signal }),

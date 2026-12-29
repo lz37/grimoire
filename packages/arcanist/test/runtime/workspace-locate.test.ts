@@ -22,7 +22,7 @@ function workspaceInfo(node: string, name = 'repo'): WorkspaceInfo {
     holder_count: 1,
     lsp: [],
     mcp: [],
-    environment: { direnv: false, status: 'skipped' },
+    environment: { source: 'native', direnv: false, status: 'skipped' },
   }
 }
 

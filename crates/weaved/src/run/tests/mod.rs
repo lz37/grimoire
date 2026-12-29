@@ -55,6 +55,8 @@ mod reclaim;
 mod requests;
 mod search;
 mod shell;
+#[cfg(any(target_os = "linux", windows))]
+mod transfer;
 mod workspace;
 
 /// The public half is derived from the fixed test secret, so no test depends

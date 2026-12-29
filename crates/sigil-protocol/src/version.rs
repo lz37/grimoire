@@ -15,7 +15,12 @@
 /// without the advertisement, `shell.run` retains its original one-shot shape.
 /// The additive `shell_result_recovery` capability opts into foreground result
 /// submissions; older peers continue to send and receive the original shapes.
-pub const PROTOCOL_VERSION: &str = "4";
+/// File transfer is an opt-in `transfer` capability: both nodes must advertise
+/// it before the controller sends any of its RPC methods. Existing frames,
+/// handshake fields and limits are unchanged.
+/// Version `5` requires the workspace environment source and the link-owned
+/// shell handoff protocol. A v4 peer cannot honour those ownership transitions.
+pub const PROTOCOL_VERSION: &str = "5";
 
 /// Exact WebSocket path served by the dsh plugin.
 pub const SIGIL_WS_PATH: &str = "/sigil";
@@ -98,7 +103,8 @@ mod tests {
 
   #[test]
   fn only_the_current_version_is_compatible() {
-    assert!(is_compatible_version("4"));
+    assert!(is_compatible_version("5"));
+    assert!(!is_compatible_version("4"));
     assert!(!is_compatible_version("3"));
     assert!(!is_compatible_version("2"));
     assert!(!is_compatible_version("1"));
@@ -109,7 +115,7 @@ mod tests {
   #[test]
   fn endpoint_and_heartbeat_are_frozen() {
     assert_eq!(SIGIL_WS_PATH, "/sigil");
-    assert_eq!(PROTOCOL_VERSION, "4");
+    assert_eq!(PROTOCOL_VERSION, "5");
     assert_eq!(HEARTBEAT_PING_INTERVAL_MS, 20_000);
     assert_eq!(HEARTBEAT_PONG_TIMEOUT_MS, 45_000);
     const { assert!(HEARTBEAT_PONG_TIMEOUT_MS > HEARTBEAT_PING_INTERVAL_MS) }

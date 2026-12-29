@@ -22,7 +22,7 @@ describe('Bindings.list', () => {
             status: 'running',
             lsp: [],
             mcp: [],
-            environment: { direnv: false, status: 'skipped' },
+            environment: { source: 'native', direnv: false, status: 'skipped' },
           })),
         }
       }) as unknown as RpcPort['request'],

@@ -424,6 +424,8 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "ShellRunParams",
       ShellRunParams {
+        handoff: false,
+        description: None,
         // Omitted: the node picks the default for its own OS.
         shell: None,
         command: "pnpm build".to_string(),
@@ -480,6 +482,84 @@ pub(super) fn samples() -> Vec<Sample> {
       ShellState {
         workdir: "/home/dev/proj".to_string(),
         reset: Some("workspace environment changed".to_string()),
+      },
+    ),
+    sample(
+      "ShellHandoffParams",
+      ShellHandoffParams {
+        request: REQUEST_ID.to_owned(),
+      },
+    ),
+    sample(
+      "FsPatchParams",
+      FsPatchParams {
+        input: "*** Begin Patch\n*** Add File: a\n+one\n*** End Patch".into(),
+        workspace: Some("ws".into()),
+      },
+    ),
+    sample(
+      "PatchTarget",
+      PatchTarget {
+        operation: PatchOperation::Add,
+        path: "a".into(),
+        from: None,
+      },
+    ),
+    sample(
+      "PatchApplied",
+      PatchApplied {
+        operation: PatchOperation::Move,
+        path: "b".into(),
+        from: Some("a".into()),
+        version: Some("v".into()),
+      },
+    ),
+    sample(
+      "PatchFailure",
+      PatchFailure {
+        operation: PatchOperation::Delete,
+        path: "a".into(),
+        from: None,
+        error: crate::error::ProtocolError::new(
+          crate::error::ErrorCode::PreconditionFailed,
+          "changed",
+        ),
+      },
+    ),
+    sample(
+      "PatchReport",
+      PatchReport {
+        applied: Vec::new(),
+        failed: None,
+        unattempted: Vec::new(),
+      },
+    ),
+    sample(
+      "TransferChunk",
+      TransferChunk {
+        offset: 65536,
+        base64: "AAH/".to_owned(),
+      },
+    ),
+    sample(
+      "TransferSourceParams",
+      TransferSourceParams {
+        transfer_id: REQUEST_ID.to_owned(),
+        action: TransferSourceAction::Next,
+      },
+    ),
+    sample(
+      "TransferDestinationParams",
+      TransferDestinationParams {
+        transfer_id: REQUEST_ID.to_owned(),
+        action: TransferDestinationAction::Publish,
+      },
+    ),
+    sample(
+      "TransferAbortParams",
+      TransferAbortParams {
+        transfer_id: REQUEST_ID.to_owned(),
+        side: TransferSide::Destination,
       },
     ),
     sample(
@@ -708,6 +788,7 @@ pub(super) fn samples() -> Vec<Sample> {
     sample(
       "WorkspaceEnvironment",
       WorkspaceEnvironment {
+        source: crate::rpc::workspace::EnvironmentSource::Direnv,
         direnv: true,
         status: EnvironmentStatus::Resolved,
       },

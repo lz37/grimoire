@@ -326,6 +326,8 @@ fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
   }
   assert_omitted!(
     ShellRunParams {
+      handoff: false,
+      description: None,
       shell: None,
       command: "true".to_string(),
       workdir: None,
@@ -646,6 +648,8 @@ fn program_and_binding_fields_are_optional_and_omitted_when_absent() {
   );
 
   let opted = to_json(ShellRunParams {
+    handoff: false,
+    description: None,
     shell: None,
     command: "true".to_string(),
     workdir: Some("/work".to_string()),

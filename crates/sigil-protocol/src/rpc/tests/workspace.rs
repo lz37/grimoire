@@ -104,6 +104,7 @@ fn workspace_payloads_report_services_and_states() {
       status: WorkspaceStatus::Stopped,
     }],
     environment: Some(WorkspaceEnvironment {
+      source: crate::rpc::workspace::EnvironmentSource::Native,
       direnv: false,
       status: EnvironmentStatus::Skipped,
     }),
@@ -119,7 +120,7 @@ fn workspace_payloads_report_services_and_states() {
         "registration": "6d2c9f7a-0e91-4f77-9a54-6b6f3d3a2c11:1",
         "lsp": [{ "server": "rust-analyzer", "status": "running" }],
         "mcp": [{ "server": "codegraph", "status": "stopped" }],
-        "environment": { "direnv": false, "status": "skipped" },
+        "environment": { "source": "native", "direnv": false, "status": "skipped" },
     })
   );
   assert_eq!(
@@ -137,7 +138,7 @@ fn workspace_payloads_report_services_and_states() {
             "registration": "6d2c9f7a-0e91-4f77-9a54-6b6f3d3a2c11:1",
             "lsp": [{ "server": "rust-analyzer", "status": "running" }],
             "mcp": [{ "server": "codegraph", "status": "stopped" }],
-            "environment": { "direnv": false, "status": "skipped" },
+            "environment": { "source": "native", "direnv": false, "status": "skipped" },
         }],
     })
   );
@@ -194,6 +195,8 @@ fn absent_workspace_keeps_the_m1_json_byte_for_byte() {
   );
   assert_eq!(
     serde_json::to_string(&ShellRunParams {
+      handoff: false,
+      description: None,
       shell: Some(ShellKind::Bash),
       command: "ls".to_string(),
       workdir: Some("/w".to_string()),
@@ -228,6 +231,8 @@ fn absent_workspace_keeps_the_m1_json_byte_for_byte() {
 fn a_named_workspace_makes_paths_and_workdir_relative() {
   assert_eq!(
     to_json(ShellRunParams {
+      handoff: false,
+      description: None,
       shell: Some(ShellKind::Bash),
       command: "pnpm build".to_string(),
       workdir: Some("src".to_string()),

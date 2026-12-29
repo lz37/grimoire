@@ -51,6 +51,14 @@ export function configChangesText(target: string, changes: unknown): string {
   for (const change of changes) {
     if (!isRecord(change)) continue
     const { family, kind, server } = change
+    if (family === 'environment' && target.startsWith('ws:')) {
+      lines.push(
+        kind === 'invalid'
+          ? 'environment: reload failed; previous configuration remains active.'
+          : 'environment: project configuration changed. Check workspace status before starting new work.',
+      )
+      continue
+    }
     if (family !== 'mcp' && !(family === 'lsp' && target.startsWith('ws:'))) continue
     if (kind === 'invalid') {
       lines.push(`${family}: invalid configuration; correct it before reloading.`)

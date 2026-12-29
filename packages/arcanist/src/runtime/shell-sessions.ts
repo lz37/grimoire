@@ -1,5 +1,6 @@
 import {
-  CAPABILITY_SHELL_SESSION,
+  CAPABILITY_SHELL_SESSION_BASH,
+  CAPABILITY_SHELL_SESSION_PWSH,
   describeError,
   isSigilError,
   METHOD_SHELL_RELEASE,
@@ -117,7 +118,7 @@ export class ShellInvocation {
   readonly #timeoutMs: number | undefined
   readonly #started = performance.now()
   readonly #resident: boolean
-  readonly #bash: boolean
+  readonly #persistentFamily: boolean
   readonly #fresh: boolean
   readonly #retained: boolean
   readonly #admittedReset: Reset | undefined
@@ -137,13 +138,16 @@ export class ShellInvocation {
     this.signal =
       owner === undefined ? call.signal : AbortSignal.any([call.signal, owner.stop.signal])
     const shell = optionalString(args, 'shell')
-    this.#bash = shell === undefined || shell === 'bash'
+    const bash = this.link?.supports(CAPABILITY_SHELL_SESSION_BASH) === true
+    const pwsh = this.link?.supports(CAPABILITY_SHELL_SESSION_PWSH) === true
+    this.#persistentFamily =
+      shell === undefined || (shell === 'bash' && bash) || (shell === 'pwsh' && pwsh)
     this.#workdir = optionalString(args, 'workdir')
     const foreground = optionalBoolean(args, 'run_in_background') !== true
     this.#timeoutMs = foreground ? requiredNumber(args, 'timeout') : undefined
     this.#fresh = foreground && optionalBoolean(args, 'fresh') === true
-    this.#resident = this.link?.supports(CAPABILITY_SHELL_SESSION) === true
-    this.#retained = foreground && !this.#fresh && this.#bash
+    this.#resident = bash || pwsh
+    this.#retained = foreground && !this.#fresh && this.#persistentFamily
     this.#admittedReset = this.#retained ? owner?.resets?.get(origin.target) : undefined
     this.check()
   }
@@ -273,7 +277,12 @@ export class ShellInvocation {
     if (this.#resident && this.#fresh) {
       return send(deadlineMs, { timeout_ms: remaining, fresh: true })
     }
-    if (owner === undefined || !this.#resident || !this.#bash || generation === undefined) {
+    if (
+      owner === undefined ||
+      !this.#resident ||
+      !this.#persistentFamily ||
+      generation === undefined
+    ) {
       const result = await send(
         deadlineMs,
         remaining === timeoutMs ? undefined : { timeout_ms: remaining },

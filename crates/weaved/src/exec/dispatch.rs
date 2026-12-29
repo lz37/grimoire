@@ -134,6 +134,23 @@ impl Backend for NodeBackend {
         result.path = model_path(model_root.as_deref(), result.path);
         Ok(result)
       })),
+      InlineMethod::FsApplyPatch => encode(
+        decode::<sigil_protocol::rpc::fs::FsPatchParams>(request).and_then(|params| {
+          let root = model_root(&self.workspaces, params.workspace.as_deref())?;
+          let ordered = fs::mutate::exclusive();
+          fs::patch::apply_patch_ordered(
+            &params.input,
+            root.as_deref(),
+            watch,
+            &ordered,
+            |path, content| {
+              let path = fs::path::display(path);
+              let workspace = associated(params.workspace.clone(), &self.workspaces, &path);
+              self.synced(workspace.as_deref(), &path, content, &ordered);
+            },
+          )
+        }),
+      ),
       InlineMethod::FsEdit => encode(decode::<FsEditParams>(request).and_then(|mut params| {
         let explicit = params.workspace.clone();
         params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
@@ -274,8 +291,14 @@ impl Backend for NodeBackend {
       return None;
     };
     match method {
-      StreamMethod::ShellRun => Some(shell::run(
-        shell::Invocation { task, link },
+      StreamMethod::ShellRun => Some(shell::handoff::run(
+        Arc::clone(&self.jobs),
+        Arc::clone(&self.notices),
+        shell::Invocation {
+          task,
+          link,
+          handoff: None,
+        },
         Arc::clone(&self.shells),
         Arc::clone(&self.workspaces),
         Arc::clone(&self.streams),
@@ -379,7 +402,11 @@ impl Backend for NodeBackend {
       // A background job is spawned and registered inside this short future;
       // its output is not part of this request, so no events are sent.
       StreamMethod::ShellStart => Some(shell::start_job(
-        shell::Invocation { task, link },
+        shell::Invocation {
+          task,
+          link,
+          handoff: None,
+        },
         Arc::clone(&self.shells),
         Arc::clone(&self.workspaces),
         Arc::clone(&self.jobs),
@@ -484,17 +511,27 @@ impl Backend for NodeBackend {
     }
   }
 
+  fn transfer_workspaces(&self) -> Option<Arc<Registry>> {
+    crate::arcanegate::SUPPORTED.then(|| Arc::clone(&self.workspaces))
+  }
+
   fn surface(&self) -> Surface {
     let capabilities = CAPABILITIES
       .iter()
-      .map(|capability| (*capability).to_string());
-    #[cfg(target_os = "linux")]
-    let capabilities = capabilities.chain(
-      self
-        .shells
-        .supports_resident()
-        .then(|| sigil_protocol::rpc::shell::CAPABILITY_SHELL_SESSION.to_string()),
-    );
+      .map(|capability| (*capability).to_string())
+      .chain(
+        crate::arcanegate::SUPPORTED
+          .then(|| sigil_protocol::rpc::transfer::CAPABILITY_TRANSFER.to_string()),
+      );
+    #[cfg(any(target_os = "linux", windows))]
+    let capabilities = capabilities.chain(self.shells.supports_resident().then(|| {
+      if cfg!(windows) {
+        sigil_protocol::rpc::shell::CAPABILITY_SHELL_SESSION_PWSH
+      } else {
+        sigil_protocol::rpc::shell::CAPABILITY_SHELL_SESSION_BASH
+      }
+      .to_string()
+    }));
     Surface {
       shells: self.shells.info(),
       capabilities: capabilities.collect(),

@@ -562,3 +562,80 @@ fn a_node_table_that_cannot_be_read_is_a_reload_error() {
       .is_empty()
   );
 }
+
+#[test]
+fn environment_defaults_to_native_and_selects_one_exclusive_source() {
+  let config = sample();
+  assert_eq!(
+    config.environment.source().expect("default source"),
+    EnvironmentSource::Native
+  );
+  assert!(!config.environment.direnv);
+  assert!(!config.environment.mise);
+
+  let text = concat!(
+    "name = \"box\"\nsigil = \"wss://x/sigil\"\n",
+    "[environment]\nmise = true\nmise_bin = \"/opt/mise\"\nmise_timeout_ms = 12000\n",
+  );
+  let loaded = Config::load(&write_sample(text)).expect("mise config");
+  assert_eq!(
+    loaded.environment.source().expect("mise source"),
+    EnvironmentSource::Mise
+  );
+  assert_eq!(
+    loaded.environment.timeout_ms(EnvironmentSource::Mise),
+    12_000
+  );
+  assert_eq!(
+    loaded.environment.bin(EnvironmentSource::Mise),
+    Some("/opt/mise")
+  );
+
+  let direnv = Config::load(&write_sample(concat!(
+    "name = \"box\"\nsigil = \"wss://x/sigil\"\n",
+    "[environment]\ndirenv = true\n",
+  )))
+  .expect("direnv config");
+  assert_eq!(
+    direnv.environment.source().expect("direnv source"),
+    EnvironmentSource::Direnv
+  );
+  let round_trip =
+    Config::load(&write_sample(&direnv.to_toml().expect("encodes"))).expect("round trips");
+  assert_eq!(round_trip.environment, direnv.environment);
+}
+
+#[test]
+fn enabling_both_environment_managers_is_a_config_error() {
+  let error = Config::load(&write_sample(concat!(
+    "name = \"box\"\nsigil = \"wss://x/sigil\"\n",
+    "[environment]\ndirenv = true\nmise = true\n",
+  )))
+  .expect_err("two sources are not exclusive");
+  assert!(matches!(error, ConfigError::ConflictingEnvironment));
+  assert!(error.to_string().contains("only one"));
+}
+
+#[test]
+fn mise_bin_and_timeout_use_the_same_bounds_as_direnv() {
+  let mut config = sample();
+  config.environment.mise = true;
+  config.environment.mise_bin = Some("relative/mise".to_string());
+  assert!(matches!(
+    config.validate().expect_err("relative bin"),
+    ConfigError::BadMiseBin(_)
+  ));
+  config.environment.mise_bin = Some("/opt/mise".to_string());
+  config.environment.mise_timeout_ms = 0;
+  assert!(matches!(
+    config.validate().expect_err("zero timeout"),
+    ConfigError::BadMiseTimeout(0)
+  ));
+  config.environment.mise_timeout_ms = MAX_ENVIRONMENT_TIMEOUT_MS + 1;
+  assert!(matches!(
+    config.validate().expect_err("over bound"),
+    ConfigError::BadMiseTimeout(_)
+  ));
+  config.environment.mise_timeout_ms = MAX_ENVIRONMENT_TIMEOUT_MS;
+  config.validate().expect("bounds are inclusive");
+}

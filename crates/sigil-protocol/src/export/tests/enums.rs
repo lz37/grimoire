@@ -78,12 +78,67 @@ fn wire_enums_declare_exactly_the_values_serde_emits() {
   literals("LspFileOperationKind", decl, &LspFileOperationKind::ALL);
   let decl = declaration(&module, "ShellKind");
   literals("ShellKind", decl, &ShellKind::ALL);
+  literals(
+    "PatchOperation",
+    declaration(&module, "PatchOperation"),
+    &[
+      PatchOperation::Add,
+      PatchOperation::Update,
+      PatchOperation::Delete,
+      PatchOperation::Move,
+    ],
+  );
+  literals(
+    "EnvironmentSource",
+    declaration(&module, "EnvironmentSource"),
+    &[
+      EnvironmentSource::Native,
+      EnvironmentSource::Direnv,
+      EnvironmentSource::Mise,
+    ],
+  );
+  literals(
+    "TransferSide",
+    declaration(&module, "TransferSide"),
+    &[TransferSide::Source, TransferSide::Destination],
+  );
+  literals(
+    "TransferKind",
+    declaration(&module, "TransferKind"),
+    &[TransferKind::File, TransferKind::Directory],
+  );
+  literals(
+    "TransferSkip",
+    declaration(&module, "TransferSkip"),
+    &[
+      TransferSkip::GitMetadata,
+      TransferSkip::TransferTemporary,
+      TransferSkip::Gitignore,
+      TransferSkip::Excluded,
+      TransferSkip::NotIncluded,
+      TransferSkip::LinkOrSpecial,
+      TransferSkip::NonUtf8Name,
+    ],
+  );
+  literals(
+    "TransferGitignore",
+    declaration(&module, "TransferGitignore"),
+    &[
+      TransferGitignore::Disabled,
+      TransferGitignore::RulesOnly,
+      TransferGitignore::Tracked,
+    ],
+  );
   let decl = declaration(&module, "EnvironmentStatus");
   literals("EnvironmentStatus", decl, &EnvironmentStatus::ALL);
   literals(
     "ConfigChangeFamily",
     declaration(&module, "ConfigChangeFamily"),
-    &[ConfigChangeFamily::Mcp, ConfigChangeFamily::Lsp],
+    &[
+      ConfigChangeFamily::Environment,
+      ConfigChangeFamily::Mcp,
+      ConfigChangeFamily::Lsp,
+    ],
   );
   literals(
     "ConfigChangeKind",

@@ -28,6 +28,15 @@ machine = "{{ machine }}"
 # `false` keeps execution inside a registered workspace.
 global_shell = false
 
+# Optional project-environment source. Off by default means native.
+# Enable at most one of direnv or mise; both on is a configuration error.
+# Windows native uses mise. Trusted export only; an untrusted project fails
+# the open until a human trusts it. mise never auto-installs tools here.
+# [environment]
+# mise = true
+# mise_bin = "C:/Users/you/.local/bin/mise.exe"
+# mise_timeout_ms = 30000
+
 [shells]
 pwsh = '{{ shell_pwsh }}'
 cmd = '{{ shell_cmd }}'

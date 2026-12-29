@@ -1,20 +1,24 @@
-//! A resident Bash belongs to an Agent incarnation on one authenticated link.
+//! A resident shell belongs to an Agent incarnation on one authenticated link.
 //! Slots serialize that Agent's turns for one physical target, not for an alias
 //! handed from one registration or environment to the next.
 
+#[cfg(target_os = "linux")]
 mod process;
+#[cfg(windows)]
+#[path = "resident/windows.rs"]
+mod process;
+#[cfg(target_os = "linux")]
 mod supervisor;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io;
-use std::os::unix::process::ExitStatusExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use process::{Outputs, Process, Reply};
+use process::{Outputs, Process};
 use sigil_protocol::frame::Request;
 use sigil_protocol::rpc::shell::{REASON_SHELL_STATE_LOST, ShellReleaseParams};
-#[cfg(not(test))]
+#[cfg(all(target_os = "linux", not(test)))]
 pub(crate) use supervisor::maybe_run;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -32,8 +36,23 @@ const MAX_SESSION_BYTES: usize = 128;
 type LifetimeId = (String, String);
 type Lifetimes = HashMap<LifetimeId, Option<Arc<Lifetime>>>;
 
+#[cfg(target_os = "linux")]
+pub(super) const KIND: ShellKind = ShellKind::Bash;
+#[cfg(windows)]
+pub(super) const KIND: ShellKind = ShellKind::Pwsh;
+
 pub(super) fn supported(shells: &Shells) -> bool {
-  shells.path(ShellKind::Bash).is_some() && supervisor::supported()
+  if shells.path(KIND).is_none() {
+    return false;
+  }
+  #[cfg(target_os = "linux")]
+  {
+    supervisor::supported()
+  }
+  #[cfg(windows)]
+  {
+    true
+  }
 }
 
 /// None in the index is an irrevocable tombstone for the rest of this link.
@@ -275,7 +294,7 @@ fn reap_idle(slot: &Arc<Slot>, live: &mut Live, lifetime: CancellationToken) {
 }
 
 pub(super) async fn run(
-  Invocation { task, link }: Invocation,
+  invocation: Invocation,
   params: ShellRunParams,
   shells: &Shells,
   workspaces: &Registry,
@@ -284,8 +303,7 @@ pub(super) async fn run(
   budget: RunBudget,
 ) -> Terminal {
   match attempt(
-    task,
-    link,
+    invocation,
     params,
     Exec {
       shells,
@@ -311,11 +329,15 @@ struct Exec<'a> {
 }
 
 async fn attempt(
-  StreamTask { request, stop, .. }: StreamTask,
-  link: LinkContext,
+  Invocation {
+    task,
+    link,
+    handoff,
+  }: Invocation,
   params: ShellRunParams,
   exec: Exec<'_>,
 ) -> Result<Terminal, ProtocolError> {
+  let StreamTask { request, stop, .. } = task;
   let max_bytes = result_budget(params.max_bytes, exec.streams)?;
   if params.command.contains('\0') {
     return Err(invalid(
@@ -463,16 +485,18 @@ async fn attempt(
     live.idle.cancel();
     live
   } else {
-    let program = shells_program(exec.shells);
-    let vars = applied.as_ref().map(|applied| &applied.environment.env);
-    let empty = BTreeMap::new();
+    let program = exec.shells.path(KIND).expect("resident shell was selected");
+    let baseline = Environment::default();
+    let environment = applied
+      .as_ref()
+      .map_or(&baseline, |applied| &applied.environment);
     let permit = Arc::clone(&link.sessions.processes)
       .try_acquire_owned()
       .map_err(|_| at_capacity())?;
     let process = tokio::select! {
       biased;
       end = exec.budget.interrupt(&stop, revoked) => return Err(end.refusal(exec.budget)),
-      process = Process::start(program, &workdir, vars.unwrap_or(&empty)) => {
+      process = Process::start(program, &workdir, environment) => {
         process.map_err(|error| spawn_error(program, &error))?
       },
     };
@@ -500,7 +524,19 @@ async fn attempt(
     budget: exec.budget,
     stop: &stop,
     revoked,
+    handoff: handoff.as_ref(),
   };
+  if let Some(handoff) = &handoff {
+    let label = scope.map(|(name, target)| plan::WorkspaceLabel {
+      alias: name.to_owned(),
+      root: fs::path::display(target.root()),
+      registration: request
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.registration.clone()),
+    });
+    handoff.started(KIND, &output, &workdir, label);
+  }
   let (end, clean, exited) = execute(
     &mut live.process,
     attempted,
@@ -524,7 +560,7 @@ async fn attempt(
         reap_idle(&slot, &mut live, revoked.clone());
         state.live = Some(live);
         return Ok(output.answer(
-          ShellKind::Bash,
+          KIND,
           end,
           clean,
           exec.budget,
@@ -554,19 +590,14 @@ async fn attempt(
     }
   });
   Ok(output.answer(
-    ShellKind::Bash,
+    KIND,
     end,
     clean,
     exec.budget,
     receipt,
-    stop.is_stopped() || revoked.is_cancelled(),
+    stop.is_stopped()
+      || (revoked.is_cancelled() && !handoff.as_ref().is_some_and(|ready| ready.detached())),
   ))
-}
-
-fn shells_program(shells: &Shells) -> &Path {
-  shells
-    .path(ShellKind::Bash)
-    .expect("resident Bash was selected")
 }
 
 impl Exec<'_> {
@@ -608,6 +639,32 @@ struct Turn<'a> {
   budget: RunBudget,
   stop: &'a StopSignal,
   revoked: &'a CancellationToken,
+  handoff: Option<&'a super::handoff::Ready>,
+}
+
+impl Turn<'_> {
+  async fn interrupt(&self) -> End {
+    let end = self.budget.interrupt(self.stop, self.revoked).await;
+    if matches!(end, End::Stopped)
+      && self.revoked.is_cancelled()
+      && !self.stop.is_stopped()
+      && self.handoff.is_some_and(|ready| ready.detached())
+    {
+      // Release still revokes the bridge and fences future turns, but an
+      // admitted job now owns this turn. Its own stop and clocks still apply.
+      self
+        .budget
+        .interrupt(self.stop, &CancellationToken::new())
+        .await
+    } else {
+      end
+    }
+  }
+}
+
+enum Reply {
+  Exit(ExitStatus),
+  DirectoryFailed,
 }
 
 async fn execute(
@@ -617,35 +674,32 @@ async fn execute(
   bridge: Option<MageHand>,
   lifetime: Option<&Lifetime>,
 ) -> (End, bool, bool) {
-  let pipes = match Outputs::new() {
-    Ok(pipes) => pipes,
-    Err(error) => return (End::Exit(Err(error)), false, false),
-  };
-  let ([stdout, stderr], keep) = match pipes.open() {
+  let (mut pipes, [stdout, stderr]) = match Outputs::open() {
     Ok(pipes) => pipes,
     Err(error) => return (End::Exit(Err(error)), false, false),
   };
   let mut pumped = output.pump(stdout, stderr);
   let injection = bridge.as_ref().map(MageHand::injection);
   let channel = bridge.and_then(|bridge| {
-    let channel = bridge.activate_session(process.pid);
+    let channel = process.activate(bridge);
     match lifetime {
       Some(lifetime) => lifetime.attach(channel),
       None => Some(Bridge::Unscoped { _channel: channel }),
     }
   });
+  let injection = injection.as_ref().filter(|_| channel.is_some());
   let result = tokio::select! {
     biased;
-    end = turn.budget.interrupt(turn.stop, turn.revoked) => Err(end),
+    end = turn.interrupt() => Err(end),
     Ok(_) = pumped.ceiling.wait_for(|hit| *hit) => Err(End::Ceiling),
-    result = process.evaluate(&pipes, turn.workdir, injection.as_ref(), turn.command) => {
+    result = process.evaluate(&mut pipes, turn.workdir, injection, turn.command) => {
       result.map_err(|error| End::Exit(Err(error)))
     },
   };
   // Dropping Channel synchronously closes this turn's authority. Only then may
-  // the helper collect its descendants, and no later broker exists yet.
+  // the platform collect its descendants, and no later broker exists yet.
   drop(channel);
-  drop(keep);
+  drop(pipes);
   let mut exited = false;
   let end = match result {
     Ok(result) => match tokio::time::timeout(DRAIN_GRACE, process.clean()).await {
@@ -654,14 +708,14 @@ async fn execute(
         End::Exit(Ok(status))
       }
       Ok(Ok(None)) => match result {
-        Some(Reply::Exit(code)) => End::Exit(Ok(ExitStatus::from_raw(code << 8))),
+        Some(Reply::Exit(status)) => End::Exit(Ok(status)),
         Some(Reply::DirectoryFailed) => End::Directory(
           turn
             .workdir
-            .expect("Bash only changes explicit directories")
+            .expect("only an explicit directory change can be refused")
             .to_path_buf(),
         ),
-        None => End::Exit(Err(io::Error::other("Bash completion was lost"))),
+        None => End::Exit(Err(io::Error::other("resident shell completion was lost"))),
       },
       Ok(Err(error)) => End::Exit(Err(error)),
       Err(error) => End::Exit(Err(io::Error::other(error))),

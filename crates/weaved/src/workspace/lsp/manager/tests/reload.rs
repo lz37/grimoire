@@ -386,6 +386,7 @@ async fn a_new_definition_queues_behind_the_old_reload_instead_of_joining_its_re
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_slow_accept_spends_the_callers_whole_budget() {
   let (root, services, registry, peer) = served("lsp-reload-slow-accept");
   let (release, allowed) = std::sync::mpsc::channel();

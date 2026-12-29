@@ -155,6 +155,32 @@ async fn attempt(
 
   let limits = config.streams.limits();
   let mut surface = backend.surface();
+  surface.capabilities.push(
+    if cfg!(windows) {
+      "path.windows"
+    } else {
+      "path.posix"
+    }
+    .to_owned(),
+  );
+  surface.capabilities.push("environment.native".to_owned());
+  match config.environment.source() {
+    Ok(crate::config::EnvironmentSource::Direnv) => surface
+      .capabilities
+      .push("environment.configured.direnv".to_owned()),
+    Ok(crate::config::EnvironmentSource::Mise) => surface
+      .capabilities
+      .push("environment.configured.mise".to_owned()),
+    _ => {}
+  }
+  for (name, info) in &surface.shells {
+    if info.available {
+      surface.capabilities.push(format!("shell.available.{name}"));
+    }
+  }
+  if config.global_shell {
+    surface.capabilities.push("shell.node".to_owned());
+  }
   if magehand::supported() {
     surface
       .capabilities

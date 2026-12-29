@@ -1,5 +1,6 @@
 use super::close::WorkspaceCloseReport;
 use super::*;
+use crate::config::EnvironmentConfig;
 use crate::test_support::temp_dir;
 
 fn open(path: &Path) -> WorkspaceOpenParams {
@@ -1658,4 +1659,228 @@ fn a_selective_node_mcp_reload_leaves_the_other_servers_pending() {
     .commit_mcp_reload(&staged, Some(beta.as_slice()))
     .expect("commit");
   assert_eq!(commands(&registry.node_mcp()), ["alpha2", "beta2"]);
+}
+
+#[cfg(unix)]
+fn fixture_manager(dir: &Path, name: &str, body: &str) -> String {
+  use std::os::unix::fs::PermissionsExt;
+  let script = dir.join(name);
+  std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).expect("write fixture manager");
+  std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+    .expect("chmod fixture manager");
+  script.to_string_lossy().into_owned()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mise_reload_distinguishes_config_edits_same_export_and_effective_changes() {
+  let dir = temp_dir("ws-attune-mise");
+  let project = dir.join("project");
+  std::fs::create_dir(&project).unwrap();
+  let script = fixture_manager(
+    &dir,
+    "fixture-mise",
+    r#"printf '%s' "$*" > invoke.log
+printf 'auto=%s hooks=%s' "$MISE_AUTO_INSTALL" "$MISE_NO_HOOKS" > env.log
+[ -f reject ] && { echo 'Config files in this directory are not trusted' >&2; exit 1; }
+exec cat env.json"#,
+  );
+  std::fs::write(project.join("env.json"), r#"{"A":"1","PATH":"/mise/bin"}"#).unwrap();
+  std::fs::write(project.join("mise.toml"), "[env]\nA = \"1\"\n").unwrap();
+  let registry = Registry::with_environment(EnvironmentConfig {
+    mise: true,
+    mise_bin: Some(script),
+    mise_timeout_ms: 5_000,
+    ..EnvironmentConfig::default()
+  });
+  let info = registry.open(&open_as(&project, "proj")).expect("open");
+  let wire = info.environment.as_ref().expect("environment reported");
+  assert!(!wire.direnv);
+  assert_eq!(
+    wire.status,
+    sigil_protocol::rpc::workspace::EnvironmentStatus::Resolved
+  );
+  assert_eq!(
+    std::fs::read_to_string(project.join("invoke.log")).unwrap(),
+    "env --json"
+  );
+  assert_eq!(
+    std::fs::read_to_string(project.join("env.log")).unwrap(),
+    "auto=false hooks=1",
+    "mise must not auto-install or run config hooks from ws_open"
+  );
+  let environment = registry.environment("proj").unwrap();
+  assert_eq!(environment.source, EnvironmentSource::Mise);
+  assert_eq!(environment.lookup("A"), Some("1"));
+  assert_eq!(environment.lookup("PATH"), Some("/mise/bin"));
+  let admitted = registry.shell_admit(None, &project, None).unwrap().unwrap();
+  let first_source = admitted.source.clone();
+  let first_token = registry.registration_token("proj").unwrap();
+
+  // A config-file edit that exports the same map is pending, then clears on
+  // reload without retiring the borrowing shell's environment source.
+  std::fs::write(project.join("mise.toml"), "[env]\nA = \"1\"\n# edited\n").unwrap();
+  let reopened = registry.reload(&named("proj")).expect("same-export reload");
+  assert_ne!(
+    reopened.info.registration.as_deref(),
+    Some(first_token.as_str())
+  );
+  let same = registry.environment("proj").unwrap();
+  assert!(environment.same_effective(&same));
+  let after_same = registry.shell_admit(None, &project, None).unwrap().unwrap();
+  assert!(
+    first_source.same_as(&after_same.source),
+    "same export must not rotate a live environment generation"
+  );
+
+  // Overwriting a variable through mise changes the effective generation.
+  std::fs::write(
+    project.join("env.json"),
+    r#"{"A":"2","PATH":"/mise/bin","NEW":"x"}"#,
+  )
+  .unwrap();
+  registry.reload(&named("proj")).expect("changed reload");
+  let changed = registry.environment("proj").unwrap();
+  assert_eq!(changed.lookup("A"), Some("2"));
+  assert_eq!(changed.lookup("NEW"), Some("x"));
+  let after_changed = registry.shell_admit(None, &project, None).unwrap().unwrap();
+  assert!(
+    !first_source.same_as(&after_changed.source),
+    "an effective change retires the borrowing shell source"
+  );
+
+  // A null export deletes a variable from the applied environment.
+  std::fs::write(project.join("env.json"), r#"{"A":null,"NEW":"2"}"#).unwrap();
+  registry.reload(&named("proj")).expect("delete reload");
+  let deleted = registry.environment("proj").unwrap();
+  assert!(!deleted.env.contains_key("A"));
+  assert!(deleted.is_unset("A"));
+  assert_eq!(deleted.lookup("NEW"), Some("2"));
+  let deleted_source = registry
+    .shell_admit(None, &project, None)
+    .unwrap()
+    .unwrap()
+    .source
+    .clone();
+
+  // A failed reload keeps the old environment, registration and shell source.
+  let token = registry.registration_token("proj").unwrap();
+  std::fs::write(project.join("reject"), b"").unwrap();
+  std::fs::write(project.join("env.json"), r#"{"NEW":"3"}"#).unwrap();
+  let error = registry
+    .reload(&named("proj"))
+    .expect_err("untrusted reload");
+  assert_eq!(
+    error.code,
+    sigil_protocol::error::ErrorCode::EnvironmentUntrusted
+  );
+  let kept = registry.environment("proj").unwrap();
+  assert_eq!(kept.lookup("NEW"), Some("2"));
+  assert!(kept.is_unset("A"));
+  assert_eq!(
+    registry.registration_token("proj").as_deref(),
+    Some(token.as_str())
+  );
+  let after_failed = registry.shell_admit(None, &project, None).unwrap().unwrap();
+  assert!(deleted_source.same_as(&after_failed.source));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn selective_mcp_reload_does_not_resolve_or_rotate_the_environment() {
+  let dir = temp_dir("ws-attune-service");
+  let project = dir.join("project");
+  std::fs::create_dir(&project).unwrap();
+  let script = fixture_manager(&dir, "fixture-mise", "exec cat env.json");
+  std::fs::write(project.join("env.json"), r#"{"A":"1"}"#).unwrap();
+  let registry = Registry::with_environment(EnvironmentConfig {
+    mise: true,
+    mise_bin: Some(script),
+    ..EnvironmentConfig::default()
+  });
+  registry.open(&open_as(&project, "proj")).unwrap();
+  let before = registry.shell_admit(None, &project, None).unwrap().unwrap();
+  std::fs::write(project.join("env.json"), r#"{"A":"2"}"#).unwrap();
+  std::fs::write(
+    project.join(".mcp.json"),
+    r#"{"mcpServers":{"files":{"command":"fake"}}}"#,
+  )
+  .unwrap();
+  let staged = registry.prepare_mcp_reload("proj").expect("prepare");
+  registry.commit_mcp_reload(&staged, None).expect("commit");
+  assert_eq!(registry.environment("proj").unwrap().lookup("A"), Some("1"));
+  let after = registry.shell_admit(None, &project, None).unwrap().unwrap();
+  assert!(before.source.same_as(&after.source));
+}
+
+#[cfg(unix)]
+#[test]
+fn node_cwd_environment_chooses_the_deepest_open_workspace() {
+  let dir = temp_dir("ws-attune-nested");
+  let parent = dir.join("parent");
+  let child = parent.join("child");
+  std::fs::create_dir_all(&child).unwrap();
+  let script = fixture_manager(&dir, "fixture-mise", "exec cat env.json");
+  std::fs::write(parent.join("env.json"), r#"{"MARK":"parent"}"#).unwrap();
+  std::fs::write(child.join("env.json"), r#"{"MARK":"child"}"#).unwrap();
+  let registry = Registry::with_environment(EnvironmentConfig {
+    mise: true,
+    mise_bin: Some(script),
+    ..EnvironmentConfig::default()
+  });
+  registry.open(&open_as(&parent, "parent")).unwrap();
+  registry.open(&open_as(&child, "child")).unwrap();
+  let (name, environment) = registry
+    .environment_for_path(&child.join("file.txt"))
+    .unwrap();
+  assert_eq!(name, "child");
+  assert_eq!(environment.lookup("MARK"), Some("child"));
+  let (name, environment) = registry
+    .environment_for_path(&parent.join("other.txt"))
+    .unwrap();
+  assert_eq!(name, "parent");
+  assert_eq!(environment.lookup("MARK"), Some("parent"));
+  registry.close(&named("child")).unwrap();
+  let (name, environment) = registry
+    .environment_for_path(&child.join("file.txt"))
+    .unwrap();
+  assert_eq!(name, "parent");
+  assert_eq!(environment.lookup("MARK"), Some("parent"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direnv_null_export_records_a_deletion_and_untrusted_open_fails_closed() {
+  let dir = temp_dir("ws-attune-direnv");
+  let project = dir.join("project");
+  std::fs::create_dir(&project).unwrap();
+  let script = fixture_manager(
+    &dir,
+    "fixture-direnv",
+    r#"[ -f reject ] && { echo 'direnv: error .envrc is blocked. Run `direnv allow`' >&2; exit 1; }
+exec cat env.json"#,
+  );
+  std::fs::write(project.join("env.json"), r#"{"KEEP":"x","OLD":null}"#).unwrap();
+  let registry = Registry::with_environment(EnvironmentConfig {
+    direnv: true,
+    direnv_bin: Some(script),
+    ..EnvironmentConfig::default()
+  });
+  registry.open(&open_as(&project, "proj")).unwrap();
+  let environment = registry.environment("proj").unwrap();
+  assert_eq!(environment.source, EnvironmentSource::Direnv);
+  assert!(environment.direnv);
+  assert_eq!(environment.lookup("KEEP"), Some("x"));
+  assert!(environment.is_unset("OLD"));
+  let second = dir.join("second");
+  std::fs::create_dir(&second).unwrap();
+  std::fs::write(second.join("reject"), b"").unwrap();
+  let error = registry
+    .open(&open_as(&second, "second"))
+    .expect_err("untrusted open");
+  assert_eq!(
+    error.code,
+    sigil_protocol::error::ErrorCode::EnvironmentUntrusted
+  );
+  assert!(error.message.contains("direnv"));
 }

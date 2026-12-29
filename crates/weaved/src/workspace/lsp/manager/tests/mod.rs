@@ -271,6 +271,7 @@ fn served(label: &str) -> (PathBuf, Arc<LspRuntime>, Arc<Registry>, Peer) {
 }
 
 /// Make `path` a FIFO, so reading it blocks until the test opens the other end.
+#[cfg(unix)]
 fn fifo(path: &Path) {
   let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
     .expect("a temporary path has no NUL");

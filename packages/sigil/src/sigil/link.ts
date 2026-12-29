@@ -11,6 +11,7 @@ import {
   MAX_RETAINED_JOBS,
   METHOD_NODE_PING,
   PROTOCOL_VERSION,
+  TRANSFER_MAX_ENDPOINTS,
   closeReason,
 } from '#sigil/protocol.gen'
 import {
@@ -53,9 +54,10 @@ const SHUTDOWN_GRACE_MS = 1000
  */
 export const MAX_IN_FLIGHT_REQUESTS = 64
 
-// A request can wait on its CLI's reply, and an agent can release every active
-// shell and registered job while those replies are still on the link.
-const MAX_COMMAND_CONTROL = MAX_COMMAND_CLIENTS + MAX_IN_FLIGHT_REQUESTS + MAX_RETAINED_JOBS
+// A request can wait on its CLI's reply, and an agent can hand off and release every active
+// shell, registered job and transfer endpoint while those replies are still on the link.
+const MAX_COMMAND_CONTROL =
+  MAX_COMMAND_CLIENTS + 2 * MAX_IN_FLIGHT_REQUESTS + MAX_RETAINED_JOBS + TRANSFER_MAX_ENDPOINTS
 
 /**
  * Liveness budget for one link, in milliseconds.
@@ -171,6 +173,7 @@ function toText(data: RawData): string {
 export class SigilLink {
   readonly #options: SigilLinkOptions
   readonly #pending = new PendingRequests()
+  readonly #lifetime = new AbortController()
   #phase: Phase = 'hello'
   #closing = false
   #attached = false
@@ -195,6 +198,11 @@ export class SigilLink {
   /** Admission generation, distinct even when the same node reconnects. */
   get generation(): number | undefined {
     return this.#generation
+  }
+
+  /** Ends at retirement of this admission, not at admission of a replacement. */
+  get lifetime(): AbortSignal {
+    return this.#lifetime.signal
   }
 
   /** Whether this authenticated connection advertised an opt-in feature. */
@@ -646,6 +654,7 @@ export class SigilLink {
       }),
     )
     this.#phase = 'closed'
+    this.#lifetime.abort()
     this.#options.socket.terminate()
   }
 
@@ -663,6 +672,7 @@ export class SigilLink {
     this.#pending.failAll(
       new SigilError('node_offline', 'the node disconnected', { delivery: 'sent' }),
     )
+    this.#lifetime.abort()
     this.#options.onClosed(this)
     if (!this.#attached) return
     this.#attached = false
@@ -685,6 +695,10 @@ export class SigilLink {
     this.#closing = true
     this.#phase = 'closed'
     this.#clearBeat()
+    this.#pending.failAll(
+      new SigilError('node_offline', 'the node link closed', { delivery: 'sent' }),
+    )
+    this.#lifetime.abort()
     if (detail !== undefined) this.#options.log.warn(`sigil: closing ${code}: ${detail}`)
     const reason = closeReason(code)
     try {

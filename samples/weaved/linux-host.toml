@@ -27,6 +27,17 @@ machine = "{{ machine }}"
 # `false` keeps execution inside a registered workspace.
 global_shell = false
 
+# Optional project-environment source. Off by default means native.
+# Enable at most one of direnv or mise; both on is a configuration error.
+# [environment]
+# direnv = true
+# direnv_bin = "/usr/bin/direnv"
+# direnv_timeout_ms = 30000
+# # or:
+# mise = true
+# mise_bin = "/usr/local/bin/mise"
+# mise_timeout_ms = 30000
+
 [shells]
 bash = "{{ shell_bash }}"
 sh = "{{ shell_sh }}"

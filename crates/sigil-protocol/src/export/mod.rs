@@ -36,8 +36,9 @@ use crate::rpc::command::{
 use crate::rpc::fs::{
   DeleteFailure, DeleteGuard, DeletedEntry, DeletedKind, EntryKind, FsDeleteParams, FsDeleteResult,
   FsEditParams, FsEditResult, FsImageParams, FsImageResult, FsImageTransform, FsListEntry,
-  FsListParams, FsListResult, FsReadParams, FsReadResult, FsResourceProject, FsStatParams,
-  FsStatResult, FsWriteParams, FsWriteResult, ImageMediaType, ListEntryKind, Precondition,
+  FsListParams, FsListResult, FsPatchParams, FsReadParams, FsReadResult, FsResourceProject,
+  FsStatParams, FsStatResult, FsWriteParams, FsWriteResult, ImageMediaType, ListEntryKind,
+  PatchApplied, PatchFailure, PatchOperation, PatchReport, PatchTarget, Precondition,
   ReadResolution, WriteOperation,
 };
 use crate::rpc::job::{
@@ -81,14 +82,23 @@ use crate::rpc::shared::{
   ReadPage,
 };
 use crate::rpc::shell::{
-  CAPABILITY_SHELL_RESULT_RECOVERY, CAPABILITY_SHELL_SESSION, REASON_SHELL_QUEUE_STALE,
-  REASON_SHELL_STATE_LOST, ShellKind, ShellReleaseParams, ShellRunParams, ShellRunResult,
-  ShellStartParams, ShellStartResult, ShellState, ShellTail,
+  CAPABILITY_SHELL_RESULT_RECOVERY, CAPABILITY_SHELL_SESSION_BASH, CAPABILITY_SHELL_SESSION_PWSH,
+  REASON_SHELL_QUEUE_STALE, REASON_SHELL_STATE_LOST, ShellHandoffParams, ShellKind,
+  ShellReleaseParams, ShellRunParams, ShellRunResult, ShellStartParams, ShellStartResult,
+  ShellState, ShellTail,
+};
+use crate::rpc::transfer::{
+  CAPABILITY_TRANSFER, REASON_TRANSFER_PUBLICATION_UNKNOWN, TRANSFER_CHUNK_BYTES,
+  TRANSFER_MAX_ENDPOINTS, TRANSFER_MAX_POSITION, TRANSFER_MAX_TIMEOUT_MS, TRANSFER_PATH_BYTES,
+  TransferAbortParams, TransferAbortResult, TransferChunk, TransferDestinationAction,
+  TransferDestinationParams, TransferDestinationResult, TransferEntry, TransferGitignore,
+  TransferKind, TransferSide, TransferSkip, TransferSourceAction, TransferSourceParams,
+  TransferSourceResult,
 };
 use crate::rpc::workspace::{
-  ConfigChange, ConfigChangeFamily, ConfigChangeKind, EnvironmentStatus, RequestBinding,
-  WorkspaceCloseParams, WorkspaceEnvironment, WorkspaceIdentityResult, WorkspaceInfo,
-  WorkspaceLifecycle, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
+  ConfigChange, ConfigChangeFamily, ConfigChangeKind, EnvironmentSource, EnvironmentStatus,
+  RequestBinding, WorkspaceCloseParams, WorkspaceEnvironment, WorkspaceIdentityResult,
+  WorkspaceInfo, WorkspaceLifecycle, WorkspaceListResult, WorkspaceNameParams, WorkspaceOpenParams,
   WorkspaceReleaseItem, WorkspaceReleaseOutcome, WorkspaceReleaseParams, WorkspaceReleaseResult,
   WorkspaceService, WorkspaceStatus, WorkspaceStatusParams, WorkspaceStatusResult,
   WorkspaceStatusView,
@@ -202,7 +212,32 @@ const CONSTANTS_AFTER_METHODS: &[Constant] = &[
   ),
   text("NOTIFY_COMMAND_CANCELLED", NOTIFY_COMMAND_CANCELLED),
   text("CAPABILITY_COMMAND_BRIDGE", CAPABILITY_COMMAND_BRIDGE),
-  text("CAPABILITY_SHELL_SESSION", CAPABILITY_SHELL_SESSION),
+  text("CAPABILITY_TRANSFER", CAPABILITY_TRANSFER),
+  number("TRANSFER_CHUNK_BYTES", TRANSFER_CHUNK_BYTES as u64),
+  number("TRANSFER_PATH_BYTES", TRANSFER_PATH_BYTES as u64),
+  number("TRANSFER_MAX_TIMEOUT_MS", TRANSFER_MAX_TIMEOUT_MS),
+  number("TRANSFER_MAX_POSITION", TRANSFER_MAX_POSITION),
+  number("TRANSFER_MAX_ENDPOINTS", TRANSFER_MAX_ENDPOINTS as u64),
+  number(
+    "TRANSFER_MAX_ENTRIES",
+    crate::rpc::transfer::TRANSFER_MAX_ENTRIES as u64,
+  ),
+  number(
+    "TRANSFER_MAX_DEPTH",
+    crate::rpc::transfer::TRANSFER_MAX_DEPTH as u64,
+  ),
+  text(
+    "REASON_TRANSFER_PUBLICATION_UNKNOWN",
+    REASON_TRANSFER_PUBLICATION_UNKNOWN,
+  ),
+  text(
+    "CAPABILITY_SHELL_SESSION_BASH",
+    CAPABILITY_SHELL_SESSION_BASH,
+  ),
+  text(
+    "CAPABILITY_SHELL_SESSION_PWSH",
+    CAPABILITY_SHELL_SESSION_PWSH,
+  ),
   text(
     "CAPABILITY_SHELL_RESULT_RECOVERY",
     CAPABILITY_SHELL_RESULT_RECOVERY,
@@ -621,10 +656,32 @@ fn push_declarations(out: &mut String, cfg: &Config) {
   push_type::<FsEditParams>(out, cfg);
   push_type::<FsEditResult>(out, cfg);
   push_type::<DeleteGuard>(out, cfg);
+  push_type::<PatchOperation>(out, cfg);
+  push_type::<PatchApplied>(out, cfg);
+  push_type::<PatchFailure>(out, cfg);
+  push_type::<PatchTarget>(out, cfg);
+  push_type::<PatchReport>(out, cfg);
+  push_type::<FsPatchParams>(out, cfg);
+  push_type::<ShellHandoffParams>(out, cfg);
+  push_type::<EnvironmentSource>(out, cfg);
   push_type::<FsDeleteParams>(out, cfg);
   push_type::<DeletedEntry>(out, cfg);
   push_type::<DeleteFailure>(out, cfg);
   push_type::<FsDeleteResult>(out, cfg);
+  push_type::<TransferSide>(out, cfg);
+  push_type::<TransferKind>(out, cfg);
+  push_type::<TransferEntry>(out, cfg);
+  push_type::<TransferSkip>(out, cfg);
+  push_type::<TransferGitignore>(out, cfg);
+  push_type::<TransferChunk>(out, cfg);
+  push_type::<TransferSourceAction>(out, cfg);
+  push_type::<TransferSourceParams>(out, cfg);
+  push_type::<TransferSourceResult>(out, cfg);
+  push_type::<TransferDestinationAction>(out, cfg);
+  push_type::<TransferDestinationParams>(out, cfg);
+  push_type::<TransferDestinationResult>(out, cfg);
+  push_type::<TransferAbortParams>(out, cfg);
+  push_type::<TransferAbortResult>(out, cfg);
   push_type::<Facts>(out, cfg);
   push_type::<FactPart>(out, cfg);
   push_type::<ShellTail>(out, cfg);

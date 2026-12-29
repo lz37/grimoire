@@ -1,0 +1,58 @@
+{
+  "pull": {
+    "type": "request",
+    "id": "01JBQ6Z3K8V7Q2N4M5X6P7R8S9",
+    "method": "transfer.source",
+    "agent": "agent-7f3",
+    "deadline_ms": 500,
+    "binding": { "node_id": "read-node", "workspace": "source", "registration": "reg-source" },
+    "params": {
+      "transfer_id": "01JBQ6Z3K8V7Q2N4M5X6P7R8SA",
+      "action": { "op": "chunk", "offset": 65536 }
+    }
+  },
+  "chunk": {
+    "type": "response",
+    "id": "01JBQ6Z3K8V7Q2N4M5X6P7R8S9",
+    "ok": true,
+    "result": { "kind": "chunk", "chunk": { "offset": 65536, "base64": "AAF/gP8=" } }
+  },
+  "push": {
+    "type": "request",
+    "id": "01JBQ6Z3K8V7Q2N4M5X6P7R8SB",
+    "method": "transfer.destination",
+    "agent": "agent-7f3",
+    "deadline_ms": 400,
+    "binding": {
+      "node_id": "write-node",
+      "workspace": "destination",
+      "registration": "reg-destination"
+    },
+    "params": {
+      "transfer_id": "01JBQ6Z3K8V7Q2N4M5X6P7R8SA",
+      "action": { "op": "chunk", "chunk": { "offset": 65536, "base64": "AAF/gP8=" } }
+    }
+  },
+  "ack": {
+    "type": "response",
+    "id": "01JBQ6Z3K8V7Q2N4M5X6P7R8SB",
+    "ok": true,
+    "result": { "kind": "written", "offset": 65541 }
+  },
+  "ambiguous": {
+    "type": "response",
+    "id": "01JBQ6Z3K8V7Q2N4M5X6P7R8SC",
+    "ok": false,
+    "error": {
+      "code": "upstream_error",
+      "message": "publication interrupted",
+      "data": { "reason": "transfer_publication_unknown" }
+    }
+  },
+  "bad_chunk": {
+    "type": "response",
+    "id": "01JBQ6Z3K8V7Q2N4M5X6P7R8S9",
+    "ok": true,
+    "result": { "kind": "chunk", "chunk": { "offset": 65536, "base64": "AB==" } }
+  }
+}

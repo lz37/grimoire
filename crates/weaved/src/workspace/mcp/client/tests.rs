@@ -4,6 +4,7 @@ use rmcp::model::{ErrorCode as RpcCode, ErrorData};
 use rmcp::transport::DynamicTransportError;
 
 use super::*;
+#[cfg(unix)]
 use crate::test_support::alive;
 
 fn unsent(detail: &'static str) -> ServiceError {
@@ -69,16 +70,18 @@ type ChildSlot = Arc<std::sync::Mutex<Option<Box<dyn ChildWrapper>>>>;
 /// One child, started the way a real server is — wrapped in its own tree, with
 /// kill-on-drop — and left to the slot the manager hands the supervisor.
 fn orphan(script: &str) -> (u32, ChildSlot) {
-  let mut command = CommandWrap::with_new("sh", |process| {
+  let shell = if cfg!(windows) { "pwsh.exe" } else { "sh" };
+  let mut command = CommandWrap::with_new(shell, |process| {
+    #[cfg(windows)]
+    process.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    #[cfg(unix)]
+    process.args(["-c", script]);
     process
-      .arg("-c")
-      .arg(script)
       .stdin(Stdio::null())
       .stdout(Stdio::null())
       .stderr(Stdio::null());
   });
-  command.wrap(KillOnDrop);
-  configure_tree(&mut command);
+  configure_service(&mut command);
   let child = command.spawn().expect("start a stand-in child");
   let pid = child.id().expect("a child has a pid");
   (pid, Arc::new(std::sync::Mutex::new(Some(child))))
@@ -102,7 +105,11 @@ async fn read_pid(path: &std::path::Path) -> i32 {
 async fn a_connection_that_ends_on_its_own_reaps_its_child_exactly_once() {
   use crate::workspace::mcp::test_server::eventually;
 
-  let (pid, slot) = orphan("exec sleep 30");
+  let (pid, slot) = orphan(if cfg!(windows) {
+    "Start-Sleep 30"
+  } else {
+    "exec sleep 30"
+  });
   let tap = Arc::new(Tap::new());
   // The supervision the manager arms when it installs an instance.
   let supervising = Arc::clone(&slot);
@@ -122,14 +129,30 @@ async fn a_connection_that_ends_on_its_own_reaps_its_child_exactly_once() {
     "the child is taken exactly once"
   );
   eventually("the process to be gone", || {
-    !std::path::Path::new(&format!("/proc/{pid}")).exists()
+    #[cfg(windows)]
+    {
+      std::process::Command::new("pwsh.exe")
+        .args([
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          &format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{exit 1}}"),
+        ])
+        .status()
+        .expect("check pid")
+        .success()
+    }
+    #[cfg(unix)]
+    {
+      !alive(pid as i32)
+    }
   })
   .await;
 }
 
 #[tokio::test]
 async fn a_child_that_already_exited_is_reaped_without_waiting_for_the_bound() {
-  let (_pid, slot) = orphan("exec true");
+  let (_pid, slot) = orphan(if cfg!(windows) { "exit 0" } else { "exec true" });
   tokio::time::sleep(Duration::from_millis(50)).await;
   let started = std::time::Instant::now();
   end_child(&slot, Duration::from_secs(10)).await;

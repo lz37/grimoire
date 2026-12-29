@@ -16,8 +16,8 @@ use sigil_protocol::rpc::workspace::{
 };
 
 use super::{
-  LspServer, McpServer, McpWorkspace, NodeMcp, Registration, Registry, Workspace, WorkspaceState,
-  descriptor, lsp, mcp, stale_registration, unknown,
+  EnvironmentSource, LspServer, McpServer, McpWorkspace, NodeMcp, Registration, Registry,
+  Workspace, WorkspaceState, attunement, descriptor, lsp, mcp, stale_registration, unknown,
 };
 use crate::config::Config;
 use crate::notices::Notices;
@@ -46,6 +46,7 @@ struct Binding {
   workspace: Option<String>,
   registration: u64,
   file: PathBuf,
+  environment: EnvironmentSource,
   dirty: AtomicBool,
   failed: AtomicBool,
   retracted: AtomicBool,
@@ -58,6 +59,7 @@ struct Binding {
 struct Observation {
   mcp: Option<Vec<McpServer>>,
   lsp: Option<lsp::Declarations>,
+  environment: Option<attunement::Inputs>,
   changes: Vec<ConfigChange>,
 }
 
@@ -127,10 +129,51 @@ fn compare<T: Eq>(
   changes.extend(after.map(|new| fact(family, Kind::Added, Some(name(new)))));
 }
 
+/// Report the project environment files that differ from the applied export.
+/// Each file is named in `server`, so an edit, addition or removal of one
+/// config file is visible without treating it as an MCP/LSP server change.
+fn compare_environment(
+  changes: &mut Vec<ConfigChange>,
+  applied: &attunement::Inputs,
+  observed: Option<&attunement::Inputs>,
+) {
+  let Some(observed) = observed else {
+    changes.push(fact(Family::Environment, Kind::Invalid, None));
+    return;
+  };
+  for (name, before) in applied {
+    let Some((_, after)) = observed.iter().find(|(other, _)| other == name) else {
+      if before.is_some() {
+        changes.push(fact(Family::Environment, Kind::Removed, Some(name)));
+      }
+      continue;
+    };
+    let kind = match (before, after) {
+      (None, None) => continue,
+      (None, Some(_)) => Kind::Added,
+      (Some(_), None) => Kind::Removed,
+      (Some(left), Some(right)) if left == right => continue,
+      (Some(_), Some(_)) => Kind::Modified,
+    };
+    changes.push(fact(Family::Environment, kind, Some(name)));
+  }
+  for (name, after) in observed {
+    if after.is_some() && !applied.iter().any(|(other, _)| other == name) {
+      changes.push(fact(Family::Environment, Kind::Added, Some(name)));
+    }
+  }
+}
+
 impl Binding {
   fn matches(&self, path: &Path) -> bool {
-    path == self.file
-      || (self.workspace.is_some() && path.file_name().is_some_and(|name| name == ".lsp.json"))
+    if path == self.file {
+      return true;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+      return false;
+    };
+    self.workspace.is_some()
+      && (name == ".lsp.json" || attunement::watch_files(self.environment).contains(&name))
   }
 
   // Serialize observations of one binding. File I/O never holds the registry
@@ -154,6 +197,10 @@ impl Binding {
         .workspace
         .as_ref()
         .and_then(|_| lsp::observe(root).ok()),
+      environment: self
+        .workspace
+        .as_ref()
+        .map(|_| attunement::inputs(root, self.environment)),
       changes: Vec::new(),
     };
     let publish = |applied: Applied<'_>| {
@@ -182,11 +229,19 @@ impl Binding {
           |_| false,
           |name| declared.is_some_and(|d| d.disabled.contains(name)),
         );
+        compare_environment(
+          changes,
+          ws.environment.inputs(),
+          observation.environment.as_ref(),
+        );
       }
       if self.failed.load(Ordering::Acquire) {
         changes.push(fact(Family::Mcp, Kind::WatchFailed, None));
         if self.workspace.is_some() {
           changes.push(fact(Family::Lsp, Kind::WatchFailed, None));
+          if !attunement::watch_files(self.environment).is_empty() {
+            changes.push(fact(Family::Environment, Kind::WatchFailed, None));
+          }
         }
       }
       if self.retracted.swap(false, Ordering::AcqRel) || previous.as_ref() != Some(&observation) {
@@ -294,7 +349,13 @@ impl WatchSet {
     }
   }
 
-  pub(super) fn subscribe(&self, workspace: Option<&str>, registration: u64, file: PathBuf) {
+  pub(super) fn subscribe(
+    &self,
+    workspace: Option<&str>,
+    registration: u64,
+    file: PathBuf,
+    environment: EnvironmentSource,
+  ) {
     let root = file
       .parent()
       .expect("a watched file has a parent")
@@ -313,6 +374,7 @@ impl WatchSet {
       workspace: workspace.map(str::to_owned),
       registration,
       file,
+      environment,
       dirty: AtomicBool::new(true),
       failed: AtomicBool::new(failed),
       retracted: AtomicBool::new(false),
@@ -326,6 +388,9 @@ impl WatchSet {
       let mut changes = vec![fact(Family::Mcp, Kind::WatchFailed, None)];
       if workspace.is_some() {
         changes.push(fact(Family::Lsp, Kind::WatchFailed, None));
+        if !attunement::watch_files(environment).is_empty() {
+          changes.push(fact(Family::Environment, Kind::WatchFailed, None));
+        }
       }
       self.notices.config(workspace, &changes);
     }
@@ -378,7 +443,7 @@ impl Registry {
       .watches
       .get_or_init(|| WatchSet::new(Arc::downgrade(self), notices));
     if let Some(file) = &self.node_read().source {
-      watches.subscribe(None, 0, file.clone());
+      watches.subscribe(None, 0, file.clone(), EnvironmentSource::Native);
     }
   }
 

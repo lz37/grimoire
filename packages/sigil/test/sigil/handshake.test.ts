@@ -57,7 +57,7 @@ function decodedHello(raw: unknown): Hello {
 
 describe('handshake evaluation', () => {
   it('a trusted peer on the current version may proceed under its configured alias', () => {
-    expect(PROTOCOL_VERSION).toBe('4')
+    expect(PROTOCOL_VERSION).toBe('5')
     const raw = keypair()
     const trusted = parseTrustedKeys([{ name: 'workstation', key: formatPublicKey(raw) }])
     // `alpha` is only the node's self-reported name; the model-visible address alias
@@ -160,7 +160,7 @@ describe('handshake evaluation', () => {
     // registration and program-data fields, so it is refused at the handshake
     // instead of served a frame shape it cannot act on.
     const verdict = evaluateHello(
-      hello({ protocol_version: '3', pubkey: formatPublicKey(raw) }),
+      hello({ protocol_version: '4', pubkey: formatPublicKey(raw) }),
       trusted,
     )
     expect(verdict).toMatchObject({ ok: false, code: CLOSE_VERSION_MISMATCH })

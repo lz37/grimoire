@@ -42,6 +42,7 @@ pub mod delete;
 pub mod image;
 pub mod list;
 pub mod mutate;
+pub(crate) mod patch;
 pub mod path;
 pub(crate) mod program;
 pub mod read;
@@ -127,30 +128,43 @@ pub fn read(params: &FsReadParams, watch: &Watch) -> Result<FsReadResult, Protoc
 /// to one frame, so a refused answer can never authorize a later write.
 pub(crate) fn read_pending(params: &FsReadParams) -> Result<PendingRead, ProtocolError> {
   let selector = params.selector.clone().unwrap_or_default();
-
-  path::validate(&params.path)?;
   let attempt = attempts(&params.path, params.selector_fallback.as_deref())?;
-  path::validate(&attempt.literal)?;
+
+  // On Windows a `:...` suffix in a path is an NTFS alternate data stream, not
+  // a literal file name. An explicit selector_fallback is authoritative there:
+  // skip the literal colon/ADS probe and validate only the base path and the
+  // parsed suffix. Without a fallback the literal path is still validated and
+  // probed as before.
+  #[cfg(windows)]
+  let probe_literal = attempt.fallback.is_none();
+  #[cfg(not(windows))]
+  let probe_literal = true;
+
+  if probe_literal {
+    path::validate(&attempt.literal)?;
+  }
   path::validate(&attempt.base)?;
 
   // Literal first: the full path, selector-like suffix included, may be a real
   // file. Only `NotFound` may fall through to the selector.
-  match std::fs::canonicalize(&attempt.literal) {
-    Ok(canonical) => {
-      // A literal path keeps the request's selector: its own suffix-shaped
-      // tail is part of the file's name, not a selection.
-      let outcome = read::read_file_with_program(&canonical, &selector, params.program_bytes)?;
-      let proof = ObservationProof::new(&canonical, &outcome.version);
-      return Ok(PendingRead {
-        result: result(canonical, outcome, ReadResolution::Literal),
-        proof,
-      });
+  if probe_literal {
+    match std::fs::canonicalize(&attempt.literal) {
+      Ok(canonical) => {
+        // A literal path keeps the request's selector: its own suffix-shaped
+        // tail is part of the file's name, not a selection.
+        let outcome = read::read_file_with_program(&canonical, &selector, params.program_bytes)?;
+        let proof = ObservationProof::new(&canonical, &outcome.version);
+        return Ok(PendingRead {
+          result: result(canonical, outcome, ReadResolution::Literal),
+          proof,
+        });
+      }
+      Err(error) if path::is_missing(&error) && attempt.fallback.is_some() => {}
+      Err(error) if path::is_missing(&error) => {
+        return Err(path::not_found(&attempt.tried()));
+      }
+      Err(error) => return Err(path::from_io(&attempt.literal, "resolve", &error)),
     }
-    Err(error) if path::is_missing(&error) && attempt.fallback.is_some() => {}
-    Err(error) if path::is_missing(&error) => {
-      return Err(path::not_found(&attempt.tried()));
-    }
-    Err(error) => return Err(path::from_io(&attempt.literal, "resolve", &error)),
   }
 
   let Some(suffix) = attempt.fallback.as_deref() else {

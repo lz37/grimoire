@@ -73,6 +73,11 @@ pub trait Backend: Send + Sync {
     Vec::new()
   }
 
+  /// Registry for link-owned transfer requests; a backend need not offer them.
+  fn transfer_workspaces(&self) -> Option<Arc<Registry>> {
+    None
+  }
+
   /// What `hello` advertises beyond the node identity.
   fn surface(&self) -> Surface {
     Surface::default()
@@ -100,13 +105,33 @@ pub struct StreamTask {
 #[derive(Debug, Clone)]
 pub struct StopSignal {
   stop: Arc<watch::Sender<bool>>,
+  promotion: Arc<std::sync::OnceLock<(Option<String>, tokio::sync::Notify)>>,
 }
 
 impl StopSignal {
   pub fn new() -> Self {
     Self {
       stop: Arc::new(watch::channel(false).0),
+      promotion: Arc::default(),
     }
+  }
+
+  pub(crate) fn enable_handoff(&self, owner: Option<String>) -> &tokio::sync::Notify {
+    &self
+      .promotion
+      .get_or_init(|| (owner, tokio::sync::Notify::new()))
+      .1
+  }
+
+  pub(super) fn promote(&self, agent: Option<&str>) -> bool {
+    if let Some((owner, ready)) = self.promotion.get()
+      && owner.as_deref() == agent
+      && !self.is_stopped()
+    {
+      ready.notify_one();
+      return true;
+    }
+    false
   }
 
   /// Latch the signal. Later callers have nothing left to do.
@@ -488,7 +513,7 @@ impl NodeBackend {
       jobs.iter().map(|job| vfs_render::jobs::JobRow {
         target: &view.target,
         node: "",
-        job,
+        job: job.into(),
       }),
       [],
       &view.selector,

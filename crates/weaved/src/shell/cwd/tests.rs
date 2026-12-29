@@ -19,7 +19,7 @@ fn explicit_config_wins_over_home_and_startup() {
     std::fs::create_dir_all(dir).expect("create");
   }
   let policy = NodeCwd::for_test(
-    Some(&configured.to_string_lossy()),
+    Some(&fs::path::display(&configured)),
     Some(&home),
     Some(&startup),
   );
@@ -203,7 +203,7 @@ fn node_omitted_uses_policy_and_explicit_path_is_strict() {
   let root = canonical(&temp_dir("cwd-node"));
   let configured = root.join("configured");
   std::fs::create_dir_all(&configured).expect("configured");
-  let policy = NodeCwd::for_test(Some(&configured.to_string_lossy()), None, None);
+  let policy = NodeCwd::for_test(Some(&fs::path::display(&configured)), None, None);
   let registry = Registry::new();
 
   assert_eq!(
@@ -211,7 +211,7 @@ fn node_omitted_uses_policy_and_explicit_path_is_strict() {
     canonical(&configured)
   );
   assert_eq!(
-    resolve_workdir(Some(&root.to_string_lossy()), None, &registry, &policy)
+    resolve_workdir(Some(&fs::path::display(&root)), None, &registry, &policy)
       .expect("explicit node dir"),
     root
   );
@@ -253,8 +253,19 @@ fn shell_config_validates_default_workdir_syntax() {
     ));
   }
   let mut config = config_with(ShellConfig::default());
-  config.shells.default_workdir = Some("/work".to_string());
+  config.shells.default_workdir = Some(if cfg!(windows) { r"C:\work" } else { "/work" }.into());
   config
     .validate()
     .expect("absolute default_workdir is valid");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_drive_relative_default_does_not_fall_back_to_a_current_directory() {
+  let fallback = temp_dir("cwd-native-fallback");
+  for raw in [r"C:folder", r"\folder", r"\\.\C:\folder"] {
+    let policy = NodeCwd::for_test(Some(raw), Some(&fallback), Some(&fallback));
+    let error = policy.resolve_omitted().expect_err(raw);
+    assert_eq!(error.reason(), Some(REASON_ILLEGAL_ON_TARGET));
+  }
 }

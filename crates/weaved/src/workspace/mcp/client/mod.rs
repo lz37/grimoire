@@ -23,7 +23,6 @@
 //! the upstream says its tool list changed, the catalog this connection published
 //! stops being current.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
@@ -31,11 +30,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-#[cfg(windows)]
-use process_wrap::tokio::JobObject;
-#[cfg(unix)]
-use process_wrap::tokio::ProcessGroup;
-use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use rmcp::model::{ClientCapabilities, ClientConfig, Implementation, ProtocolVersion};
 use rmcp::service::{
   ClientInitializeError, ClientLifecycleMode, ClientServiceExt, MaybeSendFuture,
@@ -53,7 +48,8 @@ use super::config::McpServer;
 use super::tap::Tap;
 use super::{REASON_MCP_START_FAILED, network};
 use crate::notices::NoticeContext;
-use crate::workspace::McpTransport;
+use crate::process::configure_service;
+use crate::workspace::{Environment, McpTransport};
 
 /// The client a connection runs: a catalog watcher over the SDK's client service.
 pub(crate) type ToolClient = CatalogWatcher;
@@ -175,7 +171,7 @@ pub(crate) async fn connect(
   resources: Arc<Resources>,
   tap: Arc<Tap>,
   notice: NoticeContext,
-  base_env: &BTreeMap<String, String>,
+  environment: &Environment,
 ) -> Result<Started, ProtocolError> {
   let mut client = CatalogWatcher::new(catalog, resources, notice);
   if let McpTransport::Network(endpoint) = &server.transport {
@@ -223,7 +219,12 @@ pub(crate) async fn connect(
       })?;
   }
   let directory = server.directory(root);
-  let mut command = CommandWrap::with_new(&server.command, |process| {
+  #[cfg(windows)]
+  let program = crate::process::windows_program(&server.command, &directory)
+    .map_err(|error| start_failure(server, error.to_string()))?;
+  #[cfg(not(windows))]
+  let program = Path::new(&server.command);
+  let mut command = CommandWrap::with_new(program.as_os_str(), |process| {
     process
       .args(&server.args)
       .current_dir(&directory)
@@ -233,15 +234,12 @@ pub(crate) async fn connect(
       .stderr(Stdio::null());
     // The workspace environment first, then the server's own declarations:
     // a server's explicit `env` is the more specific statement.
-    for (key, value) in base_env {
-      process.env(key.as_str(), value.as_str());
+    for key in &environment.unset {
+      process.env_remove(key);
     }
-    for (key, value) in &server.env {
-      process.env(key.as_str(), value.as_str());
-    }
+    process.envs(&environment.env).envs(&server.env);
   });
-  command.wrap(KillOnDrop);
-  configure_tree(&mut command);
+  configure_service(&mut command);
   let child = command.spawn().map_err(|error| {
     start_failure(
       server,
@@ -292,17 +290,6 @@ where
     RecordedRead::new(reader, Arc::clone(&tap)),
     RecordedWrite::new(writer, tap),
   )
-}
-
-/// Make the server the root of the tree this connection owns: the leader of its
-/// own process group on Unix, the root of its own job object on Windows.
-fn configure_tree(command: &mut CommandWrap) {
-  #[cfg(unix)]
-  command.wrap(ProcessGroup::leader());
-  #[cfg(windows)]
-  command.wrap(JobObject);
-  #[cfg(not(any(unix, windows)))]
-  let _ = command;
 }
 
 /// Complete the SDK handshake over one transport and finish configuring the client.
@@ -406,7 +393,7 @@ pub(crate) async fn reap(mut child: Box<dyn ChildWrapper>, patience: Duration) {
   {
     // A job object is a handle rather than a number, so waiting here cannot make
     // the kill below address anything but this child's own tree.
-    let _ = tokio::time::timeout(patience, child.wait()).await;
+    let _ = tokio::time::timeout(patience, crate::process::wait_leader(&mut *child)).await;
   }
   // The one case with no tree this connection may signal: an id nothing reserves
   // any more, because the leader was reaped elsewhere or was never observed.

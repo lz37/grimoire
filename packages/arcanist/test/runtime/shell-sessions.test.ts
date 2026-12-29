@@ -1,5 +1,5 @@
 import {
-  CAPABILITY_SHELL_SESSION,
+  CAPABILITY_SHELL_SESSION_BASH,
   METHOD_SHELL_RELEASE,
   METHOD_SHELL_RUN,
   METHOD_SHELL_START,
@@ -89,7 +89,8 @@ function fixture(options: Pick<RuntimePorts, 'shellCommands'> = {}) {
     })
     return {
       generation,
-      supports: (feature) => resident && feature === CAPABILITY_SHELL_SESSION,
+      lifetime: new AbortController().signal,
+      supports: (feature) => resident && feature === CAPABILITY_SHELL_SESSION_BASH,
       request: (method, params, { agent, binding, deadlineMs, signal }) =>
         rpc.request('alpha', method, params, { agent, binding, deadlineMs, signal }),
     }

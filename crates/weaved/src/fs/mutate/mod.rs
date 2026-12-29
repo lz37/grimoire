@@ -47,7 +47,7 @@ mod resource;
 pub(crate) use resource::create_ordered as create_resource_ordered;
 
 /// How far a chain of dangling symlinks is followed before it is called a loop.
-const MAX_SYMLINK_DEPTH: u32 = 32;
+pub(super) const MAX_SYMLINK_DEPTH: u32 = 32;
 
 /// Attempts to name an unused temp file beside the target.
 const TEMP_ATTEMPTS: usize = 8;
@@ -319,12 +319,12 @@ fn serialize() -> MutexGuard<'static, ()> {
 }
 
 /// One resolved mutation target.
-struct Target {
+pub(super) struct Target {
   /// Canonical path the rename lands on: the file itself, never the symlink
   /// that named it.
-  path: PathBuf,
+  pub(super) path: PathBuf,
   /// Metadata observed before the mutation; `None` means "does not exist yet".
-  existing: Option<Metadata>,
+  pub(super) existing: Option<Metadata>,
 }
 
 /// Resolve what a mutation would touch, without touching it.
@@ -332,7 +332,7 @@ struct Target {
 /// An existing path is canonicalized, which follows symlinks, so the rename
 /// applies to the file the caller meant. A path that does not exist is resolved
 /// through its canonical parent, and only then is the file name appended.
-fn resolve(raw: &Path, depth: u32) -> Result<Target, ProtocolError> {
+pub(super) fn resolve(raw: &Path, depth: u32) -> Result<Target, ProtocolError> {
   let display = path::display(raw);
   match std::fs::canonicalize(raw) {
     Ok(canonical) => {
@@ -436,7 +436,7 @@ fn file_name<'a>(raw: &'a Path, display: &str) -> Result<&'a std::ffi::OsStr, Pr
 /// What a mutation promised about the target, checked before and after the new
 /// bytes are written.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Guard {
+pub(super) enum Guard {
   /// No promise: replace what is there.
   None,
   /// The target must not exist yet.
@@ -466,7 +466,7 @@ impl Guard {
   /// Check the guard against the observation the mutation is built on. A
   /// version guard fails identically whether the target changed or vanished:
   /// both mean the caller's observation no longer describes the file.
-  fn observe(&self, target: &Target) -> Result<(), ProtocolError> {
+  pub(super) fn observe(&self, target: &Target) -> Result<(), ProtocolError> {
     let display = path::display(&target.path);
     match (self, &target.existing) {
       (Self::None, _) => Ok(()),
@@ -487,7 +487,7 @@ impl Guard {
   /// Check the guard again against the live target, with the new bytes already
   /// on disk: a change made while this mutation was writing stops the rename
   /// instead of being overwritten.
-  fn recheck(&self, target: &Target) -> Result<(), ProtocolError> {
+  pub(super) fn recheck(&self, target: &Target) -> Result<(), ProtocolError> {
     let display = path::display(&target.path);
     match self {
       Self::None => Ok(()),
@@ -514,7 +514,11 @@ impl Guard {
 
 /// Replace the target with `bytes` atomically, then report the version the file
 /// has afterwards.
-fn replace(target: &Target, bytes: &[u8], guard: &Guard) -> Result<String, ProtocolError> {
+pub(super) fn replace(
+  target: &Target,
+  bytes: &[u8],
+  guard: &Guard,
+) -> Result<String, ProtocolError> {
   let display = path::display(&target.path);
   let Some(dir) = target.path.parent() else {
     return Err(path::invalid(
@@ -627,7 +631,7 @@ fn create_temp(dir: &Path, display: &str) -> Result<Temp, ProtocolError> {
 
 /// Read a whole file as UTF-8 text. Everything a mutation reports about the old
 /// content comes through here, so "not text" is one error, not several.
-fn read_text(path: &Path, display: &str) -> Result<String, ProtocolError> {
+pub(super) fn read_text(path: &Path, display: &str) -> Result<String, ProtocolError> {
   let bytes = std::fs::read(path).map_err(|error| path::from_io(display, "read", &error))?;
   String::from_utf8(bytes).map_err(|error| {
     let valid = error.utf8_error().valid_up_to();
@@ -640,7 +644,7 @@ fn read_text(path: &Path, display: &str) -> Result<String, ProtocolError> {
   })
 }
 
-fn already_exists(display: &str) -> ProtocolError {
+pub(super) fn already_exists(display: &str) -> ProtocolError {
   ProtocolError::precondition(REASON_ALREADY_EXISTS, format!("{display} already exists"))
     .with_data(json!({ "reason": REASON_ALREADY_EXISTS, "path": display }))
 }

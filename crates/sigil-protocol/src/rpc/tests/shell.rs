@@ -4,6 +4,8 @@ use super::*;
 fn shell_shapes_carry_a_tail_facts_and_an_optional_id() {
   assert_eq!(
     to_json(ShellRunParams {
+      handoff: false,
+      description: None,
       shell: Some(ShellKind::Bash),
       command: "pnpm build".to_string(),
       workdir: Some("/home/dev/proj".to_string()),
@@ -90,6 +92,8 @@ fn shell_shapes_carry_a_tail_facts_and_an_optional_id() {
 #[test]
 fn an_omitted_shell_is_absent_from_the_wire_and_decodes_as_none() {
   let omitted = ShellRunParams {
+    handoff: false,
+    description: None,
     shell: None,
     command: "pnpm build".to_string(),
     workdir: None,
@@ -165,6 +169,8 @@ fn an_explicit_null_workdir_is_rejected_not_treated_as_omitted() {
 #[test]
 fn shell_program_bytes_and_program_are_optional_wire_fields() {
   let params = ShellRunParams {
+    handoff: false,
+    description: None,
     shell: Some(ShellKind::Bash),
     command: "printf out".to_string(),
     workdir: Some(".".to_string()),

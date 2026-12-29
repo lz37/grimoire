@@ -3,7 +3,7 @@ import { sign } from 'node:crypto'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
-  CAPABILITY_SHELL_SESSION,
+  CAPABILITY_SHELL_SESSION_BASH,
   CLOSE_NAME_CONFLICT,
   CLOSE_REPLACED,
   CLOSE_UNAUTHORIZED,
@@ -106,11 +106,11 @@ describe('node link over a real socket', () => {
       url: sigil.url,
       keys,
       answer: () => {},
-      capabilities: [CAPABILITY_SHELL_SESSION],
+      capabilities: [CAPABILITY_SHELL_SESSION_BASH],
     })
     await first.welcome
     const replaced = sigil.links.get('node-1')
-    expect(replaced?.supports(CAPABILITY_SHELL_SESSION)).toBe(true)
+    expect(replaced?.supports(CAPABILITY_SHELL_SESSION_BASH)).toBe(true)
     // A request the old link is still waiting for must not survive the takeover.
     const abandoned = expect(replaced!.ping(30_000)).rejects.toMatchObject({
       code: 'node_offline',
@@ -130,8 +130,8 @@ describe('node link over a real socket', () => {
     expect(live).not.toBe(replaced)
     expect(live?.nodeId).toBe('node-1')
     expect(live?.generation).not.toBe(replaced?.generation)
-    expect(live?.supports(CAPABILITY_SHELL_SESSION)).toBe(false)
-    expect(replaced?.supports(CAPABILITY_SHELL_SESSION)).toBe(false)
+    expect(live?.supports(CAPABILITY_SHELL_SESSION_BASH)).toBe(false)
+    expect(replaced?.supports(CAPABILITY_SHELL_SESSION_BASH)).toBe(false)
 
     // The replacement is the live link: the next ping goes to the new socket.
     await expect(sigil.links.get('node-1')!.ping(1000)).resolves.toBeUndefined()

@@ -350,17 +350,17 @@ fn a_version_3_hello_is_refused_and_version_4_is_admitted() {
   let WeavedToSigil::Hello(current) = current else {
     panic!("expected a hello frame");
   };
-  assert_eq!(current.protocol_version, "4");
+  assert_eq!(current.protocol_version, "5");
   assert!(is_compatible_version(&current.protocol_version));
 
   let mut previous: Value = serde_json::from_str(HELLO).expect("hello json");
-  previous["protocol_version"] = Value::from("3");
+  previous["protocol_version"] = Value::from("4");
   let WeavedToSigil::Hello(previous) =
     serde_json::from_value(previous).expect("previous hello decodes as a frame")
   else {
     panic!("expected a hello frame");
   };
-  assert_eq!(previous.protocol_version, "3");
+  assert_eq!(previous.protocol_version, "4");
   assert!(!is_compatible_version(&previous.protocol_version));
 }
 

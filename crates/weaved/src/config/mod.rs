@@ -8,8 +8,9 @@
 //! description = "Windows build box"              # optional, at most 4096 bytes
 //! global_shell = true                            # shell outside a workspace
 //!
-//! [environment]                                  # optional; direnv is off by default
-//! direnv = true
+//! [environment]                                  # optional; both managers are off
+//! direnv = true                                  # or mise = true, never both
+//! # mise = true
 //!
 //! [shells]                                       # optional, platform defaults
 //! bash = "/bin/bash"
@@ -40,6 +41,7 @@ use sigil_protocol::frame::MAX_DESCRIPTION_BYTES;
 use sigil_protocol::keys::{PrivateKey, PublicKey};
 use sigil_protocol::node::{NodeNameError, validate_node_name};
 use sigil_protocol::rpc::shell::ShellKind;
+pub use sigil_protocol::rpc::workspace::EnvironmentSource;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,7 +70,7 @@ pub struct Config {
   /// off, so a config written before the field existed keeps the strict rule.
   #[serde(default, skip_serializing_if = "is_false")]
   pub global_shell: bool,
-  /// `[environment]`: whether this node may run direnv for a workspace.
+  /// `[environment]`: which single manager, if any, a workspace may run.
   #[serde(default)]
   pub environment: EnvironmentConfig,
   pub sigil: String,
@@ -191,11 +193,16 @@ impl StreamsConfig {
 /// direnv = true
 /// direnv_bin = "/usr/bin/direnv"    # optional; PATH is searched otherwise
 /// direnv_timeout_ms = 30000
+///
+/// # Or choose mise instead; enabling both is a configuration error.
+/// mise = true
+/// mise_bin = "C:/Users/dev/.local/bin/mise.exe"
+/// mise_timeout_ms = 30000
 /// ```
 ///
-/// direnv is the only project-environment mechanism the node offers: it runs
-/// once per workspace open (or reload) and its export is the environment every
-/// child of that workspace starts with.
+/// A node offers at most one manager, and both are off by default. A binding
+/// runs the selected manager once on open and on reload; its trusted export is
+/// the environment every child of that workspace starts with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvironmentConfig {
@@ -208,6 +215,47 @@ pub struct EnvironmentConfig {
   /// Upper bound for one `direnv export json`, in milliseconds.
   #[serde(default = "default_environment_timeout")]
   pub direnv_timeout_ms: u64,
+  /// Whether this node may run mise for workspaces. Default false.
+  #[serde(default, skip_serializing_if = "is_false")]
+  pub mise: bool,
+  /// Explicit mise executable; absent searches `PATH`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub mise_bin: Option<String>,
+  /// Upper bound for one `mise env --json`, in milliseconds.
+  #[serde(
+    default = "default_environment_timeout",
+    skip_serializing_if = "is_default_environment_timeout"
+  )]
+  pub mise_timeout_ms: u64,
+}
+
+impl EnvironmentConfig {
+  /// The single source this node enables. Native when neither manager is on.
+  pub fn source(&self) -> Result<EnvironmentSource, ConfigError> {
+    match (self.direnv, self.mise) {
+      (true, true) => Err(ConfigError::ConflictingEnvironment),
+      (true, false) => Ok(EnvironmentSource::Direnv),
+      (false, true) => Ok(EnvironmentSource::Mise),
+      (false, false) => Ok(EnvironmentSource::Native),
+    }
+  }
+
+  /// The configured budget for `source`.
+  pub fn timeout_ms(&self, source: EnvironmentSource) -> u64 {
+    match source {
+      EnvironmentSource::Mise => self.mise_timeout_ms,
+      EnvironmentSource::Native | EnvironmentSource::Direnv => self.direnv_timeout_ms,
+    }
+  }
+
+  /// The explicit binary for `source`, when one is configured.
+  pub fn bin(&self, source: EnvironmentSource) -> Option<&str> {
+    match source {
+      EnvironmentSource::Mise => self.mise_bin.as_deref(),
+      EnvironmentSource::Direnv => self.direnv_bin.as_deref(),
+      EnvironmentSource::Native => None,
+    }
+  }
 }
 
 impl Default for EnvironmentConfig {
@@ -216,6 +264,9 @@ impl Default for EnvironmentConfig {
       direnv: false,
       direnv_bin: None,
       direnv_timeout_ms: default_environment_timeout(),
+      mise: false,
+      mise_bin: None,
+      mise_timeout_ms: default_environment_timeout(),
     }
   }
 }
@@ -224,7 +275,11 @@ fn default_environment_timeout() -> u64 {
   30_000
 }
 
-/// The longest direnv budget a node may declare or an open may request.
+fn is_default_environment_timeout(timeout: &u64) -> bool {
+  *timeout == default_environment_timeout()
+}
+
+/// The longest environment-manager budget a node may declare or an open may request.
 pub const MAX_ENVIRONMENT_TIMEOUT_MS: u64 = 300_000;
 
 /// MCP policy: workspace idle reclamation, and the node-resident servers.
@@ -392,6 +447,12 @@ pub enum ConfigError {
   BadDirenvBin(String),
   #[error("invalid direnv timeout {0}: expected 1..=300000 milliseconds")]
   BadDirenvTimeout(u64),
+  #[error("invalid mise executable {0:?}: expected an absolute path")]
+  BadMiseBin(String),
+  #[error("invalid mise timeout {0}: expected 1..=300000 milliseconds")]
+  BadMiseTimeout(u64),
+  #[error("invalid environment: enable only one of direnv or mise")]
+  ConflictingEnvironment,
   #[error("invalid mcp.idle_ms {0}: expected 0 (off) or 1..=86400000 milliseconds")]
   BadMcpIdle(u64),
   #[error("invalid node MCP configuration: {0}")]
@@ -525,6 +586,7 @@ fn validate_mcp(mcp: &McpConfig) -> Result<(), ConfigError> {
 }
 
 fn validate_environment(environment: &EnvironmentConfig) -> Result<(), ConfigError> {
+  environment.source()?;
   if let Some(bin) = &environment.direnv_bin
     && (bin.is_empty() || bin.contains('\0') || !Path::new(bin).is_absolute())
   {
@@ -534,6 +596,14 @@ fn validate_environment(environment: &EnvironmentConfig) -> Result<(), ConfigErr
     || environment.direnv_timeout_ms > MAX_ENVIRONMENT_TIMEOUT_MS
   {
     return Err(ConfigError::BadDirenvTimeout(environment.direnv_timeout_ms));
+  }
+  if let Some(bin) = &environment.mise_bin
+    && (bin.is_empty() || bin.contains('\0') || !Path::new(bin).is_absolute())
+  {
+    return Err(ConfigError::BadMiseBin(bin.clone()));
+  }
+  if environment.mise_timeout_ms == 0 || environment.mise_timeout_ms > MAX_ENVIRONMENT_TIMEOUT_MS {
+    return Err(ConfigError::BadMiseTimeout(environment.mise_timeout_ms));
   }
   Ok(())
 }

@@ -339,7 +339,7 @@ impl Fixtures {
             resources: Arc<Resources>,
             tap: Arc<Tap>,
             notice: NoticeContext,
-            _env: std::collections::BTreeMap<String, String>| {
+            _env: crate::workspace::Environment| {
         let fixtures = Arc::clone(&fixtures);
         Box::pin(async move {
           fixtures

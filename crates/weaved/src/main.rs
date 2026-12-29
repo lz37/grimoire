@@ -15,6 +15,9 @@
 //! configuration lists: opening one starts no service and no LSP/MCP lifecycle
 //! exists yet.
 
+#![cfg_attr(windows, feature(windows_by_handle))]
+
+mod arcanegate;
 mod cli;
 mod config;
 mod exec;
@@ -25,6 +28,7 @@ mod job;
 mod notices;
 mod observe;
 mod paths;
+mod process;
 mod reconnect;
 mod run;
 mod search;
@@ -41,7 +45,7 @@ use std::process::ExitCode;
 use crate::identity::{LoadedIdentity, Origin};
 
 fn main() -> ExitCode {
-  #[cfg(unix)]
+  #[cfg(any(unix, windows))]
   if let Some(status) = magehand::maybe_run(env!("CARGO_PKG_NAME")) {
     return status;
   }

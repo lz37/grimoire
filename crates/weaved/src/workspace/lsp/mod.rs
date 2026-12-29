@@ -86,25 +86,34 @@ pub(crate) fn file_uri(path: &Path) -> Result<String, ProtocolError> {
 
 #[cfg(test)]
 mod tests {
-  use std::path::PathBuf;
-
   use super::*;
 
   #[test]
   fn a_file_uri_round_trips_every_awkward_name() {
+    let root = Path::new(if cfg!(windows) { "C:/work" } else { "/work" });
     for raw in [
-      "/work/proj/src/main.rs",
-      "/work/my project/src/a b.rs",
-      "/work/proj/src/日本語.rs",
-      "/work/odd#name/x.rs",
+      "proj/src/main.rs",
+      "my project/src/a b.rs",
+      "proj/src/日本語.rs",
+      "odd#name/x.rs",
     ] {
-      let path = PathBuf::from(raw);
+      let path = root.join(raw);
       let uri = file_uri(&path).expect("a file uri");
       assert!(uri.starts_with("file://"), "{uri}");
       let parsed = url::Url::parse(&uri).expect("valid url");
       let back = parsed.to_file_path().expect("a file path");
       assert_eq!(back, path, "{uri}");
     }
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn canonical_unc_uris_round_trip_as_ordinary_share_paths() {
+    let canonical = Path::new(r"\\?\UNC\server\share\a b\#name.rs");
+    let uri = file_uri(canonical).unwrap();
+    assert_eq!(uri, "file://server/share/a%20b/%23name.rs");
+    let remote = url::Url::parse(&uri).unwrap().to_file_path().unwrap();
+    assert_eq!(remote, Path::new(r"\\server\share\a b\#name.rs"));
   }
 
   #[test]

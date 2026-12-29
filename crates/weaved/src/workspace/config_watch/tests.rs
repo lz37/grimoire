@@ -325,3 +325,72 @@ fn unavailable_directory_reports_failure_but_status_still_repairs_silent_changes
     [fact(Family::Mcp, Kind::WatchFailed, None)]
   );
 }
+
+#[cfg(unix)]
+#[test]
+fn environment_config_edits_are_pending_until_reload_and_never_reapplied_by_watching() {
+  use std::os::unix::fs::PermissionsExt;
+
+  use crate::config::EnvironmentConfig;
+
+  let scratch = temp_dir("watch-environment");
+  let project = scratch.join("project");
+  fs::create_dir(&project).unwrap();
+  let script = scratch.join("fixture-mise");
+  fs::write(&script, "#!/bin/sh\nexec cat env.json\n").unwrap();
+  fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+  fs::write(project.join("env.json"), r#"{"A":"1"}"#).unwrap();
+  fs::write(project.join("mise.toml"), "[env]\nA = \"1\"\n").unwrap();
+
+  let registry = Arc::new(Registry::with_environment(EnvironmentConfig {
+    mise: true,
+    mise_bin: Some(script.to_string_lossy().into_owned()),
+    ..EnvironmentConfig::default()
+  }));
+  let notices = Notices::with_window(Duration::from_millis(125));
+  registry.watch(Arc::clone(&notices));
+  open(&registry, &project, "owner");
+  assert_eq!(registry.status_snapshot("proj", None).unwrap().1, None);
+
+  fs::write(project.join("mise.toml"), "[env]\nA = \"1\"\n# edited\n").unwrap();
+  assert_eq!(
+    notice(&notices),
+    json!({
+      "workspace": "proj",
+      "changes": [{"family": "environment", "kind": "modified", "server": "mise.toml"}]
+    })
+  );
+  assert_eq!(
+    registry.environment("proj").unwrap().lookup("A"),
+    Some("1"),
+    "watching an edit never reapplies the environment"
+  );
+  let pending = registry.status_snapshot("proj", None).unwrap().1.unwrap();
+  assert_eq!(pending.len(), 1);
+  assert_eq!(pending[0].family, Family::Environment);
+  assert_eq!(pending[0].kind, Kind::Modified);
+  assert_eq!(pending[0].server.as_deref(), Some("mise.toml"));
+
+  registry
+    .reload(&sigil_protocol::rpc::workspace::WorkspaceNameParams {
+      name: "proj".into(),
+    })
+    .unwrap();
+  assert_eq!(registry.status_snapshot("proj", None).unwrap().1, None);
+
+  fs::remove_file(project.join("mise.toml")).unwrap();
+  assert_eq!(
+    notice(&notices)["changes"],
+    json!([{"family": "environment", "kind": "removed", "server": "mise.toml"}])
+  );
+  registry
+    .reload(&sigil_protocol::rpc::workspace::WorkspaceNameParams {
+      name: "proj".into(),
+    })
+    .unwrap();
+  fs::write(project.join("mise.toml"), "[env]\nA = \"1\"\n").unwrap();
+  assert_eq!(
+    notice(&notices)["changes"],
+    json!([{"family": "environment", "kind": "added", "server": "mise.toml"}])
+  );
+}

@@ -724,7 +724,7 @@ impl Pipes {
         root,
         environment,
       } => {
-        let (process, writer, reader) = process::start(&command, &args, &root, &environment.env)?;
+        let (process, writer, reader) = process::start(&command, &args, &root, &environment)?;
         Ok((Some(Arc::new(process)), reader, writer))
       }
       #[cfg(test)]

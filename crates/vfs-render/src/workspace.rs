@@ -49,9 +49,9 @@ pub fn read_status(info: &WorkspaceInfo, tokens: &[String]) -> Result<ReadPage, 
       3 if let Some(environment) = &info.environment => {
         let _ = write!(
           out,
-          "Environment: {} (direnv: {})",
+          "Environment: {} (source: {})",
           environment.status.as_str(),
-          environment.direnv,
+          environment.source.as_str(),
         );
       }
       line if services.is_empty() && line == overview_lines + 1 => out.push_str("No services."),
@@ -99,6 +99,7 @@ mod tests {
       lsp: vec![service("zeta"), service("alpha")],
       mcp: vec![service("alpha")],
       environment: Some(WorkspaceEnvironment {
+        source: sigil_protocol::rpc::workspace::EnvironmentSource::Direnv,
         direnv: true,
         status: EnvironmentStatus::Resolved,
       }),
@@ -110,7 +111,7 @@ mod tests {
     let info = workspace();
     let first = read_status(&info, &["1-7".to_string()]).expect("overview");
     assert!(first.text.contains(
-      "3:| proj | /repo | degraded | closing | 0 |\n4:Environment: resolved (direnv: true)"
+      "3:| proj | /repo | degraded | closing | 0 |\n4:Environment: resolved (source: direnv)"
     ));
     assert!(!first.text.contains("alpha"));
     assert_eq!(first.next_selector, Some(vec!["8-10".to_string()]));

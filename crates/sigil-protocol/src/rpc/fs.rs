@@ -644,3 +644,70 @@ pub struct FsImageResult {
   #[ts(optional)]
   pub workspace: Option<String>,
 }
+
+/// A single ordered edit document. Node-side parsing validates every entry before commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsPatchParams {
+  pub input: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub workspace: Option<String>,
+}
+
+/// The planned operation of one patch file entry.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchOperation {
+  Add,
+  Update,
+  Delete,
+  Move,
+}
+
+/// One completed file operation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct PatchApplied {
+  pub operation: PatchOperation,
+  /// Model path: workspace-relative for a workspace call, absolute otherwise.
+  pub path: String,
+  /// Move source, in model form, when `operation` is `Move`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub from: Option<String>,
+  /// Version of the written file after the write. Absent for a deletion.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub version: Option<String>,
+}
+
+/// The first operation that failed during commit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct PatchFailure {
+  pub operation: PatchOperation,
+  /// Path whose step failed, in model form.
+  pub path: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub from: Option<String>,
+  pub error: crate::error::ProtocolError,
+}
+
+/// One file entry that was not attempted because an earlier commit failed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct PatchTarget {
+  pub operation: PatchOperation,
+  pub path: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub from: Option<String>,
+}
+
+/// The result of one `apply_patch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct PatchReport {
+  pub applied: Vec<PatchApplied>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[ts(optional)]
+  pub failed: Option<PatchFailure>,
+  pub unattempted: Vec<PatchTarget>,
+}

@@ -17,14 +17,12 @@
 //!   the first write. Killing a job closes the stream and leaves the file alone:
 //!   the bytes it produced stay readable until the janitor reclaims them.
 //! * **A kill is a request, not an outcome.** `job.kill` moves a live job to
-//!   `stopping` and sends SIGTERM to its process group; the supervisor task
-//!   settles it as `killed`. A second kill while it is stopping is the same
-//!   request, and a kill after settlement answers `already-finished` without
-//!   signalling anything. The request is also bounded: a group that ignores
-//!   SIGTERM is SIGKILLed after [`KILL_GRACE`], so no command can hold a job in
-//!   `stopping` forever. `stopping` itself is wider than a kill — the window where
-//!   the leader has exited but its pipes are still open is `stopping` too, and a
-//!   first kill in that window still sends the signal.
+//!   `stopping`; the supervisor settles it as `killed`. A second kill while it is
+//!   stopping is the same request, and a kill after settlement answers
+//!   `already-finished` without touching the process tree. Windows stops the job
+//!   object immediately; Unix sends SIGTERM and escalates after [`KILL_GRACE`].
+//!   The leader can also exit before its pipes drain: that window is `stopping`
+//!   too, and a kill still reaches the tree rather than only the leader.
 //! * **Bounded admission, decided before anything runs.** At most
 //!   [`MAX_RETAINED_JOBS`] jobs are retained. A slot is reserved before the
 //!   command is spawned and committed once the process exists, so a start the node
@@ -50,8 +48,8 @@ use sigil_protocol::rpc::shared::{MAX_RETAINED_JOBS, REASON_JOB_CAPACITY, REASON
 use sigil_protocol::rpc::shell::ShellKind;
 use tokio::sync::watch;
 
-use crate::exec::{StreamTask, Terminal, cancelled, decode, encode};
-use crate::shell::Tree;
+use crate::exec::{StopSignal, StreamTask, Terminal, cancelled, decode, encode};
+use crate::process::Tree;
 use crate::stream::{Channel, EndReason, Stream, StreamStore, Verdict};
 use crate::sync::lock;
 
@@ -79,6 +77,7 @@ pub(crate) struct JobManager {
 /// Jobs by id plus admission order, so eviction and listing are deterministic.
 #[derive(Debug, Default)]
 struct Jobs {
+  pending_foreground: usize,
   by_id: BTreeMap<String, Arc<Job>>,
   order: VecDeque<String>,
   /// Ids whose slot is taken but whose process does not exist yet. They hold
@@ -130,6 +129,7 @@ pub(crate) struct Reservation<'a> {
 
 #[derive(Debug)]
 struct State {
+  interrupt: Option<StopSignal>,
   status: JobStatus,
   detail: Option<String>,
   started_at: i64,
@@ -154,6 +154,59 @@ struct State {
   commands: Option<CommandChannel>,
 }
 
+/// Capacity held before starting a foreground command that may change owners.
+pub(crate) struct HandoffSlot<'a>(&'a JobManager);
+
+impl Drop for HandoffSlot<'_> {
+  fn drop(&mut self) {
+    lock(&self.0.inner).pending_foreground -= 1;
+  }
+}
+
+impl HandoffSlot<'_> {
+  pub(crate) fn publish(
+    self,
+    stream: Arc<Stream>,
+    spec: ForegroundJob,
+  ) -> Result<Arc<Job>, ProtocolError> {
+    let id = stream.publish().map_err(|error| stream_error(&error))?;
+    let job = Arc::new(Job::new(
+      id.clone(),
+      spec.kind,
+      spec.command,
+      spec.description,
+      spec.agent,
+      stream,
+      self.0.settled.clone(),
+    ));
+    {
+      let mut state = lock(&job.state);
+      state.interrupt = Some(spec.stop);
+      state.started_at = spec.started_at;
+    }
+    let mut slots = lock(&self.0.inner);
+    if slots.by_id.len() + slots.reserved.len() >= MAX_RETAINED_JOBS as usize {
+      let index = evictable(&slots).expect("handoff reserved before launch");
+      if let Some(old) = slots.order.remove(index) {
+        slots.by_id.remove(&old);
+      }
+    }
+    slots.order.push_back(id.clone());
+    slots.by_id.insert(id, Arc::clone(&job));
+    drop(slots);
+    Ok(job)
+  }
+}
+
+pub(crate) struct ForegroundJob {
+  pub kind: ShellKind,
+  pub command: String,
+  pub description: Option<String>,
+  pub agent: Option<String>,
+  pub stop: StopSignal,
+  pub started_at: i64,
+}
+
 impl Default for JobManager {
   fn default() -> Self {
     Self::new()
@@ -166,6 +219,25 @@ impl JobManager {
       inner: Mutex::new(Jobs::default()),
       settled: watch::channel(0).0,
     }
+  }
+
+  pub(crate) fn reserve_handoff(&self) -> Result<HandoffSlot<'_>, ProtocolError> {
+    let mut jobs = lock(&self.inner);
+    let occupied = jobs.pending_foreground
+      + jobs.reserved.len()
+      + jobs
+        .by_id
+        .values()
+        .filter(|job| !job.status().is_terminal())
+        .count();
+    if occupied >= MAX_RETAINED_JOBS as usize {
+      return Err(
+        ProtocolError::new(ErrorCode::Overloaded, "no job slots available for handoff")
+          .with_data(json!({"reason":REASON_JOB_CAPACITY})),
+      );
+    }
+    jobs.pending_foreground += 1;
+    Ok(HandoffSlot(self))
   }
 
   /// Take a slot for one job and create the result it will write.
@@ -196,7 +268,9 @@ impl JobManager {
     };
     let mut jobs = lock(&self.inner);
     let mut displaced = None;
-    if jobs.by_id.len() + jobs.reserved.len() >= MAX_RETAINED_JOBS as usize {
+    if jobs.by_id.len() + jobs.reserved.len() + jobs.pending_foreground
+      >= MAX_RETAINED_JOBS as usize
+    {
       let Some(index) = evictable(&jobs) else {
         // The slot is refused before anything is spawned, so the result file
         // created above has no owner and must not survive the answer.
@@ -507,6 +581,7 @@ impl Job {
       agent,
       stream,
       state: Mutex::new(State {
+        interrupt: None,
         status: JobStatus::Running,
         detail: None,
         started_at: now_ms(),
@@ -666,6 +741,9 @@ impl Job {
     }
     state.status = JobStatus::Stopping;
     state.kill_requested = true;
+    if let Some(cancel) = &state.interrupt {
+      cancel.stop();
+    }
     drop(state.commands.take());
     if reason.is_some() {
       state.kill_reason = reason;
@@ -716,7 +794,7 @@ impl Job {
     lock(&self.state).exit_code = code;
   }
 
-  /// SIGTERM the process group and arm the SIGKILL owed to a group that ignores it.
+  /// Stop the process tree, with a grace period for Unix groups to handle SIGTERM.
   ///
   /// Idempotent: a repeated kill sends no second term and arms no second
   /// escalation, so holding the request has no cost.
@@ -749,8 +827,7 @@ impl Job {
     });
   }
 
-  /// SIGKILL the process group now: reaping the leader failed, so nothing in the
-  /// group can be trusted to have exited.
+  /// End any processes still in the tree, independently of the leader's status.
   pub(crate) fn kill_group(&self) {
     let mut state = lock(&self.state);
     drop(state.commands.take());
@@ -775,7 +852,7 @@ impl Job {
   }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
   SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map(|elapsed| elapsed.as_millis() as i64)

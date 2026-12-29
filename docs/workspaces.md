@@ -97,8 +97,12 @@ target=ws:proj node=dev workspace=proj path=/home/dev/proj (running) lifecycle=o
 - The sequence is fixed: the bind succeeds, every configured MCP server is asked to start, then the node's own `workspace.status` is read and its decorated projection becomes the answer. The body therefore reports the state the open led to, not a snapshot taken before the servers started.
 - With at least one configured server, the result always carries one synchronous `mcp_startup` advisory naming each server's running or failed outcome. It is its own Markdown block, separated from the body by a blank line; a startup failure, including a start request that fails or hits its deadline, never rolls back the open. Language servers still start lazily.
 - If the status observation itself fails, the open still succeeded and the lease is held. The first line keeps the same `target=ws:<actual bound name>` and the known node, workspace, path, lifecycle, holder count, and configured services; then a second line says `open succeeded; current status was not obtained: <reason>`. `status` is omitted rather than presenting the pre-start snapshot or inventing `running`/`degraded`, and the `mcp_startup` advisory, context push, and surrounding newline boundaries are preserved.
-- A node with direnv enabled resolves the workspace environment during `ws_open` and gives the exported variables to later shell, LSP, and MCP children. A failed resolution fails the open and registers nothing.
+- A node's `[environment]` selects at most one project-environment source: `native` (the default, nothing resolved), `direnv`, or `mise`. Both managers cannot be enabled together. The node resolves the environment when it creates a binding. Repeating `ws_open` on an existing lease does not refresh it. To pick up project-environment edits from the tool surface, close the last lease and reopen the workspace. A failed resolution does not install a new binding.
+- The selected manager must export through its own trusted path (`direnv export json` or `mise env --json` in the workspace root). An untrusted `.envrc` or mise config is refused with a diagnostic that names the manager and asks a human to review and trust it; `ws_open` never accepts trust, runs `direnv allow`/`mise trust`, or installs tools. `ws_open` invokes mise with auto-install and hooks disabled and never treats an inherited CI environment as trust.
+- Exported variables and deletions are applied to later shell, LSP, MCP and command-bridge children of that binding. A null export removes a variable from inherited/base environments; Windows variable names are matched case-insensitively and `PATH` uses the same rule. Explicit tool/MCP environment values still win.
+- Editing `.envrc`, `mise.toml`, `.mise.toml`, `mise.local.toml`, `.tool-versions`, `.miserc.toml` or `mise.lock` is reported as a pending `environment` config change without applying it. A successful reload that exports the same variables does not retire a live persistent shell or bridge; an effective change (add, override, delete or `PATH`) retires them, reports the reset on the next call, and applies to the next call. A failed reload keeps the previous environment. Reloading only an MCP or LSP service does not resolve the environment. Already-started independent jobs keep their launch environment.
 - File access never registers a workspace implicitly. `read`, `write`, `edit`, `delete`, `glob`, and `grep` work on absolute paths without one.
+- Environment values are never written to logs or diagnostics; errors name the source and bounded manager stderr only.
 
 ### ws_stat
 
@@ -114,7 +118,7 @@ target=ws:proj node=dev workspace=proj path=/home/dev/proj (running) lifecycle=o
   "status": "running",
   "lifecycle": "open",
   "holder_count": 1,
-  "environment": { "direnv": true, "status": "resolved" },
+  "environment": { "source": "direnv", "direnv": true, "status": "resolved" },
   "lsp": [{ "server": "pyright", "status": "running" }],
   "mcp": [],
   "first_line": 1,
@@ -124,7 +128,7 @@ target=ws:proj node=dev workspace=proj path=/home/dev/proj (running) lifecycle=o
 }
 ```
 
-`ws_stat` is the node's live answer, not the catalog the plugin holds. Use it after `ws_open` or a reload when the exact lifecycle matters. The workspace `status` is `stopped`, `running`, or `degraded`; `lifecycle` is `open` or `closing`; `holder_count` is the number of Agents holding a lease.
+`ws_stat` is the node's live answer, not the catalog the plugin holds. Use it after `ws_open` or a reload when the exact lifecycle matters. The workspace `status` is `stopped`, `running`, or `degraded`; `lifecycle` is `open` or `closing`; `holder_count` is the number of Agents holding a lease. `environment.source` is `native`, `direnv`, or `mise`; `direnv` remains true only when direnv produced the snapshot, and `status` is `resolved` or `skipped`.
 
 The body is one Markdown document: a `Workspace | Root | Status | Lifecycle | Holders` row, an `Environment:` line when one was resolved, then a `Kind | Server | Status` table merging LSP and MCP services sorted by kind and server:
 
@@ -132,7 +136,7 @@ The body is one Markdown document: a `Workspace | Root | Status | Lifecycle | Ho
 | Workspace | Root | Status | Lifecycle | Holders |
 | --- | --- | --- | --- | --- |
 | proj | /home/dev/proj | running | open | 1 |
-Environment: resolved (direnv: true)
+Environment: resolved (source: direnv)
 
 | Kind | Server | Status |
 | --- | --- | --- |
@@ -160,7 +164,7 @@ Identity, path, overall status, environment, and lease state stay complete; unre
 
 ## Services
 
-A workspace watches two files in its root, including files created after `ws_open`:
+In addition to project-environment files, a workspace watches two service definitions in its root, including files created after `ws_open`:
 
 | File        | Declares                          | Started by                                                                   |
 | ----------- | --------------------------------- | ---------------------------------------------------------------------------- |
@@ -171,7 +175,7 @@ Both are documented where their tools are: `docs/lsp.md` and the MCP section bel
 
 A `[config changed]` notice reports pending definitions, **not** available tools. Editing a file does not start a process, connect to a new address or refresh an idle timer. Check `ws_stat`, `mcp_ls` or `lsp_stat` for pending changes alongside the current state, separate from numbered pages. A malformed file leaves existing services alone; correct it first. Restoring the applied definition clears the hint. If the watcher is unavailable, check status explicitly.
 
-Use the affected `target` and `server` with `mcp_reload` (milliseconds) or `lsp_reload` (seconds). A newer change made during a reload can remain pending after it finishes. Other holders of the same workspace share this state. Closing the last lease ends observation.
+Use the affected `target` and `server` with `mcp_reload` or `lsp_reload`. Both take `timeout_ms` in milliseconds. A newer change made during a reload can remain pending after it finishes. Other holders of the same workspace share this state. Closing the last lease ends observation.
 
 ## The open context push
 

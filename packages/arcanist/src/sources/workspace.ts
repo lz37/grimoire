@@ -67,6 +67,7 @@ function identityOf(node: string, info: WorkspaceInfo): Record<string, Json> {
       ? {}
       : {
           environment: {
+            source: info.environment.source,
             direnv: info.environment.direnv,
             status: info.environment.status,
           },

@@ -38,7 +38,7 @@ export interface PushPort {
 }
 
 /** A single authenticated admission; a replacement is a different link. */
-export type ShellLink = Pick<SigilLink, 'generation' | 'request' | 'supports'>
+export type ShellLink = Pick<SigilLink, 'generation' | 'request' | 'supports' | 'lifetime'>
 
 /** Everything the core runtime is built from. */
 export interface RuntimePorts {
