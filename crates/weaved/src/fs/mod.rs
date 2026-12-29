@@ -130,15 +130,8 @@ pub(crate) fn read_pending(params: &FsReadParams) -> Result<PendingRead, Protoco
   let selector = params.selector.clone().unwrap_or_default();
   let attempt = attempts(&params.path, params.selector_fallback.as_deref())?;
 
-  // On Windows a `:...` suffix in a path is an NTFS alternate data stream, not
-  // a literal file name. An explicit selector_fallback is authoritative there:
-  // skip the literal colon/ADS probe and validate only the base path and the
-  // parsed suffix. Without a fallback the literal path is still validated and
-  // probed as before.
-  #[cfg(windows)]
-  let probe_literal = attempt.fallback.is_none();
-  #[cfg(not(windows))]
-  let probe_literal = true;
+  // A colon on Windows would open an alternate data stream, not a literal filename.
+  let probe_literal = !cfg!(windows) || attempt.fallback.is_none();
 
   if probe_literal {
     path::validate(&attempt.literal)?;
@@ -205,6 +198,19 @@ impl Attempt {
       vec![self.literal.clone(), self.base.clone()]
     }
   }
+}
+
+/// A Windows workspace validates the path before dispatch. Keep a separately
+/// supplied selector out of that path, but never strip an unclaimed colon.
+pub(crate) fn read_path(params: &FsReadParams) -> &str {
+  #[cfg(windows)]
+  if params.workspace.is_some()
+    && let Some(suffix) = params.selector_fallback.as_deref()
+    && let Some(base) = params.path.strip_suffix(suffix)
+  {
+    return base;
+  }
+  &params.path
 }
 
 /// Accept both conventions the caller may use: `path` already carrying the

@@ -42,7 +42,7 @@ impl FsStorage {
   }
 
   /// Make subsequent appends fail, so a test can exercise an unclosed result.
-  #[cfg(test)]
+  #[cfg(all(test, unix))]
   pub fn fail_appends(&self, failing: bool) {
     self
       .fail_appends

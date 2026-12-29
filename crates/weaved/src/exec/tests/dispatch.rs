@@ -135,6 +135,48 @@ fn fs_stat_and_fs_read_decode_the_frozen_params() {
 }
 
 #[test]
+fn a_workspace_read_accepts_both_spellings_of_a_declared_selector() {
+  let root = temp_dir("workspace-read-selector");
+  std::fs::create_dir_all(&root).expect("create");
+  std::fs::write(root.join("a.txt"), "one\ntwo\nthree").expect("write");
+  let backend = NodeBackend::new(Arc::new(Shells::detect()));
+  let info = opened(&backend, &root);
+  for path in ["a.txt", "a.txt:2-3"] {
+    let params = serde_json::json!({
+      "workspace": info.name,
+      "path": path,
+      "selectorFallback": ":2-3",
+    });
+    let Terminal::Ok(value) = backend.execute(
+      &request("read", METHOD_FS_READ, params, 5_000),
+      &crate::observe::Watch::default(),
+    ) else {
+      panic!("workspace read of {path} must succeed");
+    };
+    assert_eq!(value["path"], "a.txt");
+    assert_eq!(value["text"], "2:two\n3:three");
+  }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_declared_selector_does_not_hide_a_second_colon_on_windows() {
+  let path = sample_file();
+  let backend = NodeBackend::new(Arc::new(Shells::detect()));
+  let params = serde_json::json!({
+    "path": format!("{}:2:2", path.display()),
+    "selectorFallback": ":2",
+  });
+  let Terminal::Err(error) = backend.execute(
+    &request("read", METHOD_FS_READ, params, 5_000),
+    &crate::observe::Watch::default(),
+  ) else {
+    panic!("the remaining colon must not open a stream or resolve to the base file");
+  };
+  assert_eq!(error.code.as_str(), "path_invalid");
+}
+
+#[test]
 fn malformed_params_fail_without_touching_the_filesystem() {
   let backend = NodeBackend::new(Arc::new(Shells::detect()));
   let Terminal::Err(error) = backend.execute(

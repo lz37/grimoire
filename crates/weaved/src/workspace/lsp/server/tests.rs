@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use super::*;
+#[cfg(unix)]
 use crate::workspace::Environment;
 use crate::workspace::lsp::docs::Wait;
 use crate::workspace::lsp::test_server::{Hands, Peer};

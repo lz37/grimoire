@@ -139,7 +139,7 @@ impl Environment {
   /// A source change or a config-file edit that exports the same map is not an
   /// effective change and must not invalidate a live shell. The caller still
   /// installs the new record so its source and input fingerprints advance.
-  #[cfg(test)]
+  #[cfg(all(test, target_os = "linux"))]
   pub fn same_effective(&self, other: &Self) -> bool {
     same_effective(self, other, cfg!(windows))
   }

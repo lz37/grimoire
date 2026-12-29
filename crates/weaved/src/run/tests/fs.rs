@@ -357,7 +357,7 @@ async fn directories_are_listed_over_the_wire_as_a_table() {
   std::os::unix::fs::symlink(root.join("a.ts"), root.join("link")).expect("symlink");
 
   let canonical = std::fs::canonicalize(&root).expect("canonical root");
-  let served = canonical.to_string_lossy().into_owned();
+  let served = crate::fs::path::display(&canonical);
   let name = canonical
     .file_name()
     .expect("basename")

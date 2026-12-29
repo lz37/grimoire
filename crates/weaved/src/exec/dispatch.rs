@@ -43,7 +43,7 @@ impl Backend for NodeBackend {
       InlineMethod::FsRead => {
         let pending = decode::<FsReadParams>(request).and_then(|mut params| {
           let explicit = params.workspace.clone();
-          params.path = routed_path(&self.workspaces, &explicit, &params.path)?;
+          params.path = routed_path(&self.workspaces, &explicit, fs::read_path(&params))?;
           let model_root = model_root(&self.workspaces, explicit.as_deref())?;
           let mut pending = fs::read_pending(&params)?;
           pending.result.workspace = associated(explicit, &self.workspaces, &pending.result.path);

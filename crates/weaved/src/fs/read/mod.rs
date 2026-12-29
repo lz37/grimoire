@@ -80,7 +80,17 @@ pub fn read_file_with_program(
   program_bytes: Option<u64>,
 ) -> Result<Outcome, ProtocolError> {
   let display = path::display(target);
-  let mut file = File::open(target).map_err(|error| path::from_io(&display, "open", &error))?;
+  let mut file = File::open(target).map_err(|error| {
+    // Windows denies an ordinary file open on a directory. Only confirmed
+    // directories are path errors; other access failures keep the open error.
+    #[cfg(windows)]
+    if error.kind() == std::io::ErrorKind::PermissionDenied
+      && target.metadata().is_ok_and(|metadata| metadata.is_dir())
+    {
+      return not_a_file(&display, "directory");
+    }
+    path::from_io(&display, "open", &error)
+  })?;
   let before = file
     .metadata()
     .map_err(|error| path::from_io(&display, "stat", &error))?;

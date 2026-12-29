@@ -119,31 +119,38 @@ fn read_returns_the_selected_lines_of_the_literal_path() {
 }
 
 #[test]
-fn a_literal_file_named_like_a_selector_wins() {
+fn a_literal_file_named_like_a_selector_wins_when_supported() {
   let dir = temp_dir("read-literal-wins");
   let base = dir.join("a.ts");
   std::fs::write(&base, "base one\nbase two\n").expect("write base");
   let literal = dir.join("a.ts:1-1");
-  std::fs::write(&literal, "literal only\nsecond\n").expect("write literal");
+  #[cfg(not(windows))]
+  let (resolution, expected_path, expected_text) = {
+    std::fs::write(&literal, "literal only\nsecond\n").expect("write literal");
+    (
+      ReadResolution::Literal,
+      &literal,
+      "1:literal only\n2:second",
+    )
+  };
+  // A colon on Windows denotes an alternate stream, not a literal name.
+  #[cfg(windows)]
+  let (resolution, expected_path, expected_text) = (ReadResolution::Lines, &base, "1:base one");
 
-  // The caller stripped the suffix, so weaved reconstructs the full name.
-  let result = read(
-    &with_selector(&text(&base), ":1-1", &[]),
-    &crate::observe::Watch::default(),
-  )
-  .expect("read");
-  assert_eq!(result.resolved_as, ReadResolution::Literal);
-  assert_eq!(result.path, literal.to_string_lossy());
-  assert_eq!(result.text, "1:literal only\n2:second");
+  let watch = crate::observe::Watch::default();
+  for requested in [&base, &literal] {
+    let result = read(&with_selector(&text(requested), ":1-1", &[]), &watch).expect("read");
+    assert_eq!(result.resolved_as, resolution);
+    assert_eq!(result.path, expected_path.to_string_lossy());
+    assert_eq!(result.text, expected_text);
+  }
 
-  // A caller that kept the suffix in `path` gets the same answer.
-  let result = read(
-    &with_selector(&text(&literal), ":1-1", &[]),
-    &crate::observe::Watch::default(),
-  )
-  .expect("read");
-  assert_eq!(result.resolved_as, ReadResolution::Literal);
-  assert_eq!(result.text, "1:literal only\n2:second");
+  #[cfg(windows)]
+  {
+    let error = read(&read_params(&text(&literal), &[]), &watch).expect_err("direct stream path");
+    assert_eq!(error.code.as_str(), "path_invalid");
+    assert_eq!(error.reason(), Some(path::REASON_ILLEGAL_ON_TARGET));
+  }
 }
 
 #[test]
@@ -300,30 +307,31 @@ fn an_invalid_suffix_is_only_an_error_when_it_is_needed() {
   let dir = temp_dir("read-bad-selector");
   let base = dir.join("a.ts");
   std::fs::write(&base, "one\n").expect("write");
-  let error = read(
-    &with_selector(&text(&base), ":nope", &[]),
-    &crate::observe::Watch::default(),
-  )
-  .expect_err("needed and malformed");
+  let watch = crate::observe::Watch::default();
+  let error =
+    read(&with_selector(&text(&base), ":nope", &[]), &watch).expect_err("needed and malformed");
   assert_eq!(error.code.as_str(), "bad_frame");
   assert_eq!(error.reason(), Some("invalid_selector"));
 
-  // A literal file that already exists never consults the suffix.
+  // A literal file takes precedence where colons can be part of its name.
   let literal = dir.join("a.ts:nope");
+  #[cfg(not(windows))]
   std::fs::write(&literal, "literal\n").expect("write");
-  let result = read(
-    &with_selector(&text(&literal), ":nope", &[]),
-    &crate::observe::Watch::default(),
-  )
-  .expect("literal wins");
-  assert_eq!(result.resolved_as, ReadResolution::Literal);
+  let result = read(&with_selector(&text(&literal), ":nope", &[]), &watch);
+  #[cfg(not(windows))]
+  assert_eq!(
+    result.expect("literal wins").resolved_as,
+    ReadResolution::Literal
+  );
+  #[cfg(windows)]
+  {
+    let error = result.expect_err("invalid selector with retained suffix");
+    assert_eq!(error.code.as_str(), "bad_frame");
+    assert_eq!(error.reason(), Some("invalid_selector"));
+  }
 
   // A suffix without its colon is never a selector.
-  let error = read(
-    &with_selector(&text(&base), "1-2", &[]),
-    &crate::observe::Watch::default(),
-  )
-  .expect_err("malformed suffix");
+  let error = read(&with_selector(&text(&base), "1-2", &[]), &watch).expect_err("malformed suffix");
   assert_eq!(error.reason(), Some("invalid_selector"));
 }
 

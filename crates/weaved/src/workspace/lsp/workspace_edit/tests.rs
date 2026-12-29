@@ -374,9 +374,12 @@ fn a_delete_outside_the_workspace_is_refused() {
 fn a_dot_dot_that_climbs_out_is_refused() {
   let (root, _file, _uri) = sample("lsp-edit-climb", "one\n");
   let confine = Confine::new(&root);
-  let error = confine
-    .entry("rust-analyzer", Path::new("/a/b/../../../c"))
-    .expect_err("a climb");
+  let climb = if cfg!(windows) {
+    Path::new("C:/a/b/../../../c")
+  } else {
+    Path::new("/a/b/../../../c")
+  };
+  let error = confine.entry("rust-analyzer", climb).expect_err("a climb");
   assert_eq!(error.reason(), Some(REASON_ESCAPES_WORKSPACE));
   assert_eq!(error.data.expect("data")["detail"], DETAIL_CLIMBS_OUT);
 }

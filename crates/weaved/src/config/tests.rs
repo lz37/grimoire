@@ -509,9 +509,15 @@ fn network_config_diagnostics_do_not_print_endpoint_or_credentials() {
 #[test]
 fn a_node_table_round_trips_and_reloads_from_its_file() {
   let mut config = sample();
-  config.mcp.servers =
-    toml::from_str("[git]\ncommand = \"uvx\"\nargs = [\"mcp-server-git\"]\ncwd = \"/srv/repo\"\n")
-      .expect("an entry table");
+  let cwd = if cfg!(windows) {
+    "C:/srv/repo"
+  } else {
+    "/srv/repo"
+  };
+  config.mcp.servers = toml::from_str(&format!(
+    "[git]\ncommand = \"uvx\"\nargs = [\"mcp-server-git\"]\ncwd = {cwd:?}\n"
+  ))
+  .expect("an entry table");
 
   let text = config.to_toml().expect("encodes");
   assert!(text.contains("[mcp.servers.git]"), "{text}");
@@ -524,7 +530,7 @@ fn a_node_table_round_trips_and_reloads_from_its_file() {
   assert_eq!(loaded.node_mcp[0].command, "uvx");
   assert_eq!(
     loaded.node_mcp[0].cwd.as_deref(),
-    Some("/srv/repo"),
+    Some(cwd),
     "an absolute cwd stays absolute"
   );
 
@@ -573,11 +579,15 @@ fn environment_defaults_to_native_and_selects_one_exclusive_source() {
   assert!(!config.environment.direnv);
   assert!(!config.environment.mise);
 
-  let text = concat!(
-    "name = \"box\"\nsigil = \"wss://x/sigil\"\n",
-    "[environment]\nmise = true\nmise_bin = \"/opt/mise\"\nmise_timeout_ms = 12000\n",
+  let mise = if cfg!(windows) {
+    "C:/opt/mise"
+  } else {
+    "/opt/mise"
+  };
+  let text = format!(
+    "name = \"box\"\nsigil = \"wss://x/sigil\"\n[environment]\nmise = true\nmise_bin = {mise:?}\nmise_timeout_ms = 12000\n",
   );
-  let loaded = Config::load(&write_sample(text)).expect("mise config");
+  let loaded = Config::load(&write_sample(&text)).expect("mise config");
   assert_eq!(
     loaded.environment.source().expect("mise source"),
     EnvironmentSource::Mise
@@ -586,10 +596,7 @@ fn environment_defaults_to_native_and_selects_one_exclusive_source() {
     loaded.environment.timeout_ms(EnvironmentSource::Mise),
     12_000
   );
-  assert_eq!(
-    loaded.environment.bin(EnvironmentSource::Mise),
-    Some("/opt/mise")
-  );
+  assert_eq!(loaded.environment.bin(EnvironmentSource::Mise), Some(mise));
 
   let direnv = Config::load(&write_sample(concat!(
     "name = \"box\"\nsigil = \"wss://x/sigil\"\n",
@@ -625,7 +632,14 @@ fn mise_bin_and_timeout_use_the_same_bounds_as_direnv() {
     config.validate().expect_err("relative bin"),
     ConfigError::BadMiseBin(_)
   ));
-  config.environment.mise_bin = Some("/opt/mise".to_string());
+  config.environment.mise_bin = Some(
+    if cfg!(windows) {
+      "C:/opt/mise"
+    } else {
+      "/opt/mise"
+    }
+    .to_string(),
+  );
   config.environment.mise_timeout_ms = 0;
   assert!(matches!(
     config.validate().expect_err("zero timeout"),

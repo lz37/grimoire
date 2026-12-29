@@ -87,7 +87,7 @@ use tokio::sync::watch;
 
 pub use self::attunement::Environment;
 pub use self::close::{CloseJob, close, release};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub use self::identity::REASON_DIRECTORY_CHANGED;
 pub use self::lsp::{LspRuntime, LspServer};
 pub(crate) use self::mcp::McpTransport;

@@ -56,7 +56,7 @@ async fn a_stale_close_leaves_a_newer_registration_running() {
 
   let reopened = registry
     .open(&WorkspaceOpenParams {
-      path: workspace.root.to_string_lossy().into_owned(),
+      path: crate::fs::path::display(&workspace.root),
       name: Some(workspace.name.clone()),
       direnv: None,
       timeout_ms: None,

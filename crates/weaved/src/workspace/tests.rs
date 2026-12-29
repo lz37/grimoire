@@ -1,5 +1,6 @@
 use super::close::WorkspaceCloseReport;
 use super::*;
+#[cfg(target_os = "linux")]
 use crate::config::EnvironmentConfig;
 use crate::test_support::temp_dir;
 
@@ -646,7 +647,8 @@ fn list_is_ordered_by_name_regardless_of_open_order() {
 fn a_workspace_path_is_joined_to_its_root() {
   let dir = project("ws-join", None, None);
   std::fs::create_dir_all(dir.join("src")).expect("create");
-  let root = std::fs::canonicalize(&dir).expect("canonical root");
+  let canonical = std::fs::canonicalize(&dir).expect("canonical root");
+  let root = PathBuf::from(path::display(&canonical));
   let registry = Registry::new();
   let opened = registry.open(&open(&dir)).expect("open");
 
@@ -660,12 +662,21 @@ fn a_workspace_path_is_joined_to_its_root() {
       .expect("dot is the root"),
     root
   );
+  #[cfg(not(windows))]
   assert_eq!(
     registry
       .resolve(&opened.name, "src/a.ts:10-20")
       .expect("a selector suffix is part of the tail"),
-    dir.join("src").join("a.ts:10-20")
+    root.join("src").join("a.ts:10-20")
   );
+  #[cfg(windows)]
+  {
+    let error = registry
+      .resolve(&opened.name, "src/a.ts:10-20")
+      .expect_err("a colon is an alternate data stream, not a file selector");
+    assert_eq!(error.code.as_str(), "path_invalid");
+    assert_eq!(error.reason(), Some(path::REASON_ILLEGAL_ON_TARGET));
+  }
 }
 
 #[test]

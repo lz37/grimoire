@@ -48,7 +48,7 @@ Shells have no controlling terminal or PTY input surface. Standard input default
 
 A lost connection, exited interpreter, workspace/environment change, idle reclamation, or interrupted command can discard the retained state. Affected calls report the loss instead of silently running at a different directory; select an explicit `workdir` to rebuild the shell. No operation is replayed automatically. A lost reply is not proof that the command never reached the node.
 
-A workspace `reload` with `component: "all"` reports `shell: reset` in its outcome and starts the next workspace call at the target baseline with the new environment; `component: "shell"` does the same for only the caller's persistent shell.
+A workspace `reload` with `component: "all"` reports `shell: reset` and retires the workspace shells. `component: "shell"` resets only the caller's persistent shell. Give the next call an explicit `workdir` (for example, `"."` for the workspace root); without it the call reports `shell_state_lost` and does not execute.
 
 If a foreground call is cancelled or the node connection drops, a supporting node can retain the output it captured before stopping, even below the inline budget. As the original Agent, inspect the original target with `node_info` or `ws_stat`, then use `read { target: "result", path: "." }` to find the logical result path. Reconcile while the original Agent is still active and the original target binding remains authorized. If the writer has not yet finished, inspect again. A call that did not produce saved output has no result to read; do not rerun it to recover output.
 

@@ -16,7 +16,7 @@ async fn workspaces_are_opened_listed_reloaded_and_closed_over_the_wire() {
   std::fs::write(root.join("src/a.ts"), "one\ntwo\n").expect("write");
 
   let canonical = std::fs::canonicalize(&root).expect("canonical root");
-  let served = canonical.to_string_lossy().into_owned();
+  let served = crate::fs::path::display(&canonical);
   let expected_name = canonical
     .file_name()
     .expect("basename")
@@ -24,7 +24,7 @@ async fn workspaces_are_opened_listed_reloaded_and_closed_over_the_wire() {
     .into_owned();
   let other_path = other.to_string_lossy().into_owned();
   let file = canonical.join("src").join("a.ts");
-  let file_path = file.to_string_lossy().into_owned();
+  let file_path = crate::fs::path::display(&file);
 
   // A command in the configuration is data, never a plan: nothing may run it.
   let marker = canonical.join("started");
@@ -296,10 +296,7 @@ async fn workspace_identity_observes_the_physical_directory_and_remote_over_the_
     "[remote \"origin\"]\n\turl = https://user:secret@example.test/Team/Repo.git\n",
   )
   .expect("write config");
-  let served = std::fs::canonicalize(&root)
-    .expect("canonical root")
-    .to_string_lossy()
-    .into_owned();
+  let served = crate::fs::path::display(&std::fs::canonicalize(&root).expect("canonical root"));
 
   let server = tokio::spawn(async move {
     let mut socket = handshake(&listener, &node_id).await;

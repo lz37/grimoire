@@ -409,7 +409,7 @@ fn parse_stdio(
   #[cfg(windows)]
   if let Some(cwd) = cwd.as_deref() {
     crate::process::windows_location(cwd)
-      .map_err(|error| invalid_entry(file, name, "cwd", &error.to_string()))?;
+      .map_err(|error| invalid_entry(file, name, "cwd", error.to_string()))?;
   }
 
   Ok(McpServer {

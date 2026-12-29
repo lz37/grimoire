@@ -3,6 +3,7 @@
 //! that outlives the caller, and a fence that keeps a closed workspace closed.
 
 use std::future::Future;
+#[cfg(unix)]
 use std::time::Instant;
 
 use sigil_protocol::rpc::lsp::{LspReloadResult, LspStatusResult};

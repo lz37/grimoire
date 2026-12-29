@@ -22,7 +22,7 @@ fn a_workspace_outlives_the_link_but_not_the_backend() {
     panic!("opening the temp directory must succeed: {opened:?}");
   };
   let info: WorkspaceInfo = serde_json::from_value(result).expect("workspace shape");
-  assert_eq!(info.path, canonical.to_string_lossy().into_owned());
+  assert_eq!(info.path, crate::fs::path::display(&canonical));
 
   let Terminal::Ok(result) = backend.execute(
     &request("l1", METHOD_WORKSPACE_LIST, serde_json::json!({}), 5_000),

@@ -141,5 +141,5 @@ pub(super) fn relative<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
   }
   root
     .all(|component| path.next() == Some(component))
-    .then(|| path.as_path())
+    .then_some(path.as_path())
 }

@@ -1,13 +1,9 @@
 use super::*;
 use crate::test_support::temp_dir;
 
-fn text(path: &Path) -> String {
-  path.to_string_lossy().into_owned()
-}
-
 fn params(path: &Path, recursive: bool) -> FsDeleteParams {
   FsDeleteParams {
-    path: text(path),
+    path: path::display(path),
     recursive: Some(recursive),
     workspace: None,
     guard: None,
@@ -209,34 +205,31 @@ fn a_recursive_delete_reports_children_before_their_parent() {
   std::fs::create_dir_all(target.join("sub/deep")).expect("tree");
   std::fs::write(target.join("a.txt"), b"a").expect("seed");
   std::fs::write(target.join("sub/deep/b.txt"), b"bb").expect("seed");
+  let canonical = target.canonicalize().expect("canonical tree");
+  let sub = canonical.join("sub");
+  let deep = sub.join("deep");
 
   let result = delete(&params(&target, true)).expect("delete");
 
   assert!(!exists(&target));
   assert!(result.failed.is_empty(), "{:?}", result.failed);
   assert_eq!(result.count as usize, result.deleted.len());
-  let names: Vec<String> = result
+  let names: Vec<&str> = result
     .deleted
     .iter()
-    .map(|entry| {
-      let root = path::display(&std::fs::canonicalize(&dir).unwrap());
-      entry
-        .path
-        .trim_start_matches(&root)
-        .trim_start_matches('/')
-        .to_string()
-    })
+    .map(|entry| entry.path.as_str())
     .collect();
-  // Deepest first: a directory is only attempted once it is empty.
+  // A directory is only attempted after all of its children.
   assert_eq!(
     names,
-    vec![
-      "tree/a.txt",
-      "tree/sub/deep/b.txt",
-      "tree/sub/deep",
-      "tree/sub",
-      "tree",
+    [
+      canonical.join("a.txt"),
+      deep.join("b.txt"),
+      deep,
+      sub,
+      canonical
     ]
+    .map(|path| path::display(&path))
   );
   let kinds: Vec<DeletedKind> = result.deleted.iter().map(|entry| entry.kind).collect();
   assert_eq!(
@@ -308,7 +301,7 @@ fn a_planned_directory_swapped_for_a_link_is_not_removed_through() {
   std::fs::write(outside.join("victim.txt"), b"keep").expect("keep");
 
   // The plan the call approved, built while `sub` was a directory.
-  let root = resolve(&path::validate(&text(&target)).expect("valid")).expect("resolve");
+  let root = resolve(&path::validate(&path::display(&target)).expect("valid")).expect("resolve");
   let entries = plan(&root.path).expect("plan");
   assert_eq!(entries.len(), 3);
 

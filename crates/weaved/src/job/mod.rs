@@ -364,7 +364,7 @@ impl JobManager {
   }
 
   /// Wait for one job to settle, for a test that watches a real process tree.
-  #[cfg(test)]
+  #[cfg(all(test, unix))]
   pub(crate) async fn settle_wait(&self, id: &str, budget: Duration) -> JobInfo {
     let job = self.get(id).expect("a live job");
     job.wait_settled(budget).await;
@@ -605,7 +605,7 @@ impl Job {
   }
 
   /// The result this job writes, for a reader that already has the job.
-  #[cfg(test)]
+  #[cfg(all(test, unix))]
   pub(crate) fn stream(&self) -> &Arc<Stream> {
     &self.stream
   }
@@ -835,7 +835,7 @@ impl Job {
   }
 
   /// Wait until the job settles, or the budget expires.
-  #[cfg(test)]
+  #[cfg(all(test, unix))]
   async fn wait_settled(&self, budget: Duration) {
     let deadline = tokio::time::Instant::now() + budget;
     let mut settled = self.settled.subscribe();

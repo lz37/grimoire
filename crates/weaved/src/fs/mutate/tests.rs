@@ -869,9 +869,8 @@ fn an_edit_through_a_symlink_rewrites_its_target() {
 #[test]
 fn a_path_that_names_no_file_is_refused() {
   let dir = temp_dir("edit-no-name");
-  // `..` is not a file name, and the missing component keeps the path from
-  // canonicalizing to the directory above it.
-  let path = format!("{}/nope/..", text(&dir));
+  // Keep a missing component even if the OS collapses the final `missing/..`.
+  let path = text(&dir.join("nope/missing/.."));
 
   let error = failure(
     write(

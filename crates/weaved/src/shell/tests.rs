@@ -1,26 +1,37 @@
+#[cfg(unix)]
 use result_core::Limits;
+#[cfg(unix)]
 use sigil_protocol::frame::{Request, WeavedToSigil};
+#[cfg(unix)]
 use sigil_protocol::rpc::job::{JobKillOutcome, JobKillParams};
 use tokio::sync::mpsc;
 
 use super::cwd::directory;
 use super::plan::{resolve_target, unavailable};
 use super::*;
+#[cfg(unix)]
 use crate::job::KILL_GRACE;
-use crate::stream::{NativeStream, ResultOwner, open_store};
+use crate::stream::ResultOwner;
+#[cfg(unix)]
+use crate::stream::{NativeStream, open_store};
 #[cfg(unix)]
 use crate::test_support::alive;
-use crate::test_support::{page, temp_dir};
+#[cfg(unix)]
+use crate::test_support::page;
+use crate::test_support::temp_dir;
 
 /// A result directory of this test's own: every stream is created inside it.
+#[cfg(unix)]
 fn streams() -> Arc<StreamStore> {
   open_store(temp_dir("shell-streams"), Limits::default()).expect("open store")
 }
 
+#[cfg(unix)]
 fn notices() -> Arc<Notices> {
   Notices::new()
 }
 
+#[cfg(unix)]
 fn unbridged(task: StreamTask) -> Invocation {
   Invocation {
     handoff: None,
@@ -270,6 +281,7 @@ fn each_shell_gets_its_own_command_flag() {
 
 /// One `shell.start` request as the dispatcher would hand it over. An absent
 /// shell is absent from the JSON, exactly as a caller would omit it.
+#[cfg(unix)]
 fn start_task_with(
   shell: Option<&str>,
   command: &str,
@@ -301,6 +313,7 @@ fn start_task_with(
   (task, rx)
 }
 
+#[cfg(unix)]
 fn start_task(
   command: &str,
   workdir: &Path,
@@ -310,6 +323,7 @@ fn start_task(
 }
 
 /// One `shell.run` request, with the shell omitted from the JSON when `None`.
+#[cfg(unix)]
 fn run_task(
   shell: Option<&str>,
   command: &str,
@@ -515,6 +529,7 @@ fn a_shell_workspace_target_captures_its_root_and_registration_at_resolution() {
 }
 
 /// One `shell.start` against the given shells set.
+#[cfg(unix)]
 async fn start_with(
   shells: &Shells,
   jobs: &JobManager,
@@ -537,6 +552,7 @@ async fn start_with(
 }
 
 /// One `shell.run` against the given shells set.
+#[cfg(unix)]
 async fn run_with(shells: &Shells, shell: Option<&str>, command: &str, workdir: &Path) -> Terminal {
   let (task, _rx) = run_task(shell, command, workdir);
   let streams = streams();
@@ -640,6 +656,7 @@ async fn an_explicit_shell_overrides_the_platform_default_in_both_paths() {
 }
 
 /// One `shell.start` against a fresh node, answered as the dispatcher sees it.
+#[cfg(unix)]
 async fn start_in(
   jobs: &JobManager,
   streams: &Arc<StreamStore>,

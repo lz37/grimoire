@@ -42,7 +42,7 @@ impl ShellEpochs {
 pub(crate) struct ShellSource(Option<Arc<ShellEpoch>>);
 
 impl ShellSource {
-  #[cfg(test)]
+  #[cfg(all(test, target_os = "linux"))]
   pub(crate) fn same_as(&self, other: &Self) -> bool {
     match (&self.0, &other.0) {
       (Some(left), Some(right)) => Arc::ptr_eq(left, right),

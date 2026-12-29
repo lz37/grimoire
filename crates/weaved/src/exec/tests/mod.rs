@@ -16,6 +16,7 @@ use crate::test_support::{request, response, temp_dir};
 mod config_watch;
 mod dispatch;
 mod lifecycle;
+#[cfg(unix)]
 mod lsp;
 mod mcp;
 mod observe;

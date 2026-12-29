@@ -304,7 +304,7 @@ fn welcome_must_match_version_and_node_id() {
   );
   assert_eq!(session.phase(), Phase::AwaitWelcome);
   assert_eq!(
-    session.on_frame(welcome(NODE_ID, "5")),
+    session.on_frame(welcome(NODE_ID, "4")),
     Action::Close {
       code: CLOSE_VERSION_MISMATCH
     }

@@ -1,32 +1,44 @@
 use std::time::Duration;
 
+#[cfg(unix)]
 use base64::Engine;
+#[cfg(unix)]
 use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt, StreamExt};
 use sigil_protocol::error::{REASON_ALREADY_EXISTS, REASON_STALE_VERSION};
-use sigil_protocol::frame::{Cancel, Challenge, Event, Heartbeat, Request, SigilToWeaved, Welcome};
+use sigil_protocol::frame::{Cancel, Challenge, Heartbeat, Request, SigilToWeaved, Welcome};
 use sigil_protocol::keys::PrivateKey;
 use sigil_protocol::nonce::{NONCE_BYTES, Nonce};
 use sigil_protocol::rpc::fs::{
-  EntryKind, FsDeleteResult, FsEditResult, FsImageResult, FsReadResult, FsStatResult,
-  FsWriteResult, ImageMediaType, ReadResolution, WriteOperation,
+  EntryKind, FsEditResult, FsReadResult, FsStatResult, FsWriteResult, ReadResolution,
+  WriteOperation,
 };
+#[cfg(unix)]
+use sigil_protocol::rpc::fs::{FsDeleteResult, FsImageResult, ImageMediaType};
+#[cfg(unix)]
 use sigil_protocol::rpc::job::{
   JobInfo, JobKillOutcome, JobKillResult, JobListResult, JobStatus, JobWaitResult,
 };
+#[cfg(unix)]
 use sigil_protocol::rpc::methods::{
-  METHOD_FS_DELETE, METHOD_FS_EDIT, METHOD_FS_IMAGE, METHOD_FS_READ, METHOD_FS_STAT,
-  METHOD_FS_WRITE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST, METHOD_JOB_WAIT,
-  METHOD_MCP_LIST, METHOD_MCP_RELOAD, METHOD_NODE_PING, METHOD_RESULT_LIST, METHOD_RESULT_READ,
-  METHOD_RESULT_RELEASE, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP, METHOD_SHELL_RUN,
-  METHOD_SHELL_START, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_IDENTITY, METHOD_WORKSPACE_LIST,
-  METHOD_WORKSPACE_OPEN, METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
+  METHOD_FS_DELETE, METHOD_FS_IMAGE, METHOD_JOB_GET, METHOD_JOB_KILL, METHOD_JOB_LIST,
+  METHOD_JOB_WAIT, METHOD_RESULT_LIST, METHOD_RESULT_READ, METHOD_RESULT_RELEASE, METHOD_SHELL_RUN,
+  METHOD_SHELL_START,
 };
+use sigil_protocol::rpc::methods::{
+  METHOD_FS_EDIT, METHOD_FS_READ, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_MCP_LIST,
+  METHOD_MCP_RELOAD, METHOD_NODE_PING, METHOD_SEARCH_GLOB, METHOD_SEARCH_GREP,
+  METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_IDENTITY, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
+  METHOD_WORKSPACE_RELOAD, METHOD_WORKSPACE_STATUS,
+};
+#[cfg(unix)]
 use sigil_protocol::rpc::result::{
   IncompleteReason, ResultListResult, ResultReadResult, ResultReleaseResult,
 };
 use sigil_protocol::rpc::search::{SearchGlobResult, SearchGrepResult};
+#[cfg(unix)]
 use sigil_protocol::rpc::shared::{CONTINUATION_MARK, REASON_JOB_UNKNOWN};
+#[cfg(unix)]
 use sigil_protocol::rpc::shell::{ShellKind, ShellRunResult, ShellStartResult};
 use sigil_protocol::rpc::workspace::{
   RequestBinding, WorkspaceIdentityResult, WorkspaceInfo, WorkspaceListResult, WorkspaceService,
@@ -48,12 +60,14 @@ use crate::test_support::{response, temp_dir};
 
 mod fs;
 mod hello;
+#[cfg(unix)]
 mod jobs;
 mod link;
 mod node_mcp;
 mod reclaim;
 mod requests;
 mod search;
+#[cfg(unix)]
 mod shell;
 #[cfg(any(target_os = "linux", windows))]
 mod transfer;
@@ -364,6 +378,7 @@ async fn next_response(socket: &mut Server) -> Response {
 }
 
 /// The next answer plus any notices that arrived before it.
+#[cfg(unix)]
 async fn next_response_with_notices(
   socket: &mut Server,
 ) -> (Response, Vec<sigil_protocol::frame::Notify>) {
@@ -417,6 +432,7 @@ async fn decoded_call<T: serde::de::DeserializeOwned>(
 
 /// Send one `shell.run` request. `deadline_ms` is the transport budget the
 /// sigil would derive from `timeout_ms + 5000`.
+#[cfg(unix)]
 async fn shell_run(
   socket: &mut Server,
   id: &str,
@@ -525,6 +541,7 @@ async fn retained_shell_output(socket: &mut Server, node_id: &str) -> ResultRead
 
 /// The same call bound to a named workspace: `workdir` is relative to that
 /// workspace's root, and the field is present on the wire.
+#[cfg(unix)]
 async fn shell_run_in(
   socket: &mut Server,
   id: &str,
@@ -553,6 +570,7 @@ async fn shell_run_in(
 }
 
 /// One `result.read` call: the page, or the failure the node answered with.
+#[cfg(unix)]
 async fn read_result(
   socket: &mut Server,
   request_id: &str,
@@ -574,7 +592,8 @@ async fn read_result(
 /// A foreground result is one frame, so the event list a streaming method would
 /// fill is empty here; the helper still asserts that every frame before the
 /// answer names the request it belongs to.
-async fn settle(socket: &mut Server, id: &str) -> (Vec<Event>, Response) {
+#[cfg(unix)]
+async fn settle(socket: &mut Server, id: &str) -> (Vec<sigil_protocol::frame::Event>, Response) {
   let mut events = Vec::new();
   loop {
     match next_frame(socket).await {
@@ -592,6 +611,7 @@ async fn settle(socket: &mut Server, id: &str) -> (Vec<Event>, Response) {
 }
 
 /// Assert nothing else arrives within the quiet window.
+#[cfg(unix)]
 async fn quiet(socket: &mut Server, window_ms: u64) {
   assert!(
     tokio::time::timeout(Duration::from_millis(window_ms), socket.next())
