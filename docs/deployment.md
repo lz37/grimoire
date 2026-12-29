@@ -93,6 +93,55 @@ personal home, or container engine socket. Use `podman stop grimoire-local` for 
 recreation with the same identity and sessions. A different empty volume starts a separate
 instance; do not reuse a live instance's volume or try an untrusted candidate on the only copy.
 
+### Local Docker helper
+
+`scripts/local-docker-controller.sh` provides a local Docker Engine entry point for the same
+controller-only image. Its `export` command reuses `scripts/ci/export-image.sh`, which snapshots
+the current working candidate with `scripts/ci/prepare-candidate.sh` and exports
+`grimoire-image` with `grimoire-image.copyTo`. The snapshot includes tracked working-tree changes
+and untracked inputs declared by `scripts/ci/candidate-inputs.txt`. Exporting does not require a
+running Docker daemon:
+
+```sh
+artifact=$PWD/grimoire-docker
+bash scripts/local-docker-controller.sh export "$artifact"
+bash scripts/local-docker-controller.sh load "$artifact"
+bash scripts/local-docker-controller.sh run "$artifact" \
+  --config /absolute/path/to/controller.patch.yml
+```
+
+`load` verifies `image.tar.sha256` and loads the archive into the local default Docker Engine.
+`run` expects the image to be loaded already and refuses to pull. It keeps the image's non-root
+UID/GID `10001:10001`, makes the container root filesystem read-only, mounts `/tmp` as a tmpfs,
+and mounts the operator patch read-only at `/etc/grimoire/controller.patch.yml`, setting
+`GRIMOIRE_CONFIG` to that path. Writable state is a named volume, `grimoire-local-state`,
+mounted at `/var/lib/grimoire`; Docker initializes its ownership from the image directory, so
+no host directory is made writable by UID `10001`. The
+patch itself must be readable by container UID `10001` (for example through an ACL or an
+appropriate mode); the helper does not change its permissions.
+
+`run` publishes Web only on `127.0.0.1:3000` and uses a private bridge network,
+`grimoire-local-net`, with subnet `10.89.52.0/24` and container address `10.89.52.2`. Use
+`--port` or `--name` to choose another local port or instance; `--subnet` and `--ip` must form
+a matching pair. It neither adds capabilities or privileges nor disables a security policy,
+shares host namespaces, or mounts the project, host store, personal home, or engine socket.
+`load`, `run`, `stop`, and `cleanup` use the local `default` Docker context (or a `unix://`
+`DOCKER_HOST`) and refuse remote endpoints.
+
+Stop or remove the local instance with:
+
+```sh
+bash scripts/local-docker-controller.sh stop
+bash scripts/local-docker-controller.sh cleanup
+```
+
+`stop` stops the helper-owned container and keeps its state volume. Running `run` again with the
+same name after `stop` replaces the stopped container and reuses that volume, preserving the
+controller's state. `cleanup` removes the helper-owned container, bridge network, and state
+volume; it leaves the loaded image and archive in place. Use a different `--name` for an empty
+state volume. The helper labels every resource it creates and refuses to modify a pre-existing
+container, network, or volume that has the same name without those labels.
+
 `code_mode` requires the container's runtime policy to permit the packaged sandbox to start.
 By default, if the startup probe fails, the host logs the reason and omits the tool and its
 instructions. Ordinary Grimoire tools remain available. The same image accepts
