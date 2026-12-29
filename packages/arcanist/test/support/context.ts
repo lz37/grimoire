@@ -51,6 +51,7 @@ export function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
       read: unused,
       write: unused,
       edit: unused,
+      patch: unused,
       delete: unused,
       glob: unused,
       grep: unused,

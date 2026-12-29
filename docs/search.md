@@ -6,12 +6,13 @@ Use `glob` when you want names, `grep` when you want text.
 
 ## Common fields
 
-| Field      | Notes                                                                                                                       |
-| ---------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `target`   | `node:<node>` or `ws:<workspace>`. Omit to use this Agent's default target.                                                 |
-| `path`     | Optional. The root to walk: relative for `ws:`, absolute for `node:`. Omitting it uses the target's safe default directory. |
-| `pattern`  | Required. A glob for `glob`; a Rust regular expression for `grep`.                                                          |
-| `selector` | Line ranges over the rendered document. Default `["folded:1-2000"]`; `raw` drops `N:`.                                      |
+| Field      | Notes                                                                                                                                                                    |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `target`   | `node:<node>` or `ws:<workspace>`. Omit to use this Agent's default target.                                                                                              |
+| `path`     | Optional. The root to walk: relative for `ws:`, absolute for `node:`. Omitting it uses the target's safe default directory.                                              |
+| `pattern`  | Required. A glob for `glob`; a Rust regular expression for `grep`.                                                                                                       |
+| `include`  | `grep` only: one positive root-relative glob file pattern such as `*.ts` or `*.{js,jsx}`. Filters files before matching, counting, and paging. No lists or `!` negation. |
+| `selector` | Line ranges over the rendered document. Default `["folded:1-2000"]`; `raw` drops `N:`.                                                                                   |
 
 `path` follows the file path rules (`docs/files.md`): relative and inside the workspace root for a `ws:` target, absolute for a `node:` target. The root must exist. A wildcard in `path` is a literal path character, and a path that contains one is usually just not found. Every path in a result uses the same spelling: the node's native absolute path for `node:`, and the path relative to the workspace root for `ws:` — not relative to the searched subdirectory. The `global` target is not accepted, because the global layer is not a filesystem to walk.
 
@@ -76,7 +77,8 @@ When `path` is omitted, the search reuses the target's safe default root:
 ```
 
 - `pattern` is a Rust regular expression matched one line at a time, case-sensitively. An empty pattern or one that does not compile is a broken request.
-- `path` may name one file or a directory. A file named explicitly is read even when it is hidden or matches an ignore rule: you asked for that file, not for a tree it happens to live in.
+- `path` may name one file or a directory. A file named explicitly is read even when it is hidden or matches an ignore rule: you asked for that file, not for a tree it happens to live in; a supplied `include` pattern still has to match that file.
+- `include` is a single glob in the same root-relative form as a `glob` pattern: a pattern without `/` matches the basename at any depth (`*.ts` means `**/*.ts`), while `src/*.ts` is scoped to that directory. It filters files before matching or counting, so `total`, match rows, counts, and pages all describe only included files. An empty pattern, a leading `!`, NUL, an absolute pattern, or a `..` segment is rejected as `bad_frame`; lists are not accepted.
 - The content document is one row per matching line, `    <path>:<line>: <text>`, ordered by path then line. `line` is 1-based, and `text` is the file's own line without its terminator, so a CRLF file's `\r` is not part of it; the excerpt is never escaped. In the rendered path label only CR/LF are escaped (`\r`, `\n`), so a pipe or Markdown punctuation in the path stays literal.
 - `mode: "count"` replaces the matching lines with one row per file that matched, `- <path>: <count>`. The default mode is `content`. Either way `total` counts the rows of the complete document, and `rows` carries the served subset.
 
@@ -96,18 +98,18 @@ When `path` is omitted, the search reuses the target's safe default root:
 - The structured rows carry unfolded values from the same node answer: a grep `text` is the complete terminator-free line even when `page.text` folds it with `↳`, and a glob `path` is literal even when the table escapes it. `page.text` remains the rendered Markdown/code-block page; there is no separate all-matches machine field beyond the served `matches`/`rows` and `total`.
 - `grep mode: "count"` counts matching lines per file across the complete walk before taking a page.
 - `glob` and `grep` are searches, not file reads: a hit does not record a file observation, so editing a hit's file still needs a `read` (`docs/files.md`).
-- There is no size, mtime, or kind filter on `glob`, and no include-file filter on `grep`.
+- There is no size, mtime, or kind filter on `glob`. `grep` has one positive `include` glob file filter (no lists, negation, or size filters).
 - Cancelling the underlying request stops the walk.
 
 ## Common errors
 
-| Code                    | Meaning                                                                                                      |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `target_invalid`        | Malformed target, a target kind this tool does not accept (including `global`), or no target and no default. |
-| `target_denied`         | The target is outside this Agent's permissions.                                                              |
-| `path_invalid`          | The root shape is wrong, or the root does not exist.                                                         |
-| `bad_frame`             | The pattern is malformed: an absolute, NUL-bearing, or `..` glob, or an empty or uncompilable regex.         |
-| `timeout` / `cancelled` | The call's deadline elapsed, or it was cancelled.                                                            |
+| Code                    | Meaning                                                                                                                                                                 |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `target_invalid`        | Malformed target, a target kind this tool does not accept (including `global`), or no target and no default.                                                            |
+| `target_denied`         | The target is outside this Agent's permissions.                                                                                                                         |
+| `path_invalid`          | The root shape is wrong, or the root does not exist.                                                                                                                    |
+| `bad_frame`             | The pattern is malformed: an absolute, NUL-bearing, or `..` glob, an empty or uncompilable regex, or an invalid `include` (empty, leading `!`, absolute, NUL, or `..`). |
+| `timeout` / `cancelled` | The call's deadline elapsed, or it was cancelled.                                                                                                                       |
 
 ## Limits
 

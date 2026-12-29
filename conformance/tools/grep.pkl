@@ -7,6 +7,10 @@ tool = new Tool.Tool {
   next_selectable = true
 
   parameters {
+    ["include"] =
+      Tool.string(
+        "One file pattern using `glob` syntax, e.g. *.ts or *.{js,jsx}. No lists or negation. Filters files before matching or counting.",
+      )
     ["target"] = Tool.nodeTarget
     ["path"] =
       Tool.string(

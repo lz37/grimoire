@@ -1,4 +1,5 @@
 import {
+  METHOD_FS_APPLY_PATCH,
   METHOD_FS_DELETE,
   METHOD_FS_DELETE_GUARDED,
   METHOD_FS_EDIT,
@@ -22,7 +23,7 @@ import { assertSelector } from '#arcanist/selection/schema'
 import { programVersion } from '#arcanist/sources/program-version'
 import { programOf, withProgram } from '#arcanist/tools/produced'
 
-import type { FsDeleteResult, FsWriteParams, FsWriteResult } from 'sigil'
+import type { PatchReport, FsDeleteResult, FsWriteParams, FsWriteResult } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
@@ -396,6 +397,22 @@ export function fsSource(
       return { ...produced, program }
     },
 
+    async patch(scope, input) {
+      const result = await rpc.request<PatchReport>(scope.node, METHOD_FS_APPLY_PATCH, {
+        input,
+        ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }),
+      })
+      for (const entry of result.applied) {
+        observations.record(scope, entry.path, entry.version ?? null)
+        if (entry.from && result.failed?.path !== entry.from)
+          observations.record(scope, entry.from, null)
+      }
+      return {
+        ...textProduced(result as unknown as Json, JSON.stringify(result)),
+        isError: result.failed !== undefined,
+      }
+    },
+
     async glob(scope, path, pattern, selector) {
       const result = await rpc.request<GlobResult>(scope.node, METHOD_SEARCH_GLOB, {
         ...scopeParams(scope, path),
@@ -417,6 +434,7 @@ export function fsSource(
       const result = await rpc.request<GrepResult>(scope.node, METHOD_SEARCH_GREP, {
         ...scopeParams(scope, path),
         pattern,
+        ...(options.include === undefined ? {} : { include: options.include }),
         ...(mode === 'count' ? { mode } : {}),
         ...(options.selector === undefined ? {} : { selector: options.selector }),
       })
@@ -427,6 +445,7 @@ export function fsSource(
           target: targetOf(scope),
           path: display.path,
           pattern,
+          ...(options.include === undefined ? {} : { include: options.include }),
           ...(mode === 'count' ? { mode } : {}),
         })
         return textProduced(display as unknown as Json, pageText(display.page, next))

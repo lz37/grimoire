@@ -136,7 +136,11 @@ export const fsGrep: Operation = async (args, ctx) => {
   const mode = requestedMode ?? 'content'
   const selector = optionalStrings(args, 'selector')
   assertSelector(READ_CAPABILITIES[mode === 'count' ? 'grep.count' : 'grep.content'], selector)
-  return ctx.fs.grep(scope, path, requiredString(args, 'pattern'), { mode, selector })
+  return ctx.fs.grep(scope, path, requiredString(args, 'pattern'), {
+    mode,
+    selector,
+    include: optionalString(args, 'include'),
+  })
 }
 
 export const fsOperations: OperationTable = {

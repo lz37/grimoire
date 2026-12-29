@@ -28,6 +28,7 @@ export interface EditOp {
 
 /** Search options. */
 export interface GrepOpts {
+  readonly include?: string
   readonly mode?: 'content' | 'count'
   readonly selector?: readonly string[]
 }
@@ -166,6 +167,7 @@ export interface WorkspaceSource {
 export interface FsSource {
   read(scope: Scope, path: string, window: Window): Promise<Produced>
   write(scope: Scope, path: string, content: string): Promise<Produced>
+  patch(scope: Scope, input: string): Promise<Produced>
   edit(scope: Scope, path: string, op: EditOp): Promise<Produced>
   delete(scope: Scope, path: string, recursive: boolean): Promise<Produced>
   glob(
