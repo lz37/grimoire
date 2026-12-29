@@ -1,23 +1,24 @@
 # Shell
 
-One tool: `shell`. It runs a non-interactive command on the resolved target and shares foreground state with `target(...).shell` in Code Mode on supporting Linux Bash nodes. Other platforms, shell families, and older nodes run one command per shell. Nothing runs on the dsh host, even when all nodes are offline.
+One tool: `shell`. It runs a non-interactive command on the resolved target and shares foreground state with `target(...).shell` in Code Mode on supporting Bash (Linux) and PowerShell (Windows) nodes. Other platforms, shell families, and older nodes run one command per shell. Nothing runs on the dsh host, even when all nodes are offline.
 
 ## Arguments
 
-| Field               | Notes                                                                                                          |
-| ------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `target`            | `node:<node>` or `ws:<workspace>`. Omit to use this Agent's default target.                                    |
-| `workdir`           | Optional. Relative to the workspace root or absolute on a node. Omit to keep the foreground shell's directory. |
-| `command`           | Required. The command line or script passed to that shell.                                                     |
-| `description`       | Optional short summary for tool cards and background job listings; never part of the command.                  |
-| `shell`             | `bash`, `sh`, `zsh`, `fish`, `pwsh`, or `cmd`. Omit to let the node choose from its OS.                        |
-| `fresh`             | `true` starts an isolated one-shot foreground shell; defaults to `false`. Has no effect on a job.              |
-| `run_in_background` | `true` starts an independent [job](jobs.md) and immediately returns its id.                                    |
-| `timeout`           | Foreground command budget in milliseconds; defaults to `120000`. Jobs have no command budget.                  |
+| Field               | Notes                                                                                                                                                                                                                                    |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `target`            | `node:<node>` or `ws:<workspace>`. Omit to use this Agent's default target.                                                                                                                                                              |
+| `workdir`           | Optional. Relative to the workspace root or absolute on a node. Omit to keep the foreground shell's directory.                                                                                                                           |
+| `command`           | Required. The command line or script passed to that shell.                                                                                                                                                                               |
+| `description`       | Optional short summary for tool cards and background job listings; never part of the command.                                                                                                                                            |
+| `shell`             | `bash`, `sh`, `zsh`, `fish`, `pwsh`, or `cmd`. Omit to let the node choose from its OS.                                                                                                                                                  |
+| `fresh`             | `true` starts an isolated one-shot foreground shell; defaults to `false`. Has no effect on a job.                                                                                                                                        |
+| `run_in_background` | `true` starts an independent [job](jobs.md) and immediately returns its node job reference.                                                                                                                                              |
+| `wait_ms`           | Foreground handoff clock in milliseconds after execution starts; defaults to `30000`. At expiry a running command continues as a job without replay. Ignored for explicit background starts.                                             |
+| `timeout_ms`        | Hard foreground command budget in milliseconds; defaults to `120000`, maximum `2147478647`. Expiry stops the foreground run; a handed-off job keeps consuming the original deadline. An explicit background start has no command budget. |
 
 There is no `max_bytes` argument: the inline budget is fixed at 50 KiB on every call. Output past it becomes a stored result with a trusted read receipt.
 
-Defaults fill only an omitted field. An explicit `null` or empty `workdir`, and an explicit `null`, zero, negative, fractional, or overflowing `timeout`, fail validation; they are not replaced by a default or converted to another unit. Errors name the field and the smallest valid example.
+Defaults fill only an omitted field. An explicit `null` or empty `workdir`, and an explicit `null`, zero, negative, fractional, or overflowing `timeout_ms` or `wait_ms`, fail validation; they are not replaced by a default or converted to another unit. Errors name the field and the smallest valid example.
 
 `workdir` follows the same path forms as files:
 
@@ -27,7 +28,7 @@ Defaults fill only an omitted field. An explicit `null` or empty `workdir`, and 
 { "target": "ws:proj", "command": "pnpm test" }
 ```
 
-The third example uses the current foreground directory on a supporting node, otherwise the workspace root `.`. The foreground budget defaults to 120 seconds. An explicit `workdir` must name an existing directory. When the target is a workspace, it is resolved relative to the workspace root, never relative to the previous call's directory; an absolute or escaping path is rejected. A relative `workdir` without a workspace is `path_invalid` (`not_absolute`). An invalid explicit directory does not run the command or change the retained directory.
+The third example uses the current foreground directory on a supporting node, otherwise the workspace root `.`. The foreground hard budget defaults to 120000 ms; `wait_ms` defaults to 30000 ms. An explicit `workdir` must name an existing directory. When the target is a workspace, it is resolved relative to the workspace root, never relative to the previous call's directory; an absolute or escaping path is rejected. A relative `workdir` without a workspace is `path_invalid` (`not_absolute`). An invalid explicit directory does not run the command or change the retained directory.
 
 For a first foreground call, a one-shot call, or a job, omitted `workdir` uses the target's baseline:
 
@@ -39,13 +40,13 @@ For a first foreground call, a one-shot call, or a job, omitted `workdir` uses t
 
 ## Foreground state
 
-On a supporting node, foreground Bash calls on one target run in order in the same Agent's shell. `cd`, shell variables, exported environment, functions and aliases survive. An explicit `workdir` changes the retained directory on success. Different Agent instances, workspace registrations and node links do not share state. A workspace and its host node never share a shell, even at the same directory. Changing the default target or compacting the conversation does not move or reset the shell.
+On a supporting node, foreground Bash (Linux) or PowerShell (Windows) calls on one target run in order in the same Agent's shell. `cd`, shell variables, exported environment, functions, and (for Bash) aliases survive; PowerShell functions and variables survive across calls. An explicit `workdir` changes the retained directory on success. Different Agent instances, workspace registrations and node links do not share state. A workspace and its host node never share a shell, even at the same directory. Changing the default target or compacting the conversation does not move or reset the shell.
 
-`fresh: true` starts from the target baseline or the explicit `workdir` without reading or modifying retained state. `run_in_background: true` always starts its own job using the applied environment at launch; it neither inherits foreground state nor waits for the foreground queue. A normal nonzero exit code need not reset the shell.
+`fresh: true` starts from the target baseline or the explicit `workdir` without reading or modifying retained state. `run_in_background: true` always starts its own job using the applied environment at launch; it neither inherits foreground state nor waits for the foreground queue. A command that exceeds `wait_ms` is handed off in place as a job: the same command keeps its shell slot until the job ends, while later foreground calls queue behind it. The original `timeout_ms` deadline continues after handoff; the job is never replayed or restarted. A normal nonzero exit code need not reset the shell.
 
-Shells have no controlling terminal. Standard input starts at EOF, but explicit pipes, input redirections and heredocs still work. An incomplete command cannot read part of the next call as input. Use a job for a process that must outlive a command; unregistered descendants do not carry over to the next foreground call.
+Shells have no controlling terminal or PTY input surface. Standard input defaults to EOF, while explicit pipes, input redirections, and heredocs still work. A blocked input read, unclosed statement, or exception cannot consume part of the next call as input. Use an explicit job for a process that must outlive a command; unregistered descendants do not carry over to the next foreground call.
 
-A lost connection, exited interpreter, workspace/environment change, idle reclamation or interrupted command can discard the retained state. Affected calls report the loss instead of silently running at a different directory; select an explicit `workdir` to rebuild the shell. No operation is replayed automatically. A lost reply is not proof that the command never reached the node.
+A lost connection, exited interpreter, workspace/environment change, idle reclamation, or interrupted command can discard the retained state. Affected calls report the loss instead of silently running at a different directory; select an explicit `workdir` to rebuild the shell. No operation is replayed automatically. A lost reply is not proof that the command never reached the node.
 
 If a foreground call is cancelled or the node connection drops, a supporting node can retain the output it captured before stopping, even below the inline budget. As the original Agent, inspect the original target with `node_info` or `ws_stat`, then use `read { target: "result", path: "." }` to find the logical result path. Reconcile while the original Agent is still active and the original target binding remains authorized. If the writer has not yet finished, inspect again. A call that did not produce saved output has no result to read; do not rerun it to recover output.
 
@@ -74,13 +75,15 @@ On a Windows node, `bash` means whatever POSIX environment the operator configur
 
 ## Command bridge
 
-On a compatible node, `targetcall` combines shell programs with services and trusted data available to the Agent. `__targetcall` and `tgtcl` are equivalent native entry points, not interactive shell aliases. They and the MCP/LSP shortcuts are available to scripts and their children, including one-shot `fresh` calls and registered jobs. Fixed entry points take precedence over dynamic shortcuts of the same name inside the bridge; use the exact route for a shadowed shortcut.
+On a compatible node, `targetcall` combines shell programs with services and trusted data available to the Agent. `__targetcall` and `tgtcl` are equivalent entry points; these names are not interactive shell aliases. They and the MCP/LSP shortcuts are available to scripts and their children, including one-shot `fresh` calls and registered jobs. Fixed entry points take precedence over dynamic shortcuts of the same name inside the bridge; use the exact route for a shadowed shortcut.
 
 The injection directory is appended to `PATH`: existing commands, functions and aliases keep their precedence. Use `"$TARGETCALL_BIN"` with the same arguments to address the injected executable directly, even when all three names are shadowed. Pick the entry point before the operation; never retry a failed or unanswered command through a different name.
 
 A foreground bridge is valid only during its own call, even when the Bash process survives. A job owns its bridge until the job ends or authority is withdrawn. The bridge receives no parent credentials and opens no second node connection. Every invocation checks the calling Agent's current permissions on its original authenticated link.
 
-The bridge requires a compatible Linux node with peer credentials and a working local socket. An older or unsupported node still runs ordinary shell commands without the injected bridge. Closing the owning Agent or losing the authenticated node connection revokes the bridge, not the background job itself. If the CLI exits while a command is queued, the host cancels that request. Already executed side effects are not rolled back.
+The bridge requires a compatible node: Linux uses an authenticated local socket with peer credentials; Windows uses a native named pipe with the same calling-process ownership and authority checks. An older or unsupported node still runs ordinary shell commands without the injected bridge. Bridge authorization follows the current foreground call or registered job, not the whole persistent shell session: a child process cannot borrow the next call's bridge. Closing the owning Agent or losing the authenticated node connection revokes the bridge, not the background job itself. If the CLI exits while a command is queued, the host cancels that request. Already executed side effects are not rolled back.
+
+On Windows, configure `[shells].pwsh` with an absolute path to an unpackaged PowerShell 7 executable (for example, the official ZIP). A Store-packaged PowerShell can launch native commands outside the shell's Windows Job Object. In that case the node rejects the command pipe client rather than trusting an unrelated process. Check the node log if the CLI reports an incomplete pipe reply. Ordinary PowerShell output is not proof that the bridge works.
 
 ### What a shell can see
 
@@ -89,7 +92,8 @@ The bridge requires a compatible Linux node with peer credentials and a working 
 - A global shell does not exist. Only network MCP servers can live on global; node and workspace services may be network or stdio.
 - The shell cannot cross to another target, even when the Agent has permission for that target elsewhere. There is no routing `--target` flag. An MCP schema may define a business argument named `target`, but it never changes the route. If an alias would switch layers after revocation or reload, it fails instead; choose a layer explicitly.
 - `targetcall mcp <layer> <server> <tool>` uses the layer's original server and tool names and is available for visible services. Short aliases never overwrite shell commands; an ambiguous short name fails and asks for the qualified alias or original form.
-- Use `targetcall help` for result, memory, definition, job, node, and workspace commands. Each runs within the same target and Agent permissions; a shell cannot start another shell, open a workspace, launch a subagent, or run Code Mode through the bridge.
+- `targetcall help` covers result, memory, skill, command, host, job, node, and workspace families. Each runs within the same target and Agent permissions; a shell cannot start another shell, open a workspace, launch a subagent, or run Code Mode through the bridge.
+- `targetcall host ls` lists only session host methods this script may currently call, and `targetcall host <method>` calls one with the same arguments as its direct tool. On a node script the allow-list is limited to `todo_write`, `get_goal`, `list_agents` (only the `lead` row), `send_message` (only to `lead`), and foreground Root `ask_user_question`; each returns only fields approved for node delivery. `create_goal`, `update_goal`, session queries, subagents, and other high-authority methods are not available. `session_event_read` (raw events as an opaque string) and `session_send_message` (no proof of a request for that exact delivery) are denied and not offered. See [Code mode](code-mode.md#session-host-tools).
 
 ### Discovery and help
 
@@ -152,7 +156,13 @@ Without `--json`, a call prints the tool's compact text result. With `--json`, s
 ## Example
 
 ```json
-{ "target": "ws:proj", "workdir": "src", "command": "pnpm test", "timeout": 120000 }
+{
+  "target": "ws:proj",
+  "workdir": "src",
+  "command": "pnpm test",
+  "timeout_ms": 120000,
+  "wait_ms": 30000
+}
 ```
 
 ```json
@@ -200,18 +210,22 @@ The model-facing hint is `read with read { target: "result", path: "...", select
 {
   "resolved_as": "bash",
   "id": "7-1",
+  "target": "ws:proj",
   "workdir": "/home/dev/proj/src"
 }
 ```
 
-A background call returns a node-local job `id` for control and no output. The `id` identifies the job on its node; it is not the result address. The call issues a trusted read receipt (`execution.stored` for programmatic callers, and `read with read { target: "result", path: "...", selector: ["-200"] }` in the model-facing hint); use those arguments with `read({ target: "result", path, selector })` to read output. `job_ls` and `job_kill` control jobs with the job target and id; that control address does not grant access to output or substitute for a result path (`docs/jobs.md`). A background start has no command budget whether `timeout` is omitted or supplied: the job runs until it ends or is killed. When a background call supplies `description`, the job row and its `job_finished` advisory carry that summary as metadata; it never changes the command or its environment.
+An explicit background call returns immediately with this node job reference and no output. A foreground call whose `wait_ms` expires returns the same kind of reference after handing the running command off in place; the model-facing text is `started {"target":...,"id":...}` and programmatic receipts carry `programReceipt.job`. The `id` identifies the job on its node; the reference is not the result address. The call also issues a trusted read receipt (`execution.stored` for programmatic callers, and a `read` hint such as `read with read { target: "result", path: "...", selector: ["-200"] }`) that reads output even while the job runs. Use those arguments with `read({ target: "result", path, selector })`. `job_ls` and `job_kill` control jobs with the job reference; that control address does not grant access to output or substitute for a result path (`docs/jobs.md`).
 
-After sealing the result, the node sends one `job_finished` advisory with the job id, its result read hint, and, for a workspace launch, its original workspace name. The hint uses the same logical result reference as the admission receipt and is independent of the job id. Changing the default target does not change the result address. `wait` can block for one or more jobs without polling.
+An explicit background start has no command budget whether `timeout_ms` is omitted or supplied; the job runs until it ends or is killed. A foreground job handed off by `wait_ms` keeps consuming its original `timeout_ms` hard deadline. When `description` is supplied to a background start, it becomes job metadata for `job_ls`.
+
+After sealing the result, the owner sends one `job_finished` advisory with the job id, its result read hint, and, for a workspace launch, its original workspace name. The hint uses the same logical result reference as the admission receipt and is independent of the job id. Changing the default target does not change the result address. `wait` can block for one or more jobs without polling.
 
 ## Deadlines
 
-- `timeout` bounds a foreground command, including queued time, and defaults to `120000` ms. An expired queued call does not start. If it runs out during execution, the node stops the process tree and answers `timeout` with `data.reason: "command_timeout"`, `data.timeout_ms`, and the output captured before stopping.
-- A background start has no command deadline; `job_kill` is how it ends early. The foreground `timeout` field does not apply to it.
+- `timeout_ms` is the hard execution deadline, including queued and preparation time and any user interaction, and defaults to `120000` ms (maximum `2147478647`). It is not reset by handoff. An expired queued call never starts. If it runs out while running, the node stops the process tree and answers `timeout` with `data.reason: "command_timeout"`, `data.timeout_ms`, and the output captured before stopping.
+- `wait_ms` defaults to `30000` ms and counts only after execution starts. If it expires first, the running command is handed off as a job and returns a node job reference. The hard `timeout_ms` wins when it expires first or at the same time. Explicit background ignores `wait_ms`.
+- A background start has no command deadline; `job_kill` is how it ends early. The foreground `timeout_ms` field does not apply to an explicit background job.
 - The request's own transport deadline is separate and bounds an answer that never arrives. It is not a second command budget.
 - A cancel withdraws a queued call or stops its running process tree. It cannot roll back completed side effects.
 
@@ -222,7 +236,9 @@ A command inherits the documented basics and nothing else, so a secret the node 
 - Unix: `HOME`, `PATH`, `LANG`, `TMPDIR`, `USER`, `SHELL`.
 - Windows: `USERPROFILE`, `PATH`, `USERNAME`, `TEMP`, `TMP`, `SYSTEMROOT`, `PATHEXT`.
 
-`PATH` is always supplied to a newly started shell. Workspace shells use their registration's applied direnv snapshot; node shells may inherit from the deepest already-open workspace containing their actual working directory. A `cd` does not approve a new `.envrc`. Changing the applied source or environment invalidates dependent foreground state at the command boundary, including when a node shell borrows that workspace's environment. Editing `.envrc`, a failed reload, or reloading only an MCP or LSP service does not on its own replace an applied shell environment. Registered jobs keep their launch snapshot.
+`PATH` is always supplied to a newly started shell. A node selects at most one project-environment source per binding: `native` (default), `direnv`, or `mise`. Workspace shells use their binding's applied environment snapshot; node shells may inherit from the deepest already-open workspace containing their actual working directory. An applied environment adds or overrides variables and removes variables exported as null; on Windows variable names and `PATH` are matched case-insensitively. Explicit tool and MCP environment values still win. A `cd` does not approve a new `.envrc` or mise configuration, and trust or tool installation is never performed automatically.
+
+Changing the applied source or an effective environment invalidates dependent foreground shell state and the command bridge at the command boundary, including when a node shell borrows that workspace's environment; the next call uses the new environment, and a state-loss notice reports the reset. Editing a project environment file, a failed reload, or reloading only an MCP or LSP service does not on its own replace an applied shell environment. Already-started independent jobs keep their launch snapshot. Environment values are never logged or shown in diagnostics.
 
 ## Rules that bite
 
@@ -244,7 +260,7 @@ A command inherits the documented basics and nothing else, so a secret the node 
 ## Limits
 
 - One command per call.
-- `timeout` is optional for foreground calls and defaults to `120000` ms; explicit invalid values are rejected without unit conversion. Background calls have no command timeout.
+- `timeout_ms` is optional for foreground calls and defaults to `120000` ms; explicit invalid values are rejected without unit conversion. Explicit background calls have no command timeout; handed-off foreground jobs keep their hard deadline. `wait_ms` defaults to `30000` ms.
 - A background job returns a node-local control id and a trusted result read receipt, not a session. The job id and result address are not interchangeable.
 - No shell family is passed to `job_kill` or `read`: the family is fixed on the job when it starts.
 - No global target, no `result` target for shell execution, and no host execution.

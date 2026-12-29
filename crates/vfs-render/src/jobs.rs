@@ -1,13 +1,13 @@
 use std::fmt::Write;
 
 use sigil_protocol::error::ProtocolError;
-use sigil_protocol::rpc::job::JobInfo;
+use sigil_protocol::rpc::job::{JobInfo, JobStatus};
 use vfs_core::{Capability, LineError, LinePage, LineSource, Span, read_lines};
 
 use crate::markdown::push_cell;
 
 const JOB_HEADER: [&str; 2] = [
-  "| Target | Job | Status | Shell | Command | Description | Detail | Bytes | Lines | Exit |",
+  "| Target | Job | Status | Kind | Command | Description | Detail | Bytes | Lines | Exit |",
   "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
 ];
 const FAILURE_HEADER: [&str; 4] = [
@@ -20,7 +20,36 @@ const FAILURE_HEADER: [&str; 4] = [
 pub struct JobRow<'a> {
   pub target: &'a str,
   pub node: &'a str,
-  pub job: &'a JobInfo,
+  pub job: JobCells<'a>,
+}
+
+/// Controller jobs and native shell jobs share a view, not a wire protocol.
+pub struct JobCells<'a> {
+  pub id: &'a str,
+  pub kind: &'a str,
+  pub label: &'a str,
+  pub status: JobStatus,
+  pub description: Option<&'a str>,
+  pub detail: Option<&'a str>,
+  pub bytes: u64,
+  pub lines: u64,
+  pub exit_code: Option<i32>,
+}
+
+impl<'a> From<&'a JobInfo> for JobCells<'a> {
+  fn from(job: &'a JobInfo) -> Self {
+    Self {
+      id: &job.id,
+      kind: job.kind.as_str(),
+      label: &job.label,
+      status: job.status,
+      description: job.description.as_deref(),
+      detail: job.detail.as_deref(),
+      bytes: job.bytes,
+      lines: job.lines,
+      exit_code: job.exit_code,
+    }
+  }
 }
 
 pub struct JobFailure<'a> {
@@ -46,7 +75,7 @@ pub fn read_jobs<'a>(
   capability: Capability,
 ) -> Result<JobPage, LineError> {
   let mut rows: Vec<_> = rows.into_iter().enumerate().collect();
-  rows.sort_unstable_by_key(|(_, row)| (row.target, row.job.id.as_str(), row.node));
+  rows.sort_unstable_by_key(|(_, row)| (row.target, row.job.id, row.node));
   let mut failures: Vec<_> = failures.into_iter().collect();
   failures.sort_unstable_by_key(|row| (row.target, row.code, row.message));
   let mut source = JobLines {
@@ -133,17 +162,17 @@ impl LineSource for JobLines<'_> {
 }
 
 fn write_job(out: &mut String, row: &JobRow<'_>) {
-  let job = row.job;
+  let job = &row.job;
   out.clear();
   out.push('|');
   for cell in [
     row.target,
-    &job.id,
+    job.id,
     job.status.as_str(),
-    job.kind.as_str(),
-    &job.label,
-    job.description.as_deref().unwrap_or_default(),
-    job.detail.as_deref().unwrap_or_default(),
+    job.kind,
+    job.label,
+    job.description.unwrap_or_default(),
+    job.detail.unwrap_or_default(),
   ] {
     push_cell(out, cell);
   }

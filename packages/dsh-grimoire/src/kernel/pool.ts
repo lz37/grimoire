@@ -32,6 +32,7 @@ interface Submission {
 
 interface Kernel {
   readonly owner: string
+  readonly isolated: boolean
   readonly queue: Set<Submission>
   worker?: KernelWorker
   sdk?: ProgramSession
@@ -79,16 +80,22 @@ export class KernelPool {
   }
 
   run(call: CallContext, input: CodeModeInput): Promise<Produced> {
-    const owner = call.agentId
+    const isolated = input.run_in_background === true
+    const owner = isolated ? call.execution!.id! : call.agentId
     if (this.#disposed || call.signal.aborted)
       return Promise.resolve(refused('cancelled', 'Request cancelled.'))
     const reason = this.#loss.get(owner)
     if (reason && !input.reset && !this.#sessions.has(owner))
       return Promise.resolve(stateLost(reason))
-    const timeout = Math.min(input.timeout ?? this.#limits.timeoutMs, this.#limits.timeoutMs)
+    const timeout = Math.min(
+      input.timeout_ms ?? this.#limits.timeoutMs,
+      this.#limits.timeoutMs,
+      Math.ceil(call.execution?.remainingMs ?? Infinity),
+    )
+    if (timeout <= 0) return Promise.resolve(refused('timeout', 'Expired before admission.'))
     let kernel = this.#sessions.get(owner)
     if (!kernel) {
-      kernel = { owner, queue: new Set(), lastUsed: 0 }
+      kernel = { owner, isolated, queue: new Set(), lastUsed: 0 }
       this.#sessions.set(owner, kernel)
     }
     const slot = kernel
@@ -148,6 +155,7 @@ export class KernelPool {
         })
       } finally {
         slot.active = undefined
+        if (slot.isolated) this.#stop(slot)
         slot.lastUsed = ++this.#clock
       }
     }
@@ -243,6 +251,7 @@ export class KernelPool {
         () => budget.sealAdmission(),
         (chunk) => outputBody.append(chunk),
         methods,
+        () => call.execution?.start(),
       )
     } catch (error) {
       result = { fatal: true, error: { code: 'code_mode_crash', message: describeError(error) } }
@@ -296,7 +305,7 @@ export class KernelPool {
     if (this.#sessions.get(slot.owner) !== slot) return
     this.#sessions.delete(slot.owner)
     this.#stop(slot)
-    this.#loss.set(slot.owner, reason)
+    if (!slot.isolated) this.#loss.set(slot.owner, reason)
     for (const item of slot.queue) item.complete(stateLost(reason))
     slot.queue.clear()
   }

@@ -235,6 +235,23 @@ export function shellSource(
         ...(input.shell === undefined ? {} : { shell: input.shell }),
         ...(channel === undefined ? {} : { commands: channel.commands }),
       }
+      const admitted = (started: ShellStartResult): Produced => {
+        // After registration, the job (not this start request) owns the channel.
+        channel?.bindJob?.(started.id)
+        const receipt = storedReceipt(
+          register,
+          scope,
+          started.id,
+          { bytes: 0, lines: 0, closed: false },
+          ['-200'],
+        )
+        return {
+          value: { ...started, target },
+          execution: { target, ...receipt },
+          programReceipt: { job: started.id },
+          text: `started ${started.id} (${started.resolved_as})\njob: ${JSON.stringify({ target, id: started.id })}\n${storedHint(receipt)}`,
+        }
+      }
       if (background) {
         let started: ShellStartResult
         try {
@@ -246,29 +263,26 @@ export function shellSource(
           channel?.close()
           throw error
         }
-        // After registration, the job (not this start request) owns the channel.
-        channel?.bindJob?.(started.id)
-        const receipt = storedReceipt(
-          register,
-          scope,
-          started.id,
-          { bytes: 0, lines: 0, closed: false },
-          ['-200'],
-        )
-        return {
-          value: started,
-          execution: { target, ...receipt },
-          programReceipt: { job: started.id },
-          text: `started ${started.id} (${started.resolved_as})\n${storedHint(receipt)}`,
-        }
+        return admitted(started)
       }
 
       let result: ShellRunResult
+      let registered = false
       try {
-        result = await rpc.request<ShellRunResult>(scope.node, METHOD_SHELL_RUN, {
-          ...common,
-          timeout_ms: input.timeoutMs,
-        })
+        const answer = await rpc.request<ShellRunResult | ShellStartResult>(
+          scope.node,
+          METHOD_SHELL_RUN,
+          {
+            ...common,
+            timeout_ms: input.timeoutMs,
+            ...(input.description === undefined ? {} : { description: input.description }),
+          },
+        )
+        if (!('facts' in answer)) {
+          registered = true
+          return admitted(answer)
+        }
+        result = answer
       } catch (error) {
         if (isSigilError(error) && error.delivery === 'answered') {
           const output = failureOutput(error)
@@ -277,7 +291,7 @@ export function shellSource(
         }
         throw error
       } finally {
-        channel?.close()
+        if (!registered) channel?.close()
       }
       const reset = options.reset?.()
       if (reset !== undefined) result = withHostReset(result, reset, options.programBytes)

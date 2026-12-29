@@ -72,7 +72,7 @@ describe('lsp operations', () => {
   it('lists through the resolved workspace target with the required deadline', async () => {
     const { ctx, list } = recording()
 
-    const result = await lspList({ target: 'ws:other', timeout: 30, selector: ['1-5'] }, ctx)
+    const result = await lspList({ target: 'ws:other', timeout_ms: 30000, selector: ['1-5'] }, ctx)
 
     expect(result).toBe(produced)
     expect(list).toHaveBeenCalledWith(scope, ['1-5'], 30_000)
@@ -81,16 +81,18 @@ describe('lsp operations', () => {
   it('refuses a selector the action declares no grammar for', async () => {
     const { ctx, list } = recording()
 
-    await expect(lspList({ selector: ['nonsense'], timeout: 30 }, ctx)).rejects.toMatchObject({
-      code: 'bad_frame',
-    })
+    await expect(lspList({ selector: ['nonsense'], timeout_ms: 30000 }, ctx)).rejects.toMatchObject(
+      {
+        code: 'bad_frame',
+      },
+    )
     expect(list).not.toHaveBeenCalled()
   })
 
   it('pages lifecycle status with the call deadline', async () => {
     const { ctx, query } = recording()
 
-    const result = await lspStatus({ timeout: 12, selector: ['folded:11-20'] }, ctx)
+    const result = await lspStatus({ timeout_ms: 12000, selector: ['folded:11-20'] }, ctx)
 
     expect(result).toBe(produced)
     expect(query).toHaveBeenCalledWith(scope, 'status', {
@@ -102,8 +104,8 @@ describe('lsp operations', () => {
   it('keeps the capability selector and its optional path together', async () => {
     const { ctx, query } = recording()
 
-    await lspCapabilities({ timeout: 30, path: 'src/a.ts', selector: ['3-4', 'raw'] }, ctx)
-    await lspCapabilities({ timeout: 30 }, ctx)
+    await lspCapabilities({ timeout_ms: 30000, path: 'src/a.ts', selector: ['3-4', 'raw'] }, ctx)
+    await lspCapabilities({ timeout_ms: 30000 }, ctx)
 
     expect(query).toHaveBeenNthCalledWith(1, scope, 'capabilities', {
       path: 'src/a.ts',
@@ -117,7 +119,7 @@ describe('lsp operations', () => {
     const { ctx, query } = recording()
 
     await expect(
-      lspStatus({ timeout: 12, selector: ['raw', 'folded:1'] }, ctx),
+      lspStatus({ timeout_ms: 12000, selector: ['raw', 'folded:1'] }, ctx),
     ).rejects.toMatchObject({
       code: 'bad_frame',
       data: { action: 'lsp.status', kind: 'raw_folded' },
@@ -128,7 +130,10 @@ describe('lsp operations', () => {
   it('queries diagnostics with only the path and selector it was given', async () => {
     const { ctx, query } = recording()
 
-    const result = await lspDiagnostics({ path: 'src/a.ts', timeout: 20, selector: ['1-10'] }, ctx)
+    const result = await lspDiagnostics(
+      { path: 'src/a.ts', timeout_ms: 20000, selector: ['1-10'] },
+      ctx,
+    )
 
     expect(result).toBe(produced)
     expect(query).toHaveBeenCalledWith(scope, 'diagnostics', {
@@ -142,11 +147,11 @@ describe('lsp operations', () => {
     const { ctx, query } = recording()
 
     await lspDefinition(
-      { path: 'src/a.ts', line: 1, column: 1, selector: ['folded:1-20'], timeout: 30 },
+      { path: 'src/a.ts', line: 1, column: 1, selector: ['folded:1-20'], timeout_ms: 30000 },
       ctx,
     )
     await lspDefinition(
-      { path: 'src/a.ts', line: 1, column: 1, selector: ['raw'], timeout: 30 },
+      { path: 'src/a.ts', line: 1, column: 1, selector: ['raw'], timeout_ms: 30000 },
       ctx,
     )
 
@@ -157,7 +162,7 @@ describe('lsp operations', () => {
     const { ctx, query } = recording()
 
     const result = await lspDefinition(
-      { path: 'src/a.ts', line: 10, column: 5, timeout: 30, selector: ['1-3'] },
+      { path: 'src/a.ts', line: 10, column: 5, timeout_ms: 30000, selector: ['1-3'] },
       ctx,
     )
 
@@ -174,13 +179,13 @@ describe('lsp operations', () => {
   it('passes a symbol form to the node instead of inventing a column', async () => {
     const { ctx, query } = recording()
 
-    await lspDefinition({ path: 'src/a.ts', line: 10, symbol: 'run#2', timeout: 30 }, ctx)
+    await lspDefinition({ path: 'src/a.ts', line: 10, symbol: 'run#2', timeout_ms: 30000 }, ctx)
     await lspImplementation(
-      { path: 'src/a.ts', line: 4, symbol: 'impl', timeout: 30, selector: ['folded:1-5'] },
+      { path: 'src/a.ts', line: 4, symbol: 'impl', timeout_ms: 30000, selector: ['folded:1-5'] },
       ctx,
     )
     await lspTypeDefinition(
-      { path: 'src/a.ts', line: 6, column: 2, server: 'ra', timeout: 30, selector: ['1-2'] },
+      { path: 'src/a.ts', line: 6, column: 2, server: 'ra', timeout_ms: 30000, selector: ['1-2'] },
       ctx,
     )
 
@@ -211,16 +216,16 @@ describe('lsp operations', () => {
     const { ctx, query } = recording()
 
     await expect(
-      lspDefinition({ path: 'src/a.ts', line: 10, timeout: 30 }, ctx),
+      lspDefinition({ path: 'src/a.ts', line: 10, timeout_ms: 30000 }, ctx),
     ).rejects.toMatchObject({
       code: 'path_invalid',
       message: 'definition needs line and column or symbol',
     })
     await expect(
-      lspCodeActions({ path: 'src/a.ts', line: 10, timeout: 30 }, ctx),
+      lspCodeActions({ path: 'src/a.ts', line: 10, timeout_ms: 30000 }, ctx),
     ).rejects.toMatchObject({ code: 'path_invalid' })
     await expect(
-      lspRename({ path: 'src/a.ts', line: 10, new_name: 'x', timeout: 30 }, ctx),
+      lspRename({ path: 'src/a.ts', line: 10, new_name: 'x', timeout_ms: 30000 }, ctx),
     ).rejects.toMatchObject({ code: 'path_invalid' })
     expect(query).not.toHaveBeenCalled()
   })
@@ -236,7 +241,7 @@ describe('lsp operations', () => {
         column: 7,
         include_declaration: false,
         selector: ['1-50'],
-        timeout: 30,
+        timeout_ms: 30000,
       },
       ctx,
     )
@@ -256,7 +261,7 @@ describe('lsp operations', () => {
   it('leaves include_declaration to the node default when absent', async () => {
     const { ctx, query } = recording()
 
-    await lspReferences({ path: 'src/a.ts', line: 3, column: 7, timeout: 30 }, ctx)
+    await lspReferences({ path: 'src/a.ts', line: 3, column: 7, timeout_ms: 30000 }, ctx)
 
     expect(query).toHaveBeenCalledWith(scope, 'references', {
       path: 'src/a.ts',
@@ -274,7 +279,7 @@ describe('lsp operations', () => {
         path: 'src/a.ts',
         line: 4,
         column: 2,
-        timeout: 30,
+        timeout_ms: 30000,
         server: 'ignored',
         selector: ['folded:1-3'],
       },
@@ -294,8 +299,8 @@ describe('lsp operations', () => {
   it('lists symbols for one document or searches the workspace with path *', async () => {
     const { ctx, query } = recording()
 
-    await lspSymbols({ path: 'src/a.ts', server: 'ra', timeout: 30, selector: ['1-20'] }, ctx)
-    await lspSymbols({ path: '*', query: 'Order', timeout: 30 }, ctx)
+    await lspSymbols({ path: 'src/a.ts', server: 'ra', timeout_ms: 30000, selector: ['1-20'] }, ctx)
+    await lspSymbols({ path: '*', query: 'Order', timeout_ms: 30000 }, ctx)
 
     expect(query).toHaveBeenNthCalledWith(1, scope, 'symbols', {
       path: 'src/a.ts',
@@ -321,7 +326,7 @@ describe('lsp operations', () => {
         query: 'Organize',
         apply: true,
         selector: ['folded:1-4'],
-        timeout: 30,
+        timeout_ms: 30000,
       },
       ctx,
     )
@@ -344,7 +349,7 @@ describe('lsp operations', () => {
       program: { maxBytes: 4_096 },
     })
 
-    await lspCodeActions({ path: 'src/a.ts', line: 3, symbol: 'import', timeout: 30 }, ctx)
+    await lspCodeActions({ path: 'src/a.ts', line: 3, symbol: 'import', timeout_ms: 30000 }, ctx)
 
     expect(query).toHaveBeenCalledWith(scope, 'code_actions', {
       path: 'src/a.ts',
@@ -359,7 +364,7 @@ describe('lsp operations', () => {
     const { ctx, query } = recording()
 
     await lspRename(
-      { path: 'src/a.ts', line: 3, symbol: 'old#1', new_name: 'new', timeout: 30 },
+      { path: 'src/a.ts', line: 3, symbol: 'old#1', new_name: 'new', timeout_ms: 30000 },
       ctx,
     )
 
@@ -375,7 +380,10 @@ describe('lsp operations', () => {
   it('moves a file with its explicit preview flag', async () => {
     const { ctx, query } = recording()
 
-    await lspRenameFile({ path: 'src/a.ts', new_name: 'src/b.ts', apply: false, timeout: 30 }, ctx)
+    await lspRenameFile(
+      { path: 'src/a.ts', new_name: 'src/b.ts', apply: false, timeout_ms: 30000 },
+      ctx,
+    )
 
     expect(query).toHaveBeenCalledWith(scope, 'rename_file', {
       path: 'src/a.ts',
@@ -389,7 +397,7 @@ describe('lsp operations', () => {
     const { ctx, query } = recording()
     const payload = '{"textDocument":{"uri":"file:///a.ts"},"position":{"line":1,"character":2}}'
 
-    await lspRequest({ query: 'textDocument/hover', payload, timeout: 30 }, ctx)
+    await lspRequest({ query: 'textDocument/hover', payload, timeout_ms: 30000 }, ctx)
 
     expect(query).toHaveBeenCalledWith(scope, 'request', {
       method: 'textDocument/hover',
@@ -402,7 +410,13 @@ describe('lsp operations', () => {
     const { ctx, query } = recording()
 
     await lspRequest(
-      { query: 'textDocument/definition', path: 'src/a.ts', line: 2, symbol: 'run', timeout: 30 },
+      {
+        query: 'textDocument/definition',
+        path: 'src/a.ts',
+        line: 2,
+        symbol: 'run',
+        timeout_ms: 30000,
+      },
       ctx,
     )
 
@@ -419,7 +433,7 @@ describe('lsp operations', () => {
     const { ctx, query } = recording()
 
     await expect(
-      lspRequest({ query: 'textDocument/hover', payload: '{nope', timeout: 30 }, ctx),
+      lspRequest({ query: 'textDocument/hover', payload: '{nope', timeout_ms: 30000 }, ctx),
     ).rejects.toMatchObject({
       code: 'bad_frame',
       message: 'payload must be valid JSON',
@@ -431,8 +445,8 @@ describe('lsp operations', () => {
   it('reloads one server or every server with the caller deadline', async () => {
     const { ctx, query } = recording()
 
-    await lspReload({ server: 'ra', timeout: 300 }, ctx)
-    await lspReload({ timeout: 5 }, ctx)
+    await lspReload({ server: 'ra', timeout_ms: 300000 }, ctx)
+    await lspReload({ timeout_ms: 5000 }, ctx)
 
     expect(query).toHaveBeenNthCalledWith(1, scope, 'reload', {
       server: 'ra',
@@ -451,7 +465,7 @@ describe('lsp operations', () => {
     })
     const ctx = context({ lsp: { list: vi.fn(), query } })
 
-    await expect(lspReload({ server: 'ra', timeout: 5 }, ctx)).rejects.toMatchObject({
+    await expect(lspReload({ server: 'ra', timeout_ms: 5000 }, ctx)).rejects.toMatchObject({
       code: 'timeout',
       data: { reason: 'lsp_reload_in_progress' },
     })
@@ -462,10 +476,10 @@ describe('lsp operations', () => {
     const query = vi.fn(async () => produced)
     const nodeContext = context({ lsp: { list, query } }, { kind: 'node', node: 'dev' })
 
-    await expect(lspStatus({ timeout: 30 }, nodeContext)).rejects.toMatchObject({
+    await expect(lspStatus({ timeout_ms: 30000 }, nodeContext)).rejects.toMatchObject({
       code: 'target_required',
     })
-    await expect(lspList({ timeout: 30 }, nodeContext)).rejects.toMatchObject({
+    await expect(lspList({ timeout_ms: 30000 }, nodeContext)).rejects.toMatchObject({
       code: 'target_required',
     })
     expect(list).not.toHaveBeenCalled()
@@ -483,14 +497,14 @@ describe('lsp operations', () => {
     const listCtx = context({ lsp: { list, query } })
 
     const listed = validateArguments(contract('lsp_ls').parameters, {})
-    expect(listed.timeout).toBe(30)
+    expect(listed.timeout_ms).toBe(30000)
     await lspList(listed, listCtx)
     expect(list).toHaveBeenCalledWith(scope, undefined, 30_000)
 
     const diagnostics = validateArguments(contract('lsp_diagnostics').parameters, {
       path: 'src/a.ts',
     })
-    expect(diagnostics.timeout).toBe(60)
+    expect(diagnostics.timeout_ms).toBe(60000)
     await lspDiagnostics(diagnostics, ctx)
     expect(query).toHaveBeenLastCalledWith(scope, 'diagnostics', {
       path: 'src/a.ts',
@@ -498,27 +512,29 @@ describe('lsp operations', () => {
     })
 
     const reload = validateArguments(contract('lsp_reload').parameters, {})
-    expect(reload.timeout).toBe(60)
+    expect(reload.timeout_ms).toBe(60000)
     await lspReload(reload, ctx)
     expect(query).toHaveBeenLastCalledWith(scope, 'reload', { deadlineMs: 60_000 })
 
-    const explicit = validateArguments(contract('lsp_stat').parameters, { timeout: 12 })
-    expect(explicit.timeout).toBe(12)
+    const explicit = validateArguments(contract('lsp_stat').parameters, { timeout_ms: 12000 })
+    expect(explicit.timeout_ms).toBe(12000)
   })
 
   it('refuses a timeout outside the Pkl bounds', async () => {
     const { ctx, query } = recording()
 
-    await expect(lspStatus({ timeout: 4 }, ctx)).rejects.toMatchObject({
+    await expect(lspStatus({ timeout_ms: 4000 }, ctx)).rejects.toMatchObject({
       code: 'bad_frame',
       data: {
         reason: 'invalid_arguments',
-        field: 'timeout',
-        minimum: 5,
-        maximum: 300,
+        field: 'timeout_ms',
+        minimum: 5000,
+        maximum: 300000,
       },
     })
-    await expect(lspStatus({ timeout: 301 }, ctx)).rejects.toMatchObject({ code: 'bad_frame' })
+    await expect(lspStatus({ timeout_ms: 301000 }, ctx)).rejects.toMatchObject({
+      code: 'bad_frame',
+    })
     expect(query).not.toHaveBeenCalled()
   })
 

@@ -1,0 +1,35 @@
+import "shared/Tool.pkl"
+
+tool = new Tool.Tool {
+  name = "present"
+  description =
+    "Declare existing regular files as final deliverables for the user on one target. Files are referenced in place, not copied, and presenting grants no access. Hosts may show them only after the turn ends; use the final response when that suffices."
+  adapter = "fs.present"
+
+  parameters {
+    ["target"] = Tool.nodeTarget
+    ["files"] =
+      Tool.array(
+        "One to four files on the same target. Paths resolve on that target, never on the controller.",
+        Tool.shape(
+          "Presented file entry",
+          new Mapping {
+            ["path"] =
+              Tool.string("Regular file, workspace-root-relative on ws or absolute on node")
+            ["description"] = Tool.string("Optional short description of the file")
+          },
+          new Listing {
+            "path"
+          },
+        ),
+      )
+  }
+
+  required {
+    "files"
+  }
+}
+
+output {
+  value = tool
+}

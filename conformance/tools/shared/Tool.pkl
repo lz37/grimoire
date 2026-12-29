@@ -191,3 +191,24 @@ function array(text: String?, item: Parameter): ArrayParameter = new ArrayParame
   description = text
   items = item
 }
+
+foregroundWait = (
+  boundedInteger(
+    "Foreground wait in milliseconds after execution starts (default 30000). At expiry return a job without replay or extending timeout_ms. Ignored for immediate background jobs.",
+    1,
+    budgetMaxMs,
+  )
+) {
+  default = 30000
+}
+
+jobFinished = new Advisory {
+  kind = "job_finished"
+  delivery = "async"
+  occurrence = "conditional"
+  trigger = "background_job_terminal_result_closed"
+  condition =
+    "An explicit or automatically handed-off job reached a terminal state and its result closed. Notify once; never for inline completion."
+  carries = "result_id"
+  wake_idle = true
+}

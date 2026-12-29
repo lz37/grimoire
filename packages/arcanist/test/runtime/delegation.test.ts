@@ -1,12 +1,17 @@
 import { expect, it } from 'vitest'
 
 import { ActivationLedger } from '#arcanist/runtime/activation'
-import { startDelegation } from '#arcanist/runtime/delegation'
+import {
+  assertDelegationModelAllowed,
+  parseDelegationModel,
+  startDelegation,
+} from '#arcanist/runtime/delegation'
 
 import type { AgentAccess } from '#arcanist/domain/access'
 import type { WorkspaceLocation } from '#arcanist/domain/target'
 
 const CALL = {
+  kind: 'spawn' as const,
   parentId: 'parent',
   permissions: { allow: ['node:alpha'] },
   defaultTarget: undefined,
@@ -44,12 +49,12 @@ function fixture(
     }),
     locateWorkspace: options.locateWorkspace ?? (() => ({ kind: 'unknown' }) as const),
     parentStatus: () => 'running' as const,
-    prepare: () => ({
+    prepare: async () => ({
       childId: 'child',
       async start() {
         launches.push('child')
         if (options.startError !== undefined) throw options.startError
-        return { result: Promise.resolve({ stopReason: 'completed' } as const) }
+        return { name: 'agent-1', result: Promise.resolve({ stopReason: 'completed' } as const) }
       },
     }),
     deliver: () => true,
@@ -123,4 +128,67 @@ it('keeps the launch failure as the caller error when rollback also fails', asyn
   await expect(startDelegation(CALL, host)).rejects.toBe(startError)
   expect(cleanupFailures).toEqual([{ id: 'child', error: cleanupError }])
   expect(host.ledger.get('child')).toBeUndefined()
+})
+
+it('keeps narrowed and broadened forks out of startup, but accepts equivalent rules', async () => {
+  const { host, records, launches } = fixture()
+  records.set('parent', { permissions: { allow: [{ kind: 'node', node: 'alpha' }] } })
+  const fork = { ...CALL, kind: 'fork' as const }
+  for (const permissions of [{ allow: [] }, {}]) {
+    await expect(startDelegation({ ...fork, permissions }, host)).rejects.toMatchObject({
+      code: 'target_denied',
+      data: { reason: 'fork_requires_equal_permissions' },
+    })
+  }
+  expect(launches).toEqual([])
+  expect(records.has('child')).toBe(false)
+
+  await expect(
+    startDelegation(
+      {
+        ...fork,
+        permissions: { allow: ['node:alpha', 'node:alpha'], deny: ['global'] },
+      },
+      host,
+    ),
+  ).resolves.toEqual({ name: 'agent-1', activationId: 'child' })
+})
+
+it('refuses an unopened workspace default before registering a fork', async () => {
+  const { host, records, launches } = fixture()
+  await expect(
+    startDelegation({ ...CALL, kind: 'fork', permissions: {}, defaultTarget: 'ws:closed' }, host),
+  ).rejects.toMatchObject({ code: 'target_invalid', data: { reason: 'workspace_unknown' } })
+  expect(launches).toEqual([])
+  expect(records.has('child')).toBe(false)
+})
+
+it('does not turn incomplete or empty selections into inherited routes', () => {
+  for (const request of [
+    { reasoning_effort: 'medium' },
+    { provider: 'p' },
+    { model: 'm' },
+    { provider: '', model: '' },
+    { provider: 'p', model: 'm', reasoning_effort: '' },
+  ]) {
+    expect(() => parseDelegationModel(request)).toThrow(/require/u)
+  }
+  expect(parseDelegationModel({})).toBeUndefined()
+  expect(parseDelegationModel({ provider: 'p', model: 'm', reasoning_effort: 'medium' })).toEqual({
+    provider: 'p',
+    model: 'm',
+    reasoningEffort: 'medium',
+  })
+})
+
+it('authorizes exact provider-model pairs and gives precedence to the live allowlist', () => {
+  const parent = { provider: 'p', model: 'parent' }
+  const child = { provider: 'q', model: 'child' }
+  expect(() => assertDelegationModelAllowed(child, undefined, parent)).toThrow(/not allowed/u)
+  expect(() => assertDelegationModelAllowed(parent, [child], parent)).toThrow(/not allowed/u)
+  expect(() => assertDelegationModelAllowed({ ...child, provider: 'p' }, [child], parent)).toThrow(
+    /not allowed/u,
+  )
+  assertDelegationModelAllowed(child, [child], parent)
+  assertDelegationModelAllowed(parent, undefined, parent)
 })

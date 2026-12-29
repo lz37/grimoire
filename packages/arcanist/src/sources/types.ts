@@ -57,7 +57,7 @@ export type LspOp =
  * the method: a position query reads `line` with `column` or `symbol`, a symbol
  * listing reads `path` and `query`, a rename reads `newName`, and a raw request
  * reads `method` plus an optional parsed `payload`. `deadlineMs` is the call's
- * bounded budget; every flat tool's required `timeout` seconds becomes it.
+ * bounded budget; every flat tool's optional `timeout_ms` budget becomes it.
  */
 export interface LspInput {
   /** Typed consumers only: include facts for complete entries in the selected page. */
@@ -106,6 +106,7 @@ export interface ShellInput {
 export interface JobKillInput {
   readonly node: string
   readonly id: string
+  readonly reason?: string
 }
 
 /** A target permission predicate applied before listing and pagination. */
@@ -241,7 +242,7 @@ export interface McpSource {
   /**
    * One tool on the host plane for a `global` target.
    *
-   * The required contract `timeout` and the caller's signal travel with the
+   * The validated `timeout_ms` and the caller's signal travel with the
    * call and cancel the upstream request; an oversized answer is the same
    * stored-result envelope the node returns. A deployment without a host
    * provider refuses `mcp_unavailable`, and nothing falls back to a node.

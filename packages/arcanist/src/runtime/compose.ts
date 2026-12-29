@@ -1,6 +1,7 @@
 import { describeError } from 'sigil'
 
 import { CONTRACTS } from '#arcanist/contracts/catalog'
+import { requireAgentAccess } from '#arcanist/domain/access'
 import { CoreError } from '#arcanist/domain/errors'
 import { isRecord } from '#arcanist/domain/json'
 import { isAbsolutePath } from '#arcanist/domain/path'
@@ -8,14 +9,18 @@ import { evaluateTarget } from '#arcanist/domain/permissions'
 import { OPERATIONS } from '#arcanist/operations/index'
 import { MemoryObservationStore } from '#arcanist/ports/types'
 import { programFs } from '#arcanist/program/context'
+import { prepareTransfer } from '#arcanist/runtime/arcanegate'
 import { Bindings, NodeChains, WorkspaceCatalog } from '#arcanist/runtime/bindings'
 import { Dispatch } from '#arcanist/runtime/dispatch'
 import { DEFAULT_FANOUT, lspPort, mcpPort } from '#arcanist/runtime/fanout'
 import { checkMemory, memoryTargets } from '#arcanist/runtime/memory'
+import { Presentations } from '#arcanist/runtime/present'
 import { ResultIndex } from '#arcanist/runtime/result-index'
 import { MirroringRpc } from '#arcanist/runtime/rpc'
 import { ShellSessions } from '#arcanist/runtime/shell-sessions'
 import { createTargetStages } from '#arcanist/runtime/target-stages'
+import { runTransfer } from '#arcanist/runtime/transfer-job'
+import { UnseenServant } from '#arcanist/runtime/unseen-servant'
 import { fsSource } from '#arcanist/sources/fs'
 import { globalSource } from '#arcanist/sources/global'
 import { jobSource } from '#arcanist/sources/job'
@@ -23,11 +28,14 @@ import { nodeSource } from '#arcanist/sources/node'
 import { placeTarget, resultSource } from '#arcanist/sources/result'
 import { shellSource } from '#arcanist/sources/shell'
 import { workspaceSource } from '#arcanist/sources/workspace'
+import { programBytes } from '#arcanist/tools/produced'
 import { createContractTools } from '#arcanist/tools/registry'
 import { ANONYMOUS_AGENT_ID } from '#arcanist/tools/spec'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
+import type { TransferInput } from '#arcanist/operations/arcanegate'
+import type { CodeModeInput } from '#arcanist/operations/code-mode'
 import type { ObservationStore, RpcPort } from '#arcanist/ports/types'
 import type { AdviceDocumentSync, AdviceOffer } from '#arcanist/runtime/advice'
 import type { Arcanist, ArcanistOptions, ContextFor, RuntimePorts } from '#arcanist/runtime/types'
@@ -285,11 +293,13 @@ function workspacePort(
 export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {}): Arcanist {
   const observations = new MemoryObservationStore()
   const catalog = new WorkspaceCatalog()
+  const presentations = new Presentations(ports, catalog)
   const results = new ResultIndex(ports, catalog)
   const targetStages = createTargetStages(catalog)
   const shells = new ShellSessions(ports.shellLink)
+  const controller = new UnseenServant(ports.jobFinished, ports.publishOutput)
   const toolSpecs = createContractTools(
-    CONTRACTS.filter((contract) => contract.adapter !== 'subagent.start'),
+    CONTRACTS.filter((contract) => !contract.adapter.startsWith('subagent.')),
     targetStages,
     OPERATIONS,
   )
@@ -357,12 +367,64 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
             const shell = dispatch.shell
             if (shell === undefined) return openCommands(call, scope, background)
             shell.check()
-            return shell.prepare((signal) => openCommands({ ...call, signal }, scope, background))
+            return shell.prepare((signal) =>
+              openCommands({ ...call, signal, execution: shell.execution }, scope, background),
+            )
           }),
         reset: () => dispatch.shell?.reset,
         programBytes: call.program?.maxBytes,
       }),
-      codeMode: ports.codeMode?.bind(undefined, call),
+      controllerJobs: controller.owner(call),
+      hostTools: ports.hostTools,
+      present: (
+        target: import('#arcanist/domain/target').ResolvedTarget | undefined,
+        files: Json | undefined,
+      ) => presentations.declare(call, dispatch, target, files),
+      codeMode:
+        ports.codeMode &&
+        ((input: CodeModeInput) => {
+          const cap = ports.kernelTimeoutMs ?? 120_000
+          return controller.run(
+            call,
+            'code_mode',
+            input,
+            Math.min(input.timeout_ms ?? cap, cap),
+            (active) => ports.codeMode!(active, input),
+          )
+        }),
+      transfer: (input: TransferInput) => {
+        const prepared = prepareTransfer(input, {
+          dispatch,
+          locator: catalog,
+          link: ports.transferLink,
+          agent: call.agentId,
+          signal: call.signal,
+          access: requireAgentAccess(access, call.agentId),
+        })
+        const admit = () =>
+          controller.run(
+            call,
+            'transfer',
+            input,
+            prepared.check(),
+            (active) => runTransfer(prepared, active, ports.publishOutput),
+            prepared.origins,
+          )
+        if (!call.program?.budget) return admit()
+        // The wait for a program slot belongs to the original transfer deadline.
+        const expiry = AbortSignal.timeout(
+          Math.max(1, Math.ceil(prepared.deadline - performance.now())),
+        )
+        return dispatch
+          .withSlot('transfer', AbortSignal.any([call.signal, expiry]), admit, (answer) =>
+            programBytes(answer.value),
+          )
+          .catch((error: unknown) => {
+            if (expiry.aborted && !call.signal.aborted)
+              throw new CoreError('timeout', 'transfer deadline elapsed')
+            throw error
+          })
+      },
       memory: ports.memory,
       job: jobSource(rpc),
       wait: ports.wait,
@@ -382,18 +444,32 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
     access: ports.access,
     targetStages,
     observations,
+    presentations,
     toolSpecs,
     contextFor,
-    claimShellAgent: (id, instance) => shells.claim(id, instance),
-    releaseShellAgent: (id, instance) => shells.release(id, instance),
-    disposeShellAgents: () => shells.close(),
+    claimShellAgent(id, instance) {
+      controller.claim(id, instance)
+      shells.claim(id, instance)
+    },
+    releaseShellAgent(id, instance) {
+      const owner = controller.instance(id)
+      if (owner && (instance === undefined || owner === instance)) presentations.release(owner)
+      controller.release(id, instance)
+      shells.release(id, instance)
+    },
+    disposeShellAgents() {
+      controller.dispose()
+      shells.close()
+    },
     memoryTargets: (agentId) => memoryTargets(ports, catalog, agentId),
     checkMemory: (agentId, binding) => checkMemory(ports, catalog, agentId, binding),
     registerProgramResult: (agent, id, facts) =>
       results.register(agent, { target: 'global' }, id, facts),
     canReuseProgramResult: (agent, path) => results.canReuse(agent, path),
-    finishJob: (agent, node, nodeId, job, workspace) =>
-      results.finishJob(agent, node, nodeId, job, workspace),
+    finishJob: (agent, node, nodeId, job, workspace) => {
+      shells.finishJob(agent, nodeId, job.id)
+      return results.finishJob(agent, node, nodeId, job, workspace)
+    },
     forgetNodeId: (nodeId) => catalog.clearNodeId(nodeId),
     forgetWorkspace: (nodeId, name, registration) =>
       catalog.removeByIdentity(nodeId, name, registration),

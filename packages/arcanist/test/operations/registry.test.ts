@@ -12,10 +12,12 @@ const implementedKeys = [
   'code_mode.run',
   'default_target.get',
   'default_target.set',
+  'fs.apply_patch',
   'fs.delete',
   'fs.edit',
   'fs.glob',
   'fs.grep',
+  'fs.present',
   'fs.read',
   'fs.write',
   'job.kill',
@@ -49,6 +51,7 @@ const implementedKeys = [
   'node.info',
   'node.list',
   'shell.run',
+  'transfer.run',
   'wait.settle',
   'workspace.close',
   'workspace.list',
@@ -56,7 +59,7 @@ const implementedKeys = [
   'workspace.status',
 ]
 
-const laterKeys = ['subagent.start']
+const laterKeys = ['subagent.fork', 'subagent.start']
 
 const stages: ContractStages = {
   resolveTarget: () => ({ kind: 'node', node: 'dev' }),

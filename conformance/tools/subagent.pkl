@@ -3,7 +3,7 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "subagent"
   description =
-    "Start a managed child with an optional default target and explicit target permissions. The child does not inherit the parent's default target or permissions and cannot widen its own permissions. Returns its activation id immediately. Completion actively pushes an advisory containing the complete final result; use `wait` to block for it."
+    "Start a managed child for a self-contained task. The child does not inherit this conversation, the parent's default target, or the parent's permissions. Returns the canonical agent name and activation id immediately. Use the name with `send_message` and the activation id with `wait`. Completion pushes a `subagent_finished` advisory with the complete final result."
   adapter = "subagent.start"
   execution = "async"
 
@@ -21,6 +21,19 @@ tool = new Tool.Tool {
   }
 
   parameters {
+    ["name"] =
+      Tool.string(
+        "Optional name, unique among siblings: 1-32 characters, starting with a lowercase letter, followed by lowercase letters, digits, or hyphens. `lead` is reserved. Omit to auto-assign `agent-1`, `agent-2`, and so on.",
+      )
+    ["provider"] =
+      Tool.string(
+        "Provider id; provide only with `model`. Use the native `list_subagent_models` tool if available to discover authorized routes.",
+      )
+    ["model"] = Tool.string("Exact model id; provide only with `provider`.")
+    ["reasoning_effort"] =
+      Tool.string(
+        "Supported reasoning effort id; requires both `provider` and `model`. Omit to use the model's default effort.",
+      )
     ["description"] = Tool.string("A short 3-5 word description of the delegated task")
     ["prompt"] = Tool.string("Complete task for the child; it does not see this conversation")
     ["default_target"] =
@@ -34,7 +47,7 @@ tool = new Tool.Tool {
         new Mapping {
           ["allow"] =
             Tool.array(
-              "If present, only these target scopes are allowed; omitted allows every target before deny; [] allows none",
+              "If provided, only these target scopes are allowed; omitted allows every target before deny; [] allows none",
               Tool.targetParameter(null, Tool.allTargetKinds),
             )
           ["deny"] =

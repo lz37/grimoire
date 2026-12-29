@@ -71,7 +71,7 @@ const TARGET: ResolvedTarget = { kind: 'workspace', node: 'alpha', workspace: 'p
  * adapter/required-name checks, so a drifted catalog fails here too.
  */
 const SPECS = createContractTools(
-  CONTRACTS.filter((contract) => contract.adapter !== 'subagent.start'),
+  CONTRACTS.filter((contract) => !contract.adapter.startsWith('subagent.')),
   { resolveTarget: () => TARGET, authorizeTarget: () => TARGET },
   OPERATIONS,
 )

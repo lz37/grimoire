@@ -9,7 +9,8 @@ const unsafe = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}]/gu
 
 /** Reload suggestion budgets come from the Pkl contract defaults, never a local copy. */
 function reloadTimeout(name: 'lsp_reload' | 'mcp_reload'): number {
-  const schema = CONTRACTS.find((contract) => contract.name === name)?.parameters.properties.timeout
+  const schema = CONTRACTS.find((contract) => contract.name === name)?.parameters.properties
+    .timeout_ms
   if (schema?.type !== 'integer' || schema.default === undefined) {
     throw new Error(`contract ${name} declares no default timeout`)
   }
@@ -72,7 +73,7 @@ export function configChangesText(target: string, changes: unknown): string {
       const args = {
         target,
         server,
-        timeout: reloadTimeoutMs(family === 'mcp' ? 'mcp' : 'lsp'),
+        timeout_ms: reloadTimeoutMs(family === 'mcp' ? 'mcp' : 'lsp'),
       }
       lines.push(
         `${family} ${kind}: ${display(server)} (not applied). To apply: ${family}_reload ${inlineJson(args)}`,

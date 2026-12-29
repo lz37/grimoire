@@ -70,7 +70,7 @@ describe('the runtime result index', () => {
       server: 'host',
       tool: 'big',
       arguments: {},
-      timeout: 5_000,
+      timeout_ms: 5_000,
     })
     const hostPath = storedPath(host)
     expect(new Set([alpha.path, beta.path, hostPath]).size).toBe(3)
@@ -288,7 +288,7 @@ describe('the runtime result index', () => {
       server: 'host',
       tool: 'big',
       arguments: {},
-      timeout: 5_000,
+      timeout_ms: 5_000,
     })
     const path = storedPath(host)
 
@@ -328,7 +328,7 @@ describe('the runtime result index', () => {
       server: 'host',
       tool: 'big',
       arguments: {},
-      timeout: 5_000,
+      timeout_ms: 5_000,
     })
     const hostPath = storedPath(host)
     const hostPage = await harness.call('read', {
@@ -372,7 +372,7 @@ describe('the runtime result index', () => {
     const produced = await harness.call('shell', {
       target: 'node:alpha',
       command: 'echo ok',
-      timeout: 20_000,
+      timeout_ms: 20_000,
     })
     expect(produced.isError).toBeUndefined()
     expect(produced.value).toMatchObject({ resolved_as: 'bash', tail: { stdout: 'ok' } })
@@ -394,7 +394,7 @@ describe('the runtime result index', () => {
     const refused = await withoutIndex.call('shell', {
       target: 'node:alpha',
       command: 'echo ok',
-      timeout: 20_000,
+      timeout_ms: 20_000,
     })
     expect(refused.execution?.storageError).toBe('result_unavailable')
     expect(refused.execution?.stored).toBeUndefined()
@@ -428,7 +428,7 @@ describe('the runtime result index', () => {
       server: 'host',
       tool: 'inline',
       arguments: {},
-      timeout: 5_000,
+      timeout_ms: 5_000,
     })
     expect(answer.execution?.stored).toBeUndefined()
     expect(answer.execution?.storageError).toBeUndefined()
@@ -448,12 +448,12 @@ describe('the runtime result index', () => {
     const first = await harness.call('shell', {
       target: 'node:alpha',
       command: 'echo first',
-      timeout: 20_000,
+      timeout_ms: 20_000,
     })
     const second = await harness.call('shell', {
       target: 'node:alpha',
       command: 'echo second',
-      timeout: 20_000,
+      timeout_ms: 20_000,
     })
     const firstPath = storedPath(first)
     const secondPath = storedPath(second)

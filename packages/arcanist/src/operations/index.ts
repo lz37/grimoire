@@ -1,3 +1,4 @@
+import { transfer } from '#arcanist/operations/arcanegate'
 import { codeMode } from '#arcanist/operations/code-mode'
 import { fsOperations } from '#arcanist/operations/fs'
 import { jobOperations } from '#arcanist/operations/job'
@@ -13,6 +14,7 @@ import { defineOperations } from '#arcanist/tools/registry'
 
 export const OPERATIONS = defineOperations([
   ['code_mode.run', codeMode],
+  ['transfer.run', transfer],
   ...Object.entries(fsOperations),
   ...Object.entries(jobOperations),
   ...Object.entries(lspOperations),

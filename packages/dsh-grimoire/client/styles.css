@@ -166,3 +166,19 @@
   color: var(--dsw-alias-label-primary);
   font: var(--dsw-font-xs-13);
 }
+
+.grimoire-deliveries, .grimoire-deliveries > div {
+  display: grid;
+  gap: .35rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.grimoire-deliveries > div {
+  border-inline-start: 2px solid currentColor;
+  padding-inline-start: .65rem;
+}
+.grimoire-deliveries button {
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

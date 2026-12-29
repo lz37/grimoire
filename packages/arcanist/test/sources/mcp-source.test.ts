@@ -32,7 +32,7 @@ describe('mcp source', () => {
     expect(list.value).toMatchObject({ page, servers: [] })
     expect(list.text).toContain('next: mcp_ls')
     expect(list.text).toContain('[config changed] target=ws:proj')
-    expect(list.text).toContain('mcp_reload {"target":"ws:proj","server":"new","timeout":60000}')
+    expect(list.text).toContain('mcp_reload {"target":"ws:proj","server":"new","timeout_ms":60000}')
     expect(list.text).toContain('invalid configuration')
     expect(list.text).not.toMatch(/private-|inject/)
   })
@@ -49,7 +49,7 @@ describe('mcp source', () => {
       code: 'mcp_unavailable',
       data,
       message: expect.stringContaining(
-        'mcp_reload {"target":"node:dev","server":"docs","timeout":60000}',
+        'mcp_reload {"target":"node:dev","server":"docs","timeout_ms":60000}',
       ),
     })
   })

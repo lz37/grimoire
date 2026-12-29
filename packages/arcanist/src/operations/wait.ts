@@ -3,6 +3,7 @@ import { authorizeTarget, evaluateTarget } from '#arcanist/domain/permissions'
 import { formatTarget, selectTarget } from '#arcanist/domain/target'
 import { operationAccess } from '#arcanist/operations/access'
 import { coordinateWait } from '#arcanist/operations/wait-coordinator'
+import { controlId, controlJob } from '#arcanist/runtime/unseen-servant'
 import { waitProduced } from '#arcanist/sources/wait'
 
 import type { AgentAccess } from '#arcanist/domain/access'
@@ -39,7 +40,7 @@ export interface WaitArgumentValues {
   readonly jobs?: unknown
   readonly subagents?: unknown
   readonly mode?: unknown
-  readonly timeout?: unknown
+  readonly timeout_ms?: unknown
 }
 
 function invalid(field: string, message: string): never {
@@ -82,10 +83,10 @@ function modeOf(value: unknown): WaitMode {
 function timeoutOf(value: unknown): number {
   if (value === undefined) return DEFAULT_WAIT_TIMEOUT_MS
   if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
-    invalid('timeout', 'timeout must be a safe integer in milliseconds')
+    invalid('timeout_ms', 'timeout_ms must be a safe integer in milliseconds')
   }
   if (value < 1 || value > MAX_WAIT_TIMEOUT_MS) {
-    invalid('timeout', `timeout must be between 1 and ${MAX_WAIT_TIMEOUT_MS} milliseconds`)
+    invalid('timeout_ms', `timeout_ms must be between 1 and ${MAX_WAIT_TIMEOUT_MS} milliseconds`)
   }
   return value
 }
@@ -103,7 +104,7 @@ export function waitRequestOf(args: WaitArgumentValues): WaitRequest {
   if (jobs.length === 0 && subagents.length === 0) {
     invalid('jobs', 'wait needs at least one job or subagent')
   }
-  return { jobs, subagents, mode: modeOf(args.mode), timeoutMs: timeoutOf(args.timeout) }
+  return { jobs, subagents, mode: modeOf(args.mode), timeoutMs: timeoutOf(args.timeout_ms) }
 }
 
 /** The node one authorized job target runs on; `global` is not a job target. */
@@ -160,6 +161,22 @@ export async function settleWait(request: WaitRequest, ctx: ToolContext): Promis
   const jobs: PlannedWaitJob[] = []
   const nodes = new Map<string, WaitDestination>()
   for (const job of request.jobs) {
+    if (controlId(job.id)) {
+      if (ctx.bridge || ctx.execution?.id === job.id)
+        invalid('jobs', 'Cannot wait for this job from the current execution')
+      const entry = controlJob(ctx.controllerJobs, job.id, job.target)
+      if (!jobs.some((item) => item.id === job.id)) {
+        jobs.push({
+          id: job.id,
+          node: '',
+          target: '',
+          get status() {
+            return entry.job.status
+          },
+        })
+      }
+      continue
+    }
     const target = selectTarget(job.target, access.defaultTarget, ['node', 'workspace'])
     const resolved = authorizeTarget(access.permissions, target, ctx.bindings)
     const node = nodeOf(resolved)
@@ -197,6 +214,7 @@ export async function settleWait(request: WaitRequest, ctx: ToolContext): Promis
     if (nodeId === undefined || nodeId !== ctx.nodeId(alias)) nodes.delete(alias)
   }
   const project = <T extends WaitJobRef>(job: T) => {
+    if (controlId(job.id)) return job
     const address = nodes.has(job.node) ? settledTarget(access, ctx.bindings, job) : undefined
     if (address === job.target) return job
     const { target: _original, ...facts } = job

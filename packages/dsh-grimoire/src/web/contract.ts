@@ -19,6 +19,12 @@ const cursor = { cursor: identity.optional() }
 
 /** Browser input is decoded here, before a handler resolves Session or resource bindings. */
 export const webRequest = z.discriminatedUnion('op', [
+  z.strictObject({
+    ...session,
+    op: z.literal('download'),
+    binding: identity,
+    offset: z.int().nonnegative(),
+  }),
   z.strictObject({ ...session, op: z.literal('snapshot') }),
   z.strictObject({ ...session, op: z.literal('watch'), afterRevision: identity }),
   z.strictObject({ ...session, ...cursor, op: z.literal('listDirectory'), directory }),
@@ -106,6 +112,13 @@ export interface WebBookmark {
 }
 
 export interface WebSnapshot {
+  readonly files?: readonly {
+    readonly binding: string
+    readonly target: string
+    readonly path: string
+    readonly bytes: number
+    readonly description?: string
+  }[]
   /** Opaque revision of authoritative state, including changes made by an Agent. */
   readonly revision: string
   readonly global: WebDirectory
@@ -157,6 +170,7 @@ export interface WebWorkspaceStatus {
 
 /** The successful result paired with each request; failures use Connection's error arm. */
 export interface WebResults {
+  download: { data: string; offset: number; done: boolean }
   snapshot: WebSnapshot
   watch: WebSnapshot
   listDirectory: WebPage<WebDirectoryEntry>

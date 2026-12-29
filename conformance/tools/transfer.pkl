@@ -1,0 +1,56 @@
+import "shared/Tool.pkl"
+
+local endpoint =
+  Tool.shape(
+    "Explicit endpoint; a workspace path is relative to its root, a node path absolute.",
+    new Mapping {
+      ["target"] = Tool.targetParameter("Explicit node:<name> or ws:<name>", Tool.nodeTargetKinds)
+      ["path"] = Tool.string("File or directory path on that target")
+    },
+    new Listing {
+      "target"
+      "path"
+    },
+  )
+
+tool = new Tool.Tool {
+  name = "transfer"
+  description =
+    "Copy a regular file or a directory tree between explicit targets. No deletion, link following, .git metadata or implicit overwrite. A partial or unknown outcome requires inspecting the destination before retrying. Background runs return {id} for `wait` or `job_kill`; large reports have a separate `read` receipt."
+  adapter = "transfer.run"
+  execution = "by_parameter"
+  execution_parameter = "run_in_background"
+  resultable = true
+  advisories {
+    Tool.jobFinished
+  }
+  parameters {
+    ["from"] = endpoint
+    ["to"] = endpoint
+    ["include"] = Tool.array("Source-relative file patterns to select", Tool.string(null))
+    ["exclude"] = Tool.array("Source-relative patterns to skip", Tool.string(null))
+    ["gitignore"] = Tool.boolean("Honor Git ignore rules, preserving tracked files")
+    ["overwrite"] = Tool.boolean("Allow replacing unchanged existing regular files; default false")
+    ["description"] = Tool.string("Short summary for the job listing")
+    ["timeout_ms"] = (
+      Tool.boundedInteger(
+        "Total time limit in milliseconds, including setup and transfer. Defaults to 600000.",
+        1,
+        86400000,
+      )
+    ) {
+      default = 600000
+    }
+    ["wait_ms"] = Tool.foregroundWait
+    ["run_in_background"] =
+      Tool.boolean("Start an independent transfer and return its job reference")
+  }
+  required {
+    "from"
+    "to"
+  }
+}
+
+output {
+  value = tool
+}

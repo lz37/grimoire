@@ -387,7 +387,7 @@ async function storedShell(
   harness.routes['shell.run'] = () => shellResult(id)
   const produced = await harness.call(
     'shell',
-    { target, command: 'echo ok', timeout: 20_000 },
+    { target, command: 'echo ok', timeout_ms: 20_000 },
     agentId,
   )
   return { path: storedPath(produced), produced }

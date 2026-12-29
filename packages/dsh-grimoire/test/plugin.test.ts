@@ -254,6 +254,54 @@ describe('plugin configuration', () => {
     expect(() => Config({ heartbeat: { pingIntervalMs: 0 } })).toThrow()
   })
 
+  it('rejects an invalid Code Mode selection instead of enabling the executor', () => {
+    expect(() => Config({ codeMode: { enabled: 'yes' } })).toThrow()
+  })
+
+  it('refuses a required executor before exposing a service when isolation is missing', () => {
+    const { ctx, routes } = stubContext()
+    vi.stubEnv('PATH', '')
+    try {
+      expect(() => apply(ctx, Config({ codeMode: { enabled: true } }))).toThrow(
+        /Code Mode required but unavailable: .*(?:bwrap|Linux)/u,
+      )
+      expect(routes).toEqual([])
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('hides an unavailable executor by default but keeps the node service usable', async () => {
+    const warning = vi.spyOn(process.stderr, 'write').mockReturnValue(true)
+    vi.stubEnv('PATH', '')
+    try {
+      const { host, agent, keys } = await serve()
+      expect(host.tool(agent.id, 'code_mode')).toBeUndefined()
+      expect(warning).toHaveBeenCalledWith(
+        expect.stringMatching(/Code Mode disabled .*auto.*(?:bwrap|Linux)/u),
+      )
+      connect(host, { keys })
+      await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
+      expect((await callNode(host, agent)).value.nodes).toMatchObject([{ name: 'alpha' }])
+    } finally {
+      warning.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('does not advertise a Kernel that cannot fit in the configured pool', async () => {
+    const host = await startPlugin({ trusted: [], codeMode: { memoryMiB: 64, totalMiB: 32 } })
+    hosts.push(host)
+    const agent = host.createAgent('limited')
+    expect(host.tool(agent.id, 'code_mode')).toBeUndefined()
+    expect(() =>
+      apply(
+        stubContext().ctx,
+        Config({ codeMode: { enabled: true, memoryMiB: 64, totalMiB: 32 } }),
+      ),
+    ).toThrow(/codeMode.totalMiB/u)
+  })
+
   it('requires an alias on every trusted row', () => {
     const { publicKey } = keypair()
     // No default and no fallback to the node's self-reported name: a row without
@@ -452,7 +500,7 @@ describe('host plane', () => {
           {
             target: 'global',
             server: 'spawned',
-            timeout: 5000,
+            timeout_ms: 5000,
           },
           execFor(start.agent),
         )
@@ -494,7 +542,7 @@ describe('host plane', () => {
           {
             target: 'global',
             server: 'spawned',
-            timeout: 5000,
+            timeout_ms: 5000,
           },
           execFor(agent),
         )
@@ -655,11 +703,11 @@ describe('host plane', () => {
       {
         type: 'text',
         text: expect.stringContaining(
-          'lsp added: TypeScript Language Server (not applied). To apply: lsp_reload {"target":"ws:proj","server":"TypeScript Language Server","timeout":60}',
+          'lsp added: TypeScript Language Server (not applied). To apply: lsp_reload {"target":"ws:proj","server":"TypeScript Language Server","timeout_ms":60000}',
         ),
       },
     ])
-    const unsafeReload = `lsp_reload ${JSON.stringify({ target: 'ws:proj', server: unsafe, timeout: 60 })}`
+    const unsafeReload = `lsp_reload ${JSON.stringify({ target: 'ws:proj', server: unsafe, timeout_ms: 60000 })}`
     const noticeText = (notice ?? [])
       .map((block) => (block.type === 'text' ? block.text : ''))
       .join('\n')
@@ -669,7 +717,7 @@ describe('host plane', () => {
     expect(hasRawControl(noticeText)).toBe(false)
 
     const lsp = (await tool(host, agent, 'lsp_stat').execute(
-      { target: 'ws:proj', timeout: 10 },
+      { target: 'ws:proj', timeout_ms: 10000 },
       execFor(agent),
     )) as Canonical<unknown>
     expect(lsp.isError).toBe(false)

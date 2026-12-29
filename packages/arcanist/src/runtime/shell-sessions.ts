@@ -3,6 +3,7 @@ import {
   CAPABILITY_SHELL_SESSION_PWSH,
   describeError,
   isSigilError,
+  METHOD_SHELL_HANDOFF,
   METHOD_SHELL_RELEASE,
   REASON_SHELL_QUEUE_STALE,
   REASON_SHELL_STATE_LOST,
@@ -12,6 +13,7 @@ import {
 import { CoreError } from '#arcanist/domain/errors'
 import { isRecord } from '#arcanist/domain/json'
 import { optionalBoolean, optionalString, requiredNumber } from '#arcanist/operations/args'
+import { Foreground } from '#arcanist/runtime/foreground'
 
 import type { ShellReleaseParams, ShellRunParams } from 'sigil'
 
@@ -35,7 +37,10 @@ interface Route {
   known: boolean
 }
 
+type Completion = (nodeId: string, jobId: string) => void
+
 interface Owner {
+  readonly completions: Set<Completion>
   readonly id: string
   readonly instance: object
   readonly stop: AbortController
@@ -121,6 +126,17 @@ export class ShellInvocation {
   readonly #persistentFamily: boolean
   readonly #fresh: boolean
   readonly #retained: boolean
+  readonly execution: Foreground
+  readonly auto: boolean
+  #request?: string
+  #promoted?: string
+  #early?: Set<string>
+  #resume?: () => void
+  readonly #complete = (node: string, id: string) => {
+    if (node !== this.#origin.nodeId) return
+    if (this.#promoted === undefined) this.#early?.add(id)
+    else if (this.#promoted === id) this.#resume?.()
+  }
   readonly #admittedReset: Reset | undefined
   #reset?: string
 
@@ -144,12 +160,41 @@ export class ShellInvocation {
       shell === undefined || (shell === 'bash' && bash) || (shell === 'pwsh' && pwsh)
     this.#workdir = optionalString(args, 'workdir')
     const foreground = optionalBoolean(args, 'run_in_background') !== true
-    this.#timeoutMs = foreground ? requiredNumber(args, 'timeout') : undefined
+    this.#timeoutMs = foreground ? requiredNumber(args, 'timeout_ms') : undefined
+    const wait = call.program || !foreground ? Infinity : requiredNumber(args, 'wait_ms')
+    this.auto = this.link !== undefined && wait < (this.#timeoutMs ?? 0)
+    this.execution = new Foreground({
+      waitMs: foreground ? wait : 0,
+      timeoutMs: this.#timeoutMs ?? Infinity,
+      parent: foreground ? call.execution : undefined,
+      handoff: () => {
+        if (!this.auto || !this.#request || this.signal.aborted) return
+        if (this.#retained && this.#resident && this.#owner) {
+          // A very short promoted command can finish before its handoff reply arrives.
+          this.#early = new Set()
+          this.#owner.completions.add(this.#complete)
+        }
+        void this.link!.request(
+          METHOD_SHELL_HANDOFF,
+          { request: this.#request },
+          { agent: call.agentId, deadlineMs: 5000, signal: this.signal },
+        ).catch((error: unknown) => {
+          if (!this.signal.aborted)
+            call.log(`Shell handoff unconfirmed: ${String(error)}. Awaiting original command.`)
+        })
+      },
+    })
+    if (!foreground) this.execution.start()
     this.#fresh = foreground && optionalBoolean(args, 'fresh') === true
     this.#resident = bash || pwsh
     this.#retained = foreground && !this.#fresh && this.#persistentFamily
     this.#admittedReset = this.#retained ? owner?.resets?.get(origin.target) : undefined
     this.check()
+  }
+
+  started(id: string): void {
+    this.#request = id
+    this.execution.start()
   }
 
   get reset(): string | undefined {
@@ -207,13 +252,37 @@ export class ShellInvocation {
       })
     }
     const queue = pending ?? new Set<() => void>()
-    const leave = () => {
+    const release = () => {
       const next = queue.values().next()
       if (next.done) owner.lanes.delete(key)
       else {
         queue.delete(next.value)
         next.value()
       }
+    }
+    const leave = () => {
+      const lifetime = this.link!.lifetime
+      const { signal } = owner.stop
+      if (
+        !this.#promoted ||
+        this.#early?.has(this.#promoted) ||
+        lifetime.aborted ||
+        signal.aborted
+      ) {
+        owner.completions.delete(this.#complete)
+        release()
+        return
+      }
+      this.#early = undefined
+      const resume = () => {
+        lifetime.removeEventListener('abort', resume)
+        signal.removeEventListener('abort', resume)
+        owner.completions.delete(this.#complete)
+        release()
+      }
+      this.#resume = resume
+      lifetime.addEventListener('abort', resume, { once: true })
+      signal.addEventListener('abort', resume, { once: true })
     }
     if (pending === undefined) {
       owner.lanes.set(key, queue)
@@ -314,6 +383,12 @@ export class ShellInvocation {
     }
     try {
       const result = await send(deadlineMs, { timeout_ms: remaining, session })
+      if (isRecord(result) && typeof result.id === 'string' && !('facts' in result)) {
+        if (this.#early) this.#promoted = result.id
+        route.known = true
+        if (route.rebuilding) rememberReset(route.rebuilding)
+        route.rebuilding = undefined
+      }
       if (isRecord(result) && isRecord(result.session)) {
         route.known = true
         const reason =
@@ -376,8 +451,13 @@ export class ShellSessions {
       instance,
       routes,
       lanes: new Map(),
+      completions: new Set(),
       stop: new AbortController(),
     })
+  }
+
+  finishJob(agent: string, nodeId: string, id: string): void {
+    for (const notify of this.#owners.get(agent)?.completions ?? []) notify(nodeId, id)
   }
 
   release(id: string, instance?: object): void {

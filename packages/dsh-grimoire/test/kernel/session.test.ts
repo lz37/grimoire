@@ -1,6 +1,6 @@
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { connectFakeNode, keypair, waitFor } from 'sigil/testing'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { asHostAgent, executeTool, startPlugin, toolExecution } from '../support/plugin.js'
 
@@ -41,7 +41,7 @@ async function invoke(
 function run(
   code: string,
   agent = 'a',
-  options: { timeout?: number; reset?: boolean } = {},
+  options: { timeout_ms?: number; reset?: boolean } = {},
   signal?: AbortSignal,
 ) {
   return invoke(agent, 'code_mode', { code, ...options }, signal)
@@ -100,6 +100,18 @@ function answer(which: FakeNode, index: number) {
 // The plugin, Arcanist, wire, isolated executable, compiler, and storage are real.
 // Only the remote RPC clock is controlled, to fix admission and settlement order.
 describe('Code Mode through the installed agent tool', () => {
+  it('still refuses a new worker if isolation disappears after required startup', async () => {
+    await setup({ enabled: true })
+    vi.stubEnv('PATH', '')
+    try {
+      const reply = await run('return 42')
+      expect(reply.isError).toBe(true)
+      expect(reply.value).toMatchObject({ code: 'code_mode_unavailable' })
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('preserves lexical scope through exceptions, compaction, target changes and erased types', async () => {
     await setup()
     const first = await run(
@@ -150,7 +162,7 @@ describe('Code Mode through the installed agent tool', () => {
     await peer.welcome
     const first = run(`let phase = 1; ${shell}.then(() => {phase = 9}); return 'first'`)
     await waitFor(() => peer.requests.length === 1)
-    const expired = run(`phase = -1; await ${shell}`, 'a', { timeout: 15 })
+    const expired = run(`phase = -1; await ${shell}`, 'a', { timeout_ms: 15 })
     const next = run('return ++phase')
     expect((await run('return 123', 'b')).value).toBe(123)
     expect((await expired).value).toMatchObject({ code: 'timeout', dispatched: false })
@@ -177,7 +189,7 @@ describe('Code Mode through the installed agent tool', () => {
     await peer.welcome
     await run('return 1')
     const result = await run(`${shell}; return 'body\\n'.repeat(14000) + 'drain-tail'`, 'a', {
-      timeout: 350,
+      timeout_ms: 350,
     })
     expect(result.value).toMatchObject({ code: 'code_mode_timeout', stored: true })
     const path = result.execution!.stored!.path
@@ -191,7 +203,7 @@ describe('Code Mode through the installed agent tool', () => {
     await setup()
     await run('const ready = true')
     const previous = run(`Promise.resolve().then(() => { while(true){} }); return 4`, 'a', {
-      timeout: 150,
+      timeout_ms: 150,
     })
     const next = run('return ready')
     expect((await previous).isError).toBe(true)
@@ -249,7 +261,7 @@ describe('Code Mode through the installed agent tool', () => {
   it('interrupts runaway code, invalidates already submitted work and permits a clean recovery', async () => {
     await setup()
     await run('const initial = 1')
-    const spinning = run('while(true) {}', 'a', { timeout: 100 })
+    const spinning = run('while(true) {}', 'a', { timeout_ms: 100 })
     const queued = run('return initial')
     expect((await spinning).value).toMatchObject({ code: 'code_mode_timeout' })
     expect((await queued).value).toMatchObject({ code: 'code_mode_state_lost', dispatched: false })
@@ -416,7 +428,7 @@ describe('Code Mode through the installed agent tool', () => {
     expect((await run('const other = 7; return other', 'b')).value).toBe(7)
     expect((await run('let old = 1; return old')).value).toBe(1)
     const busy = run('const all = []; while (true) all.push(new Uint8Array(1024 * 1024))', 'a', {
-      timeout: 3000,
+      timeout_ms: 3000,
     })
     const waiting = run('return old')
     expect((await busy).value).toMatchObject({

@@ -75,7 +75,7 @@ fn describes_one_tool_with_type_call_and_raw_schema() {
   assert!(document.contains("type E2e_ReadFileArgs = {"));
   assert!(document.contains("mcp_tool_call({"));
   assert!(document.contains("arguments: E2e_ReadFileArgs"));
-  assert!(document.contains("timeout: 30000"));
+  assert!(document.contains("timeout_ms: 30000"));
   assert!(document.contains("```json"));
 }
 

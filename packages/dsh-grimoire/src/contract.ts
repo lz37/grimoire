@@ -64,7 +64,11 @@ export interface GrimoireHost {
   contextFor(call: CallContext): ToolContext
   /** The arcanist contract tools; the mode plane adds the subagent wrapper. */
   readonly toolSpecs: readonly ToolSpec[]
+  /** The host's startup decision, shared by every Agent and its workflow. */
+  readonly codeModeEnabled: boolean
   /** Decided by the host before mounting a mode, never by tool arguments. */
+  supportsPresentation(): boolean
+  isRoot(agentId: string): boolean
   memoryRole(agentId: string): 'off' | 'reader' | 'writer'
   /**
    * The `subagent` replacement every mode Agent scope registers.
@@ -72,7 +76,7 @@ export interface GrimoireHost {
    * It is one process-wide definition: the call's own `exec.agent` is the
    * parent, so the mode plane needs no per-Agent closure.
    */
-  readonly subagentTool: ToolDefinition
+  readonly subagentTools: readonly ToolDefinition[]
   /** The process-wide dsh failure boundary. */
   readonly errorBoundary: SigilToolErrorBoundary
   /** Record that one Agent was installed by the mode plane. */

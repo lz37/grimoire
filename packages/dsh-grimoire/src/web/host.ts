@@ -59,8 +59,22 @@ async function dispatch(
   changes: Revisions,
   session: WebSession,
   request: WebRequest,
+  peer: AbortSignal,
 ): Promise<WebResults[keyof WebResults]> {
   switch (request.op) {
+    case 'download':
+      return session.core.presentations.fetch(
+        {
+          agentId: session.agentId,
+          agentInstance: session.agent,
+          checkOrigin: session.current,
+          signal: session.signal,
+          log: (line) => ctx.logger('grimoire.web').debug(line),
+        },
+        request.binding,
+        request.offset,
+        peer,
+      )
     case 'snapshot':
     case 'watch': {
       if (request.op === 'watch') await changes.wait(request.afterRevision, session.signal)
@@ -70,6 +84,7 @@ async function dispatch(
       const commands: CommandRuntime | undefined = ctx.get('commands')
       return {
         ...roots,
+        files: session.core.presentations.list(session.agent),
         revision,
         defaultTarget: listing.defaultTarget,
         builtinCommands: commands?.list(session.agent).map(({ name }) => name),
@@ -163,6 +178,7 @@ export function installExplorer({ ctx, core, hub, ports, broker, access, modeAge
     )
     scope.on('tools/result', ({ name }) => {
       if (
+        name === 'present' ||
         name === 'ws_open' ||
         name === 'ws_close' ||
         name === 'set_default_target' ||
@@ -220,7 +236,7 @@ export function installExplorer({ ctx, core, hub, ports, broker, access, modeAge
             changed()
           },
         })
-        const value = await dispatch(ctx, changes, session, parsed.data)
+        const value = await dispatch(ctx, changes, session, parsed.data, peer.signal)
         current()
         return { ok: true, value }
       } catch (error) {

@@ -132,7 +132,8 @@ export function grimoirePreset(config: PresetConfig): PresetDefinition {
                 {
                   id: 'tool-subagent',
                   name: '@deepseek-ai/dsh-tool-subagent',
-                  config: { provider: 'spawn', toolName: 'subagent' },
+                  // Grimoire replaces the start tool in mode; keep dsh's scoped model discovery.
+                  config: { provider: 'spawn', toolName: 'subagent', modelDiscovery: true },
                 },
               ],
             },

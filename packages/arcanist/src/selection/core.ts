@@ -12,6 +12,7 @@ import type { FsListEntry, JobInfo, ReadPage, ResultInfo, ResultListResult } fro
 
 import type { FailureCode, Json } from '#arcanist/domain/errors'
 import type { ImageTransform, NodeInfo, WorkspaceSummary } from '#arcanist/ports/types'
+import type { ControllerJob } from '#arcanist/runtime/unseen-servant'
 import type { ReadCapability } from '#arcanist/selection/capabilities'
 
 /** One page of logical lines as the core produced it. */
@@ -28,7 +29,7 @@ export interface LineSelection {
 interface JobRow {
   readonly target: string
   readonly node: string
-  readonly job: JobInfo
+  readonly job: JobInfo | ControllerJob
 }
 
 interface JobFailure {

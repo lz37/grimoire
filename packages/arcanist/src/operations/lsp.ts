@@ -17,9 +17,9 @@ import type { LspInput } from '#arcanist/sources/types'
 import type { Operation, OperationContext, ValidatedArgs } from '#arcanist/tools/pipeline'
 import type { OperationTable } from '#arcanist/tools/registry'
 
-/** The Pkl timeout bounds, in seconds: validation supplies the contract default on omission. */
-const MIN_TIMEOUT_SECONDS = 5
-const MAX_TIMEOUT_SECONDS = 300
+/** The Pkl timeout bounds, in milliseconds: validation supplies the contract default on omission. */
+const MIN_TIMEOUT_MS = 5000
+const MAX_TIMEOUT_MS = 300000
 
 /**
  * The call's selector, after the action's rules accepted it.
@@ -58,30 +58,26 @@ function lspScope(ctx: OperationContext): Scope {
 /**
  * The call's validated timeout as an RPC deadline.
  *
- * The pipeline enforces the same 5–300 bound and supplies the contract default
- * only when the caller omitted `timeout`; explicit values arrive unchanged. A
+ * The pipeline enforces the same 5,000–300,000 ms bound and supplies the contract default
+ * only when the caller omitted `timeout_ms`; explicit values arrive unchanged. A
  * direct call is checked here so a missing or unbounded budget cannot silently
  * become the default request deadline. The wire takes milliseconds.
  */
 function deadlineMsOf(args: ValidatedArgs): number {
-  const seconds = requiredNumber(args, 'timeout')
-  if (
-    !Number.isInteger(seconds) ||
-    seconds < MIN_TIMEOUT_SECONDS ||
-    seconds > MAX_TIMEOUT_SECONDS
-  ) {
+  const ms = requiredNumber(args, 'timeout_ms')
+  if (!Number.isInteger(ms) || ms < MIN_TIMEOUT_MS || ms > MAX_TIMEOUT_MS) {
     throw new CoreError(
       'bad_frame',
-      `timeout must be a whole number of seconds between ${MIN_TIMEOUT_SECONDS} and ${MAX_TIMEOUT_SECONDS}; the smallest valid value is ${MIN_TIMEOUT_SECONDS}`,
+      `timeout_ms must be a whole number of ms between ${MIN_TIMEOUT_MS} and ${MAX_TIMEOUT_MS}; the smallest valid value is ${MIN_TIMEOUT_MS}`,
       {
         reason: 'invalid_arguments',
-        field: 'timeout',
-        minimum: MIN_TIMEOUT_SECONDS,
-        maximum: MAX_TIMEOUT_SECONDS,
+        field: 'timeout_ms',
+        minimum: MIN_TIMEOUT_MS,
+        maximum: MAX_TIMEOUT_MS,
       },
     )
   }
-  return seconds * 1000
+  return ms
 }
 
 /**

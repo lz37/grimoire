@@ -26,6 +26,7 @@ import {
 
 import { GRIMOIRE_HOST, setGrimoireHost } from '#dsh-grimoire/contract'
 import { ShellCommands } from '#dsh-grimoire/host/commands'
+import { createDshHostTools } from '#dsh-grimoire/host/host-tools'
 import {
   InitialDelegationTasks,
   memoryConfig,
@@ -35,9 +36,11 @@ import {
 import { buildPorts } from '#dsh-grimoire/host/ports'
 import { DEFAULT_PRESET_CONFIG, grimoirePreset } from '#dsh-grimoire/host/preset'
 import { createAgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
-import { createSubagentTool } from '#dsh-grimoire/host/subagent'
+import { createSubagentTools } from '#dsh-grimoire/host/subagent'
 import { createWaitPort, HostBroker } from '#dsh-grimoire/host/wait'
 import { DEFAULT_KERNEL_LIMITS, KernelPool } from '#dsh-grimoire/kernel/pool'
+import { RunOutput } from '#dsh-grimoire/kernel/receipts'
+import { probeKernel } from '#dsh-grimoire/kernel/worker'
 import { createLspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
 import {
   createHostMcpPort,
@@ -57,13 +60,13 @@ import type { Context, Logger } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { Arcanist, HostMcpPort, MemoryConfig, MemoryRuntime, PushPort } from 'arcanist'
 import type { HeartbeatBudget } from 'sigil'
 
 import type { GrimoireHost } from '#dsh-grimoire/contract'
 import type { PresetConfig } from '#dsh-grimoire/host/preset'
 import type { AgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
+import type { SubagentTools } from '#dsh-grimoire/host/subagent'
 import type { KernelLimits } from '#dsh-grimoire/kernel/pool'
 import type { LspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
 import type { McpServerConfig } from '#dsh-grimoire/mcp/config'
@@ -162,8 +165,8 @@ export interface Config {
   readonly mcp: McpServerConfig
   /** Host-plane execution results. */
   readonly results: ResultsConfig
-  /** Limits on resident kernels and a single script, never on cumulative calls. */
-  readonly codeMode: KernelLimits
+  /** Host startup policy and limits for the isolated executor. */
+  readonly codeMode: KernelLimits & { readonly enabled: boolean | 'auto' }
   readonly memory: MemoryConfig
 }
 
@@ -214,6 +217,7 @@ export const Config: z<Record<string, unknown>, Config> = z.object({
   memory: memoryConfig,
   codeMode: z
     .object({
+      enabled: z.union([z.const('auto'), z.boolean()]).default('auto'),
       memoryMiB: z.natural().min(1).default(DEFAULT_KERNEL_LIMITS.memoryMiB),
       totalMiB: z.natural().min(1).default(DEFAULT_KERNEL_LIMITS.totalMiB),
       timeoutMs: z.natural().min(1).max(2_147_483_647).default(DEFAULT_KERNEL_LIMITS.timeoutMs),
@@ -251,6 +255,9 @@ export const Config: z<Record<string, unknown>, Config> = z.object({
  */
 export function apply(ctx: Context, config?: Config): void {
   const trusted = parseTrustedKeys(config?.trusted ?? [])
+  const log = ctx.logger(name)
+  const codeMode = config?.codeMode ?? Config({}).codeMode
+  const codeModeEnabled = resolveCodeMode(codeMode, log)
   const heartbeat: HeartbeatBudget = {
     pingIntervalMs: config?.heartbeat.pingIntervalMs ?? HEARTBEAT_PING_INTERVAL_MS,
     pongTimeoutMs: config?.heartbeat.pongTimeoutMs ?? HEARTBEAT_PONG_TIMEOUT_MS,
@@ -262,7 +269,6 @@ export function apply(ctx: Context, config?: Config): void {
   ctx.effect(() => () => {
     toolErrors.clearAll()
   })
-  const log = ctx.logger(name)
   const plane = openHostPlane(ctx, log, config)
   /**
    * The process-wide node endpoint.
@@ -279,6 +285,7 @@ export function apply(ctx: Context, config?: Config): void {
     ctx,
     log,
     hub,
+    codeModeEnabled,
     /**
      * The Agent-lease fan-out.
      *
@@ -321,13 +328,9 @@ export function apply(ctx: Context, config?: Config): void {
 
   const admit = openStorageDomains(host)
   installHostPlane(host)
-  const parts = installArcanist(
-    host,
-    config?.codeMode ?? DEFAULT_KERNEL_LIMITS,
-    config?.memory ?? {},
-  )
+  const parts = installArcanist(host, codeMode, config?.memory ?? {})
   const { arcanist } = parts
-  const subagentTool = createSubagentTool({
+  const delegation = createSubagentTools({
     service: () => ctx.get('subagents'),
     agents: { get: (id) => ctx.agents.get(SessionId(id)) },
     access,
@@ -340,20 +343,45 @@ export function apply(ctx: Context, config?: Config): void {
   // Publishing the surface can synchronously mount a waiting mode and scan live Agents.
   installAgentPlane(host, arcanist)
   const notices = installNotices(host, arcanist)
+  host.controllerFinished = notices.controllerFinished
   installMcpConfigUpdates(host, config, notices.configChanged)
-  installHostSurface(host, parts, subagentTool)
+  host.delegation = delegation
+  ctx.effect(() => () => delegation.close())
+  installHostSurface(host, parts, delegation)
   installPreset(host, presetConfig)
   installNodeReplacement(host, parts, notices.notifyTarget)
   installSigilRoute(host)
 }
 
+/** Decide before opening storage, installing listeners or publishing the host. */
+function resolveCodeMode(settings: Config['codeMode'], log: Logger): boolean {
+  if (settings.enabled === false) {
+    log.info('grimoire: Code Mode disabled by configuration (codeMode.enabled: false)')
+    return false
+  }
+  const reason =
+    settings.memoryMiB > settings.totalMiB
+      ? 'codeMode.totalMiB cannot accommodate one Kernel (codeMode.memoryMiB)'
+      : probeKernel(settings.memoryMiB * 1024 ** 2, settings.concurrency)
+  if (reason === undefined) return true
+  if (settings.enabled === true)
+    throw new Error(`grimoire: Code Mode required but unavailable: ${reason}`)
+  // Headless dsh discards plugin startup logs on success. Keep the reason visible
+  // to operators without adding it to the model prompt or the JSON stdout stream.
+  process.stderr.write(`grimoire: Code Mode disabled (auto): ${reason}\n`)
+  return false
+}
+
 /** Everything one plugin instance owns, named once so the phases can share it. */
 interface Host {
+  controllerFinished?: NodeNotices['controllerFinished']
   readonly ctx: Context
   readonly log: Logger
   readonly hub: SigilHub
+  readonly codeModeEnabled: boolean
   /** Releases a disposed Agent's leases on every connected node. */
   readonly releases: AgentWorkspaceReleaser
+  delegation?: SubagentTools
   readonly toolErrors: SigilToolErrorBoundary
   /** The Agent target-policy index the core's ports read. */
   readonly access: DurableAgentAccessStore
@@ -769,10 +797,35 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
       return undefined
     })
   }
+  let kernels: KernelPool | undefined
   const arcanist: Arcanist = createArcanist({
     ...ports,
+    canPresent: ({ agentId, agentInstance }) =>
+      Boolean(
+        ctx.get('connection') &&
+        access.isRoot(agentId) &&
+        host.modeAgents.has(agentId) &&
+        ctx.agents.get(SessionId(agentId)) === agentInstance,
+      ),
+    hostTools: createDshHostTools(ctx, {
+      isRoot: (id) => access.isRoot(id),
+      isManaged: (definition) => {
+        const original = host.toolErrors.original(definition)
+        return original !== undefined && host.delegation?.definitions.includes(original) === true
+      },
+    }),
     memory,
-    codeMode: (call, input) => kernels.run(call, input),
+    codeMode: host.codeModeEnabled
+      ? (call, input) => {
+          kernels ??= new KernelPool(arcanist, limits, host.results)
+          return kernels.run(call, input)
+        }
+      : undefined,
+    kernelTimeoutMs: limits.timeoutMs,
+    jobFinished: (owner, instance, text) => host.controllerFinished?.(owner, instance, text),
+    transferLink: (nodeId) => hub.linkFor(nodeId),
+    publishOutput: (call, body, inlineBytes) =>
+      new RunOutput(arcanist, call, host.results).publish(body, true, inlineBytes),
     shellLink: (nodeId) => hub.linkFor(nodeId),
     shellCommands: (call, scope, background) => {
       const { agentId, agentInstance } = call
@@ -790,7 +843,6 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
       )
     },
   })
-  const kernels = new KernelPool(arcanist, limits, host.results)
   const commands = new ShellCommands(arcanist, hub, limits.concurrency, (options) => {
     const operations = createScopedResourceOperations({ core: arcanist, ports, ...options })
     return {
@@ -808,14 +860,14 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
     explorer.release(owner)
     arcanist.releaseShellAgent(owner)
     memory?.release(owner)
-    kernels.remove(owner)
+    kernels?.remove(owner)
     commands.retire(owner)
   }
   disposeHooks.add(releaseMode)
   ctx.effect(() => () => {
     arcanist.disposeShellAgents()
     commands.dispose()
-    kernels.dispose()
+    kernels?.dispose()
   })
   ctx.on('agent/pre-step', async ({ agent, messages, signal, step }, next) => {
     const id = String(agent.id)
@@ -839,7 +891,7 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
     const environment = await explorer.stageNotice(agent, signal)
     if (signal.aborted || host.modeAgents.get(id) !== grant) return decision
     if (environment !== undefined) extra.push(environment)
-    const notice = kernels.takeNotice(id)
+    const notice = kernels?.takeNotice(id)
     if (notice)
       extra.push(
         createUserMessage({
@@ -860,22 +912,27 @@ function installArcanist(host: Host, limits: KernelLimits, settings: MemoryConfi
 function installHostSurface(
   host: Host,
   { arcanist, memory, releaseMode }: ArcanistParts,
-  subagentTool: ToolDefinition,
+  delegation: SubagentTools,
 ): void {
   const { ctx, toolErrors, modeAgents, agentCreated, agentPresetChanged, agentDisposed } = host
   const hostSurface: GrimoireHost = {
     contextFor: arcanist.contextFor,
     toolSpecs: arcanist.toolSpecs,
-    subagentTool,
+    codeModeEnabled: host.codeModeEnabled,
+    subagentTools: delegation.definitions,
+    isRoot: (id) => host.access.isRoot(id),
+    supportsPresentation: () => Boolean(host.ctx.get('connection')),
     errorBoundary: toolErrors,
     memoryRole: (agentId) => memory?.role(agentId) ?? 'off',
     claimModeAgent: (agent) => {
       const agentId = String(agent.id)
       const grant = Symbol()
       modeAgents.set(agentId, grant)
+      const releaseDelegation = delegation.claim(agent)
       arcanist.claimShellAgent(agentId, agent)
       memory?.claim(agentId)
       return () => {
+        releaseDelegation()
         if (modeAgents.get(agentId) !== grant) return
         modeAgents.delete(agentId)
         releaseMode(agentId)

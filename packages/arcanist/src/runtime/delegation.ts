@@ -3,11 +3,12 @@ import { describeError } from 'sigil'
 import { requireAgentAccess } from '#arcanist/domain/access'
 import { CoreError } from '#arcanist/domain/errors'
 import {
+  arePermissionsEqual,
   assertPermissionsSubset,
-  evaluateTarget,
+  authorizeTarget,
   parsePermissions,
 } from '#arcanist/domain/permissions'
-import { formatTarget, parseTarget } from '#arcanist/domain/target'
+import { parseTarget } from '#arcanist/domain/target'
 import { completionDelivery } from '#arcanist/runtime/notifications'
 
 import type { AgentAccess, AgentAccessStore } from '#arcanist/domain/access'
@@ -74,6 +75,7 @@ export function assertDelegationModelAllowed(
 }
 
 interface DelegationInput {
+  readonly kind: 'spawn' | 'fork'
   readonly parentId: string
   readonly permissions: unknown
   readonly defaultTarget: string | undefined
@@ -81,7 +83,13 @@ interface DelegationInput {
 }
 
 interface LaunchedDelegation<StopReason extends string> {
+  readonly name: string
   readonly result: Promise<ActivationReport<StopReason>>
+}
+
+interface DelegationReceipt {
+  readonly name: string
+  readonly activationId: string
 }
 
 /** A single provisional registration on the storage incarnation that wrote it. */
@@ -101,31 +109,35 @@ interface DelegationHost<StopReason extends string> {
   readonly locateWorkspace: (name: string) => WorkspaceLocation
   /** Undefined when the exact parent captured at dispatch is no longer live. */
   readonly parentStatus: () => AgentStatus | undefined
-  /** Resolve the provider and reserve a fresh id, without publishing a child yet. */
-  readonly prepare: () => {
-    readonly childId: string
-    readonly start: () => Promise<LaunchedDelegation<StopReason>>
-  }
+  /** Prepare the provider and history proof without publishing or granting a child. */
+  readonly prepare: (permissions: Permissions) => Promise<PreparedDelegation<StopReason>>
   readonly deliver: (
     entry: SettledActivation<StopReason | 'error'>,
     method: NoticeDelivery,
+    name: string,
   ) => boolean
   readonly announce: (parentId: string) => void
   readonly cleanupFailed: (childId: string, error: unknown) => void
 }
 
-function checkDefault(
-  permissions: Permissions,
-  target: Target,
-  locate: (name: string) => WorkspaceLocation,
+interface PreparedDelegation<StopReason extends string> {
+  readonly childId: string
+  readonly start: () => Promise<LaunchedDelegation<StopReason>>
+}
+
+function authorizeChild(
+  kind: DelegationInput['kind'],
+  parent: Permissions,
+  child: Permissions,
 ): void {
-  const location = target.kind === 'workspace' ? locate(target.workspace) : undefined
-  const node = location?.kind === 'unique' ? location.node : undefined
-  if (evaluateTarget(permissions, target, node) !== 'allow') {
-    const label = formatTarget(target)
-    throw new CoreError('target_denied', `${label} is outside this child's permissions`, {
-      target: label,
-    })
+  if (kind === 'spawn') {
+    assertPermissionsSubset(parent, child)
+  } else if (!arePermissionsEqual(parent, child)) {
+    throw new CoreError(
+      'target_denied',
+      'fork requires the same effective target permissions as the parent; use `subagent` to delegate less authority',
+      { reason: 'fork_requires_equal_permissions' },
+    )
   }
 }
 
@@ -133,16 +145,16 @@ function checkDefault(
 export async function startDelegation<StopReason extends string>(
   input: DelegationInput,
   host: DelegationHost<StopReason>,
-): Promise<string> {
-  const { parentId, signal } = input
+): Promise<DelegationReceipt> {
+  const { kind, parentId, signal } = input
   const { access, ledger } = host
   const parentStatus = () => (ledger.closed ? undefined : host.parentStatus())
   const assertCurrent = (): void => {
-    if (parentStatus() === undefined) {
-      throw new CoreError('target_denied', `agent ${parentId} is not the live delegation parent`)
-    }
     if (signal.aborted) {
       throw new CoreError('cancelled', 'cancelled before dispatch', { dispatched: false })
+    }
+    if (parentStatus() === undefined) {
+      throw new CoreError('target_denied', `agent ${parentId} is not the live delegation parent`)
     }
   }
 
@@ -150,10 +162,14 @@ export async function startDelegation<StopReason extends string>(
   assertCurrent()
   const permissions = parsePermissions(input.permissions)
   const target = input.defaultTarget === undefined ? undefined : parseTarget(input.defaultTarget)
-  if (target !== undefined) checkDefault(permissions, target, host.locateWorkspace)
-  assertPermissionsSubset(parent.permissions, permissions)
+  const checkDefault = (selected: Target): void => {
+    authorizeTarget(permissions, selected, { locate: host.locateWorkspace })
+  }
+  authorizeChild(kind, parent.permissions, permissions)
+  if (target !== undefined) checkDefault(target)
 
-  const { childId, start } = host.prepare()
+  const { childId, start } = await host.prepare(parent.permissions)
+  assertCurrent()
   const admission = host.admit(childId)
   if (admission === undefined) {
     throw new CoreError('upstream_error', 'managed access storage is unavailable', {
@@ -177,10 +193,10 @@ export async function startDelegation<StopReason extends string>(
           dispatched: false,
         })
       }
-      if (target?.kind === 'workspace') checkDefault(permissions, target, host.locateWorkspace)
       if (current.permissions !== parent.permissions) {
-        assertPermissionsSubset(current.permissions, permissions)
+        authorizeChild(kind, current.permissions, permissions)
       }
+      if (target?.kind === 'workspace') checkDefault(target)
       const starting = start()
       admission.dispatched()
       launched = await starting
@@ -197,18 +213,20 @@ export async function startDelegation<StopReason extends string>(
     // running activation, but its child's durable authorization still belongs to the Session.
     const started = parentStatus() === undefined ? undefined : ledger.begin(childId, parentId)
     const settle = (report: ActivationReport<StopReason | 'error'>): void => {
-      if (started === undefined || parentStatus() === undefined) return
+      if (started === undefined) return
+      // Mode exit retires delivery, not the terminal fact for an existing wait id.
       const entry = ledger.settle(started, report)
       if (entry === undefined) return
       const status = parentStatus()
-      if (status === undefined || !host.deliver(entry, completionDelivery(status))) return
+      if (status === undefined || !host.deliver(entry, completionDelivery(status), launched.name))
+        return
       ledger.markDelivered(entry)
       if (parentStatus() !== undefined) host.announce(parentId)
     }
     void launched.result.then(settle, (error: unknown) => {
       settle({ stopReason: 'error', diagnostic: describeError(error) })
     })
-    return childId
+    return { activationId: childId, name: launched.name }
   } finally {
     try {
       await admission.close()

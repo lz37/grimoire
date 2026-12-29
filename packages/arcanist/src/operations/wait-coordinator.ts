@@ -110,7 +110,8 @@ export async function coordinateWait(
     signal,
     dispatch,
     wait,
-  }: Pick<ToolContext, 'agentId' | 'signal' | 'dispatch' | 'wait'>,
+    controllerJobs,
+  }: Pick<ToolContext, 'agentId' | 'signal' | 'dispatch' | 'wait' | 'controllerJobs'>,
 ): Promise<WaitResult> {
   const deadline = Date.now() + plan.timeoutMs
   const { ledger } = wait
@@ -177,6 +178,7 @@ export async function coordinateWait(
   signal.addEventListener('abort', wake, { once: true })
   try {
     if (plan.subagents.size > 0) offLedger = ledger.onChange(wake)
+    if (plan.jobs.some((job) => !job.node)) controllerJobs?.listeners.add(wake)
     offMessage = wait.onMessage(agentId, () => {
       // Record receipt before the rest of synchronous delivery can cross the deadline.
       messageBeforeDeadline ||= remaining() > 0
@@ -269,6 +271,7 @@ export async function coordinateWait(
     clearTimeout(timer)
     signal.removeEventListener('abort', wake)
     offLedger?.()
+    controllerJobs?.listeners.delete(wake)
     offMessage?.()
     if (local !== undefined && !local.done) {
       if (

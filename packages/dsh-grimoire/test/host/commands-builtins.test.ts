@@ -191,6 +191,18 @@ it('lists only captured routes and refuses an early self-wait without sending a 
     expect(foreign.requests.slice(foreignBefore)).toEqual([])
     expect(peer.requests.filter(({ method }) => method === 'job.wait')).toEqual([])
 
+    const waitHelp = await run(['job', 'wait', '--help'])
+    expect(waitHelp.exit_code).toBe(0)
+    expect(waitHelp.stdout).toContain('--timeout_ms')
+    expect(waitHelp.stderr).toBe('')
+    const legacyTimeout = await run(['job', 'wait', '--timeout', '5', '--id', '12-2'])
+    expect(legacyTimeout).toMatchObject({ exit_code: 2, stdout: '' })
+    expect(legacyTimeout.stderr).toContain("unknown argument '--timeout'")
+
+    const hostList = await run(['--json', 'host'])
+    expect(hostList.exit_code).toBe(0)
+    expect(JSON.parse(hostList.stdout)).toEqual({ tools: [], total: 0 })
+
     reverse(peer, id, ['job', 'wait', '--id', '12-2'], '20')
     await waitFor(() => peer.requests.some(({ method }) => method === 'job.wait'))
     const waiting = peer.requests.find(({ method }) => method === 'job.wait')!

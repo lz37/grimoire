@@ -61,7 +61,7 @@ pub(crate) fn escape_doc(value: &str) -> String {
 
 pub(crate) fn mcp_call(tool: &ToolSchema<'_>, args_name: &str) -> String {
   format!(
-    "mcp_tool_call({{\n  server: {},\n  tool: {},\n  arguments: {args_name},\n  timeout: 30000,\n}});",
+    "mcp_tool_call({{\n  server: {},\n  tool: {},\n  arguments: {args_name},\n  timeout_ms: 30000,\n}});",
     quoted_string(tool.server),
     quoted_string(tool.name),
   )

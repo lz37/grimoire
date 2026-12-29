@@ -25,14 +25,14 @@ const EXCLUDED = [
   'bash',
   'pwsh',
   'read_image',
-  'apply_patch',
+  'fork',
   'cordis_inspect',
   'document_render',
   'document_convert',
   'document_recalculate',
 ] as const
 // Names the remote surface registers over an inherited dsh tool.
-const REPLACED = ['read', 'write', 'edit', 'glob', 'grep'] as const
+const REPLACED = ['read', 'write', 'edit', 'glob', 'grep', 'apply_patch', 'subagent_fork'] as const
 // A `replace` row the flat surface covers with names of its own (`lsp_ls`,
 // `lsp_hover`, …): the inherited grouped name is still masked, and no tool of
 // that name is registered.
@@ -115,6 +115,22 @@ describe('built-in tool policy', () => {
 })
 
 describe('mask lifetime', () => {
+  it('never resolves a native fork registered after the managed surface', async () => {
+    const host = await startPlugin({ trusted: [] })
+    hosts.push(host)
+    const remote = host.createAgent('remote')
+    const managed = host.tool(remote.id, 'subagent_fork')
+    expect(managed).toBeDefined()
+    const lateFork = builtin('fork')
+    const lateAlias = builtin('subagent_fork')
+    host.registry.face.register(lateFork)
+    host.registry.face.register(lateAlias)
+    expect(host.registry.face.get('fork')).toBe(lateFork)
+    expect(host.registry.face.get('subagent_fork')).toBe(lateAlias)
+    expect(host.tool(remote.id, 'fork')).toBeUndefined()
+    expect(host.tool(remote.id, 'subagent_fork')).toBe(managed)
+  })
+
   it('keeps excluded and disabled masks across unload while releasing replace masks', async () => {
     const host = await startPlugin({
       trusted: [],

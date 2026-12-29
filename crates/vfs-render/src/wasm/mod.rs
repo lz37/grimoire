@@ -28,14 +28,14 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use sigil_protocol::error::{ErrorCode, ProtocolError};
 use sigil_protocol::rpc::fs::FsImageTransform;
-use sigil_protocol::rpc::job::JobInfo;
+use sigil_protocol::rpc::job::JobStatus;
 use sigil_protocol::rpc::result::ResultInfo;
 use vfs_core::{
   Capability, ImageSelection, LineError, LinePage, RESULT_LIST, Selector, read_text_page,
 };
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::jobs::{JobFailure, JobRow, read_jobs};
+use crate::jobs::{JobCells, JobFailure, JobRow, read_jobs};
 use crate::results::read_results as render_results;
 
 mod host;
@@ -85,7 +85,20 @@ struct JobRowInput<'a> {
   target: Cow<'a, str>,
   #[serde(borrow)]
   node: Cow<'a, str>,
-  job: JobInfo,
+  job: JobInput,
+}
+
+#[derive(Deserialize)]
+struct JobInput {
+  id: String,
+  kind: String,
+  label: String,
+  status: JobStatus,
+  description: Option<String>,
+  detail: Option<String>,
+  bytes: u64,
+  lines: u64,
+  exit_code: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -215,7 +228,17 @@ pub fn read_job_page(input_json: &str) -> Result<String, String> {
   let rows = input.rows.iter().map(|row| JobRow {
     target: &row.target,
     node: &row.node,
-    job: &row.job,
+    job: JobCells {
+      id: &row.job.id,
+      kind: &row.job.kind,
+      label: &row.job.label,
+      status: row.job.status,
+      description: row.job.description.as_deref(),
+      detail: row.job.detail.as_deref(),
+      bytes: row.job.bytes,
+      lines: row.job.lines,
+      exit_code: row.job.exit_code,
+    },
   });
   let failures = input.failures.iter().map(|row| JobFailure {
     target: &row.target,

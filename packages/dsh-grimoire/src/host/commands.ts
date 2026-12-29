@@ -31,7 +31,7 @@ interface Channel extends ShellChannel {
   readonly scope: CommandScope
   readonly initial?: MageHand
   /** Requests can arrive before the authenticated shell.start response. */
-  readonly job?: Promise<string | undefined>
+  job?: Promise<string | undefined>
   readonly active: Map<string, AbortController>
   lastRequest: bigint
   close(revoke?: boolean): void
@@ -119,6 +119,8 @@ export class ShellCommands {
     const call: CommandContext = {
       agentId: parent.agentId,
       agentInstance: parent.agentInstance,
+      execution: parent.execution,
+      hostContext: parent.hostContext,
       signal: lifetime.signal,
       log: parent.log,
       bridge: { budget, checkOrigin: () => scope.check() },
@@ -157,16 +159,12 @@ export class ShellCommands {
       call,
       currentOwner,
       initial,
-      ...(registration === undefined
-        ? {}
-        : {
-            job: registration.promise,
-            bindJob: (id: string) => {
-              // A registered job owns the channel independently of the start call.
-              parent.signal.removeEventListener('abort', cancelStart)
-              registration.resolve(id)
-            },
-          }),
+      job: registration?.promise,
+      bindJob: (id: string) => {
+        parent.signal.removeEventListener('abort', cancelStart)
+        if (registration) registration.resolve(id)
+        else session.job = Promise.resolve(id)
+      },
       close: (revoke = true) => {
         if (!this.#channels.delete(channel)) return
         parent.signal.removeEventListener('abort', cancelStart)

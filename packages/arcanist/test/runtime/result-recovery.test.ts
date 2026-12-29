@@ -143,7 +143,7 @@ describe('runtime result recovery and lifetime', () => {
       const outcome = await h.call('shell', {
         target,
         command: 'printf partial; sleep 30',
-        timeout: 20_000,
+        timeout_ms: 20_000,
       })
       expect(failureOf(outcome)).toMatchObject({ code })
       expect(outcome.text).toContain(inspection)
@@ -199,7 +199,7 @@ describe('runtime result recovery and lifetime', () => {
         throw new SigilError('node_offline', 'interrupted', { delivery: 'sent' })
       }
       if (workspace) await reportWorkspace(h)
-      await h.call('shell', { target, command: 'printf old; sleep 30', timeout: 20_000 })
+      await h.call('shell', { target, command: 'printf old; sleep 30', timeout_ms: 20_000 })
       if (proof === undefined) throw new Error('the original call did not submit recovery')
       const submitted = proof
       const row = sealedRow('4-1', h.clock.now() / 1000)
@@ -235,7 +235,7 @@ describe('runtime result recovery and lifetime', () => {
       return shellResult()
     }
     const shell = (command: string) =>
-      h.call('shell', { target: 'node:alpha', command, timeout: 20_000 })
+      h.call('shell', { target: 'node:alpha', command, timeout_ms: 20_000 })
     expect((await shell('inline')).execution?.stored).toBeUndefined()
     expect(failureOf(await shell('unsent'))).toMatchObject({ code: 'node_offline' })
     expect(h.rpcCalls.map((call) => call.method)).toEqual(['shell.run', 'shell.run'])
@@ -431,7 +431,7 @@ describe('runtime result recovery and lifetime', () => {
     const repeat = await harness.call('shell', {
       target: 'node:alpha',
       command: 'echo ok',
-      timeout: 20_000,
+      timeout_ms: 20_000,
     })
     expect(repeat.execution?.stored).toBeUndefined()
     expect(repeat.execution?.storageError).toBe('result_unavailable')
@@ -445,7 +445,7 @@ describe('runtime result recovery and lifetime', () => {
       target: 'node:alpha',
       command: 'sleep 10',
       run_in_background: true,
-      timeout: 20_000,
+      timeout_ms: 20_000,
     })
     const path = storedPath(started)
     harness.routes['result.read'] = () => readPage('1:running', undefined, false)
@@ -508,7 +508,7 @@ describe('runtime result recovery and lifetime', () => {
     const repeat = await harness.call('shell', {
       target: 'node:alpha',
       command: 'echo ok',
-      timeout: 20_000,
+      timeout_ms: 20_000,
     })
     expect(repeat.execution?.stored).toBeUndefined()
     expect(repeat.execution?.storageError).toBe('result_unavailable')
@@ -664,7 +664,7 @@ describe('runtime result recovery and lifetime', () => {
       target: 'node:alpha',
       command: 'sleep 10',
       run_in_background: true,
-      timeout: 20_000,
+      timeout_ms: 20_000,
     })
     const path = storedPath(started)
     const created = Math.floor(harness.clock.now() / 1000)
@@ -745,7 +745,7 @@ describe('runtime result recovery and lifetime', () => {
       target: 'node:alpha',
       command: 'sleep 10',
       run_in_background: true,
-      timeout: 20_000,
+      timeout_ms: 20_000,
     })
     const openPath = storedPath(open)
     harness.clock.advance(5_001)
@@ -762,7 +762,7 @@ describe('runtime result recovery and lifetime', () => {
       target: 'node:alpha',
       command: 'sleep 10',
       run_in_background: true,
-      timeout: 20_000,
+      timeout_ms: 20_000,
     })
     const latePath = storedPath(late)
     const completed = await harness.arcanist.finishJob('parent', 'alpha', 'alpha-id', {
@@ -802,7 +802,7 @@ describe('runtime result recovery and lifetime', () => {
       target: 'node:alpha',
       command: 'sleep 10',
       run_in_background: true,
-      timeout: 20_000,
+      timeout_ms: 20_000,
     })
     await started.promise
     let settled = false

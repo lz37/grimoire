@@ -802,7 +802,7 @@ describe('result target through the runtime', () => {
     const shell = await call('shell', {
       target: 'node:alpha',
       command: 'echo ok',
-      timeout: 20_000,
+      timeout_ms: 20_000,
     })
     const stored = shell.execution?.stored
     if (stored === undefined) throw new Error('the shell answer carried no result receipt')

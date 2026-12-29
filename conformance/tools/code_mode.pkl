@@ -4,27 +4,40 @@ tool = new Tool.Tool {
   name = "code_mode"
   description =
     """
-    Run an async TypeScript body in this Agent's persistent sandbox Kernel. Await tool calls and return a JSON value; intermediate values stay in the Kernel. Types are erased, not checked; syntax requiring runtime transformation is rejected.
-    Bind a receiver synchronously with target("global"), target("node:<name>"), or target("ws:<name>"). Use receiver.fs for raw file data: readFile, readdir, writeFile, rm, plus node/workspace `glob` and `grep`. Target path and observation rules apply. Other methods take one object of business arguments without target or display selectors. Discover names with receiver.tools() and signatures with receiver.describe({name}). Call MCP via receiver.mcp[server][tool](args) or `mcp_tool_call`. Session operations stay direct. Read stored results only via target("result").read({path, selector?}); this receiver has no fs.
-    Each call checks this Agent's current permissions. No recursion, host filesystem, environment, process or network access. Use a receiver's MCP or `shell` for external I/O. Only `shell` with run_in_background=true registers a job. Ordinary exceptions preserve state; syntax errors execute nothing. Oversized output becomes a stored result; follow its read instructions instead of rerunning.
+    Run an async TypeScript body. By default, calls run in order in this Agent's persistent sandbox Kernel. Await tool calls and return a JSON value. Types are erased, not checked; syntax requiring runtime transformation is rejected.
+    Bind a receiver synchronously with target("global"), target("node:<name>"), or target("ws:<name>"). Use receiver.fs for readFile, readdir, writeFile, rm, plus node/workspace `glob` and `grep`. Target path and observation rules apply. Other methods take one business object without target or display selectors. Discover names with receiver.tools() and signatures with receiver.describe({name}). Call MCP via receiver.mcp[server][tool](args) or `mcp_tool_call`. Read stored results only via target("result").read({path, selector?}); this receiver has no fs.
+    Each call checks this Agent's current permissions. No recursion or direct filesystem, environment, process or network access. Use a receiver's MCP or `shell` for external I/O. Discover session tools with host.tools() and host.describe({name}). Use `transfer`({from,to}) to copy between explicit targets. Setting run_in_background on `shell` backgrounds only that command, not the script. Ordinary exceptions preserve state; syntax errors execute nothing. Follow stored output receipts instead of rerunning side effects.
+    After wait_ms a foreground run continues in place as a job. Later calls queue behind it. User interaction pauses only wait_ms. An unanswered question raises interaction_timeout; background questions fail with interaction_unavailable. Use the job reference with `wait` or `job_kill`, and its separate result receipt with `read`.
     """
   adapter = "code_mode.run"
   resultable = true
+  execution = "by_parameter"
+  execution_parameter = "run_in_background"
+
+  advisories {
+    Tool.jobFinished
+  }
 
   parameters {
+    ["description"] = Tool.string("Short summary for the tool card and job listing")
+    ["wait_ms"] = Tool.foregroundWait
+    ["run_in_background"] =
+      Tool.boolean(
+        "Run immediately in a separate disposable Kernel, without inheriting or updating persistent state. Do not combine with reset.",
+      )
     ["code"] =
       Tool.string(
         "Async TypeScript body with top-level await and return; for example: const ws = target(\"ws:repo\"); const text = await ws.fs.readFile({path: \"README.md\"}); return text.match(/^# .+$/gm)",
       )
-    ["timeout"] =
+    ["timeout_ms"] =
       Tool.boundedInteger(
-        "Total call budget in milliseconds, including queued and in-flight work; the deployed host supplies the omitted default and caps the value",
+        "Hard execution limit in milliseconds, including queue time and all awaited calls. The host sets the default and cap. Expiry stops this round without undoing earlier effects.",
         1,
         Tool.budgetMaxMs,
       )
     ["reset"] =
       Tool.boolean(
-        "Start a fresh Kernel when this call reaches the front of the queue; variables and functions are lost, but registered jobs and stored results survive",
+        "Replace the persistent Kernel when this call reaches the front of the queue. Variables, functions and file observations are lost; registered jobs and stored results survive.",
       )
   }
 

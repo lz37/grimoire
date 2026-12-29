@@ -4,9 +4,9 @@ tool = new Tool.Tool {
   name = "shell"
   description =
     """
-    Run a non-interactive command or script. On supported Linux nodes, foreground Bash keeps its directory, variables and functions across calls for this Agent and target. Use fresh=true for a one-off shell. Other shells run once. Standard input defaults to EOF.
-    Scripts can use `targetcall ls` to discover commands, `--help` for arguments and `--json` for pipelines. Use `"$TARGETCALL_BIN"` if the name is shadowed.
-    run_in_background=true starts an independent job and pushes a completion notice when done. Read output with `read` {target: "result", path: "<opaque-id>", selector?}. Keep the original target and id for job control. Use `wait` to block for jobs and subagents.
+    Run a non-interactive command or script. On supporting nodes, foreground Bash or PowerShell keeps its directory, variables and functions across calls for this Agent and target. Use fresh=true for a one-off shell. Other shells run once. Standard input defaults to EOF.
+    Scripts can use `targetcall ls` to discover commands, `--help` for arguments and `--json` for pipelines. Use `targetcall host` for session tools available to this script. If shadowed use the TARGETCALL_BIN environment variable.
+    run_in_background=true starts an independent job with a completion notice. Other commands exceeding wait_ms continue in place, retaining their shell slot and original timeout_ms. Keep {target, id} for `wait` or `job_kill`. Use the separate `read` receipt with target "result" to read output even while the job runs.
     """
   adapter = "shell.run"
   execution = "by_parameter"
@@ -14,16 +14,7 @@ tool = new Tool.Tool {
   resultable = true
 
   advisories {
-    new Tool.Advisory {
-      kind = "job_finished"
-      delivery = "async"
-      occurrence = "always"
-      trigger = "background_job_terminal_result_closed"
-      condition =
-        "run_in_background=true admitted a job; the job reached a terminal state and its result end record committed. Emit exactly once after the close. Foreground shell has no advisory. Agent disposal or injection failure can drop delivery without changing the job."
-      carries = "result_id"
-      wake_idle = true
-    }
+    Tool.jobFinished
   }
 
   parameters {
@@ -41,9 +32,10 @@ tool = new Tool.Tool {
       Tool.boolean(
         "Start a background job and return its id instead of waiting for foreground output",
       )
-    ["timeout"] = (
+    ["wait_ms"] = Tool.foregroundWait
+    ["timeout_ms"] = (
       Tool.boundedInteger(
-        "Command budget in milliseconds; defaults to 120000; a foreground run is killed at it",
+        "Foreground command budget in milliseconds; defaults to 120000. Expiry stops the foreground run. Only explicit background jobs have no command timeout.",
         1,
         Tool.budgetMaxMs,
       )

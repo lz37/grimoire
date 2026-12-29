@@ -410,7 +410,7 @@ describe('wait destination slots', () => {
     const ctx = harness.context({ wait: { ...unusedWait, requestNode, ledger } })
     let answered = false
     const pending = settleWait(
-      waitRequestOf({ jobs: [{ id: 'j1' }], subagents: ['a1'], timeout: 200 }),
+      waitRequestOf({ jobs: [{ id: 'j1' }], subagents: ['a1'], timeout_ms: 200 }),
       ctx,
     ).then((answer) => {
       answered = true
@@ -539,7 +539,7 @@ describe('local subagent wait slots', () => {
       const child = ledger.begin('a1', 'child')
       if (status === 'completed') ledger.settle(child, { stopReason: 'completed' })
       const ctx = harness.context({ wait: { ...unusedWait, ledger } })
-      const pending = settleWait(waitRequestOf({ subagents: ['a1'], timeout: 25 }), ctx)
+      const pending = settleWait(waitRequestOf({ subagents: ['a1'], timeout_ms: 25 }), ctx)
       expect(budget.snapshot().queued).toBe(1)
       await vi.advanceTimersByTimeAsync(25)
 

@@ -24,6 +24,7 @@ afterEach(async () => {
 
 /** Every name the installed surface declares, in registration order. */
 const SURFACE = [
+  'apply_patch',
   'code_mode',
   'delete',
   'edit',
@@ -58,12 +59,15 @@ const SURFACE = [
   'memory_edit',
   'node_info',
   'node_ls',
+  'present',
   'read',
   'recall',
   'retain',
   'set_default_target',
   'shell',
   'subagent',
+  'subagent_fork',
+  'transfer',
   'wait',
   'write',
   'ws_close',
@@ -80,7 +84,7 @@ const SURFACE = [
  * own tools, on the real arcanist runtime the plugin built.
  */
 const SPECS = createContractTools(
-  CONTRACTS.filter((contract) => contract.adapter !== 'subagent.start'),
+  CONTRACTS.filter((contract) => !contract.adapter.startsWith('subagent.')),
   { resolveTarget: () => undefined, authorizeTarget: () => undefined },
   OPERATIONS,
 )
@@ -128,8 +132,11 @@ async function failure(
 }
 
 /** Start a plugin with one trusted alias and one Agent already installed. */
-async function serve(): Promise<{ host: PluginHost; agent: FakeAgent }> {
-  const host = await startPlugin({ trusted: [{ name: 'alpha', key: keys.publicKey }] })
+async function serve(codeMode = false): Promise<{ host: PluginHost; agent: FakeAgent }> {
+  const host = await startPlugin({
+    trusted: [{ name: 'alpha', key: keys.publicKey }],
+    codeMode: { enabled: codeMode },
+  })
   hosts.push(host)
   return { host, agent: host.createAgent('agent-1') }
 }
@@ -276,12 +283,12 @@ describe('parameter conversion', () => {
     expect(parameters.target).toMatchObject({ type: 'string' })
     expect(parameters.line).toMatchObject({ type: 'integer', required: true })
     // dsh's value-schema DSL has no `minimum`; the bound must survive as prose.
-    expect(parameters.timeout).toMatchObject({
+    expect(parameters.timeout_ms).toMatchObject({
       type: 'integer',
       // oxlint-disable-next-line typescript/no-unsafe-assignment -- Vitest asymmetric matchers are untyped
-      description: expect.stringContaining('between 5 and 300'),
+      description: expect.stringContaining('between 5000 and 300000'),
     })
-    expect(parameters.timeout).not.toHaveProperty('required')
+    expect(parameters.timeout_ms).not.toHaveProperty('required')
     expect(JSON.stringify(parameters)).not.toContain('minimum')
 
     const shell = CONTRACTS.find((contract) => contract.name === 'shell')
@@ -289,9 +296,9 @@ describe('parameter conversion', () => {
     const shellParameters = toDshParameters(shell!.parameters)
     expect(shellParameters.command).toMatchObject({ type: 'string', required: true })
     expect(shellParameters.workdir).toMatchObject({ type: 'string' })
-    expect(shellParameters.timeout).toMatchObject({ type: 'integer' })
+    expect(shellParameters.timeout_ms).toMatchObject({ type: 'integer' })
     expect(shellParameters.workdir).not.toHaveProperty('required')
-    expect(shellParameters.timeout).not.toHaveProperty('required')
+    expect(shellParameters.timeout_ms).not.toHaveProperty('required')
   })
 
   it('declares the flat read and its result target with a required path', () => {
@@ -311,14 +318,18 @@ describe('parameter conversion', () => {
 })
 
 describe('surface registration', () => {
-  it('registers exactly the flat contract tools, per Agent and never globally', async () => {
-    const { host, agent } = await serve()
+  it.each([true, false])('registers only enabled Agent tools (Code Mode: %s)', async (enabled) => {
+    const { host, agent } = await serve(enabled)
     const contractNames = CONTRACTS.map(({ name }) => name)
     contractNames.sort()
     expect(contractNames).toEqual([...SURFACE].sort())
-    expect(SPECS.map((spec) => spec.name)).toEqual(SURFACE.filter((name) => name !== 'subagent'))
+    expect(SPECS.map((spec) => spec.name)).toEqual(
+      SURFACE.filter((name) => name !== 'subagent' && name !== 'subagent_fork'),
+    )
     expect([...host.registry.global.keys()]).toEqual([])
-    expect(host.registry.own(agent.id)).toEqual([...SURFACE].sort())
+    expect(host.registry.own(agent.id)).toEqual(
+      SURFACE.filter((name) => name !== 'present' && (enabled || name !== 'code_mode')).sort(),
+    )
     // No grouped tool survives the switch: every one of these was a single
     // model-facing name in the previous surface.
     for (const name of ['node', 'workspace', 'anchor', 'lsp', 'mcp', 'result', 'global', 'job']) {

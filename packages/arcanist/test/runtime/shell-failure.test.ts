@@ -78,7 +78,7 @@ async function callShell(
   const produced = await executeContract(
     shellContract,
     shellRun,
-    { target: 'node:dev', command: 'sleep 10', timeout: 5000 },
+    { target: 'node:dev', command: 'sleep 10', timeout_ms: 5000 },
     makeContext({ shell: shellSource(port, register) }),
     stages,
   )

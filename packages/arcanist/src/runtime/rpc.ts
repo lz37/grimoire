@@ -179,21 +179,32 @@ export class MirroringRpc implements RpcPort {
     const request = (wire: unknown, deadlineMs: number): Promise<Result> => {
       const submission = saveInterrupted ? this.#dispatch?.submitShell(deadlineMs) : undefined
       if (method !== METHOD_WORKSPACE_OPEN) this.#dispatch?.markDispatched()
+      const auto = shell?.auto && method === METHOD_SHELL_RUN && deadlineMs > 5000
+      if (auto) wire = { ...recordOf(wire), handoff: true }
       const requestOptions = {
         ...(binding === undefined ? {} : { binding }),
         deadlineMs,
         signal: shell?.signal ?? options.signal ?? this.#call.signal,
         ...(agent === undefined ? {} : { agent }),
-        ...(options.onEvent === undefined ? {} : { onEvent: options.onEvent }),
+        onEvent: options.onEvent,
       }
       if (link !== undefined) {
-        if (submission === undefined) return link.request<Result>(method, wire, requestOptions)
+        const linkOptions = auto
+          ? {
+              ...requestOptions,
+              onEvent: (event: import('sigil').RequestEvent) => {
+                if (event.stream === 'shell_started') shell.started(event.id)
+                else options.onEvent?.(event)
+              },
+            }
+          : requestOptions
+        if (submission === undefined) return link.request<Result>(method, wire, linkOptions)
         return (async () => {
           try {
             return await link.request<Result>(
               method,
               { ...recordOf(wire), result_submission: submission.id },
-              requestOptions,
+              linkOptions,
             )
           } catch (error) {
             mayRecoverShell = isSigilError(error) && error.delivery === 'sent'

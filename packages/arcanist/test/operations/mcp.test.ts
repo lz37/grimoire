@@ -300,7 +300,10 @@ describe('mcpToolCall', () => {
     const ctx = context(dev, { mcp: mcpWith({ call }) })
     const args = { path: '/tmp/a', options: { lines: [1, 2] } }
 
-    await mcpToolCall({ server: 'files', tool: 'read_file', arguments: args, timeout: 5000 }, ctx)
+    await mcpToolCall(
+      { server: 'files', tool: 'read_file', arguments: args, timeout_ms: 5000 },
+      ctx,
+    )
 
     expect(call).toHaveBeenCalledWith(
       { node: 'dev', workspace: undefined, root: undefined },
@@ -317,7 +320,7 @@ describe('mcpToolCall', () => {
     const call = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ call }) })
 
-    await mcpToolCall({ server: 'files', tool: 'ping', timeout: 5000 }, ctx)
+    await mcpToolCall({ server: 'files', tool: 'ping', timeout_ms: 5000 }, ctx)
 
     expect(call).toHaveBeenCalledWith(
       { node: 'dev', workspace: undefined, root: undefined },
@@ -333,7 +336,7 @@ describe('mcpToolCall', () => {
     const call = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ call }) })
 
-    await mcpToolCall({ server: 'files', tool: 'ping', timeout: 5 }, ctx)
+    await mcpToolCall({ server: 'files', tool: 'ping', timeout_ms: 5 }, ctx)
 
     expect(call.mock.calls[0]).toEqual([
       { node: 'dev', workspace: undefined, root: undefined },
@@ -351,7 +354,10 @@ describe('mcpToolCall', () => {
     const ctx = context(host, { mcp: mcpWith({ call, hostCall }) })
     const args = { path: '/tmp/a', options: { lines: [1, 2] } }
 
-    await mcpToolCall({ server: 'files', tool: 'read_file', arguments: args, timeout: 2500 }, ctx)
+    await mcpToolCall(
+      { server: 'files', tool: 'read_file', arguments: args, timeout_ms: 2500 },
+      ctx,
+    )
 
     expect(hostCall).toHaveBeenCalledWith('files', 'read_file', args, {
       timeout: 2500,
@@ -365,7 +371,7 @@ describe('mcpToolCall', () => {
     const hostCall = vi.fn(ok)
     const ctx = context(host, { mcp: mcpWith({ hostCall }) })
 
-    await mcpToolCall({ server: 'files', tool: 'ping', timeout: 1000 }, ctx)
+    await mcpToolCall({ server: 'files', tool: 'ping', timeout_ms: 1000 }, ctx)
 
     expect(hostCall).toHaveBeenCalledWith(
       'files',
@@ -387,7 +393,7 @@ describe('mcpToolCall', () => {
       mcp: mcpWith({ call, hostCall }),
     })
 
-    await mcpToolCall({ server: 'files', tool: 'ping', timeout: 2500 }, ctx)
+    await mcpToolCall({ server: 'files', tool: 'ping', timeout_ms: 2500 }, ctx)
 
     expect(call).toHaveBeenCalledWith(
       { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
@@ -407,7 +413,7 @@ describe('mcpToolCall', () => {
       program: { maxBytes: 4096 },
     })
 
-    await mcpToolCall({ server: 'files', tool: 'ping', timeout: 1000 }, ctx)
+    await mcpToolCall({ server: 'files', tool: 'ping', timeout_ms: 1000 }, ctx)
 
     expect(hostCall).toHaveBeenCalledWith(
       'files',
@@ -426,13 +432,13 @@ describe('mcpToolCall', () => {
     const contract = CONTRACTS.find((entry) => entry.name === 'mcp_tool_call')
     if (contract === undefined) throw new Error('missing mcp_tool_call contract')
     const omitted = validateArguments(contract.parameters, { server: 'files', tool: 'ping' })
-    expect(omitted.timeout).toBe(120_000)
+    expect(omitted.timeout_ms).toBe(120_000)
     const explicit = validateArguments(contract.parameters, {
       server: 'files',
       tool: 'ping',
-      timeout: 5,
+      timeout_ms: 5,
     })
-    expect(explicit.timeout).toBe(5)
+    expect(explicit.timeout_ms).toBe(5)
   })
 
   it('leaves an unvalidated omission to the contract boundary instead of inventing a budget', async () => {
@@ -440,7 +446,7 @@ describe('mcpToolCall', () => {
     const ctx = context(host, { mcp: mcpWith({ hostCall }) })
 
     await expect(mcpToolCall({ server: 'files', tool: 'ping' }, ctx)).rejects.toThrow(
-      'validated argument timeout is not a number',
+      'validated argument timeout_ms is not a number',
     )
     expect(hostCall).not.toHaveBeenCalled()
   })
@@ -455,7 +461,7 @@ describe('mcpReload', () => {
       mcp: mcpWith({ control, reload }),
     })
 
-    await mcpReload({ server: 'files', timeout: 5000 }, ctx)
+    await mcpReload({ server: 'files', timeout_ms: 5000 }, ctx)
 
     expect(reload).toHaveBeenCalledWith(
       { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' },
@@ -469,7 +475,7 @@ describe('mcpReload', () => {
     const reload = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ reload }) })
 
-    await mcpReload({ timeout: 5000 }, ctx)
+    await mcpReload({ timeout_ms: 5000 }, ctx)
 
     expect(reload).toHaveBeenCalledWith(
       { node: 'dev', workspace: undefined, root: undefined },
@@ -484,7 +490,7 @@ describe('mcpReload', () => {
     const hostReload = vi.fn(ok)
     const ctx = context(host, { mcp: mcpWith({ reload, hostReload }) })
 
-    await mcpReload({ server: 'files', timeout: 2500 }, ctx)
+    await mcpReload({ server: 'files', timeout_ms: 2500 }, ctx)
 
     expect(hostReload).toHaveBeenCalledWith('files', 2500)
     expect(reload).not.toHaveBeenCalled()
@@ -494,7 +500,7 @@ describe('mcpReload', () => {
     const contract = CONTRACTS.find((entry) => entry.name === 'mcp_reload')
     if (contract === undefined) throw new Error('missing mcp_reload contract')
     const omitted = validateArguments(contract.parameters, {})
-    expect(omitted.timeout).toBe(60_000)
+    expect(omitted.timeout_ms).toBe(60_000)
     const reload = vi.fn(ok)
     const ctx = context(dev, { mcp: mcpWith({ reload }) })
 

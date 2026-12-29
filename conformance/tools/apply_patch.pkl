@@ -1,0 +1,27 @@
+import "shared/Tool.pkl"
+import "write.pkl"
+
+tool = new Tool.Tool {
+  name = "apply_patch"
+  description =
+    "Change multiple UTF-8 files or separated regions on one target. Read existing files first. All hunks and file observations are checked before writing. A later failure stops the patch without rolling back earlier changes; re-read affected files before retrying."
+  adapter = "fs.apply_patch"
+
+  advisories = write.tool.advisories
+
+  parameters {
+    ["target"] = Tool.nodeTarget
+    ["input"] =
+      Tool.string(
+        "Start with *** Begin Patch and end with *** End Patch. Use *** Add File: path with + lines, *** Delete File: path, or *** Update File: path with optional *** Move to: path and @@ hunks (space for context, - to remove, + to add). Use workspace-root-relative paths on ws or absolute paths on node, including move destinations.",
+      )
+  }
+
+  required {
+    "input"
+  }
+}
+
+output {
+  value = tool
+}

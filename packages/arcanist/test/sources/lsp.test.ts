@@ -58,7 +58,7 @@ describe('lsp source', () => {
 
     expect(listed.value).toEqual(result)
     expect(listed.text).toBe(
-      '| Server | Status |\n| --- | --- |\n| ra | running |\n| ts | stopped |\nnext: lsp_ls { target: "ws:proj", timeout: 30, selector: ["5-"] }',
+      '| Server | Status |\n| --- | --- |\n| ra | running |\n| ts | stopped |\nnext: lsp_ls { target: "ws:proj", timeout_ms: 30000, selector: ["5-"] }',
     )
     // The listing is the node's own rendered view of the servers it manages.
     expect(calls[0]).toEqual({
@@ -130,7 +130,7 @@ describe('lsp source', () => {
       })
       const position = op === 'diagnostics' || op === 'symbols' ? '' : ', line: 1, column: 1'
       expect(outcome.text).toBe(
-        `## ra\n\n| Path | Line | Column |\nnext: ${tool} { target: "ws:proj", path: "src/a.ts"${position}, timeout: 30, selector: ["folded:3-"] }`,
+        `## ra\n\n| Path | Line | Column |\nnext: ${tool} { target: "ws:proj", path: "src/a.ts"${position}, timeout_ms: 30000, selector: ["folded:3-"] }`,
       )
       // The page is the answer; the node's facts travel beside it unchanged.
       expect(outcome.value).toMatchObject({ workspace: 'proj', path: 'src/a.ts' })
@@ -206,7 +206,7 @@ describe('lsp source', () => {
 
     expect(outcome.value).toEqual(result)
     expect(outcome.text).toBe(
-      '## ra\n\n| # | Title |\n| --- | --- |\n| 1 | Organize imports |\nra "Organize imports": applied edits: /srv/a.ts (1 edits)\nnext: lsp_code_actions { target: "ws:proj", path: "src/a.ts", line: 1, column: 1, timeout: 30, selector: ["folded:2-"] }',
+      '## ra\n\n| # | Title |\n| --- | --- |\n| 1 | Organize imports |\nra "Organize imports": applied edits: /srv/a.ts (1 edits)\nnext: lsp_code_actions { target: "ws:proj", path: "src/a.ts", line: 1, column: 1, timeout_ms: 30000, selector: ["folded:2-"] }',
     )
     expect(calls[0]?.params).toEqual({
       workspace: 'proj',
@@ -302,7 +302,7 @@ describe('lsp source', () => {
     })
     expect(statusOutcome.value).toEqual(status)
     expect(statusOutcome.text).toBe(
-      `${status.page.text}\nnext: lsp_stat { target: "ws:proj", timeout: 12, selector: ["4-6"] }`,
+      `${status.page.text}\nnext: lsp_stat { target: "ws:proj", timeout_ms: 12000, selector: ["4-6"] }`,
     )
 
     const capabilitiesOutcome = await source.query(scope, 'capabilities', {
@@ -312,7 +312,7 @@ describe('lsp source', () => {
     })
     expect(capabilitiesOutcome.value).toEqual(capabilities)
     expect(capabilitiesOutcome.text).toBe(
-      `${capabilities.page.text}\nnext: lsp_capabilities { target: "ws:proj", path: "src/a.ts", timeout: 30, selector: ["3-4"] }`,
+      `${capabilities.page.text}\nnext: lsp_capabilities { target: "ws:proj", path: "src/a.ts", timeout_ms: 30000, selector: ["3-4"] }`,
     )
 
     const reloadOutcome = await source.query(scope, 'reload', {

@@ -315,7 +315,7 @@ describe('production default target', () => {
       { target: 'node:dev' },
       { agent_id: 'other' },
       { selector: ['1'] },
-      { timeout: 1000 },
+      { timeout_ms: 1000 },
     ]) {
       const produced = await executeContract(
         contract('get_default_target'),

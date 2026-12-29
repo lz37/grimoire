@@ -3,12 +3,12 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "ws_close"
   description =
-    "Close the selected workspace only when no other Agent holds it. timeout is the graceful-shutdown wait budget in milliseconds and defaults to 10000; failure is precondition_failed with reason ws_in_use when another Agent holds it, or timeout with reason ws_close_in_progress when closing exceeds the budget."
+    "Close the selected workspace. Another Agent holding it causes precondition_failed (ws_in_use). Exceeding the graceful close wait budget returns timeout (ws_close_in_progress)."
   adapter = "workspace.close"
 
   parameters {
     ["target"] = Tool.workspaceTarget
-    ["timeout"] = (
+    ["timeout_ms"] = (
       Tool.boundedInteger(
         "Graceful close wait budget in milliseconds; defaults to 10000",
         1,

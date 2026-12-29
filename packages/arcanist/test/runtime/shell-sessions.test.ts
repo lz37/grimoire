@@ -482,7 +482,7 @@ describe('foreground shell authority', () => {
     const held = await limiter.acquire({ agent: 'agent' })
     try {
       const expired = await h.run(
-        { command: 'must-not-run', timeout: 10 },
+        { command: 'must-not-run', timeout_ms: 10 },
         {
           ...h.call,
           program: { maxBytes: 1_024, budget: limiter },

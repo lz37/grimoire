@@ -87,34 +87,46 @@ local read/shell.
 The [memory settings](memory.md) belong to the host plugin. Only a root can save, correct, suppress or delete memory. A managed child at any depth can recall within its own grants, even when its parent grants every target. Standard does not receive this context.
 
 The `subagent` wrapper takes the built-in name because the policy table masks the
-built-in first; it accepts only `description`, `prompt`, `default_target`, and
-`permissions`, starts the same activation provider, and owns the single completion
-advisory. `send_message` and `interrupt_agent` keep the dsh implementation.
+built-in first; it accepts `description`, `prompt`, `permissions`, optional
+`default_target`, and optional `name`, `provider`, `model`, and `reasoning_effort`,
+starts the same activation provider, and owns the single completion advisory. The
+`subagent_fork` wrapper starts a same-authority child that shares completed history
+when the host can prove the history shareable. Both return a canonical name for
+`send_message` and an activation id for `wait`; `send_message`, `list_agents`, and
+`interrupt_agent` keep the dsh implementation.
 
 The mask excludes host execution and host-owned state: host `bash`/`pwsh`,
-`read_image`, the host editors (including `apply_patch`), host document tools,
-`cordis_inspect`, and host skill/workflow/schedule tools. The Grimoire preset
+`read_image`, the host editors (including the host `apply_patch`; Grimoire registers
+its own flat `apply_patch`), host document tools, `cordis_inspect`, and host
+skill/workflow/schedule tools. The Grimoire preset
 selects native execution in its own scope; custom Grimoire
 presets must also select native there. A dedicated mount (`preset: "*"` or
 omitted) selects native per Agent even if the deployment default is PTC.
 MCP prompts, MCP tasks, and sampling are not exposed. Connection details are configuration, never tool arguments.
 
+## Host calls and call visibility
+
+Within a Grimoire session, `code_mode` exposes the current session's permitted host tools through `host.tools()`, `host.describe({name})`, and direct calls such as `await host.todo_write({todos})`; a shell script reaches the same allow-list through `targetcall host ls` and `targetcall host <method>`. Mounted, visible to this Agent, allowed for batch calls, and deliverable to a node are separate checks applied at dispatch and after queueing, so a tool that is masked, replaced, reloaded, or revoked stops working immediately. The `host` object is not `global`, a node, or a local executor. `session_event_read` and `session_send_message` are deliberately denied; node scripts are limited to `todo_write`, `get_goal`, `list_agents` (the `lead` row), `send_message` (to `lead`), and foreground Root `ask_user_question`. See [Code mode](code-mode.md#session-host-tools) and [Shell](shell.md#command-bridge).
+
+A question from a foreground Root call shows the native card and returns the answer to the waiting script; it pauses only foreground `wait_ms`, never `timeout_ms`, and defaults to 60 seconds (maximum 90 seconds, bounded by remaining hard budget). Children, background jobs, nested calls, and non-interactive hosts are refused with `interaction_unavailable`; an unanswered question raises `interaction_timeout`.
+
 ## Code Mode host configuration
 
-`code_mode` runs untrusted TypeScript in a separate restricted process on the Linux dsh host and requires bubblewrap (`bwrap`). If isolation cannot start, `code_mode` refuses the call instead of running code in the dsh process or unisolated; direct tools are unaffected. Remote nodes are not required to be Linux. The trusted `dsh-grimoire` host plugin accepts an optional `codeMode` config map:
+The trusted `dsh-grimoire` host plugin checks Code Mode isolation at startup. With `enabled: auto`, Agents see `code_mode` and its workflow only when the sandbox starts successfully. Use `true` to require it or `false` to disable it without a probe. This does not change the `targetcall` command bridge or require Linux on remote nodes. See [host requirements](code-mode.md#host-configuration-and-requirements).
 
 ```yaml
 - id: dsh-grimoire
   name: dsh-grimoire
   config:
     codeMode:
+      enabled: auto
       memoryMiB: 256
       totalMiB: 2048
       timeoutMs: 120000
       concurrency: 16
 ```
 
-Those values are also the defaults: `memoryMiB` is the per-Kernel memory cap, `totalMiB` the host aggregate Kernel budget, `timeoutMs` is both the omitted default and the host cap on a call's `timeout`, and `concurrency` the per-call cap on concurrent inner tool requests. An explicit smaller `timeout` wins; a larger value is capped at `timeoutMs`. See [Code mode](code-mode.md) for Kernel lifetime, recovery, and result behavior.
+Those values are also the defaults: `memoryMiB` is the per-Kernel memory cap, `totalMiB` the host aggregate Kernel budget, `timeoutMs` is both the omitted default and the host cap on a call's `timeout_ms`, and `concurrency` the per-call cap on concurrent inner tool requests. An explicit smaller `timeout_ms` wins; a larger value is capped at `timeoutMs`. See [Code mode](code-mode.md) for Kernel lifetime, recovery, and result behavior.
 
 ## Failure modes
 
@@ -134,11 +146,11 @@ must also set `preset.enabled: false`.
 
 ## Where results live
 
-A node or workspace `shell` result that is too large to inline, a background job,
-an oversized `mcp_tool_call` answer, and an oversized `lsp_request` reply are
-**stored results**. The captured body stays with the original execution provider:
-a node/workspace provider for node work, or the host provider for global MCP
-work. `read` lists and pages them through the read-only resource target
+A node or workspace `shell` result that is too large to inline, a `shell` job, an
+oversized `code_mode` output, an oversized `transfer` report, an oversized `mcp_tool_call`
+answer, and an oversized `lsp_request` reply are **stored results**. The captured body stays with the original execution provider:
+a node/workspace provider for node work, or the host provider for host-coordinated
+`code_mode`/`transfer` results and global MCP work. `read` lists and pages them through the read-only resource target
 `result`:
 
 ```text
@@ -196,7 +208,7 @@ Global MCP servers are declared only in the trusted `dsh-grimoire` plugin `mcp` 
 }
 ```
 
-The host connects at plugin start and keeps its connections without an idle TTL, even with no node online. An update to just this map delivered by the plugin host reports pending changes; use `mcp_reload` with `target: "global"`, `server` and an optional timeout in milliseconds (default `60000`) to apply one. It uses the latest trusted map, not a reread of a file. Restarting the plugin is a new startup. The model-writable global files and any host `.mcp.json` are never configuration sources. See `docs/workspaces.md` for endpoint and credential rules.
+The host connects at plugin start and keeps its connections without an idle TTL, even with no node online. An update to just this map delivered by the plugin host reports pending changes; use `mcp_reload` with `target: "global"`, `server` and an optional `timeout_ms` in milliseconds (default `60000`) to apply one. It uses the latest trusted map, not a reread of a file. Restarting the plugin is a new startup. The model-writable global files and any host `.mcp.json` are never configuration sources. See `docs/workspaces.md` for endpoint and credential rules.
 
 ## Selectors
 
@@ -217,8 +229,8 @@ execution target — `global`, `node:<node>`, or `ws:<workspace>` — and a `pat
 whose form follows that target. `read` alone also accepts the read-only resource
 target `result`; `result_read` and `result_ls` are retired with no aliases, old
 parameters, or URI entry points.
-Lists return fields and the model copies them. Protocol `"4"` matches exactly: a
-`"3"` peer is rejected at the handshake, so there is no old-peer selector path
+Lists return fields and the model copies them. Protocol `"5"` matches exactly: a
+`"4"` peer is rejected at the handshake, so there is no old-peer selector path
 and no mixed-version deployment. Upgrade the host plugin and every `weaved` node
 together.
 The global storage label `grimoire:global` is diagnostic text, not a route.

@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest'
 
 import { buildWorkflowSection } from '#dsh-grimoire/prompt/workflow'
 
+const withoutCodeMode = CONTRACTS.filter(({ adapter }) => adapter !== 'code_mode.run')
+
 describe('workflow prompt', () => {
   it('teaches memory according to the installed authority', () => {
     const reader = CONTRACTS.filter(({ adapter }) => memoryVisible('reader', adapter))
@@ -11,6 +13,30 @@ describe('workflow prompt', () => {
     expect(text).toContain('to your parent')
     expect(text).not.toMatch(/`(?:retain|forget|memory_edit|memory_delete)`/u)
     expect(buildWorkflowSection(CONTRACTS)).toContain('`retain`')
+  })
+
+  it('omits Code Mode guidance while preserving direct and Shell workflows', () => {
+    const reader = withoutCodeMode.filter(({ adapter }) => memoryVisible('reader', adapter))
+    const text = buildWorkflowSection(reader, reader)
+    expect(text).not.toMatch(
+      /\b(?:code[ _]mode|kernel|receiver|typescript)\b|host\.(?:tools|describe)\(/iu,
+    )
+    expect(text).not.toContain('target("result").read')
+    expect(text).toContain('`shell` for pipelines and reusable scripts')
+    expect(text).toContain('`targetcall host`')
+    expect(text).toContain('`targetcall ls`')
+    expect(text).toContain('`transfer({from, to})` directly for files between two explicit targets')
+    expect(text).toContain('Only foreground Root calls can ask questions')
+    expect(text).toContain('`job_ls` lists background jobs')
+    expect(text).toContain('`wait` waits for jobs and subagents')
+    expect(text).toContain('`mcp_ls` lists MCP servers and tools')
+    expect(text).toContain('`read` `{target: "result", path: "."}`')
+    expect(text).toContain('`recall` searches one authorized target')
+    expect(text).not.toContain('`retain`')
+    expect(() => buildWorkflowSection(withoutCodeMode)).toThrow('missing Grimoire tools: code_mode')
+    expect(() => buildWorkflowSection(CONTRACTS, withoutCodeMode)).toThrow(
+      'unexpected or duplicate Grimoire tool: code_mode',
+    )
   })
 
   it('advertises the installed surface and teaches result reads through read', () => {
@@ -52,7 +78,9 @@ describe('workflow prompt', () => {
     expect(text).toContain('defaults to 30000 ms')
     expect(text).not.toContain('result_read')
     expect(text).not.toContain('result_ls')
-    expect(text).toContain('`code_mode` `{code, timeout?, reset?}`')
+    expect(text).toContain(
+      '`code_mode` `{code, description?, timeout_ms?, wait_ms?, run_in_background?, reset?}`',
+    )
     expect(text).toContain('receiver.fs.readFile/readdir/writeFile/rm')
     expect(text).toContain('receiver.mcp[server][tool](args)')
     expect(text).toContain('receiver.mcp_tool_call')
@@ -61,6 +89,7 @@ describe('workflow prompt', () => {
     expect(text).toContain('syntax errors execute nothing')
     expect(text).toContain('`fresh: true`')
     expect(text).toContain('shared with `receiver.shell`')
+    expect(text).toContain('`host.tools()` and `host.describe({name})`')
     expect(text).toContain('If shell state is lost, select an explicit `workdir`')
     expect(text).toContain('`targetcall ls`')
     expect(text).toContain('"$TARGETCALL_BIN"')
@@ -83,21 +112,24 @@ describe('workflow prompt', () => {
       if (contract.adapter === 'workspace.open')
         return { ...contract, name: 'open_named_workspace' }
       if (contract.adapter === 'code_mode.run') return { ...contract, name: 'js_run' }
+      if (contract.adapter === 'transfer.run') return { ...contract, name: 'copy_between' }
       return contract
     })
-    expect(buildWorkflowSection(renamed, renamed)).toContain(
-      '`open_named_workspace` `{target: "node:<node>", path}`',
+    const text = buildWorkflowSection(renamed, renamed)
+    expect(text).toContain('`open_named_workspace` `{target: "node:<node>", path}`')
+    expect(text).toContain(
+      '`js_run` `{code, description?, timeout_ms?, wait_ms?, run_in_background?, reset?}`',
     )
-    expect(buildWorkflowSection(renamed, renamed)).toContain('`js_run` `{code, timeout?, reset?}`')
+    expect(text).toContain('`copy_between({from, to})`')
     expect(() => buildWorkflowSection([...CONTRACTS, { name: 'read' }])).toThrow(
       'duplicate Grimoire tool: read',
     )
   })
 
   it('refuses an incomplete catalog even when every declaration has an executor', () => {
-    const incomplete = CONTRACTS.filter(({ adapter }) => adapter !== 'workspace.open')
+    const incomplete = withoutCodeMode.filter(({ adapter }) => adapter !== 'workspace.open')
     expect(() => buildWorkflowSection(incomplete, incomplete)).toThrow('missing from this surface')
-    const drift = CONTRACTS.map((contract) =>
+    const drift = withoutCodeMode.map((contract) =>
       contract.adapter === 'workspace.open'
         ? { ...contract, parameters: { ...contract.parameters, properties: {} } }
         : contract,
@@ -156,7 +188,7 @@ describe('workflow prompt', () => {
             ...contract,
             parameters: {
               ...contract.parameters,
-              required: [...contract.parameters.required, 'timeout'],
+              required: [...contract.parameters.required, 'timeout_ms'],
             },
           }
         : contract,
@@ -182,7 +214,7 @@ describe('workflow prompt', () => {
         : contract,
     )
     expect(() => buildWorkflowSection(requiredReset, requiredReset)).toThrow(
-      'code_mode to require code with optional timeout and reset',
+      'code_mode to declare code as required and its documented optional arguments as optional',
     )
     // oxlint-disable-next-line oxc/no-map-spread -- catalog overrides stay immutable without mutating shared contracts
     const requiredTarget = CONTRACTS.map((contract) =>

@@ -62,7 +62,7 @@ export function jobSource(rpc: RpcPort): JobSource {
         rpc,
         input.node,
         METHOD_JOB_KILL,
-        { id: input.id },
+        { id: input.id, ...(input.reason === undefined ? {} : { reason: input.reason }) },
         binding,
       )
       // The answer repeats the job it stopped, so the caller sees the state the
@@ -73,7 +73,10 @@ export function jobSource(rpc: RpcPort): JobSource {
         result.outcome === 'already-finished'
           ? `${input.id} had already finished; nothing was signalled`
           : `cancellation requested for ${input.id}`
-      return textProduced(result, `${receipt}${detail}`)
+      return textProduced(
+        input.reason === undefined ? result : { ...result, reason: input.reason },
+        `${receipt}${detail}${input.reason === undefined ? '' : `; reason: ${input.reason}`}`,
+      )
     },
   }
 }

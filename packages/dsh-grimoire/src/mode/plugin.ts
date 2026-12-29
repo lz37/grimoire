@@ -9,7 +9,7 @@ import { RemoteToolInstaller } from '#dsh-grimoire/tools/install'
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { MemoryRole } from 'arcanist'
+import type { MemoryRole, ToolContract } from 'arcanist'
 
 import type { GrimoireHost } from '#dsh-grimoire/contract'
 import type { AgentToolTarget } from '#dsh-grimoire/tools/install'
@@ -60,8 +60,6 @@ function agentToolTarget(agent: Agent): AgentToolTarget {
   return {
     id: String(agent.id),
     tools: {
-      // Mask registrations, not the selected root's model-facing entries.
-      get: (toolName) => agent.ctx.tools.getRegistration(toolName, agent),
       register: (definition) => agent.ctx.tools.register(definition),
       restrict: (filter) => agent.ctx.tools.restrict(filter),
     },
@@ -80,16 +78,25 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
         (message) => log.debug(message),
       ),
     ),
-    // The built-in `subagent` is masked by the policy table; this is the one
-    // definition that takes its name in every mode Agent scope.
-    host.subagentTool,
+    ...host.subagentTools,
   ]
 
-  const memoryNames = CONTRACTS.filter(({ adapter }) => isMemoryAdapter(adapter)).map(
-    (contract) => contract.name,
-  )
-  function surface(role: MemoryRole) {
-    const contracts = CONTRACTS.filter(({ adapter }) => memoryVisible(role, adapter))
+  const availableContracts: ToolContract[] = []
+  const maskedNames: string[] = [...MASKED_TOOL_NAMES]
+  for (const contract of CONTRACTS) {
+    if (!host.codeModeEnabled && contract.adapter === 'code_mode.run') {
+      maskedNames.push(contract.name)
+      continue
+    }
+    if (isMemoryAdapter(contract.adapter)) maskedNames.push(contract.name)
+    availableContracts.push(contract)
+  }
+  function surface(role: MemoryRole, child = false) {
+    const contracts = availableContracts.filter(
+      ({ adapter }) =>
+        memoryVisible(role, adapter) &&
+        (adapter !== 'fs.present' || (!child && host.supportsPresentation())),
+    )
     const names = new Set(contracts.map((contract) => contract.name))
     const visible = definitions.filter((definition) => names.has(definition.name))
     const workflow = buildWorkflowSection(visible, contracts)
@@ -97,11 +104,16 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
       log,
       errorBoundary: host.errorBoundary,
       definitions: visible,
-      maskedNames: [...MASKED_TOOL_NAMES, ...memoryNames],
+      maskedNames: child ? [...maskedNames, 'ask_user_question', 'ask_user'] : maskedNames,
     })
     return { workflow, installer }
   }
-  const surfaces = { off: surface('off'), reader: surface('reader'), writer: surface('writer') }
+  const surfaces = {
+    off: surface('off'),
+    reader: surface('reader', true),
+    writer: surface('writer'),
+    child: surface('off', true),
+  }
 
   const claimed = new Map<Agent, () => void>()
   const claim = (agent: Agent, disposePrompt: () => void): void => {
@@ -136,7 +148,8 @@ function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): vo
       nativeAgents.add(agent)
     }
     try {
-      const { installer, workflow } = surfaces[host.memoryRole(id)]
+      const role = host.memoryRole(id)
+      const { installer, workflow } = surfaces[role === 'off' && !host.isRoot(id) ? 'child' : role]
       installer.install(agentToolTarget(agent))
       claim(
         agent,

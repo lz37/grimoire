@@ -112,6 +112,7 @@ export type ContextFor = (call: CallContext) => ToolContext
 
 /** The process-wide core: access, observations, and the per-call factory. */
 export interface Arcanist {
+  readonly presentations: import('#arcanist/runtime/present').Presentations
   readonly access: AgentAccessStore
   readonly targetStages: ContractStages
   readonly observations: ObservationStore

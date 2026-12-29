@@ -10,8 +10,6 @@ import type { SigilToolErrorBoundary } from '#dsh-grimoire/tools/harness'
  * The tool-registry face one agent scope exposes to the installer.
  */
 export interface AgentToolScope {
-  /** What this scope resolves for a name: its own layer plus inherited tools. */
-  get(name: string): ToolDefinition | undefined
   /** Register in this agent's own layer; returns the exact disposer. */
   register(definition: ToolDefinition): () => void
   /** Mask inherited tools for this agent only; returns the exact disposer. */
@@ -77,8 +75,8 @@ interface RemoteSurface {
   readonly definitions: readonly ToolDefinition[]
   /** Names of `definitions`, in registration order. */
   readonly names: readonly string[]
-  /** Inherited names to mask: the definition names plus configured extras. */
-  readonly maskNames: readonly string[]
+  /** Inherited names to mask that have no replacement in this installation. */
+  readonly disabledNames: readonly string[]
   /** Background factory; absent when this plugin owns no background work. */
   readonly createBackground: RemoteToolInstallerOptions['createBackground']
 }
@@ -112,13 +110,7 @@ class ScopeInstallation {
   readonly #registrations: Array<() => void> = []
   /** Names this scope's own layer already holds, so each name registers once. */
   readonly #registered = new Set<string>()
-  /**
-   * The mask decision, once made: every inherited name this scope hides.
-   *
-   * `undefined` means the decision has not happened yet, so this one field is
-   * both the decision's payload and its "already ordered" mark.
-   */
-  #masked?: readonly string[]
+  #masked = false
   /** Background work owned by this installation, once it was created. */
   #background?: AgentBackgroundWork
 
@@ -139,19 +131,17 @@ class ScopeInstallation {
 
   /** Make this scope's ordering decision, once. */
   decide(agent: AgentToolTarget): void {
-    if (this.#masked !== undefined) return
-    // Deny before registering: replace masks are released on plugin unload, while
-    // disabled masks remain until dsh disposes the Agent scope itself.
-    const masked = this.#surface.maskNames.filter((name) => agent.tools.get(name) !== undefined)
-    const replacements = masked.filter((name) => this.#surface.names.includes(name))
-    const disabled = masked.filter((name) => !this.#surface.names.includes(name))
-    if (replacements.length > 0) {
-      this.#replacementDenials.push(agent.tools.restrict({ deny: replacements }))
+    if (this.#masked) return
+    const { names, disabledNames } = this.#surface
+    // Native deny accepts absent names. In particular, delegation tools can
+    // register later when their backend becomes available.
+    if (names.length > 0) {
+      this.#replacementDenials.push(agent.tools.restrict({ deny: names }))
     }
-    if (disabled.length > 0) {
-      this.#disabledDenials.push(agent.tools.restrict({ deny: disabled }))
+    if (disabledNames.length > 0) {
+      this.#disabledDenials.push(agent.tools.restrict({ deny: disabledNames }))
     }
-    this.#masked = masked
+    this.#masked = true
   }
 
   /**
@@ -181,13 +171,8 @@ class ScopeInstallation {
 
   /** Report this scope's installed surface; state never changes here. */
   reportInstalled(): void {
-    const masked = this.#masked ?? []
     this.#surface.log.info(
-      `sigil: agent ${this.#id} uses remote tools (${this.#surface.names.join(', ')}); ${
-        masked.length > 0
-          ? `the inherited ${masked.join(', ')} are masked`
-          : 'no inherited tool needed masking'
-      }`,
+      `sigil: agent ${this.#id} uses remote tools (${this.#surface.names.join(', ')}) with inherited masks`,
     )
   }
 
@@ -301,7 +286,7 @@ export class RemoteToolInstaller {
       log: options.log,
       definitions,
       names,
-      maskNames: [...new Set([...names, ...(options.maskedNames ?? [])])],
+      disabledNames: [...new Set(options.maskedNames)].filter((name) => !names.includes(name)),
       createBackground: options.createBackground,
     }
   }

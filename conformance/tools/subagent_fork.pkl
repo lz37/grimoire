@@ -1,0 +1,20 @@
+import "shared/Tool.pkl"
+import "subagent.pkl" as base
+
+tool = (base.tool) {
+  name = "subagent_fork"
+  adapter = "subagent.fork"
+  description =
+    "Share this conversation through the last completed step, including earlier tool results. For a child that should not see them, use `subagent` instead. The child inherits no target permissions or default target. Returns a canonical name for `send_message` and an activation id for `wait`; completion delivers the final result automatically."
+
+  parameters {
+    ["prompt"] =
+      Tool.string(
+        "Task for the child; include any new instructions or context from the current step that it needs.",
+      )
+  }
+}
+
+output {
+  value = tool
+}

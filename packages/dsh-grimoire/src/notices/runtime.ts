@@ -1,6 +1,7 @@
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import {
+  completionDelivery,
   configChangesText,
   createJobNoticeDedup,
   deliverJobNotice,
@@ -35,6 +36,7 @@ interface NoticeHost {
 }
 
 export interface NodeNotices {
+  readonly controllerFinished: (owner: string, instance: object | undefined, text: string) => void
   readonly notifyTarget: (target: ResolvedTarget, text: string) => void
   readonly configChanged: (target: ResolvedTarget, changes: unknown) => void
 }
@@ -162,5 +164,13 @@ export function installNotices(host: NoticeHost, arcanist: Arcanist): NodeNotice
       stop()
     }
   })
-  return { notifyTarget, configChanged }
+  return {
+    notifyTarget,
+    configChanged,
+    controllerFinished(owner, instance, text) {
+      if (!active || !modeAgents.has(owner)) return
+      const agent = ctx.agents.get(SessionId(owner))
+      if (agent && agent === instance) deliver(agent, completionDelivery(agent.status), text)
+    },
+  }
 }

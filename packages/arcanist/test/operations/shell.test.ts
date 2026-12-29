@@ -51,7 +51,10 @@ describe('shell.run', () => {
       target: nodeResolvedTarget,
     }
 
-    const produced = await shellRun({ workdir: '/srv/app', command: 'ls -l', timeout: 2500 }, ctx)
+    const produced = await shellRun(
+      { workdir: '/srv/app', command: 'ls -l', timeout_ms: 2500 },
+      ctx,
+    )
 
     expect(produced).toBe(ran)
     expect(run.mock.calls).toEqual([
@@ -81,7 +84,7 @@ describe('shell.run', () => {
         command: 'npm test',
         shell: 'bash',
         run_in_background: true,
-        timeout: 1,
+        timeout_ms: 1,
       },
       ctx,
     )
@@ -108,7 +111,7 @@ describe('shell.run', () => {
     }
 
     await shellRun(
-      { workdir: '/srv/app', command: 'ls', description: 'list files', timeout: 1000 },
+      { workdir: '/srv/app', command: 'ls', description: 'list files', timeout_ms: 1000 },
       ctx,
     )
 
@@ -139,7 +142,7 @@ describe('shell.run', () => {
     if (contract === undefined) throw new Error('missing shell contract')
 
     const omitted = validateArguments(contract.parameters, { command: 'ls' })
-    expect(omitted).toEqual({ command: 'ls', timeout: 120_000 })
+    expect(omitted).toEqual({ command: 'ls', timeout_ms: 120_000, wait_ms: 30_000 })
     await shellRun(omitted, ctx)
     expect(run.mock.calls[0]?.[1]).toEqual({
       command: 'ls',
@@ -152,7 +155,7 @@ describe('shell.run', () => {
       workdir: '/srv/app',
       command: 'ls',
       fresh: true,
-      timeout: 250,
+      timeout_ms: 250,
     })
     await shellRun(explicit, ctx)
     expect(run.mock.calls[1]?.[1]).toMatchObject({
@@ -170,7 +173,7 @@ describe('shell.run', () => {
     }
 
     await expect(
-      shellRun({ workdir: 'src', command: 'ls', timeout: 1000 }, ctx),
+      shellRun({ workdir: 'src', command: 'ls', timeout_ms: 1000 }, ctx),
     ).rejects.toMatchObject({ code: 'path_invalid', data: { reason: 'not_absolute' } })
     expect(run).not.toHaveBeenCalled()
   })
@@ -183,7 +186,7 @@ describe('shell.run', () => {
     }
 
     await expect(
-      shellRun({ workdir: '/etc', command: 'ls', timeout: 1000 }, ctx),
+      shellRun({ workdir: '/etc', command: 'ls', timeout_ms: 1000 }, ctx),
     ).rejects.toMatchObject({
       code: 'path_invalid',
       data: { reason: 'absolute_in_workspace' },
@@ -199,7 +202,7 @@ describe('shell.run', () => {
     }
 
     await expect(
-      shellRun({ workdir: '/srv/app', command: 'ls', timeout: 1000 }, ctx),
+      shellRun({ workdir: '/srv/app', command: 'ls', timeout_ms: 1000 }, ctx),
     ).rejects.toMatchObject({ code: 'node_required' })
     expect(run).not.toHaveBeenCalled()
   })

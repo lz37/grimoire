@@ -100,20 +100,20 @@ describe('wait validation', () => {
   })
 
   it('bounds the budget to 1..600000 and defaults it to 30 seconds', () => {
-    expect(thrown(() => waitRequestOf({ subagents: ['a'], timeout: 0 }))).toMatchObject({
+    expect(thrown(() => waitRequestOf({ subagents: ['a'], timeout_ms: 0 }))).toMatchObject({
       code: 'bad_frame',
-      data: { field: 'timeout' },
+      data: { field: 'timeout_ms' },
     })
     expect(
-      thrown(() => waitRequestOf({ subagents: ['a'], timeout: MAX_WAIT_TIMEOUT_MS + 1 })),
-    ).toMatchObject({ code: 'bad_frame', data: { field: 'timeout' } })
+      thrown(() => waitRequestOf({ subagents: ['a'], timeout_ms: MAX_WAIT_TIMEOUT_MS + 1 })),
+    ).toMatchObject({ code: 'bad_frame', data: { field: 'timeout_ms' } })
 
     expect(waitRequestOf({ subagents: ['a'] })).toMatchObject({
       mode: 'all',
       timeoutMs: DEFAULT_WAIT_TIMEOUT_MS,
     })
     expect(
-      waitRequestOf({ subagents: ['a'], mode: 'any', timeout: MAX_WAIT_TIMEOUT_MS }),
+      waitRequestOf({ subagents: ['a'], mode: 'any', timeout_ms: MAX_WAIT_TIMEOUT_MS }),
     ).toMatchObject({ mode: 'any', timeoutMs: MAX_WAIT_TIMEOUT_MS })
   })
 
@@ -499,7 +499,7 @@ describe('wait tool surface', () => {
   it('declares the contract bounds and both modes', () => {
     const waitContract = CONTRACTS.find((contract) => contract.adapter === 'wait.settle')
     if (waitContract === undefined) throw new Error('missing wait contract')
-    const timeout = waitContract.parameters.properties['timeout']
+    const timeout = waitContract.parameters.properties['timeout_ms']
     expect(timeout).toMatchObject({ type: 'integer', minimum: 1, maximum: MAX_WAIT_TIMEOUT_MS })
     expect(waitContract.parameters.properties['mode']).toMatchObject({
       type: 'string',
@@ -521,7 +521,7 @@ describe('wait tool surface', () => {
     const ctx = makeContext({ wait: { ...unusedWait, requestNode }, bindings })
 
     const outcome = await tool.execute(
-      { jobs: [{ target: 'ws:proj', id: 'j1' }], mode: 'any', timeout: 1000 },
+      { jobs: [{ target: 'ws:proj', id: 'j1' }], mode: 'any', timeout_ms: 1000 },
       ctx,
     )
 
@@ -550,7 +550,7 @@ describe('wait tool surface', () => {
     expect(empty.value).toMatchObject({ code: 'bad_frame' })
 
     const overCap = await tool.execute(
-      { jobs: [{ target: 'node:dev', id: 'j1' }], timeout: MAX_WAIT_TIMEOUT_MS + 1 },
+      { jobs: [{ target: 'node:dev', id: 'j1' }], timeout_ms: MAX_WAIT_TIMEOUT_MS + 1 },
       ctx,
     )
     expect(overCap.isError).toBe(true)
@@ -558,7 +558,7 @@ describe('wait tool surface', () => {
       code: 'bad_frame',
       data: {
         reason: 'invalid_arguments',
-        field: 'timeout',
+        field: 'timeout_ms',
         problem: 'maximum',
         maximum: MAX_WAIT_TIMEOUT_MS,
       },

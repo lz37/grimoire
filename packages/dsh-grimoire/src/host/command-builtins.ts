@@ -139,7 +139,10 @@ export function builtinEntries(
     }
   }
   if (family === 'job' && name === 'wait') {
-    properties.timeout = contractSpec(core, 'wait.settle').contract.parameters.properties.timeout
+    properties.timeout_ms = contractSpec(
+      core,
+      'wait.settle',
+    ).contract.parameters.properties.timeout_ms
   }
   const entry = {
     name,
@@ -208,15 +211,18 @@ export function invokeBuiltin(
       case 'info':
         return call.inspectJob(layer, input.id)
       case 'wait': {
-        const { id, timeout } = input
+        const { id, timeout_ms } = input
         if (call.job !== undefined && call.job === id) {
           throw new CoreError('bad_frame', 'A job cannot wait for itself')
         }
         return call.execute('wait.settle', undefined, {
           jobs: [{ target: layer, id }],
-          ...(timeout === undefined ? {} : { timeout }),
+          ...(timeout_ms === undefined ? {} : { timeout_ms }),
         })
       }
+      case 'kill':
+        // The caller's cancellation reason travels to the captured node-control layer.
+        return call.execute(adapter, target, input)
     }
   }
   if ((family === 'node' || family === 'ws') && name === 'ls') {

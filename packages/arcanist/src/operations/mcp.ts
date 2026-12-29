@@ -89,7 +89,7 @@ export async function mcpToolDescribe(
  * the node validates it against the tool's schema, not this layer.
  *
  * A `global` target runs on the host plane and carries the contract's
- * millisecond `timeout` (its default supplied by validation on omission) plus
+ * millisecond `timeout_ms` (its default supplied by validation on omission) plus
  * the caller's signal, so the host cancels the upstream request itself. Node
  * and workspace targets carry the same budget as the Sigil request deadline and
  * caller signal; the node maps expiry or request withdrawal to the MCP
@@ -99,7 +99,7 @@ export async function mcpToolCall(args: ValidatedArgs, ctx: OperationContext): P
   const server = requiredString(args, 'server')
   const tool = requiredString(args, 'tool')
   const callArgs = optionalObject(args, 'arguments') ?? {}
-  const timeout = requiredNumber(args, 'timeout')
+  const timeout = requiredNumber(args, 'timeout_ms')
   if (ctx.target?.kind === 'global') {
     return ctx.mcp.hostCall(server, tool, callArgs, {
       timeout,
@@ -118,12 +118,12 @@ export async function mcpToolCall(args: ValidatedArgs, ctx: OperationContext): P
  * Reload one MCP server, or every configured server when none is named.
  *
  * The node reconciles its trusted configuration; the host reconciles the fixed
- * trusted plugin map. On both planes `timeout` bounds only this caller's wait:
+ * trusted plugin map. On both planes `timeout_ms` bounds only this caller's wait:
  * accepted reload work continues and a later call joins the same server job.
  */
 export async function mcpReload(args: ValidatedArgs, ctx: OperationContext): Promise<Produced> {
   const server = optionalString(args, 'server')
-  const timeout = requiredNumber(args, 'timeout')
+  const timeout = requiredNumber(args, 'timeout_ms')
   if (ctx.target?.kind === 'global') return ctx.mcp.hostReload(server, timeout)
   return ctx.mcp.reload(operationScope(ctx), server, timeout)
 }

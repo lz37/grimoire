@@ -92,6 +92,10 @@ const GLOBAL_NODE_TARGETS = ['global', 'node'] as const
 const NODE_TARGET = ['node'] as const
 
 const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
+  apply_patch: ['fs.apply_patch', NODE_WORKSPACE_TARGETS, null, false, false],
+  present: ['fs.present', NODE_WORKSPACE_TARGETS, null, false, false],
+  transfer: ['transfer.run', null, null, false, true],
+  subagent_fork: ['subagent.fork', null, null, false, false],
   code_mode: ['code_mode.run', null, null, false, true],
   delete: ['fs.delete', ALL_TARGETS, null, false, false],
   edit: ['fs.edit', ALL_TARGETS, null, false, false],
@@ -145,6 +149,11 @@ const EXPECTED_TARGET_KINDS: Record<string, readonly TargetKind[]> = {
   'subagent.default_target': ALL_TARGETS,
   'subagent.permissions.allow[]': ALL_TARGETS,
   'subagent.permissions.deny[]': ALL_TARGETS,
+  'subagent_fork.default_target': ALL_TARGETS,
+  'subagent_fork.permissions.allow[]': ALL_TARGETS,
+  'subagent_fork.permissions.deny[]': ALL_TARGETS,
+  'transfer.from.target': NODE_WORKSPACE_TARGETS,
+  'transfer.to.target': NODE_WORKSPACE_TARGETS,
   'wait.jobs[].target': NODE_WORKSPACE_TARGETS,
 }
 const EXPECTED_SELECTOR_PROFILES: Record<string, SelectorProfile> = {}
@@ -156,6 +165,10 @@ for (const [name, expected] of Object.entries(EXPECTED_TOOLS)) {
 }
 
 const EXPECTED_REQUIRED_FIELDS: Record<string, readonly string[]> = {
+  apply_patch: ['input'],
+  present: ['files'],
+  subagent_fork: ['description', 'permissions', 'prompt'],
+  transfer: ['from', 'to'],
   code_mode: ['code'],
   delete: ['path'],
   edit: ['new_string', 'old_string', 'path'],
@@ -305,17 +318,17 @@ function validateParameter(parameter: Parameter, path: string) {
   }
 }
 
-void test('the Pkl catalog is a unique 46-tool contract with valid nested schemas', () => {
-  assert.equal(contracts.length, 46)
+void test('the Pkl catalog is unique by name and adapter with valid nested schemas', () => {
   assert.deepEqual([...byName.keys()].toSorted(), Object.keys(EXPECTED_TOOLS).toSorted())
-  assert.equal(new Set(contracts.map(({ name }) => name)).size, 46)
-  assert.equal(new Set(contracts.map(({ adapter }) => adapter)).size, 46)
+  assert.equal(new Set(contracts.map(({ name }) => name)).size, contracts.length)
+  assert.equal(new Set(contracts.map(({ adapter }) => adapter)).size, contracts.length)
   assert.equal(byName.has('result_ls'), false)
   assert.equal(byName.has('result_read'), false)
   assert.equal(byName.has('ws_reload'), false)
   assert.equal(byName.has('mcp_call'), false)
   assert.equal(byName.has('mcp_describe'), false)
   for (const item of contracts) {
+    assert.equal(Object.hasOwn(item.parameters, 'timeout'), false, item.name)
     const expected = EXPECTED_TOOLS[item.name]
     assert.ok(expected, item.name)
     assert.equal(item.adapter, expected[0], item.name)
@@ -368,7 +381,7 @@ void test('get_default_target is a no-argument Agent state read, not a target me
   assert.equal(getter.next_selectable, false)
   assert.equal(getter.resultable, false)
   assert.deepEqual(getter.advisories, [])
-  for (const field of ['target', 'agent_id', 'selector', 'timeout']) {
+  for (const field of ['target', 'agent_id', 'selector', 'timeout_ms']) {
     assert.equal(Object.hasOwn(getter.parameters, field), false, field)
   }
 })
@@ -405,17 +418,19 @@ void test('execution, result, next, and interruption sets match the frozen contr
   )
   assert.deepEqual(
     contracts.filter(({ resultable }) => resultable).map(({ name }) => name),
-    ['code_mode', 'lsp_request', 'mcp_tool_call', 'shell'],
+    ['code_mode', 'lsp_request', 'mcp_tool_call', 'shell', 'transfer'],
   )
   assert.deepEqual(
     contracts.filter(({ interruptible }) => interruptible).map(({ name }) => name),
     ['wait'],
   )
   for (const item of contracts) {
-    if (item.name === 'subagent') {
+    if (item.name === 'subagent' || item.name === 'subagent_fork') {
       assert.equal(item.execution, 'async')
       assert.equal(item.execution_parameter ?? null, null)
-    } else if (item.name === 'shell') {
+    } else if (['code_mode', 'shell', 'transfer'].includes(item.name)) {
+      assert.equal(item.parameters.wait_ms?.default, 30_000)
+      assert.equal(item.parameters.wait_ms?.minimum, 1)
       assert.equal(item.execution, 'by_parameter')
       assert.equal(item.execution_parameter, 'run_in_background')
       assert.equal(item.parameters.run_in_background?.type, 'boolean')
@@ -472,17 +487,20 @@ void test('advisory producers, kinds, payloads, delivery, and wake policy are ex
         'background_job_terminal_result_closed',
         'result_id',
         'async',
-        'always',
+        'conditional',
         true,
       ],
     ],
     subagent: [['subagent_finished', 'subagent_terminal', 'final_result', 'async', 'always', true]],
   }
+  expected.apply_patch = expected.write
+  expected.subagent_fork = expected.subagent
+  expected.code_mode = expected.shell
+  expected.transfer = expected.shell
   assert.deepEqual(
     contracts.filter(({ advisories }) => advisories.length > 0).map(({ name }) => name),
-    ['edit', 'shell', 'subagent', 'write', 'ws_open'],
+    Object.keys(expected).toSorted(),
   )
-  assert.equal(contracts.flatMap(({ advisories }) => advisories).length, 9)
   for (const item of contracts) {
     const actual = item.advisories.map((advisory) => {
       assert.ok(advisory.trigger.length > 0, `${item.name}: trigger is required`)
@@ -506,15 +524,22 @@ void test('code_mode declares only its active schema and no stale draft remains'
   assert.equal(existsSync(join(toolsDirectory, 'drafts', 'code_mode.pkl')), false)
   const item = getContract('code_mode')
   assert.equal(item.adapter, 'code_mode.run')
-  assert.equal(item.execution, 'sync')
+  assert.equal(item.execution, 'by_parameter')
   assert.equal(item.resultable, true)
   assert.equal(item.next_selectable, false)
   assert.deepEqual(item.required, ['code'])
-  assert.deepEqual(Object.keys(item.parameters).toSorted(), ['code', 'reset', 'timeout'])
+  assert.deepEqual(Object.keys(item.parameters).toSorted(), [
+    'code',
+    'description',
+    'reset',
+    'run_in_background',
+    'timeout_ms',
+    'wait_ms',
+  ])
   const code = item.parameters.code
   assert.ok(code)
   assert.equal(code.type, 'string')
-  const timeout = item.parameters.timeout
+  const timeout = item.parameters.timeout_ms
   assert.ok(timeout)
   assert.equal(timeout.type, 'integer')
   assert.equal(timeout.minimum, 1)
@@ -526,7 +551,7 @@ void test('code_mode declares only its active schema and no stale draft remains'
   for (const field of ['target', 'selector']) {
     assert.equal(Object.hasOwn(item.parameters, field), false, field)
   }
-  assert.deepEqual(item.advisories, [])
+  assert.ok(item.advisories.some(({ kind }) => kind === 'job_finished'))
 })
 
 void test('all LSP tools are workspace-only with bounded optional timeout defaults', () => {
@@ -534,13 +559,17 @@ void test('all LSP tools are workspace-only with bounded optional timeout defaul
   assert.equal(lspTools.length, 15)
   for (const item of lspTools) {
     assert.deepEqual(item.parameters.target?.kinds, ['workspace'], item.name)
-    assert.equal(item.required.includes('timeout'), false, `${item.name}: timeout must be optional`)
-    const timeout = item.parameters.timeout
+    assert.equal(
+      item.required.includes('timeout_ms'),
+      false,
+      `${item.name}: timeout must be optional`,
+    )
+    const timeout = item.parameters.timeout_ms
     assert.ok(timeout, item.name)
     assert.equal(timeout.type, 'integer', item.name)
-    assert.equal(timeout.minimum, 5, item.name)
-    assert.equal(timeout.maximum, 300, item.name)
-    const expected = item.name === 'lsp_diagnostics' || item.name === 'lsp_reload' ? 60 : 30
+    assert.equal(timeout.minimum, 5000, item.name)
+    assert.equal(timeout.maximum, 300000, item.name)
+    const expected = item.name === 'lsp_diagnostics' || item.name === 'lsp_reload' ? 60_000 : 30_000
     assert.equal(timeout.default, expected, `${item.name}: timeout default`)
   }
 })
@@ -554,13 +583,14 @@ void test('optional timeouts keep their declared defaults and units', () => {
     mcp_reload: { minimum: 1, maximum: 2147478647, default: 60000 },
     mcp_tool_call: { minimum: 1, maximum: 2147478647, default: 120000 },
     shell: { minimum: 1, maximum: 2147478647, default: 120000 },
+    transfer: { minimum: 1, maximum: 86400000, default: 600000 },
     wait: { minimum: 1, maximum: 600000, default: null },
     ws_close: { minimum: 1, maximum: 2147478647, default: 10000 },
   }
   for (const [name, spec] of Object.entries(expected)) {
     const item = getContract(name)
-    assert.equal(item.required.includes('timeout'), false, `${name}: timeout must be optional`)
-    const timeout = item.parameters.timeout
+    assert.equal(item.required.includes('timeout_ms'), false, `${name}: timeout must be optional`)
+    const timeout = item.parameters.timeout_ms
     assert.ok(timeout, name)
     assert.equal(timeout.type, 'integer', name)
     assert.equal(timeout.minimum, spec.minimum, name)
@@ -568,7 +598,7 @@ void test('optional timeouts keep their declared defaults and units', () => {
     assert.equal(timeout.default ?? null, spec.default, name)
   }
   assert.deepEqual(
-    contracts.filter(({ required }) => required.includes('timeout')).map(({ name }) => name),
+    contracts.filter(({ required }) => required.includes('timeout_ms')).map(({ name }) => name),
     [],
   )
 })

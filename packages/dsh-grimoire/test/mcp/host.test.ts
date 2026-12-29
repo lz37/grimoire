@@ -916,7 +916,7 @@ describe('createHostMcpPort describe', () => {
     expect(described.page.text.startsWith('## echo\n\nEcho the arguments\n\n')).toBe(true)
     expect(described.page.text).toContain('type Alpha_EchoArgs')
     expect(described.page.text).toContain('mcp_tool_call({\n  server: "alpha",')
-    expect(described.page.text).toContain('timeout: 30000,')
+    expect(described.page.text).toContain('timeout_ms: 30000,')
     expect(described.page.text).toContain('```json\n')
     expect(described.page.next_selector).toBeUndefined()
   })

@@ -17,6 +17,7 @@ const REDISCOVER = 'target unavailable; rediscover with ws_ls then job_ls'
 /** A job control reference for wait.jobs and job_kill, not proof of result ownership. */
 function reference({ target, id }: View<WaitJobRef>): string | undefined {
   if (target === undefined) return undefined
+  if (!target) return JSON.stringify({ id })
   return JSON.stringify({ target, id })
 }
 
@@ -76,8 +77,8 @@ function waitValue(result: WaitResultLike): Json {
   return {
     outcome: result.outcome,
     jobs: result.jobs.map((job) => ({
-      ...(job.target === undefined ? {} : { target: job.target }),
-      node: job.node,
+      ...(job.target ? { target: job.target } : {}),
+      ...(job.node ? { node: job.node } : {}),
       id: job.id,
       status: job.status,
     })),
@@ -87,8 +88,8 @@ function waitValue(result: WaitResultLike): Json {
       ...(agent.stopReason === undefined ? {} : { stopReason: agent.stopReason }),
     })),
     pendingJobs: result.pendingJobs.map((job) => ({
-      ...(job.target === undefined ? {} : { target: job.target }),
-      node: job.node,
+      ...(job.target ? { target: job.target } : {}),
+      ...(job.node ? { node: job.node } : {}),
       id: job.id,
     })),
     pendingSubagents: [...result.pendingSubagents],

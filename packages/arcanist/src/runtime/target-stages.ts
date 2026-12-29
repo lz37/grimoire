@@ -1,6 +1,8 @@
 import { requireAgentAccess } from '#arcanist/domain/access'
+import { CoreError } from '#arcanist/domain/errors'
 import { authorizeTarget } from '#arcanist/domain/permissions'
 import { selectTarget } from '#arcanist/domain/target'
+import { controlId } from '#arcanist/runtime/unseen-servant'
 
 import type { TargetKinds, ToolContract } from '#arcanist/contracts/types'
 import type { Json } from '#arcanist/domain/errors'
@@ -68,6 +70,19 @@ export function createTargetStages(locator: WorkspaceLocator): ContractStages {
       // never reads or replaces the Agent's default target. The operation
       // routes and authorizes the original authority itself.
       if (contract.adapter === 'fs.read' && args['target'] === 'result') return undefined
+      if (contract.adapter === 'transfer.run') return undefined
+      if (
+        (contract.adapter === 'job.kill' || contract.adapter === 'job.get') &&
+        typeof args.id === 'string' &&
+        controlId(args.id)
+      ) {
+        if (args.target !== undefined || ctx.bridge || contract.adapter === 'job.get')
+          throw new CoreError(
+            'target_invalid',
+            'Controller jobs take only {id} on the initiating Agent',
+          )
+        return undefined
+      }
       const declaration = primaryTarget(contract)
       if (declaration === undefined || omissionIsBare(contract, args)) return undefined
       const explicit = explicitTarget(args, declaration)

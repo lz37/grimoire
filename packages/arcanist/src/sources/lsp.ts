@@ -75,7 +75,7 @@ function nextNote(
   const fields = Object.entries({
     target: `ws:${workspace}`,
     ...params,
-    timeout: deadlineMs === undefined ? undefined : deadlineMs / 1_000,
+    timeout_ms: deadlineMs,
     selector: next,
   })
     .filter(([, value]) => value !== undefined)

@@ -95,7 +95,7 @@ void test('the read_file golden renders byte for byte', async () => {
   server: "e2e",
   tool: "read_file",
   arguments: E2e_ReadFileArgs,
-  timeout: 30000,
+  timeout_ms: 30000,
 });`,
   )
   assert.ok(rendered.rawSchema.startsWith('```json\n'))
@@ -112,7 +112,7 @@ void test('the describe document keeps the type, the call and the raw schema', a
   assert.ok(document.startsWith('## read_file\n\nRead a file from the workspace.\n\n'))
   assert.ok(document.includes(`\`\`\`ts\n${READ_FILE_ARGS}\n\`\`\``))
   assert.ok(document.includes('mcp_tool_call({\n  server: "e2e",'))
-  assert.ok(document.includes('timeout: 30000,'))
+  assert.ok(document.includes('timeout_ms: 30000,'))
   assert.ok(document.includes('arguments: E2e_ReadFileArgs,'))
   assert.ok(document.includes('```json\n'))
 })

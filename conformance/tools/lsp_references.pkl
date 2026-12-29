@@ -14,10 +14,14 @@ tool = new Tool.Tool {
     ["column"] = Tool.integer("One-based character column on that line", 1)
     ["include_declaration"] = Tool.boolean("Include the declaration itself; defaults to true")
     ["selector"] = Tool.selector
-    ["timeout"] = (
-      Tool.boundedInteger("Request timeout in seconds, between 5 and 300; defaults to 30", 5, 300)
+    ["timeout_ms"] = (
+      Tool.boundedInteger(
+        "Request timeout in milliseconds; between 5000 and 300000; defaults to 30000",
+        5000,
+        300000,
+      )
     ) {
-      default = 30
+      default = 30000
     }
   }
 

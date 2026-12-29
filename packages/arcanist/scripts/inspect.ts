@@ -37,7 +37,7 @@ function provider({ adapter, targetKinds }: ToolContract): string {
   if (adapter === 'node.info') return 'synthetic global identity | host registry'
   if (adapter === 'node.list') return 'host registry'
   if (adapter === 'wait.settle') return 'host wait coordinator'
-  if (adapter === 'job.list') return 'node jobs; host merge for fanout'
+  if (adapter === 'job.list') return 'controller and node jobs; host merge for fanout'
   if (adapter === 'workspace.list') return 'filtered workspace bindings'
   if (targetKinds.some(({ kinds }) => kinds.includes('global'))) {
     if (adapter.startsWith('fs.')) return 'host virtual text | node filesystem'
@@ -80,7 +80,7 @@ function effect(adapter: string): string | undefined {
   }
 }
 
-const core = CONTRACTS.filter(({ adapter }) => adapter !== 'subagent.start')
+const core = CONTRACTS.filter(({ adapter }) => !adapter.startsWith('subagent.'))
 assertExactAdapters(core, OPERATIONS)
 for (const contract of CONTRACTS) {
   const {
@@ -96,7 +96,7 @@ for (const contract of CONTRACTS) {
     nextSelectable,
     advisories,
   } = contract
-  const { timeout } = parameters.properties
+  const { timeout_ms: timeout } = parameters.properties
   const defaultValue =
     timeout?.type === 'integer'
       ? (timeout.default ?? (adapter === 'wait.settle' ? DEFAULT_WAIT_TIMEOUT_MS : undefined))
@@ -104,7 +104,7 @@ for (const contract of CONTRACTS) {
   const budget =
     timeout?.type === 'integer'
       ? {
-          unit: adapter.startsWith('lsp.') ? 's' : 'ms',
+          unit: 'ms',
           min: timeout.minimum,
           max: timeout.maximum,
           ...(defaultValue === undefined ? {} : { default: defaultValue }),

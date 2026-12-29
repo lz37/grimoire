@@ -145,8 +145,13 @@ export const fsGrep: Operation = async (args, ctx) => {
 
 export const fsOperations: OperationTable = {
   'fs.read': fsRead,
+  'fs.present': (args, ctx) => {
+    if (!ctx.present) throw new CoreError('target_denied', 'File presentation is not enabled')
+    return ctx.present(ctx.target, args.files)
+  },
   'fs.write': fsWrite,
   'fs.edit': fsEdit,
+  'fs.apply_patch': (args, ctx) => ctx.fs.patch(operationScope(ctx), requiredString(args, 'input')),
   'fs.delete': fsDelete,
   'fs.glob': fsGlob,
   'fs.grep': fsGrep,

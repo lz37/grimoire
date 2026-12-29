@@ -154,7 +154,7 @@ export const workspaceClose: Operation = async (args, ctx) => {
   // is returned unchanged.
   const agent = agentIdentity(ctx.agentId)
   return ctx.workspace.close(scope.node, scope.workspace, {
-    timeoutMs: requiredNumber(args, 'timeout'),
+    timeoutMs: requiredNumber(args, 'timeout_ms'),
     coordinateOpen: true,
     ...(agent === undefined ? {} : { agent }),
   })

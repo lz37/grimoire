@@ -34,10 +34,7 @@ export const BUILT_IN_TOOL_POLICY = {
     reason:
       'Remote images are read through the explicit `read ...:img` selector; the host read_image tool has separate local attachment semantics.',
   },
-  apply_patch: {
-    mode: 'excluded',
-    reason: 'The host patch editor applies changes to local paths without a node target.',
-  },
+  apply_patch: { mode: 'replace' },
   cordis_inspect: {
     mode: 'excluded',
     reason: 'Runtime inspection addresses the controlling Host or its Client, not a node.',
@@ -161,9 +158,10 @@ export const BUILT_IN_TOOL_POLICY = {
    * ambient surface is exactly the fallback the remote surface removes.
    */
   subagent: { mode: 'replace' },
-  fork: { mode: 'inherit' },
+  subagent_fork: { mode: 'replace' },
+  fork: { mode: 'excluded', reason: 'History sharing requires the managed delegation policy.' },
   ask_user: { mode: 'inherit' },
-  present: { mode: 'inherit' },
+  present: { mode: 'replace' },
 } as const
 
 export type BuiltInToolName = keyof typeof BUILT_IN_TOOL_POLICY
@@ -174,7 +172,8 @@ export type BuiltInToolName = keyof typeof BUILT_IN_TOOL_POLICY
  * Masking is independent of mode: `replace` names shadow an inherited tool the
  * remote surface re-provides, `disabled` names are hidden until their unlock
  * lands, and `excluded` names are hidden for good. All three must be denied in
- * the agent scope, because a mask only ever covers inherited tools.
+ * the agent scope, including names not registered yet. The native deny list
+ * also covers providers that register inherited tools after installation.
  */
 export const MASKED_TOOL_NAMES: readonly BuiltInToolName[] = Object.entries(BUILT_IN_TOOL_POLICY)
   // `run_code` is the reserved PTC transport: dsh refuses to restrict it, and a

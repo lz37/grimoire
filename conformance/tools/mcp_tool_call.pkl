@@ -12,7 +12,7 @@ tool = new Tool.Tool {
     ["server"] = Tool.string("MCP server name.")
     ["tool"] = Tool.string("Name of the tool to call.")
     ["arguments"] = Tool.object("Arguments passed directly to the MCP tool.")
-    ["timeout"] = (
+    ["timeout_ms"] = (
       Tool.boundedInteger(
         "Request budget in milliseconds; defaults to 120000; the node cancels the MCP call at it",
         1,

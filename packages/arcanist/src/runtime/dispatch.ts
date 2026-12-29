@@ -329,7 +329,7 @@ export class Dispatch {
         : undefined
     this.#memory = admitMemory(port, agentId, adapter, target, this.origin)
     const admitted =
-      adapter === 'shell.run' && args.run_in_background === true && this.origin
+      adapter === 'shell.run' && this.origin
         ? this.#results?.admitting(this.#call.agentId, this.origin)
         : undefined
     let leaveShell: (() => void) | undefined
@@ -346,7 +346,7 @@ export class Dispatch {
       }
       // Fan-out acquires one slot per real destination, never an outer slot
       // that would deadlock its children at perAgent = 1.
-      if (adapter === 'job.list' || adapter === 'wait.settle') {
+      if (adapter === 'job.list' || adapter === 'wait.settle' || adapter === 'transfer.run') {
         return await send()
       }
       if (budget === undefined) {
@@ -398,6 +398,7 @@ export class Dispatch {
     } finally {
       this.#staged = undefined
       this.#openedWorkspace = undefined
+      this.shell?.execution.close()
       this.shell = undefined
       leaveShell?.()
       admitted?.()

@@ -96,7 +96,7 @@ describe('wait through the dsh transport adapter', () => {
     )
     const result = await runWaitTool(wait, 'parent', {
       jobs: [alpha, { ...beta, id: '1' }, alpha, { ...alpha, id: '3' }],
-      timeout: 200,
+      timeout_ms: 200,
     })
 
     expect(result.value).toMatchObject({
@@ -136,7 +136,7 @@ describe('wait through the dsh transport adapter', () => {
       const settling = runWaitTool(wait, 'parent', {
         jobs: [alpha, { ...alpha, id: '3' }],
         mode: row.mode,
-        timeout: 100,
+        timeout_ms: 100,
       })
       await vi.advanceTimersByTimeAsync(100)
       expect(calls[0]?.options.signal?.aborted).toBe(false)
@@ -159,7 +159,7 @@ describe('wait through the dsh transport adapter', () => {
     const { wait, calls } = scenario(({ params }) =>
       afterDelay(150, snapshot(params.ids, ['completed'])),
     )
-    const settling = runWaitTool(wait, 'parent', { jobs: [alpha], timeout: 200 })
+    const settling = runWaitTool(wait, 'parent', { jobs: [alpha], timeout_ms: 200 })
     await vi.advanceTimersByTimeAsync(150)
     expect((await settling).value).toMatchObject({ outcome: 'ready', pendingJobs: [] })
     expect(calls[0]?.params.timeout_ms).toBe(200)
@@ -176,7 +176,12 @@ describe('wait through the dsh transport adapter', () => {
     const { wait, calls } = scenario(async (call) =>
       afterAbort(call, snapshot(call.params.ids, ['completed'])),
     )
-    const settling = runWaitTool(wait, 'parent', { jobs: [alpha, beta], timeout: 25 }, { budget })
+    const settling = runWaitTool(
+      wait,
+      'parent',
+      { jobs: [alpha, beta], timeout_ms: 25 },
+      { budget },
+    )
     await vi.advanceTimersByTimeAsync(0)
     expect(budget.snapshot()).toMatchObject({ running: 1, queued: 1 })
 
@@ -244,7 +249,7 @@ describe('wait through the dsh transport adapter', () => {
     const settling = runWaitTool(
       wait,
       'parent',
-      { jobs: [alpha], timeout: 50 },
+      { jobs: [alpha], timeout_ms: 50 },
       { signal: caller.signal },
     )
     await vi.advanceTimersByTimeAsync(50)
@@ -258,7 +263,7 @@ describe('wait through the dsh transport adapter', () => {
       afterAbort(call, snapshot(call.params.ids, ['running'])),
     )
     const timeout = 25
-    const settling = runWaitTool(wait, 'parent', { jobs: [alpha], timeout })
+    const settling = runWaitTool(wait, 'parent', { jobs: [alpha], timeout_ms: timeout })
     await vi.advanceTimersByTimeAsync(timeout - 1)
 
     // The later recipient runs in the same broker dispatch, before the wait resumes.
@@ -278,7 +283,7 @@ describe('wait through the dsh transport adapter', () => {
       afterDelay(params.timeout_ms + 10, snapshot(params.ids, ['running'], true)),
     )
     setTimeout(() => broker.announce('parent'), 25)
-    const settling = runWaitTool(wait, 'parent', { jobs: [alpha], timeout: 25 })
+    const settling = runWaitTool(wait, 'parent', { jobs: [alpha], timeout_ms: 25 })
     await vi.advanceTimersByTimeAsync(35)
     expect((await settling).value).toMatchObject({ outcome: 'timeout', pendingJobs: [alpha] })
     expect(calls[0]?.options.signal?.aborted).toBe(false)
@@ -327,7 +332,7 @@ describe('wait through host lifecycle events', () => {
     let answered = false
     const settling = runWaitTool(wait, 'parent', {
       subagents: ['child', 'child'],
-      timeout: 100,
+      timeout_ms: 100,
     }).then((answer) => {
       answered = true
       return answer
@@ -448,7 +453,7 @@ describe('wait through host lifecycle events', () => {
         onMessage: (id, listener) => track(broker.onAnnounce(id, listener)),
       },
       'parent',
-      { subagents: ['child'], timeout: 25 },
+      { subagents: ['child'], timeout_ms: 25 },
     )
     await vi.advanceTimersByTimeAsync(0)
     expect(subscribed.size).toBe(2)

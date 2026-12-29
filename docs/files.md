@@ -1,6 +1,6 @@
 # Files
 
-Four tools: `read`, `write`, `edit`, and `delete`. Every filesystem call runs on the target it resolves: a node, a workspace on a node, or the host's global storage layer. There is no fallback to the dsh host for a node or workspace call, and no local file layer. `read` alone also accepts the read-only resource target `result` for stored execution results; it never reads a file through that target, changes a default target, or accepts `img` there.
+Six tools: `read`, `write`, `edit`, `delete`, `apply_patch`, and `present`. Every filesystem call runs on the target it resolves: a node, a workspace on a node, or the host's global storage layer. `apply_patch` and `present` accept only `node:`/`ws:` targets, not `global`. There is no fallback to the dsh host for a node or workspace call, and no local file layer. `read` alone also accepts the read-only resource target `result` for stored execution results; it never reads a file through that target, changes a default target, or accepts `img` there.
 
 `read` answers a file window or a directory listing, decided by the target provider. An image is a file `read` whose selector carries exactly one image token; there is no separate image tool, no `mode` argument, and no image suffix on a path.
 
@@ -27,7 +27,7 @@ Four tools: `read`, `write`, `edit`, and `delete`. Every filesystem call runs on
 | any      | empty → `path_invalid` (`empty`), NUL → `path_invalid` (`nul`)                                                                                                                                                                                                                                       |
 | `result` | accepted only by `read`; exact `.` lists, and any other path must be a system-issued opaque logical result ID. Missing, `null`, empty/whitespace, `./`, multi-segment, traversal, and URI forms are rejected with `bad_frame` (`data.reason: "invalid_params"`, field `path`) without normalization. |
 
-`result` is a read-only resource target, not an execution location. It cannot be set as a default, and `shell`, MCP, LSP, `glob`, `grep`, writes, edits, deletes, workspace tools, and job control refuse it before dispatch. Explicit `target: "result"` neither reads nor changes this Agent's default and does not require `global` permission. A same-named file under a normal file target reads normally; the target, not the path spelling, decides whether this is a file read or a result read.
+`result` is a read-only resource target, not an execution location. It cannot be set as a default, and `shell`, MCP, LSP, `glob`, `grep`, writes, edits, deletes, `apply_patch`, `present`, `transfer`, workspace tools, and job control refuse it before dispatch. Explicit `target: "result"` neither reads nor changes this Agent's default and does not require `global` permission. A same-named file under a normal file target reads normally; the target, not the path spelling, decides whether this is a file read or a result read.
 
 The core checks the shape only. The node canonicalizes the path and decides the target filesystem's own rules: case sensitivity, drive letters, UNC paths, symlinks. An absolute path is recognized in POSIX form (`/`, `//`) and Windows form (`\\`, `C:\`).
 
@@ -190,6 +190,77 @@ Prefer `write` for whole files and `edit` for one change.
 - More than one occurrence without `replace_all` is `edit_ambiguous`, with the count in `error.data` and a `retry` advisory carrying the match count.
 - The result carries `path`, `version`, `replacements`, `before`, `after`, and the same `lsp`/`format` fields as `write`. `before` and `after` are whole files, not the delta.
 
+## apply_patch
+
+```json
+{
+  "target": "ws:proj",
+  "input": "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-old\n+new\n*** Add File: src/b.ts\n+hello\n*** End Patch"
+}
+```
+
+`apply_patch` changes several UTF-8 files, or separated regions of one file, on exactly one node or workspace target. Workspace paths are relative to the workspace root; node paths are absolute, including move destinations. The input must start with `*** Begin Patch` and end with `*** End Patch` and may contain:
+
+- `*** Add File: path` followed by `+` lines; an empty add creates a zero-byte file.
+- `*** Delete File: path`.
+- `*** Update File: path`, optional `*** Move to: path`, and one or more `@@` hunks using space for context, `-` to remove, and `+` to add.
+
+All paths, duplicate targets (including move destinations), ordinary read observations, and every update hunk are validated before anything is written. Existing files must have been read first under the ordinary file-observation rules; a missing, stale, or ambiguous hunk refuses the whole patch with no writes. Update hunks match lines in order; a hunk with context or removed lines must match exactly one contiguous region at or after the previous hunk, and a pure `+` hunk appends at the end of the file. Untouched lines keep their own terminators, added lines use the file's existing newline style (LF when it has none), an update preserves whether the file ended with a newline, and a new file's lines end with LF.
+
+Validated files commit one at a time through the same guarded atomic write/delete path as `write`/`edit`/`delete`. The first commit failure stops the patch: earlier files remain applied, and no cross-file rollback is attempted. The report is:
+
+```json
+{
+  "applied": [{ "operation": "update", "path": "src/a.ts", "version": "..." }],
+  "failed": {
+    "operation": "add",
+    "path": "src/b.ts",
+    "error": { "code": "...", "message": "..." }
+  },
+  "unattempted": [{ "operation": "move", "from": "src/c.ts", "path": "src/d.ts" }]
+}
+```
+
+`operation` is `add`, `update`, `delete`, or `move`; a move names both `from` and `path`. Re-read affected files and reconcile before retrying after a partial commit. `apply_patch` does not bypass Code Mode's `fs` observation boundary: a program still needs its own complete file reads.
+
+## present
+
+`present` declares one to four existing regular files on one node or workspace target as final deliverables for the user in a host with a presentation channel (Grimoire Web; a foreground Root session). It is not available from Code Mode, a shell command bridge, or a child, and a host without a presentation channel answers `target_denied`.
+
+```json
+{
+  "target": "ws:proj",
+  "files": [{ "path": "report.md", "description": "Build report" }, { "path": "dist/app.tar.gz" }]
+}
+```
+
+Each entry has `path` (workspace-root-relative on `ws:`, absolute on `node:`) and an optional short `description`. All paths are resolved on the same target, never on the controller; a local file with the same name is irrelevant, and an entry must be a regular file (`path_invalid` otherwise). The receipt names the target and paths.
+
+Presenting references the files in place and grants no access: it does not copy the file into the host or expose it to other Agents, and a Result ID cannot stand in for a file. A user download is authorized for the presenting Agent and target binding; the file is read from the node only when requested. If the file changes, the target binding or registration changes, the node disconnects, or the presenting Agent ends, the presented entry becomes stale and the user is told to present the current file again. The host may show presented files only after the turn ends; when a final response suffices, no `present` call is needed.
+
+## transfer
+
+```json
+{
+  "from": { "target": "ws:linux", "path": "candidate" },
+  "to": { "target": "ws:windows", "path": "incoming" },
+  "include": ["src/**", "*.toml"],
+  "exclude": ["target/**"],
+  "gitignore": true,
+  "overwrite": false,
+  "timeout_ms": 600000
+}
+```
+
+`transfer` copies one regular file or a directory tree between two explicit endpoints. Each endpoint needs both `target` (`node:<node>` or `ws:<workspace>`) and `path` (workspace-root-relative or node-absolute); there is no implicit default target and no `global` or `result` endpoint. Same-node, cross-workspace, and cross-node copies are supported. The caller needs target authority for both endpoints, which may come from different grants (for example `ws:linux` and `ws:windows`); the node does not require a separate read/write permission split. Both endpoints are pinned before work starts and rechecked across asynchronous steps and before commit; a failure never switches to another alias or target.
+
+- `include` and `exclude` are arrays of source-relative file patterns; they select or skip entries without renaming anything. `gitignore: true` honors Git ignore rules while preserving files tracked by the source repository; without a Git identity it does not invent history. `.git` metadata is never copied.
+- Directory structure is preserved relative to the source root, including empty directories, empty files, and binary files. Links, junctions, and Windows reparse points are not followed; escaping paths, identical source and destination, recursive overlap, target-platform name collisions, and illegal paths are refused and reported rather than silently adjusted. Existing destination extras are never deleted, and permissions, credentials, branches, history, environment, and local caches are not synchronized or copied.
+- `overwrite` defaults to `false`, so an existing destination file is a conflict. With `overwrite: true`, an existing unchanged regular file may be replaced at the commit point; a concurrent destination change or a changed source still fails the copy. The destination stages data near the target and publishes a complete file only after verification; a partial file is never presented as finished.
+- `timeout_ms` defaults to `600000` and accepts `1`–`86400000` (24 hours). It bounds setup, transfer, and commit as one hard deadline, including after a `wait_ms` handoff. `wait_ms` defaults to `30000`; `run_in_background: true` starts independently. All three share the [job](jobs.md) lifecycle: a handoff or background start returns a controller reference `{id}` (`ctl:...`) for `wait`/`job_kill`, and output is never replayed. Transfer stores statistics and diagnostics only, never file bodies; a large entry list is paged through `read` with `target: "result"` from the trusted receipt.
+
+The receipt carries `from`, `to`, `status` (`completed`, `failed`, `partial`, or `unknown`), `files`, `bytes`, `directories_created`, `directories_reused`, `skipped`, `skip_reasons`, `conflicts`, `gitignore`, `failed`/`unknown` causes, and any unprocessed entries or omitted detail count. `partial` means some files committed before a later failure; `unknown` means the final publication acknowledgement was lost and the destination must be inspected before any retry. A source change, cancellation, disconnect, disk failure, or deadline stops both sides and cleans up unfinished staging. Confirmed completed files are kept and there is no bulk rollback or automatic retransmission; inspect the destination and start a new deliberate copy when needed. Transferring files does not execute project configuration or grant trust to it.
+
 ## Observations and staleness
 
 No file tool takes a `version`, a `reason`, or a preview argument.
@@ -253,23 +324,23 @@ When the deployment enables format-on-write, a `write` or `edit` inside a worksp
 
 ## Common errors
 
-| Code                               | Meaning                                                                                                      |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `target_invalid`                   | Malformed target, wrong kind, or no target and no default.                                                   |
-| `target_denied`                    | The target is outside this Agent's permissions.                                                              |
-| `path_invalid`                     | Shape, traversal, `not_found`, `not_empty`, `too_many_entries`, `illegal_on_target`.                         |
-| `precondition_failed`              | `not_observed`, `watch_expired`, `stale_version`, or `already_exists`; nothing was written.                  |
-| `edit_no_match` / `edit_ambiguous` | Literal replacement found nothing, or several matches without `replace_all`.                                 |
-| `bad_frame`                        | A result path is malformed, or a selector mixes coordinate systems or combines image and text tokens.        |
-| `upstream_error`                   | The node or global provider failed, including `data.reason: "file_changed"` during a read.                   |
-| `gone`                             | Unknown, unauthorized, or expired stored result on `target: "result"` (`data.reason: "result_unavailable"`). |
-| `timeout` / `cancelled`            | The call's deadline elapsed, or it was cancelled.                                                            |
+| Code                               | Meaning                                                                                                                                                                               |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `target_invalid`                   | Malformed target, wrong kind, or no target and no default.                                                                                                                            |
+| `target_denied`                    | The target is outside this Agent's permissions.                                                                                                                                       |
+| `path_invalid`                     | Shape, traversal, `not_found`, `not_empty`, `too_many_entries`, `illegal_on_target`; also a non-regular presented file.                                                               |
+| `precondition_failed`              | `not_observed`, `watch_expired`, `stale_version`, `already_exists`, or a changed presentation; when preflight refuses a patch nothing was written.                                    |
+| `edit_no_match` / `edit_ambiguous` | Literal replacement found nothing, or several matches without `replace_all`; patch hunk failures use `data.reason: "patch_hunk_no_match"` or `"patch_hunk_ambiguous"` before writing. |
+| `bad_frame`                        | A result path is malformed, a patch input or path is invalid, or a selector mixes coordinate systems or combines image and text tokens.                                               |
+| `upstream_error`                   | The node or global provider failed, including `data.reason: "file_changed"` during a read.                                                                                            |
+| `gone`                             | Unknown, unauthorized, or expired stored result on `target: "result"` (`data.reason: "result_unavailable"`).                                                                          |
+| `timeout` / `cancelled`            | The call's deadline elapsed, or it was cancelled.                                                                                                                                     |
 
 ## Limits
 
-- One file per call. There is no stat tool: `read` is how you learn a path's kind and size.
+- One file per call (or one multi-file `apply_patch` on one target; `present` takes 1–4 existing files on one target). There is no stat tool: `read` is how you learn a path's kind and size.
 - The default page is 2000 folded lines at 240 graphemes; an explicit selector is served whole. A page never has a byte budget, and a file far larger than any transport frame is still readable as a small range.
-- `write` replaces the whole file; `edit` is a literal replacement, not a regex or a patch.
+- `write` replaces the whole file; `edit` is a literal replacement, not a regex; `apply_patch` uses the explicit patch grammar above and never rolls back already-committed files.
 - `delete` removes one entry, or one tree when `recursive` is true, capped at 10 000 entries.
 - Global files are text only; the global target has no image, shell, search, LSP, or job surface. Global single-file writes are capped at 64 KiB; a skill directory is capped at 32 files and whole-skill deletion refuses anything larger before removing a member.
 - The `result` target is a read-only resource target, not a filesystem target: it supports listing and page reads only, never image tokens, writes, search, execution, or file observations.

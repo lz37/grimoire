@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest'
 
 import { CONTRACTS } from '#arcanist/contracts/catalog'
 import { normalizeTools } from '#arcanist/contracts/normalize'
+import { validateArguments } from '#arcanist/tools/pipeline'
 
 import type { ContractSchema, ToolContract } from '#arcanist/contracts/types'
 
@@ -176,30 +177,29 @@ describe('tool contract catalog', () => {
     }
   })
 
-  it('pins the frozen tool sets', () => {
-    expect(CONTRACTS).toHaveLength(46)
-    expect(new Set(CONTRACTS.map((entry) => entry.name)).size).toBe(46)
-    expect(new Set(CONTRACTS.map((entry) => entry.adapter)).size).toBe(46)
+  it('checks the active execution and result contracts', () => {
+    expect(new Set(CONTRACTS.map((entry) => entry.name)).size).toBe(CONTRACTS.length)
+    expect(new Set(CONTRACTS.map((entry) => entry.adapter)).size).toBe(CONTRACTS.length)
     expect(CONTRACTS.filter((entry) => entry.nextSelectable)).toHaveLength(24)
     expect(CONTRACTS.filter((entry) => entry.resultable).map((entry) => entry.name)).toEqual([
       'code_mode',
       'lsp_request',
       'mcp_tool_call',
       'shell',
+      'transfer',
     ])
     expect(CONTRACTS.filter((entry) => entry.interruptible).map((entry) => entry.name)).toEqual([
       'wait',
     ])
     expect(
       CONTRACTS.filter((entry) => entry.execution === 'async').map((entry) => entry.name),
-    ).toEqual(['subagent'])
+    ).toEqual(['subagent', 'subagent_fork'])
     expect(
       CONTRACTS.filter((entry) => entry.execution === 'by_parameter').map((entry) => [
         entry.name,
         entry.executionParameter,
       ]),
-    ).toEqual([['shell', 'run_in_background']])
-    expect(CONTRACTS.filter((entry) => entry.execution === 'sync')).toHaveLength(44)
+    ).toEqual(['code_mode', 'shell', 'transfer'].map((name) => [name, 'run_in_background']))
     for (const entry of CONTRACTS) {
       if (entry.execution === 'by_parameter') continue
       expect(entry.executionParameter).toBeNull()
@@ -243,7 +243,7 @@ describe('tool contract catalog', () => {
     expect(shell[0]).toMatchObject({
       kind: 'job_finished',
       delivery: 'async',
-      occurrence: 'always',
+      occurrence: 'conditional',
       carries: 'result_id',
       wakeIdle: true,
     })
@@ -308,12 +308,12 @@ describe('tool contract catalog', () => {
       type: 'string',
       enum: ['content', 'count'],
     })
-    expect(schemaAt(contract('wait'), ['timeout'])).toMatchObject({
+    expect(schemaAt(contract('wait'), ['timeout_ms'])).toMatchObject({
       type: 'integer',
       minimum: 1,
       maximum: 600000,
     })
-    expect(schemaAt(contract('mcp_reload'), ['timeout'])).toMatchObject({
+    expect(schemaAt(contract('mcp_reload'), ['timeout_ms'])).toMatchObject({
       type: 'integer',
       minimum: 1,
       maximum: 2_147_478_647,
@@ -334,52 +334,82 @@ describe('tool contract catalog', () => {
     })
   })
 
+  it('applies millisecond deadlines only to omitted arguments and rejects the legacy surface', () => {
+    const endpoints = {
+      from: { target: 'ws:left', path: 'src' },
+      to: { target: 'ws:right', path: 'out' },
+    }
+    for (const [name, args, min, max, fallback] of [
+      ['shell', { command: 'pwd' }, 1, 2_147_478_647, 120_000],
+      ['lsp_ls', { target: 'ws:left' }, 5000, 300_000, 30_000],
+      ['code_mode', { code: 'return 2' }, 1, 2_147_478_647, undefined],
+      ['transfer', endpoints, 1, 86_400_000, 600_000],
+      ['wait', {}, 1, 600_000, undefined],
+    ] as const) {
+      const schema = contract(name).parameters
+      expect(validateArguments(schema, args).timeout_ms).toBe(fallback)
+      for (const timeout_ms of [min, max])
+        expect(validateArguments(schema, { ...args, timeout_ms }).timeout_ms).toBe(timeout_ms)
+      for (const timeout_ms of [null, 0, -1, min - 1, min + 0.5, max + 1])
+        expect(() => validateArguments(schema, { ...args, timeout_ms })).toThrow()
+      expect(() => validateArguments(schema, { ...args, timeout: max })).toThrow()
+    }
+    expect(() =>
+      validateArguments(contract('grep').parameters, {
+        pattern: 'search',
+        path: 'src',
+        include: ['*.ts'],
+      }),
+    ).toThrow()
+  })
+
   it('encodes each timeout default once in its normalized schema', () => {
     const expected: Record<string, number> = {
-      lsp_capabilities: 30,
-      lsp_code_actions: 30,
-      lsp_definition: 30,
-      lsp_diagnostics: 60,
-      lsp_hover: 30,
-      lsp_implementation: 30,
-      lsp_ls: 30,
-      lsp_references: 30,
-      lsp_reload: 60,
-      lsp_rename: 30,
-      lsp_rename_file: 30,
-      lsp_request: 30,
-      lsp_stat: 30,
-      lsp_symbols: 30,
-      lsp_type_definition: 30,
+      lsp_capabilities: 30_000,
+      lsp_code_actions: 30_000,
+      lsp_definition: 30_000,
+      lsp_diagnostics: 60_000,
+      lsp_hover: 30_000,
+      lsp_implementation: 30_000,
+      lsp_ls: 30_000,
+      lsp_references: 30_000,
+      lsp_reload: 60_000,
+      lsp_rename: 30_000,
+      lsp_rename_file: 30_000,
+      lsp_request: 30_000,
+      lsp_stat: 30_000,
+      lsp_symbols: 30_000,
+      lsp_type_definition: 30_000,
       mcp_reload: 60_000,
       mcp_tool_call: 120_000,
       shell: 120_000,
+      transfer: 600_000,
       ws_close: 10_000,
     }
     const actual: Record<string, number> = {}
     for (const entry of CONTRACTS) {
-      const timeout = entry.parameters.properties.timeout
+      const timeout = entry.parameters.properties.timeout_ms
       if (timeout?.type !== 'integer' || timeout.default === undefined) continue
       actual[entry.name] = timeout.default
-      expect(entry.parameters.required).not.toContain('timeout')
+      expect(entry.parameters.required).not.toContain('timeout_ms')
     }
     expect(actual).toEqual(expected)
     for (const name of ['mcp_reload', 'mcp_tool_call', 'shell', 'ws_close']) {
-      const timeout = schemaAt(contract(name), ['timeout'])
+      const timeout = schemaAt(contract(name), ['timeout_ms'])
       expect(timeout).toMatchObject({ minimum: 1, maximum: 2_147_478_647 })
     }
-    expect(contract('wait').parameters.properties.timeout).toMatchObject({
+    expect(contract('wait').parameters.properties.timeout_ms).toMatchObject({
       type: 'integer',
       minimum: 1,
       maximum: 600_000,
     })
-    expect(contract('wait').parameters.properties.timeout).not.toHaveProperty('default')
-    expect(contract('code_mode').parameters.properties.timeout).toMatchObject({
+    expect(contract('wait').parameters.properties.timeout_ms).not.toHaveProperty('default')
+    expect(contract('code_mode').parameters.properties.timeout_ms).toMatchObject({
       type: 'integer',
       minimum: 1,
       maximum: 2_147_478_647,
     })
-    expect(contract('code_mode').parameters.properties.timeout).not.toHaveProperty('default')
+    expect(contract('code_mode').parameters.properties.timeout_ms).not.toHaveProperty('default')
   })
 
   it('extracts target kinds and selector profiles without schema leakage', () => {

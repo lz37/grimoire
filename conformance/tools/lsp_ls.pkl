@@ -9,10 +9,14 @@ tool = new Tool.Tool {
   parameters {
     ["target"] = Tool.workspaceTarget
     ["selector"] = Tool.selector
-    ["timeout"] = (
-      Tool.boundedInteger("Request timeout in seconds, between 5 and 300; defaults to 30", 5, 300)
+    ["timeout_ms"] = (
+      Tool.boundedInteger(
+        "Request timeout in milliseconds; between 5000 and 300000; defaults to 30000",
+        5000,
+        300000,
+      )
     ) {
-      default = 30
+      default = 30000
     }
   }
 

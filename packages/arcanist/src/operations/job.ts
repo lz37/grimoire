@@ -4,10 +4,11 @@ import { CoreError } from '#arcanist/domain/errors'
 import { authorizeTarget, evaluateTarget } from '#arcanist/domain/permissions'
 import { selectTarget } from '#arcanist/domain/target'
 import { operationAccess } from '#arcanist/operations/access'
-import { optionalStrings, requiredString } from '#arcanist/operations/args'
+import { optionalString, optionalStrings, requiredString } from '#arcanist/operations/args'
 import { operationScope } from '#arcanist/operations/scope'
 import { textProduced } from '#arcanist/render/text'
 import { BudgetError } from '#arcanist/runtime/budget'
+import { controlId, stopJob } from '#arcanist/runtime/unseen-servant'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { readJobPage } from '#arcanist/selection/core'
 import { assertSelector } from '#arcanist/selection/schema'
@@ -19,6 +20,7 @@ import type { Permissions } from '#arcanist/domain/permissions'
 import type { Scope } from '#arcanist/domain/scope'
 import type { ResolvedTarget } from '#arcanist/domain/target'
 import type { Dispatch } from '#arcanist/runtime/dispatch'
+import type { ControllerJob } from '#arcanist/runtime/unseen-servant'
 import type { JobViewResult } from '#arcanist/sources/types'
 import type { Operation, OperationContext } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
@@ -52,7 +54,7 @@ interface JobTargetFailure {
 interface JobListRow {
   readonly target: string
   readonly node: string
-  readonly job: JobInfo
+  readonly job: JobInfo | ControllerJob
 }
 
 /**
@@ -106,7 +108,7 @@ function explicitTargets(targets: readonly string[], ctx: OperationContext): Job
       resolved,
     }
   })
-  return dedupeTargets(plans)
+  return plans
 }
 
 /** The nodes one allowed workspace rule names, when that rule authorizes it there. */
@@ -213,8 +215,7 @@ function failureOf(target: string, error: unknown): JobTargetFailure {
 function rowValue(row: JobListRow): Json {
   const job = row.job
   return {
-    target: row.target,
-    node: row.node,
+    ...(row.target ? { target: row.target, node: row.node } : {}),
     id: job.id,
     kind: job.kind,
     label: job.label,
@@ -225,7 +226,7 @@ function rowValue(row: JobListRow): Json {
     ...(job.finished_at === undefined ? {} : { finished_at: job.finished_at }),
     bytes: job.bytes,
     lines: job.lines,
-    ...(job.exit_code === undefined ? {} : { exit_code: job.exit_code }),
+    ...('exit_code' in job && job.exit_code !== undefined ? { exit_code: job.exit_code } : {}),
   }
 }
 
@@ -327,12 +328,51 @@ export const jobList: Operation = async (args, ctx) => {
     })
   }
   const planned = targets === undefined ? await visibleTargets(ctx) : explicitTargets(targets, ctx)
-  const plans = captureRoutes(planned, ctx)
+  const candidates = captureRoutes(planned, ctx)
+  const plans = targets === undefined ? candidates : dedupeTargets(candidates)
+  const rows: JobListRow[] = []
+  if (!ctx.bridge && ctx.controllerJobs) {
+    for (const { job, origins } of ctx.controllerJobs.visible.values()) {
+      if (
+        targets !== undefined &&
+        !origins.some((origin) =>
+          candidates.some(({ route, resolved }) => {
+            const bound = route?.origin
+            return (
+              bound &&
+              bound.nodeId === origin.nodeId &&
+              (resolved.kind === 'node' ||
+                (bound.target === origin.target && bound.registration === origin.registration))
+            )
+          }),
+        )
+      )
+        continue
+      // Empty cells are presentation only; the public reference has no target or node.
+      rows.push({
+        target: '',
+        node: '',
+        job:
+          targets === undefined
+            ? job
+            : {
+                id: job.id,
+                kind: job.kind,
+                status: job.status,
+                label: job.kind,
+                started_at: job.started_at,
+                finished_at: job.finished_at,
+                bytes: job.bytes,
+                lines: job.lines,
+              },
+      })
+    }
+  }
 
   // One node, however it was spelled or found: its own document is the answer.
   // A failed read still has to keep the target visible, so it falls through to
   // the merged document that renders the failure row.
-  if (plans.length === 1) {
+  if (plans.length === 1 && rows.length === 0) {
     const plan = plans[0]
     const input = { node: plan.node, target: plan.target, selector: selector ?? [] }
     let answer: JobViewResult
@@ -387,7 +427,6 @@ export const jobList: Operation = async (args, ctx) => {
     }),
   )
 
-  const rows: JobListRow[] = []
   const failures: JobTargetFailure[] = []
   for (const answer of answers) {
     if ('failure' in answer) {
@@ -410,8 +449,11 @@ export const jobList: Operation = async (args, ctx) => {
  * kill and is read with the issued `read` address, never the control ID.
  */
 export const jobKill: Operation = async (args, ctx) => {
+  const id = requiredString(args, 'id')
+  const reason = optionalString(args, 'reason')
+  if (controlId(id)) return stopJob(ctx.controllerJobs, id, reason)
   const scope = operationScope(ctx)
-  return ctx.job.kill({ node: scope.node, id: requiredString(args, 'id') })
+  return ctx.job.kill({ node: scope.node, id, ...(reason === undefined ? {} : { reason }) })
 }
 
 /** The P3 job adapters, keyed by the contract adapter names that select them. */

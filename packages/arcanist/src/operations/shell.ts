@@ -23,7 +23,7 @@ export const shellRun: Operation = async (args, ctx) => {
     shell: optionalString(args, 'shell'),
     runInBackground: optionalBoolean(args, 'run_in_background') ?? false,
     ...(optionalBoolean(args, 'fresh') === true ? { fresh: true } : {}),
-    timeoutMs: requiredNumber(args, 'timeout'),
+    timeoutMs: requiredNumber(args, 'timeout_ms'),
     ...(description === undefined ? {} : { description }),
   }
   return ctx.shell.run(scope, input)

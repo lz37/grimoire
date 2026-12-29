@@ -193,7 +193,10 @@ describe('durable delegation during host unload', () => {
     const startActivation = vi.fn(async () => {
       throw new Error('unloading must prevent startup')
     })
-    const { host, grimoire } = await serve({ storageDomain, subagents: { startActivation } })
+    const { host, grimoire } = await serve({
+      storageDomain,
+      subagents: { ...providers(), startActivation },
+    })
     await attached
     const parent = host.createAgent('parent')
     const tool = host.tool(parent.id, 'subagent')
@@ -213,7 +216,7 @@ describe('durable delegation during host unload', () => {
     hosts.pop()
 
     expect(whileWriting?.defaultTarget).toEqual(parseTarget('node:alpha'))
-    expect(failure).toMatchObject({ code: 'cancelled', data: { dispatched: false } })
+    expect(failure).toMatchObject({ code: 'cancelled', cause: { data: { dispatched: false } } })
     expect(startActivation).not.toHaveBeenCalled()
     expect([...records]).toEqual([['existing', existing]])
     expect(changes).toEqual([`put:${childId}`, `delete:${childId}`, 'close'])
@@ -228,6 +231,7 @@ describe('durable delegation during host unload', () => {
     const { host, grimoire } = await serve({
       storageDomain,
       subagents: {
+        ...providers(),
         async startActivation(spec: { childId: string }) {
           started.resolve(spec.childId)
           await release.promise
@@ -261,3 +265,20 @@ describe('durable delegation during host unload', () => {
     expect(changes).toEqual([`put:${childId}`, `delete:${childId}`, 'close'])
   })
 })
+
+function providers() {
+  const routes = new Map<string, object>()
+  return {
+    getProvider(name: string) {
+      if (!routes.has(name))
+        routes.set(name, {
+          name,
+          continuable: true,
+          inheritsParentContext: false,
+          capabilities: { agentOptions: true, agentPreset: true, depthLimit: true },
+        })
+      return routes.get(name)
+    },
+    resolveMaxDepth: () => undefined,
+  }
+}

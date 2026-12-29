@@ -3,10 +3,9 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "job_ls"
   description =
-    "List background jobs, including running jobs with no output. Omit targets to query all visible nodes, or filter by node/ws targets. Each row's target and id are for `wait` and `job_kill`; to read output, use `read` with {target: \"result\", path: \"<opaque-id>\", selector?} from the original receipt, not a target alias from this listing."
+    "List background jobs, including jobs without output. Copy a row's {target, id} or {id} into `wait` jobs or `job_kill`. To read output, use `read` with the separate result receipt from the tool or the completion notice, never the job id."
   adapter = "job.list"
   next_selectable = true
-
   parameters {
     ["targets"] =
       Tool.array(

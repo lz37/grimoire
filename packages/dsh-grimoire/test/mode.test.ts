@@ -18,12 +18,15 @@ function localTool(name: string): ToolDefinition {
 
 const localRead = localTool('read')
 const localBash = localTool('bash')
+const localCodeMode = localTool('code_mode')
+const localQuestion = localTool('ask_user_question')
 
 describe('grimoire mode', () => {
-  it('installs only for the configured preset and leaves standard local tools intact', async () => {
+  it('keeps disabled Code Mode hidden only in Grimoire, including from children', async () => {
     const host = await startPlugin({
       trusted: [],
-      tools: [localRead, localBash],
+      tools: [localRead, localBash, localCodeMode, localQuestion],
+      codeMode: { enabled: false },
       modePreset: 'grimoire',
     })
     try {
@@ -34,6 +37,7 @@ describe('grimoire mode', () => {
       expect(host.tool(standard.id, 'get_default_target')).toBeUndefined()
       expect(host.tool(standard.id, 'read')).toBe(localRead)
       expect(host.tool(standard.id, 'bash')).toBe(localBash)
+      expect(host.tool(standard.id, 'code_mode')).toBe(localCodeMode)
 
       const grimoire = host.createAgent('grimoire-1', { agentPreset: 'grimoire' })
       expect(host.tool(grimoire.id, 'node_ls')?.name).toBe('node_ls')
@@ -43,6 +47,16 @@ describe('grimoire mode', () => {
       expect(host.tool(grimoire.id, 'read')).toBeDefined()
       expect(host.tool(grimoire.id, 'read')).not.toBe(localRead)
       expect(host.tool(grimoire.id, 'bash')).toBeUndefined()
+      expect(host.tool(grimoire.id, 'code_mode')).toBeUndefined()
+      expect(host.tool(grimoire.id, 'shell')).toBeDefined()
+      expect(host.tool(grimoire.id, 'transfer')).toBeDefined()
+      expect(host.tool(grimoire.id, 'ask_user_question')).toBe(localQuestion)
+
+      const child = host.createAgent('child', { agentPreset: 'grimoire', origin: 'subagent' })
+      expect(host.tool(child.id, 'code_mode')).toBeUndefined()
+      expect(host.tool(child.id, 'shell')).toBeDefined()
+      expect(host.tool(child.id, 'transfer')).toBeDefined()
+      expect(host.tool(child.id, 'ask_user_question')).toBeUndefined()
     } finally {
       await host.close()
     }
@@ -51,7 +65,8 @@ describe('grimoire mode', () => {
   it('restores local tools when a live Agent leaves Grimoire and reinstalls on reentry', async () => {
     const host = await startPlugin({
       trusted: [],
-      tools: [localRead, localBash],
+      tools: [localRead, localBash, localCodeMode],
+      codeMode: { enabled: false },
       modePreset: 'grimoire',
     })
     try {
@@ -61,34 +76,41 @@ describe('grimoire mode', () => {
         name === 'agentPresets' ? { composedPreset: () => composed } : undefined
       expect(host.tool(agent.id, 'node_ls')).toBeDefined()
       expect(host.tool(agent.id, 'bash')).toBeUndefined()
+      expect(host.tool(agent.id, 'code_mode')).toBeUndefined()
 
       composed = 'standard'
       agent.emit('agent-preset/selected')
       expect(host.tool(agent.id, 'node_ls')).toBeUndefined()
       expect(host.tool(agent.id, 'read')).toBe(localRead)
       expect(host.tool(agent.id, 'bash')).toBe(localBash)
+      expect(host.tool(agent.id, 'code_mode')).toBe(localCodeMode)
 
       composed = 'grimoire'
       agent.emit('agent-preset/selected')
       expect(host.tool(agent.id, 'node_ls')).toBeDefined()
       expect(host.tool(agent.id, 'bash')).toBeUndefined()
+      expect(host.tool(agent.id, 'code_mode')).toBeUndefined()
     } finally {
       await host.close()
     }
   })
 
   it('projects standalone tools through a native root for the Agent lifetime', async () => {
-    const host = await startPlugin({ trusted: [], tools: [localRead, localBash] })
+    const host = await startPlugin({
+      trusted: [],
+      tools: [localRead, localBash],
+      codeMode: { enabled: false },
+    })
     let agent: FakeAgent
     try {
       agent = host.createAgent('standalone')
-      expect(agent.ctx.tools.get('code_mode')).toBeDefined()
+      expect(agent.ctx.tools.get('shell')).toBeDefined()
       expect(agent.ctx.tools.get('bash')).toBeUndefined()
     } finally {
       await host.close()
     }
     // The mode releases its remote tools, but the Agent still owns its root.
-    expect(agent.ctx.tools.get('code_mode')).toBeUndefined()
+    expect(agent.ctx.tools.get('shell')).toBeUndefined()
     expect(agent.ctx.tools.get('read')).toBe(localRead)
     expect(agent.ctx.tools.get('bash')).toBeUndefined()
   })

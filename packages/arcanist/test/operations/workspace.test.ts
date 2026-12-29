@@ -447,7 +447,7 @@ describe('flat workspace operations', () => {
     const status = vi.fn(async () => ok)
     const ctx = context({ kind: 'workspace', node: 'dev', workspace: 'proj' }, { close, status })
 
-    await expect(workspaceClose({ timeout: 1000 }, ctx)).resolves.toBe(ok)
+    await expect(workspaceClose({ timeout_ms: 1000 }, ctx)).resolves.toBe(ok)
     await expect(workspaceStatus({}, ctx)).resolves.toBe(ok)
     await expect(workspaceStatus({ selector: ['1-32'] }, ctx)).resolves.toBe(ok)
 
@@ -493,7 +493,7 @@ describe('flat workspace operations', () => {
     const ctx = { ...base, agentId: 'unknown' }
 
     await workspaceOpen({ path: '/work/project', name: 'proj' }, ctx)
-    await workspaceClose({ timeout: 250 }, ctx)
+    await workspaceClose({ timeout_ms: 250 }, ctx)
 
     expect(open).toHaveBeenCalledWith('dev', '/work/project', 'proj', { enforceUniqueName: true })
     expect(close).toHaveBeenCalledWith('dev', 'proj', {
@@ -509,7 +509,7 @@ describe('flat workspace operations', () => {
     const ctx = context({ kind: 'workspace', node: 'dev', workspace: 'proj' }, { close })
 
     const omitted = validateArguments(contract.parameters, {})
-    expect(omitted.timeout).toBe(10_000)
+    expect(omitted.timeout_ms).toBe(10_000)
     await workspaceClose(omitted, ctx)
     expect(close).toHaveBeenCalledWith('dev', 'proj', {
       timeoutMs: 10_000,
@@ -517,8 +517,8 @@ describe('flat workspace operations', () => {
       agent: 'agent',
     })
 
-    const explicit = validateArguments(contract.parameters, { timeout: 250 })
-    expect(explicit.timeout).toBe(250)
+    const explicit = validateArguments(contract.parameters, { timeout_ms: 250 })
+    expect(explicit.timeout_ms).toBe(250)
   })
 
   it('leaves an unvalidated omission to the contract boundary instead of inventing a budget', async () => {
@@ -526,7 +526,7 @@ describe('flat workspace operations', () => {
     const ctx = context({ kind: 'workspace', node: 'dev', workspace: 'proj' }, { close })
 
     await expect(workspaceClose({}, ctx)).rejects.toThrow(
-      'validated argument timeout is not a number',
+      'validated argument timeout_ms is not a number',
     )
     expect(close).not.toHaveBeenCalled()
   })
