@@ -6,6 +6,7 @@ import { asHarnessError } from '#dsh-grimoire/adapter/failure'
 import { renderOutcome, toCanonical } from '#dsh-grimoire/adapter/result'
 import { toDshParameters } from '#dsh-grimoire/adapter/schema'
 import { dispatchEvent } from '#dsh-grimoire/host/dispatch-events'
+import { captureHostToolContext } from '#dsh-grimoire/host/host-tools'
 
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
@@ -147,9 +148,10 @@ export function toDshTool(
       render: (_args, value) => renderOutcome(value as unknown as CanonicalOutcome),
     },
     async execute(args, exec) {
-      const call = toCallContext(exec, log)
-      const ctx = contextFor(call)
+      const captured = captureHostToolContext(exec)
       try {
+        const call = { ...toCallContext(exec, log), hostContext: captured.context }
+        const ctx = contextFor(call)
         const produced = await spec.execute(args, ctx)
         dispatchEvent('direct', spec.name, (args as { target?: unknown }).target, args, produced)
         const outcome = project(produced)
@@ -164,6 +166,8 @@ export function toDshTool(
         ) as unknown as JsonValue
       } catch (error) {
         throw asHarnessError(error)
+      } finally {
+        captured.close()
       }
     },
   })

@@ -84,6 +84,9 @@ export const encodeSigilFailureContent: SigilFailureContentEncoder = (details) =
  * be cleared from `tools/result` so skipped finalizers never retain their data.
  */
 export class SigilToolErrorBoundary {
+  readonly #originals = new WeakMap<ToolDefinition, ToolDefinition>()
+  readonly original = (tool: ToolDefinition): ToolDefinition | undefined =>
+    this.#originals.get(tool)
   readonly #pending = new Map<ToolExecutionToken, SigilFailureDetails>()
   readonly #encode: SigilFailureContentEncoder
 
@@ -103,7 +106,7 @@ export class SigilToolErrorBoundary {
 
   /** Wrap one definition with SDK error adaptation and failure content projection. */
   readonly adapt = (definition: ToolDefinition): ToolDefinition => {
-    return {
+    const wrapped: ToolDefinition = {
       ...definition,
       execute: async (args, exec) => {
         try {
@@ -144,5 +147,7 @@ export class SigilToolErrorBoundary {
         }
       },
     }
+    this.#originals.set(wrapped, definition)
+    return wrapped
   }
 }

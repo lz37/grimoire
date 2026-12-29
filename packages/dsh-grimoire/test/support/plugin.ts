@@ -88,13 +88,15 @@ export interface FakeAgentOptions {
 }
 
 /** One live fake agent: identity plus the scoped registry face. */
+type FakeAgentTools = AgentToolScope & { get(name: string): ToolDefinition | undefined }
+
 export interface FakeAgent {
   readonly id: string
   /** The lifecycle state the host would report; a notice must not change it. */
   readonly status: 'idle' | 'running'
   readonly session: Session
   readonly ctx: {
-    readonly tools: AgentToolScope & {
+    readonly tools: FakeAgentTools & {
       getRegistration(name: string): ToolDefinition | undefined
       setRoot(registry: ToolRegistry): () => void
     }
@@ -155,7 +157,7 @@ export class FakeToolRegistry {
   }
 
   /** Create the scoped registry face for one agent. */
-  scope(id: string): AgentToolScope {
+  scope(id: string): FakeAgentTools {
     return {
       get: (name) => this.visible(id).get(name),
       register: (definition) => {
