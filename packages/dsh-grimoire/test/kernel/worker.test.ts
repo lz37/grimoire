@@ -19,6 +19,7 @@ import type { Json, ProgramRequest } from 'arcanist'
 import type { WireMethods } from '#dsh-grimoire/kernel/frames'
 
 const workers: KernelWorker[] = []
+const linuxIt = it.skipIf(process.platform !== 'linux')
 
 function makeWorker(
   memoryBytes = 64 * 1024 * 1024,
@@ -126,7 +127,7 @@ return { text, ok: true }`,
     expect(handle).toBeGreaterThan(0)
     expect(reply).toEqual({ value: { text: 'hello', ok: true }, pending: 0, failed: 0 })
 
-    if (process.arch === 'x64') {
+    if (REQUIRE_GUEST_SECCOMP) {
       const launcher = childrenOf(process.pid).find(
         (row) => row.cmdline.includes('bwrap') && row.cmdline.includes(String(memory)),
       )
@@ -552,7 +553,7 @@ return 3`,
     })
   }, 15_000)
 
-  it('notifies onExit for an unexpected idle exit but never for explicit close', async () => {
+  linuxIt('notifies onExit for an unexpected idle exit but never for explicit close', async () => {
     const memory = 67_108_864 + 4321
     const onExit = vi.fn()
     const { worker } = makeWorker(memory, 4, onExit)
@@ -573,7 +574,7 @@ return 3`,
     expect(onExit).toHaveBeenCalledTimes(1)
   })
 
-  it('fails closed when bubblewrap is unavailable', async () => {
+  linuxIt('fails closed when bubblewrap is unavailable', async () => {
     const previous = process.env.PATH
     process.env.PATH = ''
     try {
@@ -595,51 +596,54 @@ return 3`,
     expect(probeKernel(64 * 1024 * 1024, 4)).toBeUndefined()
   })
 
-  it('probes and runs the actual local stdio-isolated executor without bubblewrap', async () => {
-    if (!supportsStdioIsolation()) throw new Error('stdio isolation tests require Linux x86_64')
-    const resolved = resolveKernelSettings({ backend: 'local', isolation: 'stdio' })
-    if (!resolved.ok) throw new Error(resolved.reason)
-    expect(probeKernel(64 * 1024 * 1024, 4, resolved.settings)).toBeUndefined()
-    const worker = new KernelWorker(64 * 1024 * 1024, 4, vi.fn(), undefined, undefined, {
-      settings: resolved.settings,
-    })
-    workers.push(worker)
-    const calls: ProgramRequest[] = []
-    const first = await worker.run(
-      `const kept = 41
+  linuxIt(
+    'probes and runs the actual local stdio-isolated executor without bubblewrap',
+    async () => {
+      if (!supportsStdioIsolation()) throw new Error('stdio isolation tests require Linux x86_64')
+      const resolved = resolveKernelSettings({ backend: 'local', isolation: 'stdio' })
+      if (!resolved.ok) throw new Error(resolved.reason)
+      expect(probeKernel(64 * 1024 * 1024, 4, resolved.settings)).toBeUndefined()
+      const worker = new KernelWorker(64 * 1024 * 1024, 4, vi.fn(), undefined, undefined, {
+        settings: resolved.settings,
+      })
+      workers.push(worker)
+      const calls: ProgramRequest[] = []
+      const first = await worker.run(
+        `const kept = 41
 const demo = target("ws:demo")
 const value = await demo.fs.readFile({ path: "README.md" })
 return { kept: kept + 1, value }`,
-      5000,
-      signal(),
-      async (request) => {
-        calls.push(request)
-        return 'stdio-ok'
-      },
-    )
-    expect(first).toEqual({
-      value: { kept: 42, value: 'stdio-ok' },
-      pending: 0,
-      failed: 0,
-    })
-    expect(calls[0]).toMatchObject({
-      target: 'ws:demo',
-      method: 'fs.readFile',
-      args: { path: 'README.md' },
-    })
-    const second = await worker.run('return kept', 5000, signal(), async () => null)
-    expect(second.value).toBe(41)
-    const children = childrenOf(process.pid)
-    expect(
-      children.some(
-        (row) =>
-          row.cmdline.includes('familiar-kernel') &&
-          row.cmdline.includes('--stdio-isolated') &&
-          row.cmdline.includes('--memory-bytes'),
-      ),
-    ).toBe(true)
-    expect(children.some((row) => row.cmdline.includes('bwrap'))).toBe(false)
-  })
+        5000,
+        signal(),
+        async (request) => {
+          calls.push(request)
+          return 'stdio-ok'
+        },
+      )
+      expect(first).toEqual({
+        value: { kept: 42, value: 'stdio-ok' },
+        pending: 0,
+        failed: 0,
+      })
+      expect(calls[0]).toMatchObject({
+        target: 'ws:demo',
+        method: 'fs.readFile',
+        args: { path: 'README.md' },
+      })
+      const second = await worker.run('return kept', 5000, signal(), async () => null)
+      expect(second.value).toBe(41)
+      const children = childrenOf(process.pid)
+      expect(
+        children.some(
+          (row) =>
+            row.cmdline.includes('familiar-kernel') &&
+            row.cmdline.includes('--stdio-isolated') &&
+            row.cmdline.includes('--memory-bytes'),
+        ),
+      ).toBe(true)
+      expect(children.some((row) => row.cmdline.includes('bwrap'))).toBe(false)
+    },
+  )
 
   it('rejects invalid kernel probe limits before launch', () => {
     expect(() => probeKernel(0, 4)).toThrow(RangeError)
@@ -648,7 +652,7 @@ return { kept: kept + 1, value }`,
     expect(() => probeKernel(64 * 1024 * 1024, 1.5)).toThrow(RangeError)
   })
 
-  it('returns the isolation reason when bubblewrap is unavailable to the probe', () => {
+  linuxIt('returns the isolation reason when bubblewrap is unavailable to the probe', () => {
     const previous = process.env.PATH
     process.env.PATH = ''
     try {
@@ -659,7 +663,7 @@ return { kept: kept + 1, value }`,
     }
   })
 
-  it('probes with only the shared init frame, an empty environment and EOF', () => {
+  linuxIt('probes with only the shared init frame, an empty environment and EOF', () => {
     const proof = REQUIRE_GUEST_SECCOMP
       ? `printf '%s\\n' '{"kind":"confined","policy":"linux-x86_64-v1"}'\n`
       : ''
@@ -690,7 +694,7 @@ ${proof}`,
     )
   })
 
-  if (process.arch === 'x64') {
+  if (REQUIRE_GUEST_SECCOMP) {
     it.each([
       { name: 'missing', output: '' },
       {
@@ -716,7 +720,7 @@ ${output}`,
     })
   }
 
-  it('rejects an unsuccessful probe exit with its diagnostic', () => {
+  linuxIt('rejects an unsuccessful probe exit with its diagnostic', () => {
     withFakeBwrap(
       `#!/bin/bash
 IFS= read -r init || exit 1
@@ -731,7 +735,7 @@ exit 1
     )
   })
 
-  it('reports concise bwrap namespace failures from the probe', () => {
+  linuxIt('reports concise bwrap namespace failures from the probe', () => {
     withFakeBwrap(
       `#!/bin/bash
 IFS= read -r init || exit 1
@@ -748,19 +752,23 @@ exit 1
     )
   })
 
-  it('bounds probe time and terminates a stalled kernel', () => {
-    withFakeBwrap(
-      `#!/bin/bash
+  linuxIt(
+    'bounds probe time and terminates a stalled kernel',
+    () => {
+      withFakeBwrap(
+        `#!/bin/bash
 IFS= read -r init || exit 1
 kill -STOP $$
 `,
-      () => {
-        expect(probeKernel(64 * 1024 * 1024, 4)).toMatch(/timed out/u)
-      },
-    )
-  }, 10_000)
+        () => {
+          expect(probeKernel(64 * 1024 * 1024, 4)).toMatch(/timed out/u)
+        },
+      )
+    },
+    10_000,
+  )
 
-  it('bounds probe stdout and rejects oversized output', () => {
+  linuxIt('bounds probe stdout and rejects oversized output', () => {
     const proof = REQUIRE_GUEST_SECCOMP
       ? `printf '%s\\n' '{"kind":"confined","policy":"linux-x86_64-v1"}'\n`
       : ''
@@ -777,7 +785,7 @@ ${proof}for ((i = 0; i < 100000; i++)); do printf x; done
     )
   })
 
-  if (process.arch === 'x64') {
+  if (REQUIRE_GUEST_SECCOMP) {
     it.each(['missing', 'unexpected'])(
       'refuses %s startup proof without sending source',
       async (proof) => {

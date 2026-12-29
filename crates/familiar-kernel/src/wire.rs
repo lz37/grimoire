@@ -60,11 +60,7 @@ pub(crate) enum Input {
 enum Kind {
   // An executor built without this policy must reject the new launch handshake.
   #[cfg_attr(
-    all(
-      target_os = "linux",
-      target_arch = "x86_64",
-      target_pointer_width = "64"
-    ),
+    all(target_arch = "x86_64", any(target_os = "linux", windows)),
     serde(rename = "confined_init")
   )]
   Init,
@@ -221,7 +217,16 @@ impl Reader {
         frame: Vec::new(),
       })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+      use std::os::windows::io::AsHandle;
+      let stream = File::from(io::stdin().as_handle().try_clone_to_owned()?);
+      Ok(Self {
+        stream: BufReader::new(stream),
+        frame: Vec::new(),
+      })
+    }
+    #[cfg(not(any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
     Err(io::Error::from(io::ErrorKind::Unsupported))
   }
 
@@ -233,19 +238,22 @@ impl Reader {
           return Err(io::ErrorKind::TimedOut.into());
         }
         if self.stream.buffer().is_empty() {
+          #[cfg(not(all(windows, target_arch = "x86_64")))]
           wait_stdin(deadline)?;
+          #[cfg(all(windows, target_arch = "x86_64"))]
+          if !crate::appcontainer::wait_input(self.stream.get_ref(), deadline)? {
+            return self.end();
+          }
         }
       }
       let bytes = match self.stream.fill_buf() {
         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        Err(error) if crate::appcontainer::pipe_closed(&error) => return self.end(),
         other => other?,
       };
       if bytes.is_empty() {
-        return if self.frame.is_empty() {
-          Ok(None)
-        } else {
-          Err(invalid("unterminated NDJSON frame"))
-        };
+        return self.end();
       }
       let newline = bytes.iter().position(|&byte| byte == b'\n');
       let take = newline.unwrap_or(bytes.len());
@@ -264,6 +272,14 @@ impl Reader {
       }
       self.frame.extend_from_slice(&bytes[..take]);
       self.stream.consume(take);
+    }
+  }
+
+  fn end(&self) -> io::Result<Option<Input>> {
+    if self.frame.is_empty() {
+      Ok(None)
+    } else {
+      Err(invalid("unterminated NDJSON frame"))
     }
   }
 }
@@ -307,6 +323,7 @@ fn decode(bytes: &[u8]) -> io::Result<Input> {
   })
 }
 
+#[cfg(not(all(windows, target_arch = "x86_64")))]
 fn wait_stdin(deadline: Instant) -> io::Result<()> {
   #[cfg(target_os = "linux")]
   {

@@ -1,5 +1,13 @@
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -7,7 +15,7 @@ import { pathToFileURL } from 'node:url'
 
 import { describe, expect, it } from 'vitest'
 
-import { resolveKernelSettings } from '#dsh-grimoire/kernel/config'
+import { DEFAULT_KERNEL_SETTINGS, resolveKernelSettings } from '#dsh-grimoire/kernel/config'
 import { createKernelIdentity } from '#dsh-grimoire/kernel/instance'
 import {
   bwrapArguments,
@@ -45,7 +53,7 @@ function roBinds(
   return binds
 }
 
-describe('Kernel isolation platform', () => {
+describe.skipIf(process.platform !== 'linux')('Kernel isolation platform', () => {
   it('builds a fail-closed bubblewrap argument list with only the kernel and its libraries', () => {
     const memoryBytes = 64 * 1024 * 1024
     const { command, args } = resolved(memoryBytes)
@@ -159,16 +167,27 @@ describe('Kernel isolation platform', () => {
     }
   })
 
-  it('resolves the packaged lib/kernel copy when running a built package', () => {
+  it('uses the packaged kernel without falling back to a development build', () => {
     const source = kernelBinaryCandidates(import.meta.url)[1]
     if (source === undefined) throw new Error('expected the cargo debug candidate')
     statSync(source)
     const packaged = mkdtempSync(path.join(tmpdir(), 'grimoire-kernel-packaged-'))
     try {
-      const binary = path.join(packaged, 'familiar-kernel')
+      const development = path.join(packaged, 'target', 'debug')
+      mkdirSync(development, { recursive: true })
+      symlinkSync(source, path.join(development, 'familiar-kernel'))
+      const installed = path.join(packaged, 'node_modules', 'dsh-grimoire', 'lib', 'kernel')
+      mkdirSync(installed, { recursive: true })
+      const binary = path.join(installed, 'familiar-kernel')
+      const moduleUrl = pathToFileURL(path.join(installed, 'worker.js')).href
+      const memoryBytes = 32 * 1024 * 1024
+      expect(resolveIsolation(memoryBytes, moduleUrl)).toMatchObject({
+        ok: false,
+        reason: expect.stringContaining(binary),
+      })
+
       symlinkSync(source, binary)
-      const moduleUrl = pathToFileURL(path.join(packaged, 'worker.js')).href
-      const { args } = resolved(32 * 1024 * 1024, moduleUrl)
+      const { args } = resolved(memoryBytes, moduleUrl)
       const kernel = roBinds(args).find((bind) => bind.destination === '/kernel')
       expect(kernel?.source).toBe(realpathSync(source))
     } finally {
@@ -264,3 +283,63 @@ describe('Kernel isolation platform', () => {
     expect(kubernetesLaunch.reason).toMatch(/kubectl CLI/u)
   })
 })
+
+it.skipIf(process.platform !== 'win32' || process.arch !== 'x64')(
+  'selects the installed AppContainer binary without falling back to the workspace or PATH',
+  () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'grimoire-kernel-windows-'))
+    const previousTargetDir = process.env.CARGO_TARGET_DIR
+    try {
+      process.env.CARGO_TARGET_DIR = 'cargo output'
+      const target = path.join(root, 'cargo output', 'debug')
+      const packageRoot = path.join(root, 'packages', 'dsh-grimoire')
+      const installed = path.join(packageRoot, 'lib', 'kernel')
+      const sourceModule = path.join(packageRoot, 'src', 'kernel', 'platform.ts')
+      const installedModuleUrl = pathToFileURL(path.join(installed, 'platform.js')).href
+      const sourceBinary = path.join(target, 'familiar-kernel.exe')
+      const installedBinary = path.join(installed, 'familiar-kernel.exe')
+      const identity = createKernelIdentity({ owner: 'agent', generation: 1 })
+      const memory = 64 * 1024 * 1024
+      mkdirSync(target, { recursive: true })
+      writeFileSync(sourceBinary, '')
+      mkdirSync(installed, { recursive: true })
+
+      expect(
+        resolveKernelLaunch(DEFAULT_KERNEL_SETTINGS, identity, memory, installedModuleUrl, target),
+      ).toMatchObject({ ok: false, reason: expect.stringContaining(installedBinary) })
+      expect(
+        resolveKernelLaunch(
+          DEFAULT_KERNEL_SETTINGS,
+          identity,
+          memory,
+          pathToFileURL(sourceModule).href,
+          '',
+        ),
+      ).toMatchObject({ ok: true, launch: { command: sourceBinary } })
+
+      writeFileSync(installedBinary, '')
+      expect(
+        resolveKernelLaunch(DEFAULT_KERNEL_SETTINGS, identity, memory, installedModuleUrl, ''),
+      ).toMatchObject({
+        ok: true,
+        launch: {
+          command: installedBinary,
+          args: ['--appcontainer', '--memory-bytes', String(memory)],
+          isolation: 'appcontainer',
+        },
+      })
+      const stdio = resolveKernelSettings({ isolation: 'stdio' })
+      if (!stdio.ok) throw new Error(stdio.reason)
+      expect(resolveKernelLaunch(stdio.settings, identity, memory, installedModuleUrl, '')).toEqual(
+        {
+          ok: false,
+          reason: 'Code Mode stdio isolation requires Linux x86_64 (host is win32-x64)',
+        },
+      )
+    } finally {
+      if (previousTargetDir === undefined) delete process.env.CARGO_TARGET_DIR
+      else process.env.CARGO_TARGET_DIR = previousTargetDir
+      rmSync(root, { recursive: true, force: true })
+    }
+  },
+)

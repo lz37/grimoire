@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { chmod, copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -82,16 +82,22 @@ await build({
   },
 })
 
-/**
- * On Linux the package ships the trusted executor built from the workspace.
- * The binary is copied beside the compiled worker so a deployed package finds
- * it without an environment override; a source checkout still uses the cargo
- * debug path directly.
- */
-if (!CLIENT_ONLY && process.platform === 'linux') {
+/** Ship the trusted native executor beside the compiled worker. */
+if (
+  !CLIENT_ONLY &&
+  (process.platform === 'linux' || (process.platform === 'win32' && process.arch === 'x64'))
+) {
+  const windows = process.platform === 'win32'
   const repository = path.resolve(PACKAGE_ROOT, '..', '..')
   const supplied = process.env.GRIMOIRE_BUILD_KERNEL
-  if (supplied !== undefined && !path.isAbsolute(supplied)) {
+  const portable = !windows && process.env.GRIMOIRE_BUILD_KERNEL_PORTABLE === '1'
+  if (portable && supplied === undefined) {
+    throw new Error('GRIMOIRE_BUILD_KERNEL_PORTABLE requires GRIMOIRE_BUILD_KERNEL')
+  }
+  if (
+    supplied !== undefined &&
+    (!path.isAbsolute(supplied) || (windows && path.parse(supplied).root.length === 1))
+  ) {
     throw new Error('GRIMOIRE_BUILD_KERNEL must be an absolute executable path')
   }
   if (supplied === undefined) {
@@ -105,14 +111,25 @@ if (!CLIENT_ONLY && process.platform === 'linux') {
       throw new Error(`cargo build --locked -p familiar-kernel failed with status ${built.status}`)
     }
   }
-  const source = supplied ?? path.join(repository, 'target', 'debug', 'familiar-kernel')
-  const destination = path.join(PACKAGE_ROOT, 'lib', 'kernel', 'familiar-kernel')
-  // Platform helpers use package imports that resolve to buildHost's output.
-  const { inspectLibraries } = await import('#dsh-grimoire/kernel/platform')
-  const libraries = inspectLibraries(source, process.env.PATH ?? '')
-  if (!libraries.ok) throw new Error(libraries.reason)
+  const name = windows ? 'familiar-kernel.exe' : 'familiar-kernel'
+  const targetDir = (windows ? process.env.CARGO_TARGET_DIR : undefined) ?? 'target'
+  const source = supplied ?? path.resolve(repository, targetDir, 'debug', name)
+  const destination = path.join(PACKAGE_ROOT, 'lib', 'kernel', name)
+  let libraries: readonly string[] | undefined
+  if (!windows && !portable) {
+    // This package import resolves to lib, which exists only after buildHost.
+    const { inspectLibraries } = await import('#dsh-grimoire/kernel/platform')
+    const result = inspectLibraries(source, process.env.PATH ?? '')
+    if (!result.ok) throw new Error(result.reason)
+    libraries = result.libraries
+  }
   await mkdir(path.dirname(destination), { recursive: true })
   await copyFile(source, destination)
-  await chmod(destination, 0o755)
-  await writeFile(`${destination}.libs`, `${JSON.stringify(libraries.libraries)}\n`)
+  if (!windows) await chmod(destination, 0o755)
+  if (portable) {
+    // The installed kernel resolves libraries on the destination machine.
+    await rm(`${destination}.libs`, { force: true })
+  } else if (libraries !== undefined) {
+    await writeFile(`${destination}.libs`, `${JSON.stringify(libraries)}\n`)
+  }
 }

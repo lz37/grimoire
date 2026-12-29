@@ -11,11 +11,10 @@
  * normalized, because a normalized `..` is exactly the escape this boundary
  * exists to stop.
  *
- * The directory is created `0700` and every file it creates is `0600`: results are
- * the model's own output and belong to the deployment that produced them. Handles
- * are numbers into a registry this module owns, never file descriptors, so the
- * core cannot name an fd it did not receive — and `close` drops them all without
- * deleting a single file, which is what makes a dispose different from a sweep.
+ * The directory is `0700` and files are created `0600` on POSIX. On Windows,
+ * permissions come from the directory's ACL. Handles are numbers into the
+ * bridge's registry, never file descriptors, so the core cannot name an fd it
+ * did not receive. Closing the bridge releases handles without deleting files.
  */
 import { randomBytes } from 'node:crypto'
 import {
@@ -25,23 +24,35 @@ import {
   fchmodSync,
   fstatSync,
   fsyncSync,
+  ftruncateSync,
+  lstatSync,
+  lutimesSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readSync,
   renameSync,
-  statSync,
   unlinkSync,
-  utimesSync,
   writeSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
+import {
+  createResultFile,
+  openResultFile,
+  RESULT_FILE_MODE,
+  resultFileIfPresent,
+  statResultFile,
+  WINDOWS,
+} from '#dsh-grimoire/result/files'
+
 import type { ResultHostBridge, ScannedEntry } from '#dsh-grimoire/result/core'
+
+const WINDOWS_DEVICE =
+  /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9\u00b9\u00b2\u00b3]) *(?:\.|$)/iu
 
 /** The root every key lives in, and the platform inputs the core may not read. */
 export interface ResultBridgeOptions {
-  /** The dedicated directory this namespace owns; created `0700` when absent. */
+  /** The dedicated directory this namespace owns; `0700` on POSIX, inherited ACL on creation on Windows. */
   readonly root: string
   /** Milliseconds since the Unix epoch, for a file's idle clock. */
   readonly nowMs: () => number
@@ -112,6 +123,7 @@ function errnoOf(error: unknown): string | undefined {
  * absolute path, and nothing downstream needs to learn where the namespace lives.
  */
 function refusedWhat(what: string, key: string, error: unknown): FileRefusal {
+  if (error instanceof FileRefusal) return error
   switch (errnoOf(error)) {
     case 'ENOENT':
       return new FileRefusal('not_found', `cannot ${what} ${key}: the result file does not exist`)
@@ -136,25 +148,29 @@ function refusedWhat(what: string, key: string, error: unknown): FileRefusal {
 /**
  * The one directory this namespace owns, and the port the core writes through.
  *
- * Opening it is the only moment the root is inspected: it is created when absent,
- * chmod'd `0700` when it is not, and refused when it is not a directory. A host
- * that configures the same root twice is not an error — the second process is the
- * restart the epoch exists for.
+ * Opening it creates the directory when absent and tightens its mode on POSIX.
+ * Storage operations refuse a root that has been replaced with a link. A host
+ * can reopen the same directory after a restart; the epoch lives on disk.
  *
  * @param options - the root, the injected clock, and the warning sink.
  * @returns the bridge, plus `close`/`handles` for the provider's lifecycle.
  */
 export function createResultFileBridge(options: ResultBridgeOptions): ResultFileBridge {
   const root = resolve(options.root)
-  try {
-    mkdirSync(root, { recursive: true, mode: 0o700 })
-    const stats = statSync(root)
+  const requireRoot = () => {
+    const stats = lstatSync(root)
     if (!stats.isDirectory()) {
-      throw new FileRefusal('invalid_input', `the result root is not a directory: ${root}`)
+      throw new FileRefusal('invalid_input', 'the result root is not a real directory')
     }
-    if ((stats.mode & 0o777) !== 0o700) chmodSync(root, 0o700)
+    return stats
+  }
+  try {
+    if (lstatSync(root, { throwIfNoEntry: false }) === undefined) {
+      mkdirSync(root, { recursive: true, mode: 0o700 })
+    }
+    const stats = requireRoot()
+    if (!WINDOWS && (stats.mode & 0o777) !== 0o700) chmodSync(root, 0o700)
   } catch (error) {
-    if (error instanceof FileRefusal) throw error
     throw refusedWhat('use', root, error)
   }
 
@@ -168,6 +184,12 @@ export function createResultFileBridge(options: ResultBridgeOptions): ResultFile
     }
     if (key.includes('/') || key.includes('\\') || key.includes('\0')) {
       throw new FileRefusal('invalid_input', `not a flat result key: ${JSON.stringify(key)}`)
+    }
+    if (
+      WINDOWS &&
+      (key.includes(':') || key.endsWith('.') || key.endsWith(' ') || WINDOWS_DEVICE.test(key))
+    ) {
+      throw new FileRefusal('invalid_input', `not a Windows result key: ${JSON.stringify(key)}`)
     }
     // The syntactic check above is the decision; this is the assertion that it
     // still holds after a platform path rule this module did not anticipate.
@@ -213,6 +235,7 @@ export function createResultFileBridge(options: ResultBridgeOptions): ResultFile
   /** Every name in the namespace, as the platform listed it. */
   const keysInRoot = (): string[] => {
     try {
+      requireRoot()
       return readdirSync(root)
     } catch (error) {
       throw refusedWhat('scan', root, error)
@@ -227,11 +250,10 @@ export function createResultFileBridge(options: ResultBridgeOptions): ResultFile
    */
   const entryOf = (key: string): ScannedEntry | undefined => {
     try {
-      const stats = statSync(join(root, key))
-      if (!stats.isFile()) return undefined
+      const stats = lstatSync(join(root, key), { throwIfNoEntry: false })
+      if (!stats?.isFile() || stats.nlink !== 1) return undefined
       return { key, bytes: stats.size, modifiedMs: Math.trunc(stats.mtimeMs) }
     } catch (error) {
-      if (errnoOf(error) === 'ENOENT') return undefined
       throw refusedWhat('scan', key, error)
     }
   }
@@ -245,49 +267,49 @@ export function createResultFileBridge(options: ResultBridgeOptions): ResultFile
   const openRegistered = (what: string, key: string, open: (path: string) => OpenFile): number => {
     const path = pathOf(key)
     try {
+      requireRoot()
       return register(open(path))
     } catch (error) {
       throw refusedWhat(what, key, error)
     }
   }
 
+  const prepareWrite = (fd: number, truncate = false): AppendFile => {
+    try {
+      if (!WINDOWS) fchmodSync(fd, RESULT_FILE_MODE)
+      if (truncate) ftruncateSync(fd)
+      return { kind: 'append', fd }
+    } catch (error) {
+      closeSync(fd)
+      throw error
+    }
+  }
+
   return {
     storage: {
       create(key) {
-        return openRegistered('create', key, (path) => {
-          const fd = openSync(
-            path,
-            constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_APPEND,
-            0o600,
-          )
-          // The creation mode is masked by the umask and never widened by it, but a
-          // file this adapter creates is the one place its own permission is
-          // promised: setting it on the descriptor covers both flags at once.
-          fchmodSync(fd, 0o600)
-          return { kind: 'append', fd }
-        })
+        return openRegistered('create', key, (path) =>
+          prepareWrite(createResultFile(path, constants.O_WRONLY | constants.O_APPEND)),
+        )
       },
       replace(key) {
         return openRegistered('replace', key, (path) => {
-          const fd = openSync(
-            path,
-            constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC,
-            0o600,
-          )
-          fchmodSync(fd, 0o600)
-          return { kind: 'append', fd }
+          const existing = resultFileIfPresent(path)
+          if (existing === undefined) return prepareWrite(createResultFile(path))
+          // O_TRUNC would modify a raced link target before the handle is verified.
+          return prepareWrite(openResultFile(path, constants.O_WRONLY, existing), true)
         })
       },
       append(key) {
         return openRegistered('append to', key, (path) => ({
           kind: 'append',
-          fd: openSync(path, constants.O_WRONLY | constants.O_APPEND),
+          fd: openResultFile(path, constants.O_WRONLY | constants.O_APPEND),
         }))
       },
       open(key) {
         return openRegistered('open', key, (path) => ({
           kind: 'source',
-          fd: openSync(path, constants.O_RDONLY),
+          fd: openResultFile(path, constants.O_RDONLY),
           position: 0,
           scratch: Buffer.allocUnsafe(0),
         }))
@@ -295,13 +317,9 @@ export function createResultFileBridge(options: ResultBridgeOptions): ResultFile
       len(key) {
         const path = pathOf(key)
         try {
-          const stats = statSync(path)
-          if (!stats.isFile()) {
-            throw new FileRefusal('invalid_input', `not a result file: ${key}`)
-          }
-          return stats.size
+          requireRoot()
+          return Number(statResultFile(path).size)
         } catch (error) {
-          if (error instanceof FileRefusal) throw error
           throw refusedWhat('measure', key, error)
         }
       },
@@ -309,6 +327,9 @@ export function createResultFileBridge(options: ResultBridgeOptions): ResultFile
         const source = pathOf(from)
         const target = pathOf(to)
         try {
+          requireRoot()
+          statResultFile(source)
+          resultFileIfPresent(target)
           renameSync(source, target)
         } catch (error) {
           throw refusedWhat('rename', from, error)
@@ -319,6 +340,8 @@ export function createResultFileBridge(options: ResultBridgeOptions): ResultFile
         // own code instead of being re-spelled as a filesystem failure.
         const path = pathOf(key)
         try {
+          requireRoot()
+          statResultFile(path)
           unlinkSync(path)
         } catch (error) {
           throw refusedWhat('remove', key, error)
@@ -328,7 +351,9 @@ export function createResultFileBridge(options: ResultBridgeOptions): ResultFile
         const path = pathOf(key)
         const now = options.nowMs() / 1000
         try {
-          utimesSync(path, now, now)
+          requireRoot()
+          statResultFile(path)
+          lutimesSync(path, now, now)
         } catch (error) {
           throw refusedWhat('touch', key, error)
         }

@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { connectFakeNode, keypair, waitFor } from 'sigil/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -8,6 +12,12 @@ import type { Json } from 'arcanist'
 import type { FakeNode } from 'sigil/testing'
 
 import type { PluginHost, PluginHostOptions, ToolResult } from '../support/plugin.js'
+
+// Windows boots a fresh AppContainer kernel in ~2.5s per agent in the VM.
+const windows = process.platform === 'win32'
+const nativeTimeout = windows ? 30_000 : 5_000
+const heavyTimeout = windows ? 30_000 : 15_000
+const kernelWait = windows ? 10_000 : 2_000
 
 let host: PluginHost
 let node: FakeNode | undefined
@@ -26,7 +36,7 @@ afterEach(async () => {
   node?.close()
   node = undefined
   await host?.close()
-})
+}, nativeTimeout)
 
 async function invoke(
   agent: string,
@@ -99,16 +109,19 @@ function answer(which: FakeNode, index: number) {
 
 // The plugin, Arcanist, wire, isolated executable, compiler, and storage are real.
 // Only the remote RPC clock is controlled, to fix admission and settlement order.
-describe('Code Mode through the installed agent tool', () => {
+describe('Code Mode through the installed agent tool', { timeout: nativeTimeout }, () => {
   it('still refuses a new worker if isolation disappears after required startup', async () => {
     await setup({ enabled: true })
+    const missing = mkdtempSync(join(tmpdir(), 'grimoire-kernel-missing-'))
     vi.stubEnv('PATH', '')
+    if (process.platform === 'win32') vi.stubEnv('CARGO_TARGET_DIR', missing)
     try {
       const reply = await run('return 42')
       expect(reply.isError).toBe(true)
       expect(reply.value).toMatchObject({ code: 'code_mode_unavailable' })
     } finally {
       vi.unstubAllEnvs()
+      rmSync(missing, { recursive: true, force: true })
     }
   })
 
@@ -133,35 +146,39 @@ describe('Code Mode through the installed agent tool', () => {
     expect(opaque.execution).toBeUndefined()
   })
 
-  it('counts over 256 actual effects both within one script and across cells without replay', async () => {
-    const keys = await setup()
-    const peer: FakeNode = (node = connectFakeNode({
-      url: host.url,
-      keys,
-      answer: () => answer(peer, peer.requests.length - 1),
-    }))
-    await peer.welcome
-    expect(
-      (
-        await run(
-          `let n = 0; for(let i=0;i<257;i++){n = Number((await ${shell}).stdout)}; return n`,
-        )
-      ).value,
-    ).toBe(257)
-    for (let i = 0; i < 257; ++i) {
-      // oxlint-disable-next-line no-await-in-loop -- each cell observes the state advanced by the previous one
-      const result = await run(`n += 1; return [n,(await ${shell}).stdout]`)
-      expect(result.value).toEqual([i + 258, String(i + 258)])
-    }
-    expect(peer.requests).toHaveLength(514)
-  }, 15_000)
+  it(
+    'counts over 256 actual effects both within one script and across cells without replay',
+    async () => {
+      const keys = await setup()
+      const peer: FakeNode = (node = connectFakeNode({
+        url: host.url,
+        keys,
+        answer: () => answer(peer, peer.requests.length - 1),
+      }))
+      await peer.welcome
+      expect(
+        (
+          await run(
+            `let n = 0; for(let i=0;i<257;i++){n = Number((await ${shell}).stdout)}; return n`,
+          )
+        ).value,
+      ).toBe(257)
+      for (let i = 0; i < 257; ++i) {
+        // oxlint-disable-next-line no-await-in-loop -- each cell observes the state advanced by the previous one
+        const result = await run(`n += 1; return [n,(await ${shell}).stdout]`)
+        expect(result.value).toEqual([i + 258, String(i + 258)])
+      }
+      expect(peer.requests).toHaveLength(514)
+    },
+    heavyTimeout,
+  )
 
   it('drains outstanding calls before the next cell, expires queued work, and isolates independent agents', async () => {
     const keys = await setup({ totalMiB: 512, concurrency: 2 })
     const peer = (node = connectFakeNode({ url: host.url, keys, answer: () => {} }))
     await peer.welcome
     const first = run(`let phase = 1; ${shell}.then(() => {phase = 9}); return 'first'`)
-    await waitFor(() => peer.requests.length === 1)
+    await waitFor(() => peer.requests.length === 1, kernelWait)
     const expired = run(`phase = -1; await ${shell}`, 'a', { timeout_ms: 15 })
     const next = run('return ++phase')
     expect((await run('return 123', 'b')).value).toBe(123)
@@ -177,7 +194,7 @@ describe('Code Mode through the installed agent tool', () => {
     const peer = (node = connectFakeNode({ url: host.url, keys, answer: () => {} }))
     await peer.welcome
     const result = run(`for (let i = 0; i < 5; ++i) ${shell}; return 'sent'`)
-    await waitFor(() => peer.requests.length === 4)
+    await waitFor(() => peer.requests.length === 4, kernelWait)
     for (let i = 0; i < 4; ++i) answer(peer, i)
     expect((await result).content[0].text).toContain('1 queued calls not started')
     expect(peer.requests.map((request) => request.method)).toEqual(Array(4).fill('shell.run'))
@@ -196,7 +213,7 @@ describe('Code Mode through the installed agent tool', () => {
     const tail = await invoke('a', 'read', { target: 'result', path, selector: ['-1'] })
     expect(tail.content[0].text).toContain('drain-tail')
     expect(peer.requests).toHaveLength(1)
-    await waitFor(() => peer.cancels.length === 1)
+    await waitFor(() => peer.cancels.length === 1, kernelWait)
   })
 
   it('keeps cleanup deadlines on the originating cell rather than charging the following one', async () => {
@@ -218,7 +235,7 @@ describe('Code Mode through the installed agent tool', () => {
     await peer.welcome
     const controller = new AbortController()
     const first = run(`await ${shell}`, 'a', {}, controller.signal)
-    await waitFor(() => peer.requests.length === 1)
+    await waitFor(() => peer.requests.length === 1, kernelWait)
     const queued = run(`await ${shell}`)
     expect((await run('return 1', 'b')).value).toMatchObject({
       code: 'overloaded',
@@ -227,7 +244,7 @@ describe('Code Mode through the installed agent tool', () => {
     controller.abort()
     expect((await first).value).toMatchObject({ code: 'cancelled' })
     expect((await queued).value).toMatchObject({ code: 'code_mode_state_lost', dispatched: false })
-    await waitFor(() => peer.cancels.length === 1)
+    await waitFor(() => peer.cancels.length === 1, kernelWait)
     expect(peer.requests).toHaveLength(1)
   })
 
@@ -440,17 +457,21 @@ describe('Code Mode through the installed agent tool', () => {
     expect(await step('a')).toHaveLength(1)
     expect((await run('return typeof old')).value).toBe('undefined')
   })
-  it('publishes a return larger than the IPC frame without losing its last line', async () => {
-    await setup()
-    const result = await run(`return ('a'.repeat(1023)+'\\n').repeat(16385)+'stream-terminal'`)
-    expect(result.isError, JSON.stringify(result.value)).toBe(false)
-    const path = result.execution!.stored!.path
-    expect(result.execution!.facts?.bytes_seen).toBeGreaterThan(16 * 1024 * 1024)
-    expect(result.content[0].text).toContain(path)
-    const tail = await invoke('a', 'read', { target: 'result', path, selector: ['-1'] })
-    expect(tail.content[0].text).toContain('stream-terminal')
-    expect((await run('return 42')).value).toBe(42)
-  }, 15000)
+  it(
+    'publishes a return larger than the IPC frame without losing its last line',
+    async () => {
+      await setup()
+      const result = await run(`return ('a'.repeat(1023)+'\\n').repeat(16385)+'stream-terminal'`)
+      expect(result.isError, JSON.stringify(result.value)).toBe(false)
+      const path = result.execution!.stored!.path
+      expect(result.execution!.facts?.bytes_seen).toBeGreaterThan(16 * 1024 * 1024)
+      expect(result.content[0].text).toContain(path)
+      const tail = await invoke('a', 'read', { target: 'result', path, selector: ['-1'] })
+      expect(tail.content[0].text).toContain('stream-terminal')
+      expect((await run('return 42')).value).toBe(42)
+    },
+    heavyTimeout,
+  )
 
   it('retains an oversized exception without creating a second small-output record', async () => {
     await setup()

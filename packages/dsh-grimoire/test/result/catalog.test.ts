@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
-  mkdirSync,
+  linkSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -83,7 +83,7 @@ afterEach(() => {
 })
 
 describe('the durable result index', () => {
-  it('creates catalog 0700 and keeps Agent and metadata names out of file paths', () => {
+  it('creates the catalog and keeps Agent and metadata names out of file paths', () => {
     const root = join(fresh(), 'results')
     const index = openResultIndex(root)
     const agentId = 'agent/../with sensitive name'
@@ -91,7 +91,7 @@ describe('the durable result index', () => {
     index.save(agentId, [saved])
 
     const catalog = join(root, 'catalog')
-    expect(statSync(catalog).mode & 0o777).toBe(0o700)
+    if (process.platform !== 'win32') expect(statSync(catalog).mode & 0o777).toBe(0o700)
     const names = readdirSync(catalog)
     expect(names).toHaveLength(1)
     expect(names[0]).toMatch(/^[0-9a-f]{64}\.json$/u)
@@ -101,10 +101,12 @@ describe('the durable result index', () => {
     expect(names[0]).not.toContain(saved.root ?? '')
     expect(names[0]).not.toContain(saved.localId)
     expect(names[0]).not.toContain(saved.path)
-    expect(statSync(join(catalog, names[0] ?? '')).mode & 0o777).toBe(0o600)
+    if (process.platform !== 'win32') {
+      expect(statSync(join(catalog, names[0] ?? '')).mode & 0o777).toBe(0o600)
+    }
   })
 
-  it('persists entries across restart and scopes each Agent separately', () => {
+  it('persists an updated snapshot across restart and scopes each Agent separately', () => {
     const root = join(fresh(), 'results')
     const first = entry()
     const second = entry({
@@ -123,8 +125,10 @@ describe('the durable result index', () => {
     const other = entry({ path: 'c'.repeat(32), source: '["node","shell","n-1"]', target: 'node' })
 
     const index = openResultIndex(root)
-    index.save('agent-a', [first, second])
+    index.save('agent-a', [first])
     index.save('agent-b', [other])
+    expect(index.load('agent-a')).toEqual([first])
+    index.save('agent-a', [first, second])
 
     const restarted = openResultIndex(root)
     expect(restarted.load('agent-a')).toEqual([first, second])
@@ -206,35 +210,48 @@ describe('the durable result index', () => {
     expect(errorOf(() => index.load('agent-bad')).message).toContain('duplicate')
   })
 
-  it('refuses symlinked directories and files instead of following them', () => {
+  it.each(['root', 'catalog'])('refuses a linked %s on open and during use', (part) => {
     const base = fresh()
-    const real = join(base, 'real')
-    mkdirSync(real, { mode: 0o700 })
-    const linked = join(base, 'linked')
-    symlinkSync(real, linked)
-    expect(() => openResultIndex(linked)).toThrow()
-
-    const root = join(base, 'root')
-    const outside = join(base, 'outside')
-    mkdirSync(root, { mode: 0o700 })
-    mkdirSync(outside, { mode: 0o700 })
-    symlinkSync(outside, join(root, 'catalog'))
-    expect(() => openResultIndex(root)).toThrow()
-
-    const cleanRoot = join(base, 'clean-root')
-    const index = openResultIndex(cleanRoot)
+    const root = join(base, 'results')
+    const index = openResultIndex(root)
     index.save('agent-a', [entry()])
-    const catalog = join(cleanRoot, 'catalog')
-    const target = join(catalog, `${agentHash('agent-a')}.json`)
-    const relocated = join(outside, 'snapshot.json')
-    renameSync(target, relocated)
-    const foreign = join(outside, 'foreign.json')
-    writeFileSync(foreign, '{}', { mode: 0o600 })
-    symlinkSync(foreign, target)
+    const name = `${agentHash('agent-a')}.json`
+    const original = readFileSync(join(root, 'catalog', name))
 
-    expect(() => index.load('agent-a')).toThrow()
-    expect(() => index.save('agent-a', [entry()])).toThrow()
-    expect(readFileSync(foreign, 'utf8')).toBe('{}')
+    const linked = part === 'root' ? root : join(root, 'catalog')
+    const relocated = join(base, 'relocated')
+    renameSync(linked, relocated)
+    // Junctions do not require the Windows privilege for file symlinks.
+    symlinkSync(relocated, linked, 'junction')
+
+    expect(() => openResultIndex(root)).toThrow(/not a real directory/u)
+    expect(() => index.load('agent-a')).toThrow(/not a real directory/u)
+    expect(() => index.save('agent-a', [entry({ lines: 9 })])).toThrow(/not a real directory/u)
+    expect(() => index.sweep?.(100_000_000)).toThrow(/not a real directory/u)
+    const realCatalog = part === 'root' ? join(relocated, 'catalog') : relocated
+    expect(readdirSync(realCatalog)).toEqual([name])
+    expect(readFileSync(join(realCatalog, name))).toEqual(original)
+  })
+
+  const fileLinks = [
+    { kind: 'hard link', link: linkSync },
+    ...(process.platform === 'win32' ? [] : [{ kind: 'symbolic link', link: symlinkSync }]),
+  ]
+  it.each(fileLinks)('refuses even a valid snapshot behind a $kind', ({ link }) => {
+    const base = fresh()
+    const root = join(base, 'results')
+    const index = openResultIndex(root)
+    index.save('agent-a', [entry()])
+    const target = join(root, 'catalog', `${agentHash('agent-a')}.json`)
+    const original = readFileSync(target)
+    const external = join(base, 'external.json')
+    renameSync(target, external)
+    link(external, target)
+
+    expect(() => index.load('agent-a')).toThrow(/single link/u)
+    expect(() => index.save('agent-a', [entry({ lines: 9 })])).toThrow(/single link/u)
+    expect(() => index.sweep?.(100_000_000)).toThrow(/single link/u)
+    expect(readFileSync(external)).toEqual(original)
   })
 
   it('preserves the prior snapshot when a save is rejected or cannot publish', () => {
@@ -266,24 +283,27 @@ describe('the durable result index', () => {
     expect(readdirSync(catalog)).toEqual([`${agentHash('agent-a')}.json`])
   })
 
-  it('leaves the old snapshot when the catalog became read-only', () => {
-    if (process.getuid?.() === 0) return
-    const root = join(fresh(), 'results')
-    const index = openResultIndex(root)
-    const saved = entry()
-    index.save('agent-a', [saved])
-    const catalog = join(root, 'catalog')
-    chmodSync(catalog, 0o500)
-    try {
-      expect(() =>
-        index.save('agent-a', [entry({ path: 'c'.repeat(32), source: '["new"]' })]),
-      ).toThrow()
-    } finally {
-      chmodSync(catalog, 0o700)
-    }
-    expect(index.load('agent-a')).toEqual([saved])
-    expect(readdirSync(catalog)).toEqual([`${agentHash('agent-a')}.json`])
-  })
+  const cannotRestrictDirectory = process.platform === 'win32' || process.getuid?.() === 0
+  it.skipIf(cannotRestrictDirectory)(
+    'leaves the old snapshot when the catalog became read-only',
+    () => {
+      const root = join(fresh(), 'results')
+      const index = openResultIndex(root)
+      const saved = entry()
+      index.save('agent-a', [saved])
+      const catalog = join(root, 'catalog')
+      chmodSync(catalog, 0o500)
+      try {
+        expect(() =>
+          index.save('agent-a', [entry({ path: 'c'.repeat(32), source: '["new"]' })]),
+        ).toThrow()
+      } finally {
+        chmodSync(catalog, 0o700)
+      }
+      expect(index.load('agent-a')).toEqual([saved])
+      expect(readdirSync(catalog)).toEqual([`${agentHash('agent-a')}.json`])
+    },
+  )
 
   it('validates every entry field before writing anything', () => {
     const root = join(fresh(), 'results')

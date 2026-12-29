@@ -1,8 +1,10 @@
 use std::cell::Cell;
-use std::mem::{MaybeUninit, align_of};
+#[cfg(target_os = "linux")]
+use std::mem::MaybeUninit;
+use std::mem::align_of;
+use std::ptr;
 use std::rc::Rc;
 use std::time::Instant;
-use std::{io, ptr};
 
 use rquickjs::allocator::{Allocator, RustAllocator};
 
@@ -13,6 +15,10 @@ pub(crate) struct Limits {
   pub(crate) deadline: Cell<Option<Instant>>,
   memory_hit: Cell<bool>,
   engine_fault: Cell<bool>,
+  #[cfg(all(windows, target_arch = "x86_64"))]
+  next_input_check: Cell<Option<Instant>>,
+  #[cfg(all(windows, target_arch = "x86_64"))]
+  input_disconnected: Cell<bool>,
 }
 
 impl Limits {
@@ -22,14 +28,35 @@ impl Limits {
 
   pub(crate) fn fault(&self) -> Option<Limit> {
     if self.memory_hit.get() {
-      Some(Limit::Memory)
-    } else if self.deadline.get().is_some_and(|at| Instant::now() >= at) {
-      Some(Limit::Timeout)
-    } else if self.engine_fault.get() {
-      Some(Limit::Engine)
-    } else {
-      None
+      return Some(Limit::Memory);
     }
+    if let Some(deadline) = self.deadline.get() {
+      let now = Instant::now();
+      if now >= deadline {
+        return Some(Limit::Timeout);
+      }
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      if self.stdin_closed(now) {
+        return Some(Limit::Disconnected);
+      }
+    }
+    self.engine_fault.get().then_some(Limit::Engine)
+  }
+
+  #[cfg(all(windows, target_arch = "x86_64"))]
+  fn stdin_closed(&self, now: Instant) -> bool {
+    // Let EOF interrupt a computing cell so the supervisor can release the
+    // profile on ordinary cancellation. Don't syscall at every JS interrupt.
+    if !self.input_disconnected.get() && self.next_input_check.get().is_none_or(|next| now >= next)
+    {
+      self
+        .next_input_check
+        .set(Some(now + std::time::Duration::from_millis(10)));
+      self
+        .input_disconnected
+        .set(crate::appcontainer::input_disconnected());
+    }
+    self.input_disconnected.get()
   }
 }
 
@@ -37,6 +64,8 @@ pub(crate) enum Limit {
   Timeout,
   Memory,
   Engine,
+  #[cfg(all(windows, target_arch = "x86_64"))]
+  Disconnected,
 }
 
 impl Limit {
@@ -48,42 +77,37 @@ impl Limit {
         "code_mode_engine",
         "The kernel could not track promise reactions",
       ),
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      Self::Disconnected => Failure::new("code_mode_canceled", "The kernel input pipe closed"),
     }
   }
 }
 
-pub(crate) fn cap_address_space(requested: usize) -> io::Result<usize> {
-  #[cfg(target_os = "linux")]
-  {
-    if requested == 0 {
-      return Err(crate::wire::invalid(
-        "FAMILIAR_MEMORY_BYTES must be positive",
-      ));
-    }
-    let requested = libc::rlim_t::try_from(requested)
-      .map_err(|_| crate::wire::invalid("FAMILIAR_MEMORY_BYTES is out of range"))?;
-    let mut old = MaybeUninit::uninit();
-    // getrlimit fills the provided rlimit on success.
-    if unsafe { libc::getrlimit(libc::RLIMIT_AS, old.as_mut_ptr()) } != 0 {
-      return Err(io::Error::last_os_error());
-    }
-    let old = unsafe { old.assume_init() };
-    let cap = requested.min(old.rlim_cur).min(old.rlim_max);
-    let limit = libc::rlimit {
-      rlim_cur: cap,
-      rlim_max: cap,
-    };
-    // Only lower inherited limits, before either parser or VM sees input.
-    if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
-      return Err(io::Error::last_os_error());
-    }
-    Ok(cap as usize)
+#[cfg(target_os = "linux")]
+pub(crate) fn cap_address_space(requested: usize) -> std::io::Result<usize> {
+  if requested == 0 {
+    return Err(crate::wire::invalid(
+      "FAMILIAR_MEMORY_BYTES must be positive",
+    ));
   }
-  #[cfg(not(target_os = "linux"))]
-  {
-    let _ = requested;
-    Err(io::Error::from(io::ErrorKind::Unsupported))
+  let requested = libc::rlim_t::try_from(requested)
+    .map_err(|_| crate::wire::invalid("FAMILIAR_MEMORY_BYTES is out of range"))?;
+  let mut old = MaybeUninit::uninit();
+  // getrlimit fills the provided rlimit on success.
+  if unsafe { libc::getrlimit(libc::RLIMIT_AS, old.as_mut_ptr()) } != 0 {
+    return Err(std::io::Error::last_os_error());
   }
+  let old = unsafe { old.assume_init() };
+  let cap = requested.min(old.rlim_cur).min(old.rlim_max);
+  let limit = libc::rlimit {
+    rlim_cur: cap,
+    rlim_max: cap,
+  };
+  // Only lower inherited limits, before either parser or VM sees input.
+  if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
+    return Err(std::io::Error::last_os_error());
+  }
+  Ok(cap as usize)
 }
 
 pub(crate) struct Heap {

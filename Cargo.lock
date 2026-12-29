@@ -424,6 +424,8 @@ dependencies = [
  "swc_ecma_ast",
  "swc_ecma_parser",
  "swc_ts_fast_strip",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

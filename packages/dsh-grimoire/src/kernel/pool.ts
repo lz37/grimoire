@@ -8,6 +8,7 @@ import {
   createInstanceLease,
   createKernelIdentity,
   schedulingScope,
+  supportsKernelInstanceLeases,
   takeKernelLoss,
 } from '#dsh-grimoire/kernel/instance'
 import { RunOutput } from '#dsh-grimoire/kernel/receipts'
@@ -90,6 +91,7 @@ export class KernelPool {
   #generation = 0
   #clock = 0
   #disposed = false
+  #disposal?: Promise<void>
 
   constructor(
     core: Arcanist,
@@ -102,7 +104,7 @@ export class KernelPool {
     this.#provider = provider
     this.#settings = settings
     const { stateDir, backend } = settings
-    if (stateDir && (process.platform === 'linux' || backend.kind !== 'local')) {
+    if (stateDir && (supportsKernelInstanceLeases() || backend.kind !== 'local')) {
       this.#lease = createInstanceLease(
         backend.kind === 'local' ? 'local' : backend.deployment,
         stateDir,
@@ -390,18 +392,26 @@ export class KernelPool {
     this.#loss.delete(owner)
   }
 
-  dispose(): void {
+  dispose(): Promise<void> {
+    this.#disposal ??= this.#shutdown()
+    return this.#disposal
+  }
+
+  async #shutdown(): Promise<void> {
     this.#disposed = true
     for (const owner of this.#sessions.keys()) this.remove(owner)
     this.#loss.clear()
     const lease = this.#lease
-    if (lease !== undefined) {
-      this.#lease = undefined
-      if (!this.#retiring.size) lease.release()
-      else
-        void Promise.all(
-          Array.from(this.#retiring, ([owner, entry]) => this.#retire(owner, entry)),
-        ).then((results) => (results.every(Boolean) ? lease.release() : lease.abandon()))
+    this.#lease = undefined
+    if (this.#retiring.size > 0) {
+      const released = await Promise.all(
+        Array.from(this.#retiring, ([owner, entry]) => this.#retire(owner, entry)),
+      )
+      if (!released.every(Boolean)) {
+        lease?.abandon()
+        return
+      }
     }
+    lease?.release()
   }
 }

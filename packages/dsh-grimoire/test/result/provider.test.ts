@@ -376,6 +376,37 @@ describe('the lifecycle the plugin owns', () => {
     expect(listed).not.toContain(ids[0])
   })
 
+  it('reopens a registered result and reads its body only for the owning Agent', async () => {
+    const root = join(fresh(), 'results')
+    const clock = { ms: Date.now() }
+    const { provider } = open(root, clock)
+    const stream = provider.foreground('agent-a', 1_024)
+    const text = `first line\n${'x'.repeat(2_000)}\n`
+    stream.write(utf8(text))
+    const id = stored(stream.finish().id)
+    const registration: ResultEntry = {
+      path: 'a'.repeat(32),
+      source: JSON.stringify(['global', null, null, id]),
+      target: 'global',
+      localId: id,
+      createdMs: clock.ms,
+      touchedMs: clock.ms,
+      bytes: text.length,
+      lines: 2,
+      closed: true,
+    }
+    provider.index.save('agent-a', [registration])
+    provider.close()
+
+    const { provider: reopened } = open(root, clock)
+    expect(reopened.index.load('agent-a')).toEqual([registration])
+    expect(reopened.index.load('agent-b')).toEqual([])
+    const page = await reopened.read('agent-a', id, { selector: ['1'] })
+    expect(page.closed).toBe(true)
+    expect(page.text).toContain('1:first line')
+    await expect(reopened.read('agent-b', id, {})).rejects.toMatchObject({ code: 'gone' })
+  })
+
   it('seals what a previous process left open with node-shutdown', async () => {
     const root = join(fresh(), 'results')
     const clock = { ms: Date.now() }

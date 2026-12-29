@@ -1,3 +1,5 @@
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod appcontainer;
 mod binding;
 mod bridge;
 #[cfg(all(
@@ -30,6 +32,7 @@ const STDIO_ISOLATED_PROOF: &str = concat!(
   "\"}\n"
 );
 
+#[cfg(target_os = "linux")]
 struct StdioArguments {
   memory: usize,
   parent_pid: Option<i32>,
@@ -38,7 +41,41 @@ struct StdioArguments {
 fn serve() -> Result<(), Box<dyn std::error::Error>> {
   let mut arguments = std::env::args_os().skip(1);
   match arguments.next() {
+    #[cfg(target_os = "linux")]
     None => serve_namespace(),
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    Some(flag) if flag == OsStr::new("--reap-appcontainers") => {
+      if arguments.next().is_some() {
+        return Err("expected no arguments for --reap-appcontainers".into());
+      }
+      appcontainer::reap_appcontainers()?;
+      Ok(())
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    Some(flag)
+      if flag == OsStr::new("--appcontainer") || flag == OsStr::new(appcontainer::CHILD) =>
+    {
+      let memory = parse_memory(&mut arguments)?;
+      if memory == 0 || arguments.next().is_some() {
+        return Err("expected a positive --memory-bytes and no trailing arguments".into());
+      }
+      if flag == OsStr::new("--appcontainer") {
+        appcontainer::supervise(memory)?;
+        Ok(())
+      } else {
+        appcontainer::verify_worker(memory)?;
+        let (input, methods, concurrency) = namespace_input()?;
+        engine::serve(
+          memory,
+          methods,
+          concurrency,
+          input,
+          Writer::new(io::stdout().lock()),
+          Some(appcontainer::PROOF),
+        )
+      }
+    }
+    #[cfg(target_os = "linux")]
     Some(flag) if flag == OsStr::new("--stdio-isolated") => {
       let arguments = parse_stdio_arguments(&mut arguments)?;
       #[cfg(all(
@@ -59,15 +96,15 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
         Err("--stdio-isolated is supported only on Linux x86_64".into())
       }
     }
-    Some(_) => Err("unexpected command-line arguments".into()),
+    _ => Err("unsupported launch mode".into()),
   }
 }
 
-fn parse_stdio_arguments(
+fn parse_memory(
   arguments: &mut impl Iterator<Item = OsString>,
-) -> Result<StdioArguments, Box<dyn std::error::Error>> {
+) -> Result<usize, Box<dyn std::error::Error>> {
   if arguments.next().as_deref() != Some(OsStr::new("--memory-bytes")) {
-    return Err("expected --memory-bytes after --stdio-isolated".into());
+    return Err("expected --memory-bytes after launch mode".into());
   }
   let value = arguments.next().ok_or("missing memory byte count")?;
   let text = value
@@ -76,7 +113,14 @@ fn parse_stdio_arguments(
   if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
     return Err("memory byte count must be ASCII digits".into());
   }
-  let memory: usize = text.parse()?;
+  Ok(text.parse()?)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_stdio_arguments(
+  arguments: &mut impl Iterator<Item = OsString>,
+) -> Result<StdioArguments, Box<dyn std::error::Error>> {
+  let memory = parse_memory(arguments)?;
   let parent_pid = match arguments.next() {
     None => None,
     Some(flag) if flag == OsStr::new("--parent-pid") => {
@@ -99,6 +143,7 @@ fn parse_stdio_arguments(
   Ok(StdioArguments { memory, parent_pid })
 }
 
+#[cfg(target_os = "linux")]
 fn serve_namespace() -> Result<(), Box<dyn std::error::Error>> {
   #[cfg(all(
     target_os = "linux",
@@ -109,14 +154,7 @@ fn serve_namespace() -> Result<(), Box<dyn std::error::Error>> {
 
   let memory: usize = std::env::var("FAMILIAR_MEMORY_BYTES")?.parse()?;
   let memory = limit::cap_address_space(memory)?;
-  let mut input = Reader::stdin()?;
-  let Some(Input::Init {
-    methods,
-    concurrency,
-  }) = input.read(None)?
-  else {
-    return Err(wire::invalid("expected init").into());
-  };
+  let (input, methods, concurrency) = namespace_input()?;
   let stdout = io::stdout().lock();
   #[cfg(all(
     target_os = "linux",
@@ -130,7 +168,26 @@ fn serve_namespace() -> Result<(), Box<dyn std::error::Error>> {
     stdout.flush()?;
     stdout
   };
-  engine::serve(memory, methods, concurrency, input, Writer::new(stdout))
+  engine::serve(
+    memory,
+    methods,
+    concurrency,
+    input,
+    Writer::new(stdout),
+    None,
+  )
+}
+
+fn namespace_input() -> io::Result<(Reader, wire::Methods, usize)> {
+  let mut input = Reader::stdin()?;
+  let Some(Input::Init {
+    methods,
+    concurrency,
+  }) = input.read(None)?
+  else {
+    return Err(wire::invalid("expected init"));
+  };
+  Ok((input, methods, concurrency))
 }
 
 #[cfg(all(
@@ -156,13 +213,13 @@ fn serve_stdio_isolated(
     return Err(wire::invalid("expected stdio isolated init").into());
   };
   let stdout = io::stdout().lock();
-  engine::serve_stdio(
+  engine::serve(
     memory,
     methods,
     concurrency,
     input,
     Writer::new(stdout),
-    STDIO_ISOLATED_PROOF,
+    Some(STDIO_ISOLATED_PROOF),
   )
 }
 
@@ -171,6 +228,13 @@ fn main() -> ExitCode {
     Ok(()) => ExitCode::SUCCESS,
     Err(error) => {
       eprintln!("familiar-kernel: {error}");
+      #[cfg(all(windows, target_arch = "x86_64"))]
+      if matches!(
+        error.downcast_ref::<appcontainer::SupervisorError>(),
+        Some(appcontainer::SupervisorError::CleanupPending(_))
+      ) {
+        return ExitCode::from(2);
+      }
       ExitCode::FAILURE
     }
   }

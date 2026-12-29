@@ -10,12 +10,16 @@
  */
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
+  writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -28,6 +32,7 @@ import type { ResultFileBridge } from '#dsh-grimoire/result/bridge'
 
 /** Every directory a test created, so each one is removed afterwards. */
 const temporary: string[] = []
+const bridges: ResultFileBridge[] = []
 
 /** A fresh directory for one test. */
 function fresh(): string {
@@ -40,6 +45,7 @@ function fresh(): string {
 function bridgeAt(root: string, nowMs = 1_000): { bridge: ResultFileBridge; warnings: string[] } {
   const warnings: string[] = []
   const bridge = createResultFileBridge({ root, nowMs: () => nowMs, warn: (m) => warnings.push(m) })
+  bridges.push(bridge)
   return { bridge, warnings }
 }
 
@@ -82,20 +88,25 @@ function seeded(bridge: ResultFileBridge, key: string, body: string): void {
 }
 
 afterEach(() => {
+  for (const bridge of bridges.splice(0)) bridge.close()
   for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
 describe('the result namespace', () => {
-  it('creates its root 0700 and every file 0600', () => {
+  it('creates a private namespace and stores a record', () => {
     const root = join(fresh(), 'results')
     const { bridge } = bridgeAt(root)
+    const file = join(root, '1-1.jsonl')
 
-    expect(statSync(root).mode & 0o777).toBe(0o700)
     seeded(bridge, '1-1.jsonl', 'body')
-    expect(statSync(join(root, '1-1.jsonl')).mode & 0o777).toBe(0o600)
+    expect(readFileSync(file, 'utf8')).toBe('body')
+    if (process.platform !== 'win32') {
+      expect(statSync(root).mode & 0o777).toBe(0o700)
+      expect(statSync(file).mode & 0o777).toBe(0o600)
+    }
   })
 
-  it('tightens a root somebody else created wider', () => {
+  it.skipIf(process.platform === 'win32')('tightens a root somebody else created wider', () => {
     const root = join(fresh(), 'results')
     mkdirSync(root, { mode: 0o755 })
     bridgeAt(root)
@@ -114,7 +125,7 @@ describe('the result namespace', () => {
     expect(bridge.host.initialEpoch?.()).not.toBe(first)
   })
 
-  it('refuses every key that is not one flat segment', () => {
+  it('refuses keys that do not safely name a flat result file', () => {
     const root = join(fresh(), 'results')
     const { bridge } = bridgeAt(root)
 
@@ -127,6 +138,7 @@ describe('the result namespace', () => {
       'windows\\file',
       '/etc/passwd',
       'nul\0byte',
+      ...(process.platform === 'win32' ? ['epoch:stream', 'epoch.', 'epoch ', 'NUL.jsonl'] : []),
     ]) {
       expect(codeOf(() => bridge.storage.create(key))).toBe('invalid_input')
       expect(codeOf(() => bridge.storage.replace(key))).toBe('invalid_input')
@@ -143,6 +155,24 @@ describe('the result namespace', () => {
     expect(readdirSync(root)).toEqual([])
   })
 
+  it('refuses a linked result root after startup and on reopen', () => {
+    const base = fresh()
+    const root = join(base, 'results')
+    const { bridge } = bridgeAt(root)
+    seeded(bridge, 'epoch', 'original')
+    const parked = join(base, 'parked')
+    renameSync(root, parked)
+    symlinkSync(parked, root, 'junction')
+
+    expect(codeOf(() => bridgeAt(root))).toBe('invalid_input')
+    expect(codeOf(() => bridge.storage.open('epoch'))).toBe('invalid_input')
+    expect(codeOf(() => bridge.storage.replace('epoch'))).toBe('invalid_input')
+    expect(codeOf(() => bridge.storage.create('new'))).toBe('invalid_input')
+    expect(codeOf(() => bridge.storage.scan())).toBe('invalid_input')
+    expect(readFileSync(join(parked, 'epoch'), 'utf8')).toBe('original')
+    expect(readdirSync(parked)).toEqual(['epoch'])
+  })
+
   it('keeps the host path out of a refusal', () => {
     const root = join(fresh(), 'results')
     const { bridge } = bridgeAt(root)
@@ -153,6 +183,29 @@ describe('the result namespace', () => {
 })
 
 describe('the storage contract', () => {
+  const fileLinks = [
+    { kind: 'hard link', link: linkSync },
+    ...(process.platform === 'win32' ? [] : [{ kind: 'symbolic link', link: symlinkSync }]),
+  ]
+  it.each(fileLinks)('refuses a $kind instead of reading or changing the target', ({ link }) => {
+    const base = fresh()
+    const root = join(base, 'results')
+    const { bridge } = bridgeAt(root)
+    const external = join(base, 'external.jsonl')
+    writeFileSync(external, 'outside')
+    const key = '1-1.jsonl'
+    link(external, join(root, key))
+    seeded(bridge, 'epoch.tmp', 'staged')
+
+    expect(codeOf(() => bridge.storage.open(key))).toBe('invalid_input')
+    expect(codeOf(() => bridge.storage.append(key))).toBe('invalid_input')
+    expect(codeOf(() => bridge.storage.replace(key))).toBe('invalid_input')
+    expect(codeOf(() => bridge.storage.touch(key))).toBe('invalid_input')
+    expect(codeOf(() => bridge.storage.rename('epoch.tmp', key))).toBe('invalid_input')
+    expect(bridge.storage.scan().map((entry) => entry.key)).toEqual(['epoch.tmp'])
+    expect(readFileSync(external, 'utf8')).toBe('outside')
+  })
+
   it('keeps create-new, replace, append and open apart', () => {
     const root = join(fresh(), 'results')
     const { bridge } = bridgeAt(root)

@@ -5,7 +5,6 @@ import {
   closeSync,
   constants,
   fchmodSync,
-  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
@@ -21,7 +20,15 @@ import { dirname, join, resolve } from 'node:path'
 import { resultEntryExpired } from 'arcanist'
 import { z } from 'zod'
 
-import type { Stats } from 'node:fs'
+import {
+  createResultFile,
+  openResultFile,
+  RESULT_FILE_MODE,
+  resultFileIfPresent,
+  WINDOWS,
+} from '#dsh-grimoire/result/files'
+
+import type { BigIntStats } from 'node:fs'
 
 import type { ResultEntry, ResultIndexStore } from 'arcanist'
 
@@ -82,29 +89,10 @@ const errnoOf = (error: unknown): string | undefined =>
     ? error.code
     : undefined
 
-function lstatIfPresent(path: string): Stats | undefined {
-  try {
-    return lstatSync(path)
-  } catch (error) {
-    if (errnoOf(error) === 'ENOENT') return undefined
-    throw error
-  }
-}
-
 function requireDirectory(path: string, message: string, makePrivate = false): void {
   const stats = lstatSync(path)
-  if (stats.isSymbolicLink() || !stats.isDirectory()) fail(message)
-  if (makePrivate && (stats.mode & 0o777) !== 0o700) chmodSync(path, 0o700)
-}
-
-function openCatalog(directory: string): string {
-  const root = resolve(directory)
-  if (lstatIfPresent(root) === undefined) mkdirSync(root, { recursive: true, mode: 0o700 })
-  requireDirectory(root, `result index root is not a real directory: ${root}`)
-  const catalog = join(root, CATALOG_DIRECTORY)
-  if (lstatIfPresent(catalog) === undefined) mkdirSync(catalog, { mode: 0o700 })
-  requireDirectory(catalog, CATALOG_ERROR, true)
-  return catalog
+  if (!stats.isDirectory()) fail(message)
+  if (makePrivate && !WINDOWS && (stats.mode & 0o777) !== 0o700) chmodSync(path, 0o700)
 }
 
 function confined(catalog: string, name: string): string {
@@ -113,18 +101,15 @@ function confined(catalog: string, name: string): string {
   return path
 }
 
-function assertReplaceable(target: string): void {
-  const stats = lstatIfPresent(target)
-  if (stats !== undefined && (stats.isSymbolicLink() || !stats.isFile())) {
-    fail('result index target is not a regular file')
-  }
+function snapshotIfPresent(path: string): BigIntStats | undefined {
+  const stats = resultFileIfPresent(path)
+  if (stats !== undefined && stats.size > MAX_INDEX_BYTES)
+    fail('result index exceeds the size limit')
+  return stats
 }
 
 function unlinkTarget(target: string): void {
-  const stats = lstatIfPresent(target)
-  if (stats === undefined) return
-  if (stats.isSymbolicLink() || !stats.isFile()) fail('result index target is not a regular file')
-  unlinkSync(target)
+  if (resultFileIfPresent(target) !== undefined) unlinkSync(target)
 }
 
 function validateEntries(entries: readonly ResultEntry[]): readonly ResultEntry[] {
@@ -141,19 +126,17 @@ function validateEntries(entries: readonly ResultEntry[]): readonly ResultEntry[
   return parsed.data
 }
 
-function readSnapshot(path: string): Buffer | undefined {
+function readSnapshot(path: string, stats = snapshotIfPresent(path)): Buffer | undefined {
+  if (stats === undefined) return undefined
   let fd: number
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+    fd = openResultFile(path, constants.O_RDONLY, stats)
   } catch (error) {
     if (errnoOf(error) === 'ENOENT') return undefined
     fail('cannot open result index', error)
   }
   try {
-    const stats = fstatSync(fd)
-    if (!stats.isFile()) fail('result index is not a regular file')
-    if (stats.size > MAX_INDEX_BYTES) fail('result index exceeds the size limit')
-    const buffer = Buffer.allocUnsafe(stats.size)
+    const buffer = Buffer.allocUnsafe(Number(stats.size))
     for (let offset = 0; offset < buffer.length;) {
       const took = readSync(fd, buffer, offset, buffer.length - offset, null)
       if (took <= 0) fail('result index was truncated while reading')
@@ -208,12 +191,8 @@ function writeTemp(catalog: string, bytes: Buffer): string {
   const temp = confined(catalog, `.tmp-${randomBytes(12).toString('hex')}`)
   let fd: number | undefined
   try {
-    fd = openSync(
-      temp,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-      0o600,
-    )
-    fchmodSync(fd, 0o600)
+    fd = createResultFile(temp)
+    if (!WINDOWS) fchmodSync(fd, RESULT_FILE_MODE)
     writeFileSync(fd, bytes)
     fsyncSync(fd)
     closeSync(fd)
@@ -221,13 +200,18 @@ function writeTemp(catalog: string, bytes: Buffer): string {
     return temp
   } catch (error) {
     const handle = fd
-    if (handle !== undefined) quiet(() => closeSync(handle))
-    quiet(() => unlinkSync(temp))
+    if (handle !== undefined) {
+      quiet(() => closeSync(handle))
+      quiet(() => unlinkSync(temp))
+    }
     throw error
   }
 }
 
-function openCatalogDirectory(catalog: string): number {
+function openCatalogDirectory(catalog: string): number | undefined {
+  // Node cannot flush a directory on Windows. The staged file itself is still
+  // flushed before its same-directory rename, on every platform.
+  if (WINDOWS) return undefined
   return openSync(catalog, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
 }
 
@@ -244,25 +228,27 @@ function rollbackSnapshot(
   }
   const temp = writeTemp(catalog, previous)
   try {
-    assertReplaceable(target)
+    resultFileIfPresent(target)
     renameSync(temp, target)
-    fsyncSync(directory)
   } catch (error) {
     quiet(() => unlinkSync(temp))
     throw error
   }
+  fsyncSync(directory)
 }
 
 function writeSnapshotAtomic(catalog: string, target: string, bytes: Buffer): void {
   const directory = openCatalogDirectory(catalog)
   let temp: string | undefined
   try {
-    assertReplaceable(target)
-    const previous = readSnapshot(target)
+    const current = snapshotIfPresent(target)
+    const previous =
+      directory === undefined || current === undefined ? undefined : readSnapshot(target, current)
     temp = writeTemp(catalog, bytes)
-    assertReplaceable(target)
+    resultFileIfPresent(target)
     renameSync(temp, target)
     temp = undefined
+    if (directory === undefined) return
     try {
       fsyncSync(directory)
     } catch (error) {
@@ -278,7 +264,7 @@ function writeSnapshotAtomic(catalog: string, target: string, bytes: Buffer): vo
   } finally {
     const pending = temp
     if (pending !== undefined) quiet(() => unlinkSync(pending))
-    quiet(() => closeSync(directory))
+    if (directory !== undefined) quiet(() => closeSync(directory))
   }
 }
 
@@ -286,18 +272,32 @@ function removeSnapshot(catalog: string, target: string): void {
   const directory = openCatalogDirectory(catalog)
   try {
     unlinkTarget(target)
-    fsyncSync(directory)
+    if (directory !== undefined) fsyncSync(directory)
   } finally {
-    quiet(() => closeSync(directory))
+    if (directory !== undefined) quiet(() => closeSync(directory))
   }
 }
 
 /** Open the durable result index rooted at a dedicated results directory. */
 export function openResultIndex(directory: string): ResultIndexCatalog {
-  const catalog = openCatalog(directory)
+  const root = resolve(directory)
+  const rootError = `result index root is not a real directory: ${root}`
+  const catalog = join(root, CATALOG_DIRECTORY)
+  if (lstatSync(root, { throwIfNoEntry: false }) === undefined) {
+    mkdirSync(root, { recursive: true, mode: 0o700 })
+  }
+  requireDirectory(root, rootError)
+  if (lstatSync(catalog, { throwIfNoEntry: false }) === undefined)
+    mkdirSync(catalog, { mode: 0o700 })
+  requireDirectory(catalog, CATALOG_ERROR, true)
+
+  const verifyCatalog = (): void => {
+    requireDirectory(root, rootError)
+    requireDirectory(catalog, CATALOG_ERROR)
+  }
   return {
     load(agentId: string): readonly ResultEntry[] {
-      requireDirectory(catalog, CATALOG_ERROR)
+      verifyCatalog()
       const agentHash = sha256Hex(agentId)
       const raw = readSnapshot(confined(catalog, `${agentHash}.json`))
       return raw === undefined ? [] : decodeSnapshot(raw.toString('utf8'), agentHash)
@@ -306,12 +306,11 @@ export function openResultIndex(directory: string): ResultIndexCatalog {
       const agentHash = sha256Hex(agentId)
       const target = confined(catalog, `${agentHash}.json`)
       const validated = validateEntries(entries)
-      requireDirectory(catalog, CATALOG_ERROR)
-      assertReplaceable(target)
+      verifyCatalog()
       writeSnapshotAtomic(catalog, target, encodeSnapshot(agentHash, validated))
     },
     sweep(nowMs: number): void {
-      requireDirectory(catalog, CATALOG_ERROR)
+      verifyCatalog()
       for (const name of readdirSync(catalog)) {
         if (!SNAPSHOT_NAME.test(name)) continue
         const agentHash = name.slice(0, 64)

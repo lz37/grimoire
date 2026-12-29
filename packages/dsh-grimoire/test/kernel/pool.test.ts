@@ -1,13 +1,18 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+
 import { afterEach, describe, expect, it } from 'vitest'
 
+import { createInstanceLease, reapInstances } from '#dsh-grimoire/kernel/instance'
 import { KernelPool } from '#dsh-grimoire/kernel/pool'
 
 import type { Arcanist, CallContext, MemoryPort } from 'arcanist'
 
 const pools: KernelPool[] = []
 
-afterEach(() => {
-  for (const pool of pools.splice(0)) pool.dispose()
+afterEach(async () => {
+  await Promise.all(pools.splice(0).map((pool) => pool.dispose()))
 })
 
 describe('KernelPool memory submission fence', () => {
@@ -65,4 +70,40 @@ describe('KernelPool memory submission fence', () => {
     expect((await second).value).toEqual([2, 'undefined', 'function'])
     expect(scans).toBe(1)
   }, 15_000)
+
+  it('restores the durable controller-restart loss message for each tracked owner once', async () => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), 'grimoire-kernel-pool-'))
+    const dead = createInstanceLease('local', stateDir, 'local')
+    dead.track('agent-1')
+    dead.track('closed-agent')
+    dead.forget('closed-agent')
+    dead.abandon()
+    reapInstances('local', stateDir, 'local', () => {})
+    const fixture: object = {}
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the pool reads no core port for notice delivery
+    const core = fixture as Arcanist
+    const pool = new KernelPool(
+      core,
+      { memoryMiB: 64, totalMiB: 128, timeoutMs: 5_000, concurrency: 4 },
+      undefined,
+      {
+        backend: { kind: 'local', isolation: 'namespace' },
+        isolation: 'namespace',
+        startupTimeoutMs: 5_000,
+        stateDir,
+      },
+    )
+    pools.push(pool)
+    try {
+      expect(pool.takeNotice('agent-1')).toBe(
+        'Code Mode kernel lost (controller restarted). Its variables, functions and file observations are gone. Registered jobs and stored results remain available. Inspect them before continuing; do not replay side effects.',
+      )
+      expect(pool.takeNotice('agent-1')).toBeUndefined()
+      expect(pool.takeNotice('closed-agent')).toBeUndefined()
+      expect(pool.takeNotice('unrelated-agent')).toBeUndefined()
+    } finally {
+      await pool.dispose()
+      rmSync(stateDir, { recursive: true, force: true })
+    }
+  })
 })

@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -260,25 +260,37 @@ describe('plugin configuration', () => {
 
   it('refuses a required executor before exposing a service when isolation is missing', () => {
     const { ctx, routes } = stubContext()
+    const missing = mkdtempSync(join(tmpdir(), 'grimoire-kernel-missing-'))
     vi.stubEnv('PATH', '')
+    vi.stubEnv('DSH_HOME', missing)
+    if (process.platform === 'win32') vi.stubEnv('CARGO_TARGET_DIR', missing)
     try {
       expect(() => apply(ctx, Config({ codeMode: { enabled: true } }))).toThrow(
-        /Code Mode required but unavailable: .*(?:flock|Linux)/u,
+        process.platform === 'win32'
+          ? /Code Mode required but unavailable: familiar-kernel\.exe is missing/u
+          : /Code Mode required but unavailable: .*(?:flock|Linux)/u,
       )
       expect(routes).toEqual([])
     } finally {
       vi.unstubAllEnvs()
+      rmSync(missing, { recursive: true, force: true })
     }
   })
 
   it('hides an unavailable executor by default but keeps the node service usable', async () => {
     const warning = vi.spyOn(process.stderr, 'write').mockReturnValue(true)
+    const missing = mkdtempSync(join(tmpdir(), 'grimoire-kernel-missing-'))
     vi.stubEnv('PATH', '')
+    if (process.platform === 'win32') vi.stubEnv('CARGO_TARGET_DIR', missing)
     try {
       const { host, agent, keys } = await serve()
       expect(host.tool(agent.id, 'code_mode')).toBeUndefined()
       expect(warning).toHaveBeenCalledWith(
-        expect.stringMatching(/Code Mode disabled .*auto.*(?:flock|Linux)/u),
+        expect.stringMatching(
+          process.platform === 'win32'
+            ? /Code Mode disabled .*auto.*familiar-kernel\.exe is missing/u
+            : /Code Mode disabled .*auto.*(?:flock|Linux)/u,
+        ),
       )
       connect(host, { keys })
       await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
@@ -286,6 +298,7 @@ describe('plugin configuration', () => {
     } finally {
       warning.mockRestore()
       vi.unstubAllEnvs()
+      rmSync(missing, { recursive: true, force: true })
     }
   })
 
@@ -752,7 +765,7 @@ describe('host plane', () => {
         // domain and not a node path.
         const info = await stat(join(home, 'grimoire', 'results'))
         expect(info.isDirectory()).toBe(true)
-        expect(info.mode & 0o777).toBe(0o700)
+        if (process.platform !== 'win32') expect(info.mode & 0o777).toBe(0o700)
       } finally {
         await host.close()
       }

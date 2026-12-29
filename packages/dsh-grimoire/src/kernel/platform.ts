@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -9,7 +9,10 @@ import {
   sweepOrphans,
   sweepOrphansSync,
 } from '#dsh-grimoire/kernel/cleanup'
+import { KERNEL_CLEANUP_TIMEOUT_MS } from '#dsh-grimoire/kernel/config'
 import { ensureKernelStateDirs, kernelCliHome } from '#dsh-grimoire/kernel/instance'
+
+import type { ChildProcess } from 'node:child_process'
 
 import type { KernelCleanupOutcome, KernelScheduler } from '#dsh-grimoire/kernel/cleanup'
 import type { KernelIsolationKind, KernelSettings } from '#dsh-grimoire/kernel/config'
@@ -17,6 +20,12 @@ import type { KernelIdentity } from '#dsh-grimoire/kernel/instance'
 
 export { KernelSweepError }
 export type { KernelCleanup, KernelCleanupOutcome }
+
+/** Confirms that one launched executor no longer owns host resources. */
+export interface KernelCleanupHandle {
+  confirm(): Promise<KernelCleanupOutcome>
+  confirmSync(): KernelCleanupOutcome
+}
 
 /** Largest NDJSON frame in either direction, excluding its newline. */
 export const MAX_MESSAGE_BYTES = 16 * 1024 * 1024
@@ -32,6 +41,11 @@ export const NAMESPACE_CONFINEMENT_PROOF = Buffer.from(
 /** Exact proof line for the dedicated stdio-isolated profile on Linux x86_64. */
 export const STDIO_CONFINEMENT_PROOF = Buffer.from(
   '{"kind":"confined","policy":"linux-x86_64-stdio-v1","protocol":1,"executor":"0.0.0"}',
+)
+
+/** Exact proof line for the local Windows x86_64 AppContainer profile. */
+export const APPCONTAINER_CONFINEMENT_PROOF = Buffer.from(
+  '{"kind":"confined","policy":"windows-x86_64-appcontainer-v1"}',
 )
 
 export type LibraryResolution =
@@ -53,9 +67,10 @@ const resolutions = new Map<string, ResolvedRuntime>()
 export interface KernelLaunch {
   readonly command: string
   readonly args: readonly string[]
+  readonly cwd?: string
   readonly env: Readonly<Record<string, string>>
-  readonly isolation: KernelIsolationKind
-  readonly cleanup?: KernelCleanup
+  readonly isolation: KernelIsolationKind | 'appcontainer'
+  readonly cleanup?: KernelCleanupHandle
 }
 
 export type IsolationResolution =
@@ -111,10 +126,16 @@ export function findExecutable(name: string, searchPath: string): string | undef
  * module, or the workspace's cargo output when running from source or vitest.
  */
 export function kernelBinaryCandidates(moduleUrl: string): string[] {
-  return [
-    path.join(fileURLToPath(new URL('.', moduleUrl)), 'familiar-kernel'),
-    fileURLToPath(new URL('../../../../target/debug/familiar-kernel', moduleUrl)),
-  ]
+  const file = fileURLToPath(moduleUrl)
+  const directory = path.dirname(file)
+  const windows = process.platform === 'win32'
+  const name = windows ? 'familiar-kernel.exe' : 'familiar-kernel'
+  const adjacent = path.join(directory, name)
+  // An installed plugin must never pick up a kernel from the enclosing directory.
+  if (!file.endsWith('.ts')) return [adjacent]
+  const targetDir = (windows ? process.env.CARGO_TARGET_DIR : undefined) ?? 'target'
+  const debug = path.resolve(directory, '../../../..', targetDir, 'debug', name)
+  return windows ? [debug] : [adjacent, debug]
 }
 
 export function resolveKernelBinary(moduleUrl: string): string | undefined {
@@ -335,6 +356,124 @@ function resolveStdioLaunch(memoryBytes: number, moduleUrl: string): IsolationRe
   }
 }
 
+const APP_CONTAINER_REAP_FAILURE = 'unable to reap pending AppContainer resources'
+const REAPER_DIAGNOSTIC_LIMIT = 4096
+
+function reaperFailure(detail?: string): KernelCleanupOutcome {
+  return detail === undefined
+    ? { confirmed: false, reason: APP_CONTAINER_REAP_FAILURE }
+    : {
+        confirmed: false,
+        reason: APP_CONTAINER_REAP_FAILURE,
+        diagnostic: detail.slice(-REAPER_DIAGNOSTIC_LIMIT),
+      }
+}
+
+/**
+ * Remove only unlocked pending AppContainer resources. The native supervisor
+ * owns the pending-resource markers; this command is its one recovery entry.
+ */
+function appContainerCleanup(
+  command: string,
+  cwd: string,
+  env: Readonly<Record<string, string>>,
+): KernelCleanupHandle {
+  const args = ['--reap-appcontainers']
+  return {
+    confirmSync() {
+      const result = spawnSync(command, args, {
+        cwd,
+        env,
+        windowsHide: true,
+        stdio: ['ignore', 'ignore', 'pipe'],
+        encoding: 'utf8',
+        timeout: KERNEL_CLEANUP_TIMEOUT_MS,
+        killSignal: 'SIGKILL',
+        maxBuffer: 64 * 1024,
+      })
+      if (result.error !== undefined) return reaperFailure(result.error.message)
+      if (result.status !== 0)
+        return reaperFailure(
+          result.stderr.trim() ||
+            `AppContainer reaper exited with code ${result.status ?? 'unknown'}`,
+        )
+      return { confirmed: true }
+    },
+    confirm() {
+      const { promise, resolve } = Promise.withResolvers<KernelCleanupOutcome>()
+      let settled = false
+      let timer: NodeJS.Timeout | undefined
+      let stderr = ''
+      const finish = (outcome: KernelCleanupOutcome) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(outcome)
+      }
+      let child: ChildProcess
+      try {
+        child = spawn(command, args, {
+          cwd,
+          env,
+          windowsHide: true,
+          stdio: ['ignore', 'ignore', 'pipe'],
+        })
+      } catch (error) {
+        finish(reaperFailure(describe(error)))
+        return promise
+      }
+      timer = setTimeout(() => {
+        child.kill('SIGKILL')
+        finish(reaperFailure('AppContainer resource reaper timed out'))
+      }, KERNEL_CLEANUP_TIMEOUT_MS)
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderr = `${stderr}${chunk.toString('utf8')}`.slice(-REAPER_DIAGNOSTIC_LIMIT)
+      })
+      child.on('error', (error: Error) => {
+        finish(reaperFailure(error.message))
+      })
+      child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
+        if (code === 0) finish({ confirmed: true })
+        else
+          finish(
+            reaperFailure(
+              stderr.trim() ||
+                `AppContainer reaper exited with ${signal ?? `code ${code ?? 'unknown'}`}`,
+            ),
+          )
+      })
+      return promise
+    },
+  }
+}
+
+function resolveAppContainerLaunch(memoryBytes: number, moduleUrl: string): IsolationResolution {
+  if (process.arch !== 'x64')
+    return {
+      ok: false,
+      reason: `Code Mode AppContainer isolation requires Windows x86_64 (host is win32-${process.arch})`,
+    }
+  const binary = resolveKernelBinary(moduleUrl)
+  if (binary === undefined)
+    return {
+      ok: false,
+      reason: `familiar-kernel.exe is missing; expected ${kernelBinaryCandidates(moduleUrl).join(', ')}`,
+    }
+  const cwd = path.dirname(binary)
+  const env: Readonly<Record<string, string>> = {}
+  return {
+    ok: true,
+    launch: {
+      command: binary,
+      args: ['--appcontainer', '--memory-bytes', String(memoryBytes)],
+      cwd,
+      env,
+      isolation: 'appcontainer',
+      cleanup: appContainerCleanup(binary, cwd, env),
+    },
+  }
+}
+
 function resolveExternalScheduler(
   backend: KernelScheduler['backend'],
   stateDir: string | undefined,
@@ -364,6 +503,7 @@ export function resolveKernelLaunch(
   const backend = settings.backend
   if (backend.kind === 'local') {
     if (settings.isolation === 'stdio') return resolveStdioLaunch(memoryBytes, moduleUrl)
+    if (process.platform === 'win32') return resolveAppContainerLaunch(memoryBytes, moduleUrl)
     return resolveIsolation(memoryBytes, moduleUrl, searchPath)
   }
   if (!supportsStdioIsolation())
@@ -412,11 +552,11 @@ export function acquireKernelLaunchSync(
   return acquired.ok ? { ok: true, launch: { ...launch, args: acquired.args } } : acquired
 }
 
-export function confirmKernelCleanup(cleanup: KernelCleanup): Promise<KernelCleanupOutcome> {
+export function confirmKernelCleanup(cleanup: KernelCleanupHandle): Promise<KernelCleanupOutcome> {
   return cleanup.confirm()
 }
 
-export function confirmKernelCleanupSync(cleanup: KernelCleanup): KernelCleanupOutcome {
+export function confirmKernelCleanupSync(cleanup: KernelCleanupHandle): KernelCleanupOutcome {
   return cleanup.confirmSync()
 }
 

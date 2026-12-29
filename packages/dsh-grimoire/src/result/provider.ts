@@ -116,7 +116,7 @@ export interface ForegroundResultStream {
 }
 
 export interface HostResultProviderOptions {
-  /** The dedicated result directory; created `0700` when absent. */
+  /** The dedicated result directory; `0700` on POSIX, inherited ACL on creation on Windows. */
   readonly path: string
   /** Where a failure the caller cannot see is reported. */
   readonly log: Pick<Logger, 'warn'>

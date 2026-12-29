@@ -9,8 +9,10 @@ import {
   createKernelIdentity,
   reapInstances,
   schedulingScope,
+  supportsKernelInstanceLeases,
 } from '#dsh-grimoire/kernel/instance'
 import {
+  APPCONTAINER_CONFINEMENT_PROOF,
   MAX_MESSAGE_BYTES,
   NAMESPACE_CONFINEMENT_PROOF,
   REQUIRE_GUEST_SECCOMP,
@@ -27,7 +29,7 @@ import type { ChildProcess, SpawnSyncReturns } from 'node:child_process'
 
 import type { Json, ProgramRequest } from 'arcanist'
 
-import type { KernelIsolationKind, KernelSettings } from '#dsh-grimoire/kernel/config'
+import type { KernelSettings } from '#dsh-grimoire/kernel/config'
 import type {
   WireCall,
   WireChunk,
@@ -38,7 +40,11 @@ import type {
   WireRelease,
 } from '#dsh-grimoire/kernel/frames'
 import type { KernelIdentity, KernelInstanceLease } from '#dsh-grimoire/kernel/instance'
-import type { KernelCleanup, KernelLaunch, KernelLaunchPlan } from '#dsh-grimoire/kernel/platform'
+import type {
+  KernelCleanupHandle,
+  KernelLaunch,
+  KernelLaunchPlan,
+} from '#dsh-grimoire/kernel/platform'
 
 /** Outcome of one guest run, as the trusted host consumes it. */
 export interface KernelReply {
@@ -79,15 +85,18 @@ interface ActiveRun {
 const FRAME_FAILURE = 'Incoming worker message exceeds the 16 MiB frame limit'
 const CONFINEMENT_BUDGET_EXPIRED =
   'Run budget expired before required guest confinement was confirmed'
+const APPCONTAINER_SHUTDOWN_GRACE_MS = 5_000
 const PROBE_OUTPUT_LIMIT = 64 * 1024
 const DIAGNOSTIC_LINE_LIMIT = 240
 
-function requiresHandshake(isolation: KernelIsolationKind): boolean {
-  return isolation === 'stdio' || REQUIRE_GUEST_SECCOMP
+/** The native supervisor exits 0/1 only after confirming its own cleanup. */
+function supervisorCleanupConfirmed(code: number | null, signal: NodeJS.Signals | null): boolean {
+  return signal === null && (code === 0 || code === 1)
 }
 
-function proofFor(isolation: KernelIsolationKind): Buffer | undefined {
+function proofFor(isolation: KernelLaunch['isolation']): Buffer | undefined {
   if (isolation === 'stdio') return STDIO_CONFINEMENT_PROOF
+  if (isolation === 'appcontainer') return APPCONTAINER_CONFINEMENT_PROOF
   return REQUIRE_GUEST_SECCOMP ? NAMESPACE_CONFINEMENT_PROOF : undefined
 }
 
@@ -135,13 +144,13 @@ function validateKernelLimits(memoryBytes: number, concurrency: number): void {
 function initLine(
   methods: WireMethods,
   concurrency: number,
-  isolation: KernelIsolationKind,
+  isolation: KernelLaunch['isolation'],
 ): string {
   return JSON.stringify({
     kind:
       isolation === 'stdio'
         ? 'stdio_isolated_init'
-        : REQUIRE_GUEST_SECCOMP
+        : isolation === 'appcontainer' || REQUIRE_GUEST_SECCOMP
           ? 'confined_init'
           : 'init',
     methods,
@@ -190,7 +199,7 @@ export function probeKernel(
   let lease: KernelInstanceLease | undefined
   if (backend.kind !== 'local' && !settings.stateDir)
     return `Code Mode ${backend.kind} scheduling requires a state directory for instance leases`
-  if (settings.stateDir && (process.platform === 'linux' || backend.kind !== 'local')) {
+  if (settings.stateDir && (supportsKernelInstanceLeases() || backend.kind !== 'local')) {
     const deployment = backend.kind === 'local' ? 'local' : backend.deployment
     const scope = schedulingScope(backend)
     try {
@@ -214,14 +223,16 @@ export function probeKernel(
     lease?.release()
     return isolation.reason
   }
-  const init = initLine(PROGRAM_METHODS, concurrency, settings.isolation)
+  const init = initLine(PROGRAM_METHODS, concurrency, isolation.launch.isolation)
   if (Buffer.byteLength(init) > MAX_MESSAGE_BYTES) {
     lease?.release()
     return 'init message exceeds the 16 MiB frame limit'
   }
   const deadline = performance.now() + settings.startupTimeoutMs
   const cleanup = isolation.launch.cleanup
+  const appContainer = isolation.launch.isolation === 'appcontainer'
   let reason: string | undefined
+  let probe: SpawnSyncReturns<string> | undefined
   try {
     const acquisition = acquireKernelLaunchSync(isolation.launch, settings.startupTimeoutMs)
     const remaining = Math.ceil(deadline - performance.now())
@@ -229,23 +240,32 @@ export function probeKernel(
     else if (remaining <= 0) reason = 'kernel probe timed out during scheduling'
     else {
       const { launch } = acquisition
-      const result = spawnSync(launch.command, [...launch.args], {
-        cwd: '/',
+      probe = spawnSync(launch.command, [...launch.args], {
+        cwd: launch.cwd ?? '/',
         env: launch.env,
         stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
         input: `${init}\n`,
         encoding: 'utf8',
         timeout: remaining,
         killSignal: 'SIGKILL',
         maxBuffer: PROBE_OUTPUT_LIMIT,
       })
-      reason = probeFailure(result, proofFor(settings.isolation))
+      reason = probeFailure(probe, proofFor(launch.isolation))
     }
     if (cleanup) {
-      const retired = confirmKernelCleanupSync(cleanup)
-      if (!retired.confirmed) {
-        lease?.abandon()
-        return `unable to clean up kernel probe: ${retired.reason}`
+      const confirmed =
+        probe !== undefined &&
+        probe.pid !== 0 &&
+        supervisorCleanupConfirmed(probe.status, probe.signal) &&
+        (probe.error === undefined || ('code' in probe.error && probe.error.code === 'EPIPE'))
+      const needsCleanup = !appContainer || (probe !== undefined && probe.pid !== 0 && !confirmed)
+      if (needsCleanup) {
+        const retired = confirmKernelCleanupSync(cleanup)
+        if (!retired.confirmed) {
+          lease?.abandon()
+          return `unable to clean up kernel probe: ${retired.reason}`
+        }
       }
     }
     lease?.release()
@@ -269,15 +289,18 @@ export class KernelWorker {
   readonly #onExit: (reason: string) => void
   readonly #onRelease?: (handles: readonly number[]) => void
   readonly #concurrency: number
-  readonly #isolation: KernelIsolationKind
-  readonly #cleanup?: KernelCleanup
+  readonly #cleanup?: KernelCleanupHandle
+  readonly #appContainer: boolean = false
   #child?: ChildProcess
+  #forceStop?: NodeJS.Timeout
+  #cleanupUnconfirmed = false
   #unavailable?: string
   #spawnFailure?: string
   readonly #stderr = new StderrTail()
   readonly #lines = new LineReader(MAX_MESSAGE_BYTES)
   #startup?: {
     readonly timer: NodeJS.Timeout
+    readonly proof: Buffer
     run?: { readonly line: string; readonly deadline: number }
   }
   #runSequence = 0
@@ -303,7 +326,6 @@ export class KernelWorker {
     this.#onRelease = onRelease
     this.#concurrency = concurrency
     const settings = options?.settings ?? DEFAULT_KERNEL_SETTINGS
-    this.#isolation = settings.isolation
     const identity =
       options?.identity ??
       createKernelIdentity({
@@ -320,8 +342,11 @@ export class KernelWorker {
     }
     const { launch } = isolation
     this.#cleanup = launch.cleanup
-    if (requiresHandshake(this.#isolation)) {
+    this.#appContainer = launch.isolation === 'appcontainer'
+    const proof = proofFor(launch.isolation)
+    if (proof !== undefined) {
       this.#startup = {
+        proof,
         timer: setTimeout(() => {
           this.#crash('Timed out waiting for required guest confinement')
         }, settings.startupTimeoutMs),
@@ -356,20 +381,25 @@ export class KernelWorker {
     let child: ChildProcess
     try {
       child = spawn(launch.command, [...launch.args], {
-        cwd: '/',
-        env: { ...launch.env },
+        cwd: launch.cwd ?? '/',
+        env: launch.env,
         stdio: ['pipe', 'pipe', 'pipe'],
-        detached: true,
+        detached: !this.#appContainer,
+        windowsHide: true,
       })
     } catch (error) {
-      this.#crash(this.#cleanup ? 'External executor attach failed' : describeError(error))
+      this.#crash(
+        this.#cleanup && !this.#appContainer
+          ? 'External executor attach failed'
+          : describeError(error),
+      )
       this.#termination.resolve(this.reconcile())
       return
     }
     this.#child = child
     this.#attach(child)
 
-    const init = initLine(methods, this.#concurrency, this.#isolation)
+    const init = initLine(methods, this.#concurrency, launch.isolation)
     const rejected = this.#sendLine(init)
     if (rejected !== undefined) {
       this.#crash(rejected)
@@ -536,12 +566,9 @@ export class KernelWorker {
 
   #onLine(line: Buffer): boolean {
     const startup = this.#startup
-    if (startup !== undefined) {
-      const proof = proofFor(this.#isolation)
-      if (proof === undefined || !line.equals(proof)) {
-        this.#crash('Worker did not confirm required guest confinement')
-        return false
-      }
+    if (startup !== undefined && !line.equals(startup.proof)) {
+      this.#crash('Worker did not confirm required guest confinement')
+      return false
     }
     if (startup?.run !== undefined && performance.now() >= startup.run.deadline) {
       this.#crash(CONFINEMENT_BUDGET_EXPIRED)
@@ -864,7 +891,8 @@ export class KernelWorker {
   }
 
   #onChildError(error: Error): void {
-    this.#spawnFailure = this.#cleanup ? 'External executor attach failed' : error.message
+    this.#spawnFailure =
+      this.#cleanup && !this.#appContainer ? 'External executor attach failed' : error.message
     this.#dead = true
     const active = this.#active
     if (active !== undefined && !active.finished)
@@ -887,8 +915,11 @@ export class KernelWorker {
     if (this.#exited) return
     this.#exited = true
     this.#dead = true
+    clearTimeout(this.#forceStop)
     this.#lines.clear()
-    const stderr = this.#cleanup ? '' : this.#stderr.text()
+    if (this.#appContainer && !supervisorCleanupConfirmed(code, signal))
+      this.#cleanupUnconfirmed = true
+    const stderr = this.#cleanup && !this.#appContainer ? '' : this.#stderr.text()
     this.#stderr.clear()
     const description = exitDescription(code, signal, stderr)
     const isolationFailure =
@@ -926,32 +957,48 @@ export class KernelWorker {
     this.#lines.clear()
     const child = this.#child
     if (child === undefined || this.#exited) return
-    const pid = child.pid
-    if (pid !== undefined) {
-      try {
-        process.kill(-pid, 'SIGKILL')
-      } catch {
-        // The process group may already be gone.
-      }
-      try {
-        child.kill('SIGKILL')
-      } catch {
-        // The child may already have exited.
-      }
-    }
+    if (!this.#appContainer) this.#forceKill(child)
     try {
       child.stdin?.destroy()
     } catch {
       // Closing an already closed pipe has no consequence for the kill.
     }
+    // EOF lets the Windows supervisor retire its Job and AppContainer profile.
+    if (this.#appContainer && child.pid !== undefined) {
+      this.#forceStop ??= setTimeout(() => {
+        this.#cleanupUnconfirmed = true
+        this.#forceKill(child)
+      }, APPCONTAINER_SHUTDOWN_GRACE_MS)
+    }
+  }
+
+  #forceKill(child: ChildProcess): void {
+    const pid = child.pid
+    if (pid === undefined) return
+    if (!this.#appContainer) {
+      try {
+        process.kill(-pid, 'SIGKILL')
+      } catch {
+        // The process group may already be gone.
+      }
+    }
+    try {
+      child.kill('SIGKILL')
+    } catch {
+      // The child may already have exited.
+    }
   }
 
   /** Called only after the scheduler has settled and the attach CLI has exited. */
   async reconcile(): Promise<boolean> {
-    if (!this.#cleanup) return true
+    if (!this.#cleanup) return !this.#cleanupUnconfirmed
+    if (this.#appContainer && !this.#cleanupUnconfirmed) return true
     try {
       const outcome = await confirmKernelCleanup(this.#cleanup)
-      if (outcome.confirmed) return true
+      if (outcome.confirmed) {
+        this.#cleanupUnconfirmed = false
+        return true
+      }
       process.stderr.write(`grimoire: Kernel retirement unconfirmed: ${outcome.reason}\n`)
     } catch {
       process.stderr.write('grimoire: Kernel scheduler unavailable during retirement\n')

@@ -22,32 +22,6 @@ pub(crate) fn serve(
   concurrency: usize,
   input: Reader,
   output: Writer,
-) -> Result<(), Box<dyn std::error::Error>> {
-  serve_inner(memory, methods, concurrency, input, output, None)
-}
-
-#[cfg(all(
-  target_os = "linux",
-  target_arch = "x86_64",
-  target_pointer_width = "64"
-))]
-pub(crate) fn serve_stdio(
-  memory: usize,
-  methods: Methods,
-  concurrency: usize,
-  input: Reader,
-  output: Writer,
-  proof: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-  serve_inner(memory, methods, concurrency, input, output, Some(proof))
-}
-
-fn serve_inner(
-  memory: usize,
-  methods: Methods,
-  concurrency: usize,
-  input: Reader,
-  output: Writer,
   proof: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
   if concurrency == 0 {

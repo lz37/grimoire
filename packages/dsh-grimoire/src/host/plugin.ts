@@ -924,10 +924,10 @@ function installArcanist(
     commands.retire(owner)
   }
   disposeHooks.add(releaseMode)
-  ctx.effect(() => () => {
+  ctx.effect(() => async () => {
     arcanist.disposeShellAgents()
     commands.dispose()
-    kernels?.dispose()
+    if (kernels !== undefined) await kernels.dispose()
   })
   ctx.on('agent/pre-step', async ({ agent, messages, signal, step }, next) => {
     const id = String(agent.id)
