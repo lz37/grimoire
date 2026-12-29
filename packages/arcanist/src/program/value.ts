@@ -16,6 +16,9 @@ export function programValue(result: Produced): Json {
         throw new CoreError(code as FailureCode, message, error)
       }
     }
+    // A structured local failure (for example a partial transfer receipt)
+    // remains business data when its own program value is complete.
+    if (data?.status === 'complete' && data.value !== undefined) return data.value
     throw new CoreError('upstream_error', 'tool rejected the call')
   }
   if (data === undefined) return result.value

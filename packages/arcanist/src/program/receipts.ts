@@ -74,20 +74,20 @@ export class ProgramRunReceipts {
     const incomplete = program !== undefined && program.status !== 'complete' ? program : undefined
     this.#calls++
     if (output.isError || incomplete) this.#failed++
-    if (execution === undefined) return
+    if (execution === undefined && programReceipt?.job === undefined) return
 
     // A later aggregate byte limit can replace program data without undoing the
     // producer's receipt. That receipt is still readable, but not reusable here.
     const body = programReceipt?.body
-    if (body !== undefined && program?.status === 'complete' && execution.stored !== undefined)
+    if (body !== undefined && program?.status === 'complete' && execution?.stored !== undefined)
       this.#remember(body, execution)
 
     const job = programReceipt?.job
-    const result = execution.stored || execution.storageError ? execution : undefined
+    const result = execution?.stored || execution?.storageError ? execution : undefined
     const details: string[] = []
-    if (execution.recovery && execution.recovery !== 'not_dispatched')
+    if (execution?.recovery && execution.recovery !== 'not_dispatched')
       details.push(`recovery: ${execution.recovery}`)
-    const facts = execution.facts ?? programReceipt?.facts
+    const facts = execution?.facts ?? programReceipt?.facts
     if (facts?.head_dropped) details.push('head dropped')
     if (facts?.partial_first_line) details.push('partial first line')
     if (facts?.source_complete === false || facts?.incomplete_reason)
@@ -99,7 +99,7 @@ export class ProgramRunReceipts {
       this.#omitted++
     }
     this.#receipts.push({
-      label: `${execution.target} ${method}${job === undefined ? '' : ` job ${job}`}`,
+      label: `${execution ? execution.target + ' ' : ''}${method}${job === undefined ? '' : ` job ${job}`}`,
       result,
       notes: details.join('; '),
     })
@@ -197,6 +197,7 @@ export class ProgramRunReceipts {
         ? { code: error.code, stored: !!execution.stored }
         : { stored: !!execution.stored },
       text: preview + hint + suffix,
+      trustedSuffix: suffix,
       execution,
       ...(error && { isError: true }),
     }

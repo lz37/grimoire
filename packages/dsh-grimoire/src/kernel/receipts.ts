@@ -48,11 +48,21 @@ export class RunOutput {
     this.#received += bytes?.byteLength ?? Buffer.byteLength(text)
   }
 
-  publish(text: string, complete: boolean): ProgramResultPublication | undefined {
+  publish(
+    text: string,
+    complete: boolean,
+    inlineBytes?: number,
+  ): ProgramResultPublication | undefined {
     const source = this.#received === 0 ? text : this.#stream
     if (this.#provider === undefined || source === undefined) return
     try {
-      const body = storeProgramOutput(this.#provider, this.#call.agentId, source, complete)
+      const body = storeProgramOutput(
+        this.#provider,
+        this.#call.agentId,
+        source,
+        complete,
+        inlineBytes,
+      )
       if (body === undefined) return
       const path = this.#core.registerProgramResult(this.#call.agentId, body.id, body)
       if (path !== undefined) return { path, body }

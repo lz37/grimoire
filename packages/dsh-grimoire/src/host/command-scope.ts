@@ -3,6 +3,7 @@ import {
   evaluateTarget,
   formatTarget,
   inspectBridgeJob,
+  interactionUnavailable,
   parseTarget,
   programCatalog,
   requireAgentAccess,
@@ -21,11 +22,17 @@ import { CommandResources } from '#dsh-grimoire/host/command-resources'
 import { dispatchEvent } from '#dsh-grimoire/host/dispatch-events'
 
 import type { Arcanist, CallContext, Produced, ResolvedTarget, Scope, ToolSpec } from 'arcanist'
-import type { CommandEntry, CommandRoute } from 'magehand'
+import type { CommandEntry, CommandInvokeResult, CommandRoute } from 'magehand'
 
 import type { ResourceCatalogFactory } from '#dsh-grimoire/host/command-resources'
 
 export type CommandContext = CallContext & { readonly bridge: NonNullable<CallContext['bridge']> }
+
+interface HostBinding {
+  readonly name: string
+  readonly token: string
+  readonly destination: string
+}
 
 // An empty answer is useful. Neither a missing answer nor a list of failures is.
 function partialLspWarning({ program, isError }: Produced): string | undefined {
@@ -64,6 +71,7 @@ export class CommandScope {
   readonly #layers: string[]
   readonly #resources = new CommandResources()
   readonly #resourceCatalog: ResourceCatalogFactory
+  readonly #hostMethods = new WeakMap<CommandEntry, HostBinding>()
 
   constructor(
     core: Arcanist,
@@ -122,6 +130,44 @@ export class CommandScope {
     if (target.kind !== 'global' && target.node !== this.#scope.node) return false
     const layer = formatTarget(target)
     return this.#layers.includes(layer) && this.#visible(layer)
+  }
+
+  /** Canonical address of the script that would receive a host tool's result. */
+  #destination(): string {
+    const { workspace, node } = this.#scope
+    return formatTarget(
+      workspace === undefined ? { kind: 'node', node } : { kind: 'workspace', workspace },
+    )
+  }
+
+  #hostEntries(call: CallContext): CommandEntry[] {
+    call.signal.throwIfAborted()
+    this.check()
+    const destination = this.#destination()
+    const host = this.#core.contextFor(call).hostTools
+    const methods = host === undefined ? [] : host.list(call, destination)
+    call.signal.throwIfAborted()
+    this.check()
+    const entries: CommandEntry[] = [
+      {
+        family: 'host',
+        name: 'ls',
+        description: 'List session host tools available to this script.',
+        schema: { type: 'object', additionalProperties: false, properties: {}, required: [] },
+      },
+    ]
+    for (const method of methods) {
+      if (method.name === 'ls') continue
+      const entry: CommandEntry = {
+        family: 'host',
+        name: method.name,
+        description: method.description,
+        schema: record(method.parameters) ?? { type: 'unknown' },
+      }
+      this.#hostMethods.set(entry, { name: method.name, token: method.token, destination })
+      entries.push(entry)
+    }
+    return entries
   }
 
   async #execute(
@@ -209,6 +255,11 @@ export class CommandScope {
     this.check()
     const layers = this.#layers.filter((target) => this.#visible(target))
     if (route?.kind === 'entry') {
+      if (route.family === 'host') {
+        return new MageHand(this.#hostEntries(call), undefined, undefined, (family, verb) =>
+          family === 'host' && verb === 'ask_user_question' ? interactionUnavailable() : undefined,
+        )
+      }
       const writable =
         route.family === 'memory' &&
         this.#core.contextFor(call).memory?.canWrite(this.#agentId) === true
@@ -239,6 +290,7 @@ export class CommandScope {
   ) {
     const { family, target, server, name } = entry
     if (target !== undefined) this.#checkLayer(target)
+    if (family === 'host') return this.#host(call, entry, args)
     if (family !== undefined) {
       const layers = this.#layers.filter((layer) => this.#visible(layer))
       const output = await invokeBuiltin(
@@ -343,9 +395,54 @@ export class CommandScope {
         `${output.program.reason ?? output.program.status}: ${output.text ?? 'incomplete tool output'}${next}`,
       )
     }
-    const value = output.program === undefined ? output.value : output.program.value
+    const value = output.program === undefined ? output.value : (output.program.value ?? null)
     const text = output.text ?? JSON.stringify(value)
     return { value, text, warning }
+  }
+
+  async #host(
+    call: CommandContext,
+    entry: CommandEntry,
+    input: Record<string, unknown>,
+  ): Promise<CommandInvokeResult> {
+    call.signal.throwIfAborted()
+    this.check()
+    const destination = this.#destination()
+    const host = this.#core.contextFor(call).hostTools
+    if (entry.name === 'ls') {
+      const methods = host === undefined ? [] : host.list(call, destination)
+      call.signal.throwIfAborted()
+      this.check()
+      const tools = methods.map(({ name, description }) => ({ name, description }))
+      const text = tools
+        .map(({ name, description }) => {
+          const summary = description.replace(/\s+/gu, ' ').trim()
+          return summary.length > 0 ? `${name}  ${summary}` : name
+        })
+        .join('\n')
+      return {
+        value: { tools, total: tools.length },
+        text: text.length === 0 ? '' : `${text}\n`,
+      }
+    }
+    const binding = this.#hostMethods.get(entry)
+    if (
+      binding === undefined ||
+      binding.name !== entry.name ||
+      binding.destination !== destination
+    ) {
+      throw staleHost()
+    }
+    if (host === undefined) throw staleHost()
+    // The frozen binding is passed to the owning live check, which distinguishes
+    // an unavailable foreground question from a stale registration.
+    const output = await host.invoke(call, binding.name, input, destination, binding.token)
+    call.signal.throwIfAborted()
+    this.check()
+    if (output.isError) throw new Error(output.text ?? `${binding.name} failed`)
+    dispatchEvent('bridge', binding.name, destination, input, output)
+    const value = output.program === undefined ? output.value : (output.program.value ?? null)
+    return { value, text: output.text ?? JSON.stringify(value) }
   }
 
   async #builtin(
@@ -373,4 +470,11 @@ function stale(): CoreError {
     'precondition_failed',
     'Shell command channel or workspace registration changed',
   )
+}
+
+function staleHost(): CoreError {
+  return new CoreError('precondition_failed', 'Host tool registration changed; discover it again', {
+    reason: 'stale_registration',
+    dispatched: false,
+  })
 }

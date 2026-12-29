@@ -43,7 +43,19 @@ const FS_DESCRIPTIONS: Record<string, string> = {
   'fs.readdir': 'List a directory as data.',
 }
 
-const EXCLUDED = new Set(['code_mode.run', 'subagent.start', 'default_target.set'])
+// Session/control tools that must not become target receiver methods. Subagent
+// creation stays available through the host session surface only, and these
+// operations have no meaningful synthetic receiver target.
+const EXCLUDED: Readonly<Record<string, true>> = {
+  'code_mode.run': true,
+  'subagent.start': true,
+  'subagent.fork': true,
+  'default_target.set': true,
+  'fs.apply_patch': true,
+  'fs.present': true,
+  'job.kill': true,
+  'transfer.run': true,
+}
 const CATALOG = new Map(CONTRACTS.map((contract) => [contract.adapter, contract]))
 
 export const MCP_LIST = CATALOG.get('mcp.list')!
@@ -73,7 +85,8 @@ const EMPTY: ContractParameters = {
   properties: {},
   required: [],
 }
-const DESCRIBE_PARAMETERS: ContractParameters = {
+export const EMPTY_PARAMETERS = EMPTY
+export const DESCRIBE_PARAMETERS: ContractParameters = {
   ...EMPTY,
   properties: { name: { type: 'string' } },
   required: ['name'],
@@ -96,7 +109,7 @@ export const DESCRIBE: ToolContract = {
 function methodsFor(kind: TargetKind): ReadonlyMap<string, ProgramMethod> {
   const methods = new Map<string, ProgramMethod>()
   for (const contract of CONTRACTS) {
-    if (EXCLUDED.has(contract.adapter)) continue
+    if (Object.hasOwn(EXCLUDED, contract.adapter)) continue
     const target = contract.targetKinds.find(
       ({ path }) => path.length === 1 && path[0] === 'target',
     )
@@ -133,6 +146,7 @@ function methodsFor(kind: TargetKind): ReadonlyMap<string, ProgramMethod> {
   return methods
 }
 
+const TRANSFER_ENABLED = CONTRACTS.some((contract) => contract.adapter === 'transfer.run')
 const READ = CATALOG.get('fs.read')!
 export const RECEIVER_METHODS: Readonly<Record<Receiver, ReadonlyMap<string, ProgramMethod>>> = {
   ws: methodsFor('workspace'),
@@ -164,6 +178,7 @@ export function projectMethods(
   bindings: ReadonlyMap<string, MemoryBinding>,
   writable: boolean,
   tokens?: Readonly<Record<string, string>>,
+  transfer = TRANSFER_ENABLED,
 ): ProgramMethods {
   const role: MemoryRole = writable ? 'writer' : 'reader'
   const targets: Record<string, string[]> = {}
@@ -179,6 +194,7 @@ export function projectMethods(
     result: visibleNames('result', 'off'),
     ...(Object.keys(targets).length === 0 ? {} : { targets }),
     ...(tokens === undefined || Object.keys(tokens).length === 0 ? {} : { tokens }),
+    ...(transfer ? { transfer: true } : {}),
   }
 }
 

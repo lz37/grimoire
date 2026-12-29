@@ -6,7 +6,22 @@ import { formatTarget, parseTarget } from '#arcanist/domain/target'
 import { isMemoryAdapter, memoryVisible } from '#arcanist/memory/visibility'
 import { collectCatalog, sameOrigin, staleTarget } from '#arcanist/program/catalog'
 import { PROGRAM_FS } from '#arcanist/program/context'
-import { DESCRIBE, MCP_DESCRIBE, RECEIVER_METHODS, projectMethods } from '#arcanist/program/methods'
+import {
+  hostDescribeResult,
+  hostMethodMap,
+  hostToolsResult,
+  programOutcome,
+  sameHostMethods,
+} from '#arcanist/program/host'
+import {
+  DESCRIBE,
+  DESCRIBE_PARAMETERS,
+  EMPTY_PARAMETERS,
+  MCP_DESCRIBE,
+  RECEIVER_METHODS,
+  projectMethods,
+} from '#arcanist/program/methods'
+import { interactionUnavailable } from '#arcanist/runtime/foreground'
 import { executeContract, validateArguments } from '#arcanist/tools/pipeline'
 import { programBytes, programOf } from '#arcanist/tools/produced'
 
@@ -14,6 +29,7 @@ import type { Json } from '#arcanist/domain/errors'
 import type { MemoryBinding, MemoryPort } from '#arcanist/ports/memory'
 import type { ProgramOrigin } from '#arcanist/program/catalog'
 import type { ProgramOptions } from '#arcanist/program/context'
+import type { HostMethodView, HostSnapshot } from '#arcanist/program/host'
 import type { ProgramMethod, ProgramMethods, Receiver } from '#arcanist/program/methods'
 import type { Arcanist } from '#arcanist/runtime/types'
 import type { Produced } from '#arcanist/tools/produced'
@@ -243,7 +259,9 @@ function boundedResult(
 export class ProgramSession {
   readonly #core: Arcanist
   readonly #specs: ReadonlyMap<string, ToolSpec>
+  readonly #transferSpec: ToolSpec | undefined
   readonly #renderMcpSdk?: ProgramSessionOptions['renderMcpSdk']
+  #host?: HostSnapshot
   readonly #handles = new Map<number, Handle>()
   readonly #authorities = new Map<string, Authority>()
   readonly #proofs = new Set<Proof>()
@@ -257,6 +275,7 @@ export class ProgramSession {
   constructor(core: Arcanist, options: ProgramSessionOptions = {}) {
     this.#core = core
     this.#specs = new Map(core.toolSpecs.map((spec) => [spec.name, spec]))
+    this.#transferSpec = core.toolSpecs.find((spec) => spec.contract?.adapter === 'transfer.run')
     this.#renderMcpSdk = options.renderMcpSdk
   }
 
@@ -358,7 +377,43 @@ export class ProgramSession {
       ...(grant === undefined ? {} : { grantCheck: grant }),
       routes,
     }
-    return projectMethods(bindings, writable, tokens)
+    const host = this.#observeHost(call)
+    return {
+      ...projectMethods(bindings, writable, tokens, this.#transferSpec !== undefined),
+      host: [...host.methods.keys()],
+      hostGeneration: host.generation,
+    }
+  }
+
+  /** Snapshot the host session tools for this cell without exposing host tokens. */
+  #observeHost(call: CallContext): HostSnapshot {
+    let port: HostSnapshot['port']
+    let methods = new Map<string, HostMethodView>()
+    try {
+      port = this.#core.contextFor(call).hostTools
+      if (port !== undefined) methods = hostMethodMap(port.list(call))
+    } catch {
+      port = undefined
+      methods = new Map()
+    }
+    const previous = this.#host
+    const generation =
+      previous !== undefined &&
+      previous.agentId === call.agentId &&
+      previous.agentInstance === call.agentInstance &&
+      previous.port === port &&
+      sameHostMethods(previous.methods, methods)
+        ? previous.generation
+        : crypto.randomUUID()
+    const snapshot: HostSnapshot = {
+      generation,
+      agentId: call.agentId,
+      ...(call.agentInstance === undefined ? {} : { agentInstance: call.agentInstance }),
+      ...(port === undefined ? {} : { port }),
+      methods,
+    }
+    this.#host = snapshot
+    return snapshot
   }
 
   #memoryBinding(
@@ -524,6 +579,75 @@ export class ProgramSession {
     return current
   }
 
+  async #invokeHost(
+    call: CallContext,
+    request: ProgramRequest,
+    args: Readonly<Record<string, unknown>>,
+  ): Promise<Produced> {
+    const { handle: id, method, generation } = request
+    const existing = this.#handles.get(id)
+    if (existing !== undefined && existing.target !== 'host') {
+      invalid('handle', 'a target receiver cannot change addresses')
+    }
+    if (existing === undefined) this.#handles.set(id, { target: 'host' })
+    const snapshot = this.#host
+    if (snapshot === undefined || snapshot.agentId !== call.agentId) {
+      throw new CoreError('target_denied', 'program session belongs to a different Agent')
+    }
+    if (typeof generation !== 'string' || snapshot.generation !== generation) {
+      throw staleTarget('host')
+    }
+    if (snapshot.agentInstance !== call.agentInstance) throw staleTarget('host')
+    call.checkOrigin?.()
+    const context = this.#core.contextFor(call)
+    const port = context.hostTools
+    if (port !== snapshot.port) throw staleTarget('host')
+    const maxBytes = call.program?.maxBytes ?? MAX_PROGRAM_BYTES
+    if (method === 'tools' || method === 'describe') {
+      const current =
+        port === undefined ? new Map<string, HostMethodView>() : hostMethodMap(port.list(call))
+      if (method === 'tools') {
+        validateArguments(EMPTY_PARAMETERS, args)
+        return hostToolsResult(current, maxBytes)
+      }
+      const validated = validateArguments(DESCRIBE_PARAMETERS, args)
+      const name = validated.name
+      if (typeof name !== 'string') invalid('name', 'describe requires a name')
+      const described = current.get(name)
+      if (described === undefined) invalid('name', `host tool ${name} is not available`)
+      return hostDescribeResult(described, maxBytes)
+    }
+    const found = snapshot.methods.get(method)
+    if (found === undefined && method === 'ask_user_question') throw interactionUnavailable()
+    if (found === undefined) invalid('method', `host tool ${method} is not available`)
+    if (port === undefined) throw new CoreError('overloaded', 'host tools are unavailable')
+    // The live HostTools port revalidates this registration token before dispatch
+    // and again after any budget queue wait.
+    const outcome = await port.invoke(call, method, args, undefined, found.token)
+    return programOutcome(outcome, maxBytes)
+  }
+
+  async #invokeTransfer(
+    call: CallContext,
+    method: string,
+    args: Readonly<Record<string, unknown>>,
+  ): Promise<Produced> {
+    if (method !== 'transfer') {
+      invalid('method', `method ${method} is not available on transfer`)
+    }
+    const spec = this.#transferSpec
+    if (spec === undefined) {
+      throw new CoreError('overloaded', 'transfer is unavailable on this host')
+    }
+    const maxBytes = call.program?.maxBytes ?? MAX_PROGRAM_BYTES
+    const context: CallContext =
+      call.program === undefined
+        ? { ...call, program: { maxBytes } }
+        : { ...call, program: { ...call.program, maxBytes } }
+    const outcome = await spec.execute(args, this.#core.contextFor(context))
+    return programOutcome(outcome, maxBytes)
+  }
+
   async invoke(call: CallContext, request: ProgramRequest): Promise<Produced> {
     const { handle: id, target, method, args, generation } = request
     if (!Number.isSafeInteger(id) || id < 0) invalid('handle', 'invalid target receiver handle')
@@ -531,6 +655,14 @@ export class ProgramSession {
     const prototype = Reflect.getPrototypeOf(args)
     if (prototype !== null && prototype !== Object.prototype) {
       invalid('args', 'program method arguments must be a plain object')
+    }
+    if (target === 'host' || target === 'transfer') {
+      if (this.#agentId !== undefined && this.#agentId !== call.agentId) {
+        throw new CoreError('target_denied', 'program session belongs to a different Agent')
+      }
+      this.#agentId = call.agentId
+      if (target === 'host') return this.#invokeHost(call, request, args)
+      return this.#invokeTransfer(call, method, args)
     }
     const kind = target === 'result' ? 'result' : parseTarget(target).kind
     const receiver = kind === 'workspace' ? 'ws' : kind

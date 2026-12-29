@@ -467,6 +467,7 @@ class ForegroundBody implements ForegroundResultStream {
  * @param agentId - the trusted owner of the produced body.
  * @param source - a UTF-8 body or the guest's streamed output.
  * @param complete - false when the output was interrupted.
+ * @param inlineBytes - largest body the consumer can deliver inline.
  * @returns the stored result's facts, or `undefined` when the body fit inline.
  */
 export function storeProgramOutput(
@@ -474,9 +475,9 @@ export function storeProgramOutput(
   agentId: string,
   source: string | ForegroundResultStream,
   complete = true,
+  inlineBytes = PROGRAM_INLINE_BYTES,
 ): StoredProgramOutput | undefined {
-  const stream =
-    typeof source === 'string' ? provider.foreground(agentId, PROGRAM_INLINE_BYTES) : source
+  const stream = typeof source === 'string' ? provider.foreground(agentId, inlineBytes) : source
   try {
     if (typeof source === 'string') stream.write(Buffer.from(source, 'utf8'))
     const finished = stream.finish(complete ? 'source-end' : 'decode')
