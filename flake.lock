@@ -24,17 +24,17 @@
         "systems": "systems"
       },
       "locked": {
-        "lastModified": 1798387174,
-        "narHash": "sha256-kwoPrIsxOxiFaUpRFfci8sjlG217itEtu+LUqVpmsbM=",
+        "lastModified": 1798433033,
+        "narHash": "sha256-SOFJcNb6zUMoqJPIzv63neGyFmOG/0OF4aNstGCYRqM=",
         "owner": "moraxyc",
         "repo": "deepseek-harness.nix",
-        "rev": "e29bec36bad15a1da5969fc44047be8a9fa77c2d",
+        "rev": "3d42237d00ce624a154331c6ce80a1c3d06c7c3b",
         "type": "github"
       },
       "original": {
         "owner": "moraxyc",
         "repo": "deepseek-harness.nix",
-        "rev": "e29bec36bad15a1da5969fc44047be8a9fa77c2d",
+        "rev": "3d42237d00ce624a154331c6ce80a1c3d06c7c3b",
         "type": "github"
       }
     },

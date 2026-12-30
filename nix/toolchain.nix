@@ -15,7 +15,7 @@ inputs: {
   node = pinned pkgs."nodejs-slim_${pkgs.lib.versions.major nodeVersion}" nodeVersion;
 in {
   inherit node;
-  dsh = import ./dsh.nix inputs.deepseek-harness.packages.${system};
+  inherit (inputs.deepseek-harness.packages.${system}) dsh;
   pnpm = (pinned pkgs.pnpm manifest.devEngines.packageManager.version).override {
     nodejs-slim = node;
   };
