@@ -17,10 +17,17 @@
 
 <p align="center">
   <a href="README.md">English</a> &nbsp; / &nbsp; <strong>简体中文</strong><br>
-  <a href="#第一次连接">上手</a> &nbsp;&middot;&nbsp;
-  <a href="docs/deployment.md">部署</a> &nbsp;&middot;&nbsp;
+  <a href="#第一次连接">快速上手</a> &nbsp;&middot;&nbsp;
+  <a href="#安装-dsh-插件">dsh-grimoire</a> &nbsp;&middot;&nbsp;
+  <a href="packages/dsh-scribe/README.md">dsh-scribe</a> &nbsp;&middot;&nbsp;
   <a href="docs/index.md">工具手册</a> &nbsp;&middot;&nbsp;
-  <a href="CONTRIBUTING.md">贡献</a>
+  <a href="docs/deployment.md">部署</a> &nbsp;&middot;&nbsp;
+  <a href="CONTRIBUTING.md">贡献</a><br>
+  <strong>镜像</strong> &nbsp;
+  <a href="docs/deployment.md#grimoire">基础版</a> &nbsp;&middot;&nbsp;
+  <a href="docs/deployment.md#grimoire-docker">Docker</a> &nbsp;&middot;&nbsp;
+  <a href="docs/deployment.md#grimoire-kubernetes">Kubernetes</a> &nbsp;&middot;&nbsp;
+  <a href="docs/deployment.md#grimoire-kernel">内核</a>
 </p>
 
 ## 一个任务，两台机器
@@ -45,9 +52,19 @@ flowchart TB
 
 主 Agent 可以[按需复制文件](docs/files.md#transfer)，只给子 Agent 访问 `ws:check` 的权限。子 Agent 在 Windows 上用原生工具链测试。不用先推送 Git，也不用挂共享盘。复制后两个目录不会自动同步。**Windows 节点掉线，Agent 就会报告节点不可达**，不会悄悄换到 Linux 上跑。
 
+## 安装 dsh 插件
+
+Linux 或 Windows x64 上已有 **dsh 0.4.0-rc.1**？确保 `PATH` 里有 `pnpm`，然后把插件加到[由 CLI 管理的配置](docs/deployment.md#host-constraints-and-registration)中：
+
+```sh
+dsh plugin --profile web add @grimoire-lab/dsh-grimoire@nightly --ignore-scripts
+```
+
+如果包源里找不到 `@nightly`，可以改用[校验过的安装包](docs/deployment.md#anonymous-release-tarballs)。[添加节点公钥](docs/deployment.md#profile-patch-and-verification)，重启 dsh，新建会话时选择 **Grimoire**。默认使用本地存储。需要 PostgreSQL 和可选的 Redis 缓存时，参阅 [Scribe 配置指南](packages/dsh-scribe/README.md)。
+
 ## 第一次连接
 
-先在一台机器上同时运行控制端和节点。[Nightly](https://github.com/lz37/grimoire/releases/tag/nightly) 是滚动更新的**预发布版**。独立控制端已包含 dsh、Node.js 和 Web 界面，不用克隆仓库或安装包管理器。已有 dsh？可以[只装插件](docs/deployment.md#install-plugins-in-an-existing-dsh)。
+还没有 dsh？先在一台机器上同时运行控制端和节点。[Nightly](https://github.com/lz37/grimoire/releases/tag/nightly) 是滚动更新的**预发布版**。独立控制端已包含 dsh、Node.js、Web 界面和 Grimoire 插件，不用克隆仓库或安装包管理器。
 
 | x64     | 控制端                                                                                           | 节点                                                                                         | 运行条件                                                                                            |
 | ------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
@@ -153,10 +170,9 @@ return { sameLockfile: source === check }
 
 ## 选择部署方式
 
-- **已有 dsh**：[插件安装指南](docs/deployment.md#install-plugins-in-an-existing-dsh)提供匿名下载的 Release `.tgz` 和需认证的 GitHub Packages（`@lz37/dsh-grimoire`、`@lz37/dsh-scribe`）两种方式。默认本地存储。可选的 Scribe 需要 PostgreSQL，缓存可接兼容 Redis 的服务。
 - **只加一台机器**：只需对应的 `weaved` 包。用可达的 `wss://` 控制端地址替换回环地址，为它设置独立名称和[节点身份](docs/nodes.md#configuration)。
 - **Linux 上用 Nix**：[构建 flake 包](docs/deployment.md#build-and-pair) `.#grimoire-controller` 和 `.#weaved`，或启用 [NixOS 节点服务](docs/nodes.md#nixos-service)。
-- **容器部署**：[基础镜像](docs/deployment.md) `ghcr.io/lz37/grimoire:nightly` 无需挂载引擎套接字或连接数据库。[Docker 和 Kubernetes 执行器](docs/development/packaging.md#code-mode-backend-and-isolation)另配独立内核镜像。
+- **容器部署**：[基础控制端](docs/deployment.md#grimoire)无需挂载引擎套接字或连接数据库即可运行 Code Mode。要在控制端之外运行内核，选择 [Docker](docs/deployment.md#grimoire-docker) 或 [Kubernetes](docs/deployment.md#grimoire-kubernetes) 版，配套部署[内核镜像](docs/deployment.md#grimoire-kernel)，并显式启用对应后端。
 
 ## 升级与卸载
 
@@ -164,7 +180,7 @@ nightly 的下载地址不变，内容会变。请将[清单](https://github.com
 
 卸载本例时，停止进程，只移除 `controller/` 和 `node/`。保留 `controller-state/`、`node-state/`、`controller.patch.yml` 和 `weaved.toml` 便于恢复。节点永久退役时，从控制端信任列表移除它。
 
-[贡献指南](CONTRIBUTING.md) · [架构与模块职责](docs/development/architecture.md) · [CI 与交付](docs/development/ci.md)
+[贡献指南](CONTRIBUTING.md) · [架构与模块职责](docs/development/architecture.md)
 
 ---
 

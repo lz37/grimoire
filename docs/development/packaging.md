@@ -93,18 +93,23 @@ tests before packaging.
 
 ### Plugin tarballs
 
-`scripts/portable/pack.mjs <artifact-directory>` packs the two plugin tarballs
-from the already built controller archives in that directory. It requires both
-`grimoire-linux-x64.tar.gz` and `grimoire-windows-x64.zip`, extracts the Linux
-runtime and the Windows `familiar-kernel.exe` and notices, checks the candidate
-`build.json`, rewrites the package names to `@lz37/dsh-grimoire` and
-`@lz37/dsh-scribe`, records `gitHead` and repository metadata, sets
-`publishConfig` to `https://npm.pkg.github.com` with tag `nightly`, bundles
-private workspace dependencies, and writes `dsh-grimoire.tgz` and
-`dsh-scribe.tgz`. The same two `.tgz` files are published to GitHub Packages
-and attached to the Release; do not rebuild a separate variant for either
-channel. `dsh-grimoire` includes the Linux and Windows kernel binaries and
-`dsh-scribe` is independent, so Scribe is not forced on default installs.
+`scripts/portable/pack.mjs <artifact-directory>` packs both plugins for two registries from the
+same `grimoire-linux-x64.tar.gz` and `grimoire-windows-x64.zip`. It checks `build.json`, bundles
+private workspace dependencies, and records the same version, `gitHead`, repository and `nightly`
+tag in both variants. Grimoire contains the Linux and Windows kernels and notices. Scribe is
+independent and does not have to be installed with Grimoire.
+
+| Destination                 | Scope           | Files                                            |
+| --------------------------- | --------------- | ------------------------------------------------ |
+| GitHub Packages and Release | `@lz37`         | `dsh-grimoire.tgz`, `dsh-scribe.tgz`             |
+| Public npm                  | `@grimoire-lab` | `dsh-grimoire.npmjs.tgz`, `dsh-scribe.npmjs.tgz` |
+
+Each variant binds its own scoped bundle names, Web client and `publishConfig.registry`. Do not
+retarget a tarball with a registry flag. The GitHub Packages files are also the Release attachments.
+Both scopes include `package/README.md`, sourced from the repository `README.md` for Grimoire and
+`packages/dsh-scribe/README.md` for Scribe, with relative links rewritten to work on npm pages.
+Changing a README changes package bytes, so it requires a new version of an already published
+package.
 
 ```sh
 GRIMOIRE_CANDIDATE=/absolute/candidate-identity.json \
@@ -113,12 +118,13 @@ GRIMOIRE_CANDIDATE=/absolute/candidate-identity.json \
 
 `scripts/ci/check-plugins.sh <artifact-directory>` runs as a non-root Linux
 user with the archive's official Node and `bubblewrap` available. It installs a
-clean stock dsh 0.4.0-rc.1 host and verifies both plugins separately, including
-profile bundle discovery, Web assets, node listing, Code Mode, Scribe refusal
-without configuration, and PostgreSQL write/restart readback. Setting
-`GRIMOIRE_REGISTRY_CHECK=exact` or `nightly` with `GH_TOKEN` (and the packages
-already published) installs from GitHub Packages. The check still needs both local
-tarballs, the Linux controller archive and the matching candidate identity:
+clean stock dsh 0.4.0-rc.1 host and verifies all four local packages separately, including
+profile bundle discovery, Web assets, node listing, Code Mode, Scribe refusal without configuration,
+and PostgreSQL write/restart readback. Set `GRIMOIRE_PLUGIN_REGISTRY=github` or `npmjs` to select
+one pair. Add `GRIMOIRE_REGISTRY_CHECK=exact` or `nightly` to install published versions instead
+of local files. GitHub Packages (the default for registry checks) requires `GH_TOKEN`; npmjs
+installs are anonymous. Keep the corresponding local tarballs, Linux controller archive and
+matching candidate identity for comparison:
 
 ```sh
 GRIMOIRE_CANDIDATE=/absolute/candidate-identity.json \
@@ -136,12 +142,13 @@ node scripts/ci/manifest.mjs verify "$directory" "$run_id" "$attempt"
 ```
 
 Creation requires the complete set: four
-archives, two plugin tarballs, and four `.oci.tar` images, with no extra files.
+archives, four plugin tarballs, and four `.oci.tar` images, with no extra files.
 It verifies each archive's `build.json` and expected program name, each plugin's
 package identity/version/`gitHead`, and each OCI archive's single-manifest
-digest; it writes `manifest.json` and `SHA256SUMS` (the checksum file covers the
-archives, packages, and manifest, not itself). `manifest.mjs verify` checks the
-same set byte-for-byte.
+digest. `manifest.json` records GitHub Packages under `packages` and the separate public npm
+tarballs under `npmjs`, even before public npm promotion is enabled. `SHA256SUMS` covers only
+the other Release attachments: the four archives, GitHub plugin tarballs and manifest.
+`manifest.mjs verify` checks the entire sealed candidate byte-for-byte.
 
 The version is `0.0.0-nightly.<UTC-commit-time>.g<commit12>` from
 `scripts/ci/candidate.mjs`; the manifest also records the full commit, Node
@@ -155,15 +162,16 @@ capability notes. The public contract is:
 - GitHub Packages `@lz37/dsh-grimoire` and `@lz37/dsh-scribe` at
   `npm.pkg.github.com`, with the candidate version, `sha-<commit12>` dist-tag, and
   `nightly` dist-tag.
+- [When enabled](ci.md#enable-public-npm), public npm `@grimoire-lab/dsh-grimoire` and
+  `@grimoire-lab/dsh-scribe` at `registry.npmjs.org`, with the same version and tags.
 - GHCR `ghcr.io/lz37/grimoire`, `ghcr.io/lz37/grimoire-docker`,
   `ghcr.io/lz37/grimoire-kubernetes`, and `ghcr.io/lz37/grimoire-kernel`, each
   linux/amd64, tagged `sha-<commit12>` and `nightly`; the manifest's per-image
   `digest` is the authoritative exact reference.
 
-Publication is performed only by `scripts/ci/nightly/run.mjs` from the verified
-candidate after all products exist and validate. Exact versions, commit tags,
-and digests are retained; only the `nightly` release/tag/dist-tag pointers move.
-There is no npmjs publication, no `latest` pointer, no stable release from this
+After the one-time npm bootstrap, `scripts/ci/nightly/run.mjs` promotes the verified
+candidate. Exact versions, commit tags and digests are retained; only the `nightly`
+release/tag/dist-tag pointers move. There is no `latest` pointer, no stable release from this
 path, and no macOS or ARM artifact. Users should pin the exact package version,
 image digest, or checksummed archives; moving a pointer back is not a data
 rollback.
@@ -229,7 +237,7 @@ configured by `id`:
 - id: dsh-scribe
   config:
     deployment: my-deployment
-    # Optional; these are the defaults if omitted.
+    # This is the default credential reference name. Enable each storage feature explicitly.
     postgresUrlEnv: SCRIBE_POSTGRES_URL
     kv: true
     sessions: true
@@ -242,20 +250,27 @@ configured by `id`:
 - `deployment` (required): 1-48 ASCII letters, digits, `_` or `-`. It is the
   logical write-ownership and storage identity; different deployments may
   share a server but not a deployment row.
-- `postgresUrlEnv` (optional, default `SCRIBE_POSTGRES_URL`): environment
-  variable holding the PostgreSQL URL (`postgresql:` or `postgres:`, with a
-  database name).
+- `postgresUrlEnv` (optional, default `SCRIBE_POSTGRES_URL`): credential
+  reference name (or environment variable) holding the PostgreSQL URL
+  (`postgresql:` or `postgres:`, with a database name).
 - `kv` (optional, default `false`) and `sessions` (optional, default
   `false`): enable either facet or both; at least one is required.
-- `redisUrlEnv` (optional): environment variable holding the Redis/Valkey URL
-  (`redis:` or `rediss:`). It requires `sessions: true`; omit the key to
-  disable the protocol cache entirely.
+- `redisUrlEnv` (optional): credential reference name (or environment
+  variable) holding the Redis/Valkey URL (`redis:` or `rediss:`). It requires
+  `sessions: true`; omit the key to disable the protocol cache entirely.
 
-The plugin reads URL values with `process.env[<name>]` only. There is currently
-no `*_FILE` indirection for `SCRIBE_POSTGRES_URL` or `SCRIBE_REDIS_URL`; inject
-the environment variables at runtime (for example through the container
-runtime's secret injection) and do not put credentials in the image, Nix
-store, or `GRIMOIRE_CONFIG`.
+The profile contains reference names only, never connection strings. With dsh's native
+credentials provider, Scribe resolves the names at startup from `$DSH_HOME/.credentials.yaml`
+(`version: 1`, `refs`, owner-only mode `0600` on POSIX, merged with existing entries) first, then
+the inherited launch environment, `.env` in the invocation working directory, and
+`$DSH_HOME/.env`. The Web profile enables the store by default. Headless uses launch-time values
+unless its patch sets `disabled: false` on `id: credentials` for the whole profile. Scribe
+resolves once at startup and does not hot-reconnect, so restart dsh after changing a credential or
+environment value. It does not parse credential files and has no `*_FILE` indirection for
+`SCRIBE_POSTGRES_URL` or `SCRIBE_REDIS_URL`; an invalid or missing configured value or a provider
+error fails startup rather than falling back. Do not put credentials in the project, profile,
+image, Nix store, or `GRIMOIRE_CONFIG`. See the
+[credential file and environment examples](../../packages/dsh-scribe/README.md#connect-postgresql).
 
 Facet-specific companion rows:
 

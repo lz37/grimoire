@@ -17,10 +17,17 @@
 
 <p align="center">
   <strong>English</strong> &nbsp; / &nbsp; <a href="README.ZH-HANS.md">简体中文</a><br>
-  <a href="#first-connection">Start</a> &nbsp;&middot;&nbsp;
-  <a href="docs/deployment.md">Deploy</a> &nbsp;&middot;&nbsp;
+  <a href="#first-connection">Quick start</a> &nbsp;&middot;&nbsp;
+  <a href="#install-the-dsh-plugin">dsh-grimoire</a> &nbsp;&middot;&nbsp;
+  <a href="packages/dsh-scribe/README.md">dsh-scribe</a> &nbsp;&middot;&nbsp;
   <a href="docs/index.md">Tools</a> &nbsp;&middot;&nbsp;
-  <a href="CONTRIBUTING.md">Contribute</a>
+  <a href="docs/deployment.md">Deploy</a> &nbsp;&middot;&nbsp;
+  <a href="CONTRIBUTING.md">Contribute</a><br>
+  <strong>Images</strong> &nbsp;
+  <a href="docs/deployment.md#grimoire">Base</a> &nbsp;&middot;&nbsp;
+  <a href="docs/deployment.md#grimoire-docker">Docker</a> &nbsp;&middot;&nbsp;
+  <a href="docs/deployment.md#grimoire-kubernetes">Kubernetes</a> &nbsp;&middot;&nbsp;
+  <a href="docs/deployment.md#grimoire-kernel">Kernel</a>
 </p>
 
 ## One task, two machines
@@ -52,11 +59,25 @@ The child runs the native toolchain there. No push or shared filesystem is requi
 an explicit copy, not a sync service. If Windows goes offline, **the agent reports that the node
 is unreachable** rather than silently running the test on Linux.
 
+## Install the dsh plugin
+
+Already running **dsh 0.4.0-rc.1** on Linux or Windows x64? With `pnpm` on `PATH`, add the
+plugin to your [CLI-managed profile](docs/deployment.md#host-constraints-and-registration):
+
+```sh
+dsh plugin --profile web add @grimoire-lab/dsh-grimoire@nightly --ignore-scripts
+```
+
+If your registry can't resolve `@nightly`, [install the verified tarball](docs/deployment.md#anonymous-release-tarballs) instead.
+[Add the node's public key](docs/deployment.md#profile-patch-and-verification), restart dsh and
+select **Grimoire** for a new session. Storage is local by default. For PostgreSQL and an optional
+Redis cache, see [Scribe](packages/dsh-scribe/README.md).
+
 ## First connection
 
-Start with both roles on one machine. The [rolling nightly](https://github.com/lz37/grimoire/releases/tag/nightly)
-is a **prerelease**. The standalone controller includes dsh, Node.js and the Web UI. No checkout or
-package manager is needed. Already running dsh? [Install just the plugins](docs/deployment.md#install-plugins-in-an-existing-dsh).
+Starting without dsh? Run both roles on one machine. The [rolling nightly](https://github.com/lz37/grimoire/releases/tag/nightly)
+is a **prerelease**. The standalone controller includes dsh, Node.js, the Web UI and the Grimoire
+plugin. No checkout or package manager is needed.
 
 | x64     | Controller                                                                                       | Node                                                                                         | Requirements                                                                                                          |
 | ------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
@@ -186,17 +207,14 @@ subagents can recall it within their grants.
 
 ## Deployment paths
 
-- **Already have dsh?** The [plugin guide](docs/deployment.md#install-plugins-in-an-existing-dsh)
-  covers anonymous Release `.tgz` files and authenticated GitHub Packages (`@lz37/dsh-grimoire`,
-  `@lz37/dsh-scribe`). Scribe is optional; it requires PostgreSQL and can cache in a Redis-compatible
-  service. Default storage is local.
 - **Just adding a machine?** Only install its `weaved` archive. Use the controller's reachable
   `wss://` endpoint instead of loopback, a unique name and a fresh [node identity](docs/nodes.md#configuration).
 - **Nix on Linux?** [Build the flake packages](docs/deployment.md#build-and-pair) `.#grimoire-controller`
   and `.#weaved`, or enable the [NixOS node service](docs/nodes.md#nixos-service).
-- **Containers?** The [base image](docs/deployment.md) `ghcr.io/lz37/grimoire:nightly` needs no
-  engine socket or database. The [Docker and Kubernetes executors](docs/development/packaging.md#code-mode-backend-and-isolation)
-  use a separate kernel image.
+- **Containers?** The [base controller](docs/deployment.md#grimoire) runs Code Mode without an
+  engine socket or database. To run kernels outside the controller, pair
+  the [Docker](docs/deployment.md#grimoire-docker) or [Kubernetes](docs/deployment.md#grimoire-kubernetes)
+  variant with the [kernel image](docs/deployment.md#grimoire-kernel) and select that backend.
 
 ## Upgrade or remove
 
@@ -210,7 +228,7 @@ To uninstall this example, stop both processes and remove only `controller/` and
 `controller-state/`, `node-state/`, `controller.patch.yml` and `weaved.toml` for recovery. Revoke
 retired nodes in the controller's trusted list.
 
-[Contribute](CONTRIBUTING.md) · [Architecture](docs/development/architecture.md) · [CI and delivery](docs/development/ci.md)
+[Contribute](CONTRIBUTING.md) · [Architecture](docs/development/architecture.md)
 
 ---
 
