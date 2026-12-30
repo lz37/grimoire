@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+shell=default
+if [[ ${1:-} == --plugins ]]; then
+  shell=plugins
+  shift
+fi
 if [[ $# -eq 0 ]]; then
-  echo "usage: $0 <command> [args...]" >&2
+  echo "usage: $0 [--plugins] <command> [args...]" >&2
   exit 2
 fi
 
@@ -25,7 +30,7 @@ printf '%s' "$candidate" >"$root_file"
 cd "$candidate"
 nix develop --no-update-lock-file \
   --override-input devenv-root "file+file://$root_file" \
-  "path:$candidate#default" \
+  "path:$candidate#$shell" \
   -c "$@"
 
 # Compare every copied tracked/declared path against the original checkout

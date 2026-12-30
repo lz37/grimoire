@@ -74,6 +74,24 @@ in {
       inherit pkgs;
     };
 
+    # Plugin checks install stock dsh; the Nix host and compilers are not inputs.
+    ${
+      if system == "x86_64-linux"
+      then "plugins"
+      else null
+    } = {
+      name = "grimoire-plugins";
+      packages = [
+        node
+        pnpm
+        pkgs.bubblewrap
+        pkgs.gnutar
+        pkgs.gzip
+        pkgs.postgresql_17
+        pkgs.unzip
+      ];
+    };
+
     default = {config, ...}: {
       name = "grimoire";
 

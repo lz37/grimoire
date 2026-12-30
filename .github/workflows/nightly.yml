@@ -114,6 +114,7 @@ jobs:
           diagnostic-endpoint: ''
           summarize: false
           extra-conf: |
+            accept-flake-config = true
             experimental-features = nix-command flakes
       - &skopeo
         name: Resolve skopeo from the locked package set
@@ -243,11 +244,11 @@ jobs:
       - *verify
       - *nix
       - name: Set up the pinned consumer environment without credentials
-        run: bash scripts/ci/with-devshell.sh true
+        run: bash scripts/ci/with-devshell.sh --plugins true
       - name: Install in clean stock dsh profiles and exercise both plugins
         env:
           GH_TOKEN: ${{ matrix.registry == 'github' && github.token || '' }}
           GRIMOIRE_PLUGIN_REGISTRY: ${{ matrix.registry }}
           GRIMOIRE_CANDIDATE: ${{ runner.temp }}/nightly/manifest.json
           GRIMOIRE_REGISTRY_CHECK: ${{ matrix.channel }}
-        run: bash scripts/ci/with-devshell.sh bash scripts/ci/check-plugins.sh "$RUNNER_TEMP/nightly"
+        run: bash scripts/ci/with-devshell.sh --plugins bash scripts/ci/check-plugins.sh "$RUNNER_TEMP/nightly"

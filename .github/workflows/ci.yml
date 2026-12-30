@@ -217,12 +217,12 @@ jobs:
         env:
           GRIMOIRE_CANDIDATE: ${{ runner.temp }}/candidate-identity.json
           ARCHIVES: ${{ runner.temp }}/plugin-work
-        run: bash scripts/ci/with-devshell.sh node scripts/portable/pack.mjs "$ARCHIVES"
+        run: bash scripts/ci/with-devshell.sh --plugins node scripts/portable/pack.mjs "$ARCHIVES"
       - name: Install and verify plugin packages
         env:
           GRIMOIRE_CANDIDATE: ${{ runner.temp }}/candidate-identity.json
           ARCHIVES: ${{ runner.temp }}/plugin-work
-        run: bash scripts/ci/with-devshell.sh bash scripts/ci/check-plugins.sh "$ARCHIVES"
+        run: bash scripts/ci/with-devshell.sh --plugins bash scripts/ci/check-plugins.sh "$ARCHIVES"
       - name: Verify plugin package set
         env:
           ARCHIVES: ${{ runner.temp }}/plugin-work
