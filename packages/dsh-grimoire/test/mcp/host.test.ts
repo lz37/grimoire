@@ -103,6 +103,7 @@ async function host(
     readonly results?: false
     readonly mcp?: unknown
     readonly limits?: ResultLimitOverrides
+    readonly nowMs?: () => number
     readonly inlineBytes?: number
   } = {},
 ): Promise<Hosted> {
@@ -126,6 +127,7 @@ async function host(
       path: root,
       log: recordingLogger(lines),
       ...(options.limits === undefined ? {} : { limits: options.limits }),
+      ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
     })
     cleanups.push(async () => {
       results?.close()
@@ -384,7 +386,8 @@ describe('createHostMcpPort calls', () => {
         },
       )
     })
-    const { port } = await host([alpha])
+    // Compare entire receipts, including created_s, without racing a wall-clock second.
+    const { port } = await host([alpha], { nowMs: () => 1_700_000_000_000 })
     const args = { target: 'result', selector: ['-200'], uri: 'file:///business/uri', empty: null }
 
     const ordinary = await port.call('alpha', 'business', args, { timeout: 5000, agent: AGENT })
