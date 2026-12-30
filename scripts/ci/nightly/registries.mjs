@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { setTimeout as delay } from 'node:timers/promises'
+import { isDeepStrictEqual } from 'node:util'
 
 import products from '../products.json' with { type: 'json' }
 
@@ -214,9 +216,9 @@ function requirePublic(states) {
   }
 }
 
-async function verifyExact(item, state) {
+async function verifyExact(item, state, waitForTarball) {
   assert.equal(state.tags[item.exact], item.value, `Missing exact reference: ${item.name}`)
-  await item.client.verify(state)
+  await item.client.verify(state, waitForTarball)
 }
 
 async function verifyAll(items, states, final) {
@@ -230,6 +232,19 @@ async function verifyAll(items, states, final) {
 
 export function verifyRegistries(ctx) {
   return withTargets(ctx, (items, states) => verifyAll(items, states, true))
+}
+
+// npm can acknowledge a publish minutes before either the version or its bytes
+// are visible. Both reads share one allowance within the 20-minute job.
+function npmVisibilityWait({ wait = delay }, name, tag, publishing) {
+  const limit = publishing ? 36 : 6
+  let remaining = limit
+  return async () => {
+    assert.ok(remaining > 0, `Timed out waiting for public npm: ${name} ${tag}`)
+    if (remaining === limit) console.log('Waiting for public npm', name, tag)
+    remaining -= 1
+    await wait(10_000)
+  }
 }
 
 // Every write has a postcondition. A lost receipt is not permission to retry;
@@ -249,14 +264,27 @@ async function change(ctx, item, before, tag, write) {
   } catch (error) {
     failure = error
   }
-  const after = await item.inspect()
+  let after = await item.inspect()
   if (failure && after.tags[tag] !== item.value) throw failure
+  const publishing = tag === item.exact && !before.versions.includes(item.value)
+  const wait =
+    ctx.registry === 'npmjs' && !failure
+      ? npmVisibilityWait(ctx, item.name, tag, publishing)
+      : undefined
+  while (
+    wait &&
+    isDeepStrictEqual(after.tags, before.tags) &&
+    isDeepStrictEqual(after.versions, before.versions)
+  ) {
+    await wait()
+    after = await item.inspect()
+  }
   assert.deepEqual(
     after.tags,
     { ...before.tags, [tag]: item.value },
     `Unexpected change to ${item.name}`,
   )
-  await verifyExact(item, after)
+  await verifyExact(item, after, publishing ? wait : undefined)
   console.log(
     'Verified registry write',
     item.name,

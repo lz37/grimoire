@@ -134,7 +134,8 @@ function host(t, registry = 'github') {
     assert.equal(url.origin, origin)
     assert.equal(options.headers.authorization, npmjs ? undefined : 'Bearer fixture')
     const path = decodeURIComponent(url.pathname.slice(1))
-    if (path.startsWith('download/')) return new Response(blobs.get(path))
+    if (path.startsWith('download/'))
+      return blobs.has(path) ? new Response(blobs.get(path)) : new Response(null, { status: 404 })
     return packages.has(path)
       ? Response.json(packages.get(path))
       : new Response(null, { status: 404 })
@@ -284,7 +285,10 @@ test('npmjs resumes after a lost receipt and a partial nightly update without re
   // The manually published seed has no sha tag or npmjs receipt in the previous Release.
   const previous = identity(first.manifest.commit, first.manifest.epoch)
   const next = candidate(t, 'b', 'npmjs')
-  const ctx = remote.context(next, previous)
+  const ctx = {
+    ...remote.context(next, previous),
+    wait: async () => assert.fail('An unacknowledged write must not trigger visibility polling'),
+  }
   for (const pack of remote.packages.values()) {
     pack.versions['0.0.1'] = { version: '0.0.1' }
     pack['dist-tags'].latest = '0.0.1'
@@ -312,6 +316,142 @@ test('npmjs resumes after a lost receipt and a partial nightly update without re
     assert.equal(pack['dist-tags'].latest, '0.0.1')
     assert.equal(pack['dist-tags'].nightly, next.manifest.version)
   }
+})
+
+test('npmjs waits for acknowledged writes and new tarball bytes without repeating writes', async (t) => {
+  const remote = host(t, 'npmjs')
+  const first = candidate(t, 'a', 'npmjs')
+  const next = candidate(t, 'b', 'npmjs')
+  remote.seed(first)
+  const ctx = remote.context(next, first.manifest)
+  const [grimoire, { name, version }] = next.manifest.npmjs
+  const tag = shaTag(next.manifest.commit)
+  const key = `download/${name}/${version}`
+  const expectedWrites = [
+    [grimoire.name, tag],
+    [name, tag],
+    [grimoire.name, 'nightly'],
+    [name, 'nightly'],
+  ]
+  let attempts = 0
+  let revealMetadata
+  let bytes
+  const receipt = await promoteRegistries({
+    ...ctx,
+    execute: async (...args) => {
+      attempts += 1
+      const index = remote.writes.length
+      await ctx.execute(...args)
+      const [written, ref] = remote.writes[index]
+      if (written !== name) return
+      const { versions, 'dist-tags': tags } = remote.packages.get(name)
+      if (ref === tag) {
+        const published = versions[version]
+        delete versions[version]
+        delete tags[tag]
+        bytes = remote.blobs.get(key)
+        remote.blobs.delete(key)
+        revealMetadata = () => {
+          versions[version] = published
+          tags[tag] = version
+        }
+      } else {
+        tags.nightly = first.manifest.version
+        revealMetadata = () => {
+          tags.nightly = version
+        }
+      }
+    },
+    wait: async () => {
+      if (revealMetadata) {
+        revealMetadata()
+        revealMetadata = undefined
+      } else if (bytes) {
+        assert.deepEqual(remote.writes, expectedWrites.slice(0, 2))
+        remote.blobs.set(key, bytes)
+        bytes = undefined
+      }
+    },
+  })
+  assert.ok(remote.blobs.has(key), 'New tarball became readable before promotion')
+  assert.equal(receipt.find((entry) => entry.name === name).tags.nightly, version)
+  assert.deepEqual(remote.writes, expectedWrites)
+  assert.equal(attempts, expectedWrites.length)
+})
+
+for (const changed of [false, true]) {
+  test(
+    changed
+      ? 'npmjs stops immediately when a stale read includes an unrelated tag change'
+      : 'npmjs times out when an acknowledged publish never becomes visible',
+    async (t) => {
+      const remote = host(t, 'npmjs')
+      const first = candidate(t, 'a', 'npmjs')
+      const next = candidate(t, 'b', 'npmjs')
+      remote.seed(first)
+      const ctx = remote.context(next, first.manifest)
+      const [{ name }] = next.manifest.npmjs
+      const tag = shaTag(next.manifest.commit)
+      const predecessor = structuredClone(remote.packages.get(name))
+      if (changed) predecessor['dist-tags'].latest = first.manifest.version
+      let attempts = 0
+      let waits = 0
+      await assert.rejects(
+        promoteRegistries({
+          ...ctx,
+          execute: async (...args) => {
+            attempts += 1
+            await ctx.execute(...args)
+            remote.packages.set(name, predecessor)
+          },
+          wait: async () => {
+            waits += 1
+            assert.ok(waits < 100, 'Visibility polling did not stop')
+          },
+        }),
+        (error) => {
+          assert.ok(error.message.includes(name))
+          if (!changed) assert.match(error.message, /Timed out/u)
+          return true
+        },
+      )
+      if (changed) assert.equal(waits, 0)
+      else assert.ok(waits > 0)
+      assert.deepEqual(remote.writes, [[name, tag]])
+      assert.equal(attempts, 1)
+    },
+  )
+}
+
+test('npmjs does not wait or continue writing after a new tarball returns 503', async (t) => {
+  const remote = host(t, 'npmjs')
+  const first = candidate(t, 'a', 'npmjs')
+  const next = candidate(t, 'b', 'npmjs')
+  remote.seed(first)
+  const ctx = remote.context(next, first.manifest)
+  const [{ name, version }] = next.manifest.npmjs
+  let attempts = 0
+  let waited = false
+  await assert.rejects(
+    promoteRegistries({
+      ...ctx,
+      execute: async (...args) => {
+        attempts += 1
+        await ctx.execute(...args)
+      },
+      request: async (input, options) =>
+        new URL(input).pathname === `/download/${name}/${version}`
+          ? new Response(null, { status: 503 })
+          : ctx.request(input, options),
+      wait: async () => {
+        waited = true
+      },
+    }),
+    /tarball HTTP 503/u,
+  )
+  assert.equal(waited, false)
+  assert.deepEqual(remote.writes, [[name, shaTag(next.manifest.commit)]])
+  assert.equal(attempts, 1)
 })
 
 test('npmjs refuses a missing, foreign or changed predecessor before writing either plugin', async (t) => {

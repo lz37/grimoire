@@ -224,7 +224,10 @@ queued commit will be promoted.
 4. **Public npm (opt-in, `nightly`, `id-token: write`).** A separate GitHub-hosted job uses npm
    trusted publishing, not a stored token. Publish the two sealed `@grimoire-lab` packages with
    exact `sha-<sha12>` tags, verify both tarballs, then move their `nightly` tags. Do not move
-   `latest`. A failed enabled job blocks the Release; an unconfigured channel is skipped.
+   `latest`. After npm acknowledges a write, Nightly can wait for unchanged metadata or a new
+   tarball that still returns 404. It waits up to six minutes per new version (including the
+   tarball) and one minute per tag update, without repeating the write. Conflicts still stop
+   promotion. A failed enabled job blocks the Release; an unconfigured channel is skipped.
 5. **Release (`nightly`, `contents: write`, packages read-only).** Reverify the registry pointers,
    stage all eight public attachments, then rotate the fixed names and advance the lightweight
    `nightly` tag. An update must descend from the last published commit. The tag update is

@@ -68,7 +68,7 @@ export function npmPackage(
     : { headers: {}, credentials: 'omit' }
 
   async function inspect() {
-    const response = await request(`${registryUrl}${escaped}`, {
+    const response = await request(`${registryUrl}${escaped}${github ? '' : '?write=true'}`, {
       ...readOptions,
       headers: { ...readOptions.headers, accept: 'application/json' },
       redirect: 'error',
@@ -97,7 +97,7 @@ export function npmPackage(
     return state
   }
 
-  async function verify({ tarball }) {
+  async function verify({ tarball }, waitForTarball) {
     const url = new URL(tarball)
     assert.ok(
       github ? url.origin === origin : url.href.startsWith(registryUrl),
@@ -107,6 +107,14 @@ export function npmPackage(
       ...readOptions,
       redirect: github ? 'manual' : 'error',
     })
+    while (!github && response.status === 404 && waitForTarball) {
+      await response.body?.cancel()
+      await waitForTarball()
+      response = await request(url, {
+        ...readOptions,
+        redirect: github ? 'manual' : 'error',
+      })
+    }
     if (github && response.status >= 300 && response.status < 400) {
       const location = new URL(response.headers.get('location'), url)
       assert.equal(location.protocol, 'https:')
