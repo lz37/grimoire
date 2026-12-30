@@ -183,7 +183,8 @@ jobs:
     if: needs.source.outputs.npmjs == 'true'
     environment: nightly
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Allow for both sequential public npm writes plus artifact download and verification.
+    timeout-minutes: 40
     permissions:
       actions: read
       contents: read

@@ -225,7 +225,7 @@ queued commit will be promoted.
    trusted publishing, not a stored token. Publish the two sealed `@grimoire-lab` packages with
    exact `sha-<sha12>` tags, verify both tarballs, then move their `nightly` tags. Do not move
    `latest`. After npm acknowledges a write, Nightly can wait for unchanged metadata or a new
-   tarball that still returns 404. It waits up to six minutes per new version (including the
+   tarball that still returns 404. It waits up to 15 minutes per new version (including the
    tarball) and one minute per tag update, without repeating the write. Conflicts still stop
    promotion. A failed enabled job blocks the Release; an unconfigured channel is skipped.
 5. **Release (`nightly`, `contents: write`, packages read-only).** Reverify the registry pointers,

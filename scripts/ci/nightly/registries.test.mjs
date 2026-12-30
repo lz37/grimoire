@@ -334,6 +334,7 @@ test('npmjs waits for acknowledged writes and new tarball bytes without repeatin
     [name, 'nightly'],
   ]
   let attempts = 0
+  let publishLagMs = 7 * 60_000
   let revealMetadata
   let bytes
   const receipt = await promoteRegistries({
@@ -362,7 +363,9 @@ test('npmjs waits for acknowledged writes and new tarball bytes without repeatin
         }
       }
     },
-    wait: async () => {
+    wait: async (ms) => {
+      publishLagMs -= ms
+      if (publishLagMs > 0) return
       if (revealMetadata) {
         revealMetadata()
         revealMetadata = undefined

@@ -235,15 +235,16 @@ export function verifyRegistries(ctx) {
 }
 
 // npm can acknowledge a publish minutes before either the version or its bytes
-// are visible. Both reads share one allowance within the 20-minute job.
+// are visible. Both reads share one allowance per version, not per request.
 function npmVisibilityWait({ wait = delay }, name, tag, publishing) {
-  const limit = publishing ? 36 : 6
-  let remaining = limit
+  const limitMs = (publishing ? 15 : 1) * 60_000
+  const intervalMs = 10_000
+  let remainingMs = limitMs
   return async () => {
-    assert.ok(remaining > 0, `Timed out waiting for public npm: ${name} ${tag}`)
-    if (remaining === limit) console.log('Waiting for public npm', name, tag)
-    remaining -= 1
-    await wait(10_000)
+    assert.ok(remainingMs > 0, `Timed out waiting for public npm: ${name} ${tag}`)
+    if (remainingMs === limitMs) console.log('Waiting for public npm', name, tag)
+    remainingMs -= intervalMs
+    await wait(intervalMs)
   }
 }
 
