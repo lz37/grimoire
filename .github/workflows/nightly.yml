@@ -157,7 +157,7 @@ jobs:
         shell: bash
         run: |
           rev=$(jq -er '.nodes[.nodes[.root].inputs.nixpkgs].locked.rev' flake.lock)
-          skopeo=$(nix build --no-link --print-out-paths "github:NixOS/nixpkgs/$rev#skopeo")/bin/skopeo
+          skopeo=$(nix build --no-link --print-out-paths "github:NixOS/nixpkgs/$rev#skopeo^out")/bin/skopeo
           export REGISTRY_AUTH_FILE="$RUNNER_TEMP/ghcr.json"
           trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
           printf '%s' "$GH_TOKEN" | "$skopeo" login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
