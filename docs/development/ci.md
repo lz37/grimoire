@@ -25,7 +25,7 @@ install dependencies, but do not use live inference, personal services or a pers
   notices, node version and `identity`, bundled Node and kernel, actual Headless configuration
   composition, and both plugin imports. A successful `--dump-config` is not a Web session or proof
   of AppContainer enforcement.
-- **GitHub plugin packages:** use both archive producers' receipts to assemble the two tarballs,
+- **GitHub Packages and npmjs plugins:** use both archive producers' receipts to assemble four tarballs,
   then install each separately into clean stock dsh. Exercise Grimoire Web assets, `node_ls` and
   isolated Code Mode, plus Scribe startup refusal without configuration and write/read across a
   restart against disposable PostgreSQL. This CI step installs local tarballs, not packages from
@@ -207,17 +207,51 @@ queued commit will be promoted.
    versions and image digests under their `sha-<sha12>` references, confirm public visibility and
    association with this repository, then move the two npm and four GHCR `nightly` pointers. Npm
    versions are derived from the commit timestamp and SHA, not from the run attempt. The job-scoped
-   `GITHUB_TOKEN` writes only to GitHub Packages and GHCR; there is no npmjs publication.
-4. **Release (`nightly`, `contents: write`, packages read-only).** Reverify the registry pointers,
+   `GITHUB_TOKEN` writes only to GitHub Packages and GHCR. When public npm is enabled, inspect its
+   existing packages before these writes.
+4. **Public npm (opt-in, `nightly`, `id-token: write`).** A separate GitHub-hosted job uses npm
+   trusted publishing, not a stored token. Publish the two sealed `@grimoire-lab` packages with
+   exact `sha-<sha12>` tags, verify both tarballs, then move their `nightly` tags. Do not move
+   `latest`. A failed enabled job blocks the Release; an unconfigured channel is skipped.
+5. **Release (`nightly`, `contents: write`, packages read-only).** Reverify the registry pointers,
    stage all eight public attachments, then rotate the fixed names and advance the lightweight
    `nightly` tag. An update must descend from the last published commit. The tag update is
    conditional on the old ref; the workflow never force-moves it or touches another tag. A first
    publication stages in a draft. During rotation the old assets are kept as verified backups until
    the new prerelease is complete, but a fixed download URL can briefly be missing between renames.
-5. **Consume (read-only).** Install both plugins in clean stock dsh profiles from GitHub Packages
-   once by exact version and once by `@nightly`, using only a scoped read credential for installation.
+6. **Consume (read-only).** Install both plugins in clean stock dsh profiles from each enabled
+   registry by exact version and by `@nightly`. Only GitHub Packages needs a read credential.
    A consumer failure means the workflow is not green even if public pointers already moved; it
    does not unwind promotion. Verify the unauthenticated Release downloads separately.
+
+### Enable public npm
+
+Leave the repository Actions variable `NPMJS_NIGHTLY` unset until both packages exist and trust
+is configured. CI always builds and tests the [two registry variants](packaging.md#plugin-tarballs).
+A catalog entry alone does not mean the version was published.
+
+1. **Bootstrap once as an npm organization owner.** Use the verified `*.npmjs.tgz` files for the
+   current public Nightly, not the Release `.tgz` files. If the release predates dual packaging,
+   use the matching controller archives and `manifest.json` as `GRIMOIRE_CANDIDATE` to build and
+   test the two variants first. From the output directory **outside the pnpm workspace**, use the
+   official registry and approve each new package with 2FA:
+
+   ```sh
+   npm publish ./dsh-grimoire.npmjs.tgz --registry=https://registry.npmjs.org/ --access public --tag nightly --ignore-scripts
+   npm publish ./dsh-scribe.npmjs.tgz --registry=https://registry.npmjs.org/ --access public --tag nightly --ignore-scripts
+   ```
+
+   Check the public `nightly` versions and integrity against the verified files. Never unpublish or
+   reuse a version. If only one publication succeeded, complete only the missing package.
+
+2. **Bind each package separately.** In npm Settings → Trusted Publisher → GitHub Actions, choose
+   `lz37` / `grimoire`, workflow filename `nightly.yml`, environment `nightly`. Allow **npm publish**
+   and **npm dist-tag**. No npm secret or token belongs in GitHub. The pinned Node 24.24.0 includes
+   npm 11.21.3, which supports [both trusted operations](https://docs.npmjs.com/trusted-publishers/).
+3. **Enable promotion.** Set `NPMJS_NIGHTLY` to `true` before the next eligible push. The npmjs
+   `nightly` tags must match the previous public Nightly or the selected candidate. If public npm
+   has fallen behind, reconcile it before enabling. Follow the first enabled run through both
+   anonymous installation checks. An inspection alone does not exercise OIDC.
 
 ### Manual inspection and same-SHA recovery
 
@@ -227,11 +261,11 @@ for read-only verification and destination inspection. Set `publish` true to res
 candidate after reviewing the discrepancy. The artifact must be unexpired and the original SHA
 must still be the tip of `main`. A dry run cannot repair anything or establish write permission.
 
-GitHub Packages, GHCR and Release are not one transaction. On an interrupted write or lost response:
+GitHub Packages, npmjs, GHCR and Release are not one transaction. On an interrupted write or lost response:
 
 1. Let any active publisher finish. Record the CI SHA, run, attempt, artifact ID and digest; compare
-   the actual Release ID, journal, tag and asset receipts, and the six exact and `nightly` registry
-   references. An error or missing response is not proof that no write occurred.
+   the actual Release ID, journal, tag and asset receipts, and each enabled registry's exact and
+   `nightly` references. An error or missing response is not proof that no write occurred.
 2. Reuse the original sealed candidate. Once the state is understood, rerun the failed Nightly jobs
    or dispatch **Nightly** with the same `run` and `attempt` and `publish: true`. Do not rerun CI to
    recover a staged release: a new attempt changes the manifest even at the same SHA, and a stale

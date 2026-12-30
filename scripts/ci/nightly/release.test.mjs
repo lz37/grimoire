@@ -27,7 +27,7 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const stage = (commit, file) => `next-${commit}-${file}`
 const backup = (commit, file) => `prior-${commit}-${file}`
 
-function candidate(t, digit) {
+function candidate(t, digit, { legacy = false } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'grimoire-nightly-release-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const source = identity(digit.repeat(40), 1793202770 + Number(digit))
@@ -69,6 +69,19 @@ function candidate(t, digit) {
       },
       scribe: 'Requires PostgreSQL.',
     },
+  }
+  if (!legacy) {
+    manifest.npmjs = manifest.packages.map(({ file, name, version }) => {
+      const npmFile = file.replace('.tgz', '.npmjs.tgz')
+      return {
+        ...artifact(npmFile),
+        name: name.replace('@lz37/', '@grimoire-lab/'),
+        version,
+        integrity: `sha512-${createHash('sha512')
+          .update(readFileSync(join(directory, npmFile)))
+          .digest('base64')}`,
+      }
+    })
   }
   const body = `${JSON.stringify(manifest, null, 2)}\n`
   writeFileSync(join(directory, 'manifest.json'), body)
@@ -304,7 +317,7 @@ test('first publish remains a draft until all assets are verified and reconciles
 })
 
 test('rolling promotion fully stages the candidate, resumes a partial swap, and cleans up only recorded backups', async (t) => {
-  const first = candidate(t, '1')
+  const first = candidate(t, '1', { legacy: true })
   const second = candidate(t, '2')
   const { commit: old } = first.manifest
   const { commit: next } = second.manifest

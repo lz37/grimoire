@@ -14,22 +14,28 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
+import { pluginTarget } from '../../portable/plugin-package.mjs'
 import { identity } from '../candidate.mjs'
 import products from '../products.json' with { type: 'json' }
 
 import { inspectRegistries, promoteRegistries, verifyRegistries } from './registries.mjs'
 import { hash, owner, shaTag } from './registry-common.mjs'
 
-function candidate(t, char) {
+function candidate(t, char, registry = 'github') {
   const directory = mkdtempSync(join(tmpdir(), 'test-nightly-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const manifest = identity(char.repeat(40), 100)
   mkdirSync(join(directory, 'package'))
-  manifest.packages = products.plugins.map((id) => {
-    const name = `@${owner}/${id}`
-    const file = `${id}.tgz`
+  manifest[registry === 'npmjs' ? 'npmjs' : 'packages'] = products.plugins.map((id) => {
+    const { name, file, registry: origin } = pluginTarget(id, registry)
     const version = manifest.version
-    const pkg = { name, version, gitHead: manifest.commit, publishConfig: { tag: 'nightly' } }
+    const pkg = {
+      name,
+      version,
+      gitHead: manifest.commit,
+      repository: { url: `git+https://github.com/${products.repository}.git` },
+      publishConfig: { registry: origin, tag: 'nightly' },
+    }
     writeFileSync(join(directory, 'package/package.json'), JSON.stringify(pkg))
     execFileSync('tar', ['-czf', file, 'package'], { cwd: directory })
     const bytes = readFileSync(join(directory, file))
@@ -53,7 +59,9 @@ function candidate(t, char) {
   return { manifest, directory }
 }
 
-function host(t) {
+function host(t, registry = 'github') {
+  const npmjs = registry === 'npmjs'
+  const origin = npmjs ? 'https://registry.npmjs.org' : 'https://npm.pkg.github.com'
   const packages = new Map()
   const images = new Map()
   const blobs = new Map()
@@ -123,21 +131,52 @@ function host(t) {
   }
   const request = async (input, options) => {
     const url = new URL(input)
-    assert.equal(url.origin, 'https://npm.pkg.github.com')
-    assert.equal(options.headers.authorization, 'Bearer fixture')
+    assert.equal(url.origin, origin)
+    assert.equal(options.headers.authorization, npmjs ? undefined : 'Bearer fixture')
     const path = decodeURIComponent(url.pathname.slice(1))
     if (path.startsWith('download/')) return new Response(blobs.get(path))
     return packages.has(path)
       ? Response.json(packages.get(path))
       : new Response(null, { status: 404 })
   }
+  function publish(file, tag, manual = false) {
+    const metadata = JSON.parse(execFileSync('tar', ['-xOzf', file, 'package/package.json']))
+    const { name, version } = metadata
+    const pack = packages.get(name) ?? { name, versions: {}, 'dist-tags': {} }
+    const key = `download/${name}/${version}`
+    const store = () => {
+      assert.equal(pack.versions[version], undefined)
+      const bytes = readFileSync(file)
+      blobs.set(key, bytes)
+      metadata.dist = { tarball: `${origin}/${key}` }
+      if (npmjs)
+        metadata.dist.integrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`
+      pack.versions[version] = metadata
+      pack['dist-tags'][tag] = version
+      packages.set(name, pack)
+    }
+    if (manual) store()
+    else write(name, tag, store)
+  }
+  state.seed = ({ directory, manifest }) => {
+    for (const entry of manifest.npmjs) publish(join(directory, entry.file), 'nightly', true)
+  }
   const execute = async (cmd, args, { env }) => {
     assert.equal(env.GH_TOKEN, undefined)
     if (cmd === 'npm') {
       const config = env.npm_config_userconfig
-      authFiles.add(config)
-      assert.equal(statSync(config).mode & 0o777, 0o600)
-      assert.ok(args.includes('--registry=https://npm.pkg.github.com/'))
+      if (npmjs) {
+        assert.equal(env.NODE_AUTH_TOKEN, undefined)
+        assert.equal(env.NPM_TOKEN, undefined)
+        assert.equal(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, 'oidc-request')
+        assert.equal(args.includes('--no-provenance'), false)
+        if (args[0] === 'publish') assert.equal(env.GITHUB_REPOSITORY, products.repository)
+      } else {
+        authFiles.add(config)
+        assert.equal(statSync(config).mode & 0o777, 0o600)
+        assert.equal(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, undefined)
+      }
+      assert.ok(args.includes(`--registry=${origin}/`))
       assert.ok(args.includes('--ignore-scripts'))
       assert.equal(args.includes(env.NODE_AUTH_TOKEN), false)
       if (args[0] === 'dist-tag') {
@@ -146,19 +185,7 @@ function host(t) {
           packages.get(name)['dist-tags'][args[3]] = version
         })
       } else {
-        const metadata = JSON.parse(execFileSync('tar', ['-xOzf', args[1], 'package/package.json']))
-        const { name, version } = metadata
-        const tag = args[args.indexOf('--tag') + 1]
-        const pack = packages.get(name) ?? { name, versions: {}, 'dist-tags': {} }
-        const key = `download/${name}/${version}`
-        write(name, tag, () => {
-          assert.equal(pack.versions[version], undefined)
-          blobs.set(key, readFileSync(args[1]))
-          metadata.dist = { tarball: `https://npm.pkg.github.com/${key}` }
-          pack.versions[version] = metadata
-          pack['dist-tags'][tag] = version
-          packages.set(name, pack)
-        })
+        publish(args[1], args[args.indexOf('--tag') + 1])
       }
       return
     }
@@ -189,6 +216,24 @@ function host(t) {
     request,
     execute,
     token: 'fixture',
+    registry,
+    oidc: {
+      GITHUB_ACTIONS: 'true',
+      RUNNER_ENVIRONMENT: 'github-hosted',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://actions.invalid/token',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'oidc-request',
+      GITHUB_REPOSITORY: products.repository,
+      GITHUB_WORKFLOW_REF: `${products.repository}/.github/workflows/nightly.yml@refs/heads/main`,
+      GITHUB_SERVER_URL: 'https://github.com',
+      GITHUB_EVENT_NAME: 'workflow_run',
+      GITHUB_REPOSITORY_ID: '1',
+      GITHUB_REPOSITORY_OWNER_ID: '2',
+      GITHUB_REF: 'refs/heads/main',
+      GITHUB_SHA: manifest.commit,
+      GITHUB_RUN_ID: '3',
+      GITHUB_RUN_ATTEMPT: '1',
+      NPM_TOKEN: 'not-for-publishing',
+    },
     guard: async () => {
       state.guards += 1
     },
@@ -231,6 +276,90 @@ for (const step of [2, 5, 8, 11]) {
     assert.equal(remote.writes.length, 12)
   })
 }
+
+test('npmjs resumes after a lost receipt and a partial nightly update without republishing', async (t) => {
+  const remote = host(t, 'npmjs')
+  const first = candidate(t, 'a', 'npmjs')
+  remote.seed(first)
+  // The manually published seed has no sha tag or npmjs receipt in the previous Release.
+  const previous = identity(first.manifest.commit, first.manifest.epoch)
+  const next = candidate(t, 'b', 'npmjs')
+  const ctx = remote.context(next, previous)
+  for (const pack of remote.packages.values()) {
+    pack.versions['0.0.1'] = { version: '0.0.1' }
+    pack['dist-tags'].latest = '0.0.1'
+  }
+  await inspectRegistries({ ...ctx, oidc: undefined })
+  assert.equal(remote.writes.length, 0)
+  remote.lose = true
+  remote.fail = 4
+  await assert.rejects(promoteRegistries(ctx), /write failed/u)
+  await assert.rejects(verifyRegistries(ctx), /Wrong nightly pointer/u)
+  remote.fail = 0
+  await promoteRegistries(ctx)
+  const repeated = remote.context(next, next.manifest)
+  await promoteRegistries(repeated)
+  await verifyRegistries(repeated)
+  const tag = shaTag(next.manifest.commit)
+  const [grimoire, scribe] = next.manifest.npmjs
+  assert.deepEqual(remote.writes, [
+    [grimoire.name, tag],
+    [scribe.name, tag],
+    [grimoire.name, 'nightly'],
+    [scribe.name, 'nightly'],
+  ])
+  for (const pack of remote.packages.values()) {
+    assert.equal(pack['dist-tags'].latest, '0.0.1')
+    assert.equal(pack['dist-tags'].nightly, next.manifest.version)
+  }
+})
+
+test('npmjs refuses a missing, foreign or changed predecessor before writing either plugin', async (t) => {
+  const remote = host(t, 'npmjs')
+  const first = candidate(t, 'a', 'npmjs')
+  const next = candidate(t, 'b', 'npmjs')
+  const ctx = remote.context(next, first.manifest)
+  await assert.rejects(promoteRegistries(ctx), /Bootstrap/u)
+  remote.seed(first)
+  const pack = remote.packages.get(first.manifest.npmjs[1].name)
+  const previous = pack.versions[first.manifest.version]
+  const url = previous.repository.url
+  previous.repository.url = 'git+https://github.com/other/repo.git'
+  await assert.rejects(promoteRegistries(ctx), /Foreign package/u)
+  previous.repository.url = url
+  previous.dist.integrity = 'changed'
+  await assert.rejects(promoteRegistries(ctx), /Previous package changed/u)
+  pack.versions['0.0.1'] = { version: '0.0.1' }
+  pack['dist-tags'].nightly = '0.0.1'
+  await assert.rejects(promoteRegistries(ctx), /Changed nightly pointer/u)
+  assert.equal(remote.writes.length, 0)
+})
+
+test('npmjs checks existing bytes and OIDC before adding missing exact tags', async (t) => {
+  const remote = host(t, 'npmjs')
+  const first = candidate(t, 'a', 'npmjs')
+  remote.seed(first)
+  const ctx = remote.context(first, first.manifest)
+  await assert.rejects(promoteRegistries({ ...ctx, oidc: {} }), /GitHub-hosted/u)
+  remote.guards = 0
+  const [name, pack] = [...remote.packages.entries()][1]
+  const version = pack.versions[first.manifest.version]
+  const key = `download/${name}/${first.manifest.version}`
+  const contents = remote.blobs.get(key)
+  remote.blobs.set(key, Buffer.from('wrong'))
+  await assert.rejects(promoteRegistries(ctx), /Registry bytes differ/u)
+  remote.blobs.set(key, contents)
+  const integrity = version.dist.integrity
+  version.dist.integrity = 'changed'
+  await assert.rejects(promoteRegistries(ctx), /Conflicting/u)
+  version.dist.integrity = integrity
+  assert.equal(remote.writes.length, 0)
+  await promoteRegistries(ctx)
+  assert.deepEqual(
+    remote.writes,
+    first.manifest.npmjs.map((entry) => [entry.name, shaTag(first.manifest.commit)]),
+  )
+})
 
 for (const hide of [false, true]) {
   test(`private staging blocks every pointer until verified public (metadata hidden: ${hide})`, async (t) => {

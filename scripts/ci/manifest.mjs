@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto'
 import { createReadStream, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
+import { pluginTarget } from '../portable/plugin-package.mjs'
+
 import { checkout, writeJson } from './candidate.mjs'
 import products from './products.json' with { type: 'json' }
 
@@ -16,7 +18,11 @@ const assets = platforms.flatMap((platform) =>
     platform,
   })),
 )
-const plugins = products.plugins.map((id) => ({ file: `${id}.tgz`, name: `@${owner}/${id}` }))
+const catalogs = [
+  { field: 'packages', entries: products.plugins.map((id) => pluginTarget(id, 'github')) },
+  { field: 'npmjs', entries: products.plugins.map((id) => pluginTarget(id, 'npmjs')) },
+]
+const pluginFiles = catalogs.flatMap(({ entries }) => entries)
 const images = Object.keys(products.images).map((name) => ({
   file: `${name}.oci.tar`,
   name: `ghcr.io/${owner}/${name}`,
@@ -48,6 +54,33 @@ function imageDigest(path, file) {
   return execFileSync('bash', [check, '--oci', `${product}=${path}`], { encoding: 'utf8' }).trim()
 }
 
+function verifyPackage(path, entry, source) {
+  const pkg = JSON.parse(readMember(path, 'package/package.json'))
+  const actual = {
+    name: pkg.name,
+    version: pkg.version,
+    gitHead: pkg.gitHead,
+    'publishConfig.registry': pkg.publishConfig?.registry,
+    'publishConfig.tag': pkg.publishConfig?.tag,
+    'repository.url': pkg.repository?.url,
+  }
+  const expected = {
+    name: entry.name,
+    version: source.version,
+    gitHead: source.commit,
+    'publishConfig.registry': entry.registry,
+    'publishConfig.tag': 'nightly',
+    'repository.url': `git+https://github.com/${source.repository}.git`,
+  }
+  for (const [field, value] of Object.entries(expected)) {
+    if (actual[field] !== value) {
+      throw new Error(
+        `Wrong package identity (${field}) in ${entry.file}: ${actual[field]} !== ${value}`,
+      )
+    }
+  }
+}
+
 function verifyArchive(path, entry, source) {
   const windows = entry.platform === 'windows-x64'
   const member = windows ? 'build.json' : './build.json'
@@ -62,30 +95,31 @@ function verifyArchive(path, entry, source) {
 }
 
 export async function collect(directory, source, workflow, verify) {
-  const inputs = [...assets, ...plugins, ...images].map(({ file }) => file)
+  const inputs = [...assets, ...pluginFiles, ...images].map(({ file }) => file)
   const expected = verify ? inputs.concat(metadata) : inputs
   const present = readdirSync(directory, { withFileTypes: true }).map((entry) => {
     if (!entry.isFile()) throw new Error(`Unexpected non-file: ${entry.name}`)
     return entry.name
   })
   deepStrictEqual(present.sort(), expected.sort(), 'Incomplete or unexpected candidate files')
-  const result = { ...source, workflow, archives: [], packages: [], images: [] }
+  const result = { ...source, workflow, archives: [], packages: [], npmjs: [], images: [] }
   for (const entry of assets) {
     const path = join(directory, entry.file)
     verifyArchive(path, entry, source)
     result.archives.push({ ...entry, ...(await fingerprint(path)) })
   }
-  for (const entry of plugins) {
-    const path = join(directory, entry.file)
-    const pkg = JSON.parse(readMember(path, 'package/package.json'))
-    if (
-      pkg.name !== entry.name ||
-      pkg.version !== source.version ||
-      pkg.gitHead !== source.commit
-    ) {
-      throw new Error(`Wrong package identity: ${entry.file}`)
+  for (const { field, entries } of catalogs) {
+    for (const entry of entries) {
+      const path = join(directory, entry.file)
+      verifyPackage(path, entry, source)
+      const { file, name } = entry
+      result[field].push({
+        file,
+        name,
+        version: source.version,
+        ...(await fingerprint(path, true)),
+      })
     }
-    result.packages.push({ ...entry, version: source.version, ...(await fingerprint(path, true)) })
   }
   for (const entry of images) {
     const path = join(directory, entry.file)

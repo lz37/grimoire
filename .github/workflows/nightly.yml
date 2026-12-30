@@ -46,6 +46,7 @@ jobs:
       artifact: ${{ steps.select.outputs.artifact }}
       digest: ${{ steps.select.outputs.digest }}
       publish: ${{ steps.select.outputs.publish }}
+      npmjs: ${{ vars.NPMJS_NIGHTLY == 'true' && 'true' || 'false' }}
     steps:
       - &checkout
         name: Check out only the trusted workflow commit
@@ -127,6 +128,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CI_ARTIFACT: ${{ needs.source.outputs.artifact }}
           CI_DIGEST: ${{ needs.source.outputs.digest }}
+          NPMJS_NIGHTLY: ${{ needs.source.outputs.npmjs }}
         run: node scripts/ci/nightly/run.mjs audit "$RUNNER_TEMP/nightly"
 
   preflight:
@@ -174,9 +176,33 @@ jobs:
         env: *publication
         run: node scripts/ci/nightly/run.mjs registries "$RUNNER_TEMP/nightly"
 
+  npmjs:
+    name: Publish npmjs plugins with trusted publishing
+    needs: [source, registries]
+    if: needs.source.outputs.npmjs == 'true'
+    environment: nightly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - *checkout
+      - *node
+      - *download
+      - *verify
+      - name: Reconcile public npm versions and nightly tags
+        env: *publication
+        run: node scripts/ci/nightly/run.mjs npmjs "$RUNNER_TEMP/nightly"
+
   release:
     name: Update the single mutable prerelease
-    needs: [source, registries]
+    needs: [source, registries, npmjs]
+    if: >-
+      !cancelled() && needs.registries.result == 'success' &&
+      (needs.npmjs.result == 'success' ||
+       (needs.source.outputs.npmjs == 'false' && needs.npmjs.result == 'skipped'))
     environment: nightly
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -196,11 +222,13 @@ jobs:
         run: node scripts/ci/nightly/run.mjs release "$RUNNER_TEMP/nightly"
 
   consume:
-    name: Install both plugins from GitHub Packages (${{ matrix.channel }})
+    name: Install both plugins from ${{ matrix.registry }} (${{ matrix.channel }})
     needs: [source, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
+        registry: ${{ fromJSON(needs.source.outputs.npmjs == 'true' && '["github","npmjs"]' || '["github"]') }}
         channel: [exact, nightly]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -218,7 +246,8 @@ jobs:
         run: bash scripts/ci/with-devshell.sh true
       - name: Install in clean stock dsh profiles and exercise both plugins
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ matrix.registry == 'github' && github.token || '' }}
+          GRIMOIRE_PLUGIN_REGISTRY: ${{ matrix.registry }}
           GRIMOIRE_CANDIDATE: ${{ runner.temp }}/nightly/manifest.json
           GRIMOIRE_REGISTRY_CHECK: ${{ matrix.channel }}
         run: bash scripts/ci/with-devshell.sh bash scripts/ci/check-plugins.sh "$RUNNER_TEMP/nightly"

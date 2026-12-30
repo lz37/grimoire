@@ -14,12 +14,36 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
+import { pluginTarget } from '../portable/plugin-package.mjs'
+
 import { identity, writeJson } from './candidate.mjs'
 import { seal } from './manifest.mjs'
 import products from './products.json' with { type: 'json' }
 
 const source = identity('0123456789abcdef'.repeat(2) + '12345678', 1793202123)
 const run = { run: '155', attempt: '2' }
+
+function packageManifest(id, target) {
+  return {
+    name: target.name,
+    version: source.version,
+    gitHead: source.commit,
+    repository: {
+      type: 'git',
+      url: `git+https://github.com/${source.repository}.git`,
+      directory: `packages/${id}`,
+    },
+    publishConfig: { registry: target.registry, tag: 'nightly' },
+  }
+}
+
+function packPlugin(dir, id, registry, mutate = (pkg) => pkg) {
+  const root = join(dir, '..')
+  const target = pluginTarget(id, registry)
+  const pkg = mutate(packageManifest(id, target), target)
+  writeFileSync(join(root, 'package/package.json'), JSON.stringify(pkg))
+  execFileSync('tar', ['-czf', join(dir, target.file), 'package'], { cwd: root })
+}
 
 function fixture(t, corruption) {
   const root = mkdtempSync(join(tmpdir(), 'grimoire-verify-'))
@@ -38,9 +62,7 @@ function fixture(t, corruption) {
   }
   mkdirSync(join(root, 'package'))
   for (const id of products.plugins) {
-    const pkg = { name: `@lz37/${id}`, gitHead: source.commit, version: source.version }
-    writeFileSync(join(root, 'package/package.json'), JSON.stringify(pkg))
-    tool('tar', '-czf', join(dir, `${id}.tgz`), 'package')
+    for (const registry of ['github', 'npmjs']) packPlugin(dir, id, registry)
   }
   mkdirSync(join(root, 'blobs/sha256'), { recursive: true })
   const blob = (type, data) => {
@@ -104,17 +126,122 @@ for (const [kind, failure] of [
 test('a workflow retry reuses one npm version, but a different run cannot substitute a receipt', async (t) => {
   const dir = fixture(t)
   const result = await seal(dir, source, run, false)
-  const pkg = result.packages[0]
-  const hash = createHash('sha512').update(readFileSync(join(dir, pkg.file)))
-  assert.equal(pkg.integrity, `sha512-${hash.digest('base64')}`)
-  assert.equal(pkg.version, '0.0.0-nightly.1793202123.g0123456789ab')
+  assert.deepEqual(
+    result.packages.map(({ file, name }) => ({ file, name })),
+    [
+      { file: 'dsh-grimoire.tgz', name: '@lz37/dsh-grimoire' },
+      { file: 'dsh-scribe.tgz', name: '@lz37/dsh-scribe' },
+    ],
+  )
+  assert.deepEqual(
+    result.npmjs.map(({ file, name }) => ({ file, name })),
+    [
+      { file: 'dsh-grimoire.npmjs.tgz', name: '@grimoire-lab/dsh-grimoire' },
+      { file: 'dsh-scribe.npmjs.tgz', name: '@grimoire-lab/dsh-scribe' },
+    ],
+  )
+  for (const pkg of [...result.packages, ...result.npmjs]) {
+    assert.deepEqual(Object.keys(pkg).sort(), [
+      'bytes',
+      'file',
+      'integrity',
+      'name',
+      'sha256',
+      'version',
+    ])
+    const bytes = readFileSync(join(dir, pkg.file))
+    const integrity = createHash('sha512').update(bytes).digest('base64')
+    assert.equal(pkg.integrity, `sha512-${integrity}`)
+    assert.equal(pkg.sha256, createHash('sha256').update(bytes).digest('hex'))
+    assert.equal(pkg.bytes, bytes.length)
+    assert.equal(pkg.version, '0.0.0-nightly.1793202123.g0123456789ab')
+  }
+  const sums = readFileSync(join(dir, 'SHA256SUMS'), 'utf8')
+  assert.deepEqual(
+    sums
+      .trimEnd()
+      .split('\n')
+      .map((line) => line.slice(66)),
+    [...result.archives, ...result.packages, { file: 'manifest.json' }].map(({ file }) => file),
+  )
   assert.notEqual(result.images[0].digest, `sha256:${result.images[0].sha256}`)
   execFileSync('sha256sum', ['--strict', '-c', 'SHA256SUMS'], { cwd: dir })
   await seal(dir, source, run, true)
   await assert.rejects(seal(dir, source, { ...run, attempt: '3' }, true), /attempt/u)
-  appendFileSync(join(dir, pkg.file), Buffer.alloc(512))
+  appendFileSync(join(dir, result.packages[0].file), Buffer.alloc(512))
   await assert.rejects(seal(dir, source, run, true), /integrity/u)
 })
+
+test('verification rejects tampered npmjs tarball bytes', async (t) => {
+  const dir = fixture(t)
+  await seal(dir, source, run, false)
+  await seal(dir, source, run, true)
+  const target = pluginTarget(products.plugins[0], 'npmjs')
+  appendFileSync(join(dir, target.file), Buffer.alloc(512))
+  await assert.rejects(seal(dir, source, run, true), /integrity/u)
+})
+
+for (const [from, to] of [
+  ['dsh-grimoire.npmjs.tgz', 'dsh-grimoire.tgz'],
+  ['dsh-scribe.tgz', 'dsh-scribe.npmjs.tgz'],
+]) {
+  test(`reject cross-scope substitution ${from} for ${to} before sealing`, async (t) => {
+    const dir = fixture(t)
+    copyFileSync(join(dir, from), join(dir, to))
+    await assert.rejects(seal(dir, source, run, false), /Wrong package identity \(name\)/u)
+    assert.throws(() => readFileSync(join(dir, 'manifest.json')), { code: 'ENOENT' })
+  })
+}
+
+for (const { field, mutate, failure } of [
+  {
+    field: 'version',
+    mutate: (pkg) => ({ ...pkg, version: '0.0.0-nightly.1.g000000000000' }),
+    failure: /\(version\)/u,
+  },
+  {
+    field: 'gitHead',
+    mutate: (pkg) => ({ ...pkg, gitHead: 'f'.repeat(40) }),
+    failure: /\(gitHead\)/u,
+  },
+  {
+    field: 'registry',
+    mutate: (pkg, target) => ({
+      ...pkg,
+      publishConfig: {
+        ...pkg.publishConfig,
+        registry:
+          target.registry === 'https://npm.pkg.github.com'
+            ? 'https://registry.npmjs.org'
+            : 'https://npm.pkg.github.com',
+      },
+    }),
+    failure: /\(publishConfig\.registry\)/u,
+  },
+  {
+    field: 'tag',
+    mutate: (pkg) => ({ ...pkg, publishConfig: { ...pkg.publishConfig, tag: 'latest' } }),
+    failure: /\(publishConfig\.tag\)/u,
+  },
+  {
+    field: 'repository',
+    mutate: (pkg) => ({
+      ...pkg,
+      repository: { ...pkg.repository, url: 'git+https://github.com/other/repo.git' },
+    }),
+    failure: /\(repository\.url\)/u,
+  },
+]) {
+  test(`reject a package with mismatched ${field} before sealing`, async (t) => {
+    const dir = fixture(t)
+    for (const registry of ['github', 'npmjs']) {
+      packPlugin(dir, products.plugins[0], registry, mutate)
+      await assert.rejects(seal(dir, source, run, false), failure)
+      packPlugin(dir, products.plugins[0], registry)
+    }
+    assert.throws(() => readFileSync(join(dir, 'manifest.json')), { code: 'ENOENT' })
+  })
+}
 
 for (const corruption of ['missing', 'tampered', 'truncated']) {
   test(`reject an image with a ${corruption} layer despite intact manifest and config`, async (t) => {

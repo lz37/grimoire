@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 
+import { pluginTarget } from '../../portable/plugin-package.mjs'
 import products from '../products.json' with { type: 'json' }
 
 export const tagName = 'nightly'
@@ -16,7 +17,13 @@ const archives = platforms.flatMap((platform) =>
     platform,
   })),
 )
-const packages = products.plugins.map((id) => ({ file: `${id}.tgz`, name: `@${owner}/${id}` }))
+const plugins = (registry) =>
+  products.plugins.map((id) => {
+    const { file, name } = pluginTarget(id, registry)
+    return { file, name }
+  })
+const packages = plugins('github')
+const npmjs = plugins('npmjs')
 const images = Object.keys(products.images).map((name) => ({
   file: `${name}.oci.tar`,
   name: `ghcr.io/${owner}/${name}`,
@@ -93,6 +100,10 @@ export function readManifest(bytes, asset, commit) {
     'manifest download digest mismatch',
   )
   const manifest = json(bytes.toString('utf8'), 'invalid released manifest JSON')
+  const matchesPackage = (item) =>
+    item.version === manifest.version &&
+    typeof item.integrity === 'string' &&
+    /^sha512-[A-Za-z0-9+/]{86}==$/u.test(item.integrity)
   requireRelease(
     isObject(manifest) &&
       manifest.repository === products.repository &&
@@ -104,14 +115,9 @@ export function readManifest(bytes, asset, commit) {
       isRun(manifest.workflow?.run) &&
       isRun(manifest.workflow?.attempt) &&
       catalogMatches(manifest.archives, archives, () => true) &&
-      catalogMatches(
-        manifest.packages,
-        packages,
-        (item) =>
-          item.version === manifest.version &&
-          typeof item.integrity === 'string' &&
-          /^sha512-[A-Za-z0-9+/]{86}==$/u.test(item.integrity),
-      ) &&
+      catalogMatches(manifest.packages, packages, matchesPackage) &&
+      // Older published releases have only the GitHub package catalog.
+      (manifest.npmjs === undefined || catalogMatches(manifest.npmjs, npmjs, matchesPackage)) &&
       catalogMatches(manifest.images, images, (item) => isDigest(item.digest)) &&
       Array.isArray(manifest.capabilities?.platforms) &&
       manifest.capabilities.platforms.length === platforms.length &&

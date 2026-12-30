@@ -86,6 +86,61 @@ function targets(context, skopeo) {
   return [...list('packages', 'npm', npmPackage), ...list('images', 'container', imagePackage)]
 }
 
+// Trusted publishing can only take over packages bootstrapped by their npm owner.
+// The seed may predate npmjs receipts and have only the manual nightly tag.
+function npmjsTargets(context) {
+  const { manifest, previous } = context
+  const exact = shaTag(manifest.commit)
+  return manifest.npmjs.map((entry) => {
+    const { name, version: value } = entry
+    const prior = previous?.npmjs?.find((item) => item.name === name)
+    const client = npmPackage({ ...entry, gitHead: manifest.commit }, context, exact)
+    async function inspect() {
+      const registry = await client.inspect()
+      assert.ok(registry, `Bootstrap ${name} on public npm before enabling trusted publishing`)
+      const { tags, nightly } = registry
+      const current = tags.nightly === value
+      assert.ok(
+        current || (previous && tags.nightly === previous.version),
+        `Changed nightly pointer: ${name}`,
+      )
+      assert.equal(
+        nightly?.repository?.url,
+        `git+https://github.com/${products.repository}.git`,
+        `Foreign package: ${name}`,
+      )
+      assert.equal(
+        nightly.gitHead,
+        current ? manifest.commit : previous.commit,
+        `Unexpected commit: ${name}`,
+      )
+      if (!current && prior) {
+        assert.equal(nightly.dist.integrity, prior.integrity, `Previous package changed: ${name}`)
+      }
+      if (Object.hasOwn(tags, exact)) {
+        assert.equal(tags[exact], value, `Conflicting exact tag: ${name}`)
+      }
+      if (previous && Object.hasOwn(tags, shaTag(previous.commit))) {
+        assert.equal(
+          tags[shaTag(previous.commit)],
+          previous.version,
+          `Changed previous exact tag: ${name}`,
+        )
+      }
+      return {
+        ...registry,
+        name,
+        exists: true,
+        linked: true,
+        ready: true,
+        visibility: 'public',
+        url: `https://www.npmjs.com/package/${name}`,
+      }
+    }
+    return { name, value, client, inspect, exact }
+  })
+}
+
 async function readAll(items) {
   const states = []
   for (const item of items) states.push(await item.inspect())
@@ -132,6 +187,10 @@ async function validateBootstrap(ctx, items, states) {
 }
 
 async function withTargets(context, action) {
+  if (context.registry === 'npmjs') {
+    const items = npmjsTargets(context)
+    return action(items, await readAll(items))
+  }
   const ctx = { ...context, token: context.token ?? process.env.GH_TOKEN }
   if (!ctx.token) throw new Error('Missing GitHub Packages token')
   return withSkopeo(ctx, async (skopeo) => {
