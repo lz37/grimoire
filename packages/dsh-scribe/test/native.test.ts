@@ -14,12 +14,25 @@ import { fileURLToPath } from 'node:url'
 
 import { expect, test } from 'vitest'
 
-import { TestDeployment, admin, dsh, localUrl, postgresUrl, until, writerPid } from './support.ts'
+import {
+  TestDeployment,
+  admin,
+  dsh,
+  localUrl,
+  postgresUrl,
+  redisUrl,
+  until,
+  writerPid,
+} from './support.ts'
 
 const packageRoot = fileURLToPath(new URL('../', import.meta.url))
 const probe = fileURLToPath(new URL('./fixtures/', import.meta.url))
 
-function profile(home: string, deployment: string): void {
+function profile(
+  home: string,
+  deployment: string,
+  { managed, redisUrlEnv }: { managed?: boolean; redisUrlEnv?: string } = {},
+): void {
   const path = join(home, 'profiles', 'scribe-contract')
   mkdirSync(join(path, 'node_modules'), { recursive: true })
   symlinkSync(packageRoot, join(path, 'node_modules', 'dsh-scribe'), 'dir')
@@ -44,7 +57,7 @@ function profile(home: string, deployment: string): void {
     join(path, 'cordis.patch.yml'),
     `
 - id: headless-runner
-  disabled: true
+  disabled: true${managed ? '\n- id: credentials\n  disabled: false' : ''}
 - id: agent-loop
   inject: [scribeReady]
 - id: session-data-persisted
@@ -54,7 +67,7 @@ function profile(home: string, deployment: string): void {
 - id: dsh-scribe
   config:
     deployment: ${deployment}
-    sessions: true
+    sessions: true${redisUrlEnv === undefined ? '' : `\n    redisUrlEnv: ${redisUrlEnv}`}
 - insert:
     - id: scribe-native-probe
       name: scribe-native-probe
@@ -62,12 +75,19 @@ function profile(home: string, deployment: string): void {
   )
 }
 
+function writeCredentials(home: string, refs: Record<string, string>): void {
+  const entries = Object.entries(refs).map(([ref, value]) => `  ${ref}: ${JSON.stringify(value)}`)
+  writeFileSync(join(home, '.credentials.yaml'), `version: 1\nrefs:\n${entries.join('\n')}\n`, {
+    mode: 0o600,
+  })
+}
+
 interface Exit {
   readonly code: number | null
   readonly stderr: string
 }
 
-function boot(binary: string, home: string, turn: number) {
+function boot(binary: string, home: string, turn: number, env: Record<string, string> = {}) {
   const done = Promise.withResolvers<Exit>()
   const child = spawn(binary, ['--profile', 'scribe-contract', 'scribe-no-model'], {
     cwd: home,
@@ -79,6 +99,7 @@ function boot(binary: string, home: string, turn: number) {
       SCRIBE_TEST_NATIVE_ROOT: home,
       SCRIBE_TEST_NATIVE_TURN: String(turn),
       SCRIBE_POSTGRES_URL: localUrl(postgresUrl).href,
+      ...env,
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   })
@@ -137,7 +158,7 @@ test.runIf(dsh !== undefined && postgresUrl !== undefined && process.platform !=
   },
 )
 test.runIf(dsh !== undefined && postgresUrl !== undefined && process.platform !== 'win32')(
-  'stock dsh refuses the second home and resumes after fencing a paused process and after a crash',
+  'stock dsh fences stale writers and resumes from managed PostgreSQL credentials after a crash',
   async () => {
     if (dsh === undefined) throw new Error('SCRIBE_TEST_DSH must identify an installed stock dsh')
     if (!existsSync(join(packageRoot, 'lib', 'index.js')))
@@ -149,8 +170,11 @@ test.runIf(dsh !== undefined && postgresUrl !== undefined && process.platform !=
       const originalHome = join(root, 'original')
       const replacementHome = join(root, 'replacement')
       const restartHome = join(root, 'restart')
-      for (const home of [originalHome, replacementHome, restartHome])
-        profile(home, deployment.name)
+      profile(originalHome, deployment.name)
+      profile(replacementHome, deployment.name)
+      profile(restartHome, deployment.name, { managed: true })
+      // Stock Headless ignores the interactive store even when the file exists.
+      writeCredentials(originalHome, { SCRIBE_POSTGRES_URL: 'postgresql://127.0.0.1/' })
       await using original = boot(dsh, originalHome, 1)
       expect(await original.checkpoint('checkpoint')).toMatchObject({ turn: 1 })
       {
@@ -192,7 +216,10 @@ test.runIf(dsh !== undefined && postgresUrl !== undefined && process.platform !=
         async () => ((await writerPid(control, deployment.name)) === undefined ? true : undefined),
         'killed writer to release its lock',
       )
-      await using restarted = boot(dsh, restartHome, 3)
+      writeCredentials(restartHome, { SCRIBE_POSTGRES_URL: localUrl(postgresUrl).href })
+      await using restarted = boot(dsh, restartHome, 3, {
+        SCRIBE_POSTGRES_URL: 'postgresql://127.0.0.1/', // No database: cannot be used to start Scribe.
+      })
       expect(await restarted.checkpoint('checkpoint')).toMatchObject({ turn: 3 })
       const receipts = await control.query<{ seq: number; type: string; turn: number | null }>(
         `SELECT (event->>'seq')::int AS seq, event->>'type' AS type, (event->'data'->>'turn')::int AS turn
@@ -211,4 +238,37 @@ test.runIf(dsh !== undefined && postgresUrl !== undefined && process.platform !=
     }
   },
   25_000,
+)
+
+test.runIf(
+  dsh !== undefined &&
+    postgresUrl !== undefined &&
+    redisUrl !== undefined &&
+    process.platform !== 'win32',
+)(
+  'stock dsh refuses malformed managed Redis credentials without falling back or logging them',
+  async () => {
+    if (dsh === undefined) throw new Error('SCRIBE_TEST_DSH must identify an installed stock dsh')
+    await using control = await admin()
+    await using deployment = new TestDeployment(control)
+    const root = mkdtempSync(join(tmpdir(), 'scribe-redis-credential-'))
+    const ref = 'SCRIBE_REDIS_URL'
+    const marker = 'scribe-native-redis-secret'
+    try {
+      profile(root, deployment.name, { managed: true, redisUrlEnv: ref })
+      writeCredentials(root, { [ref]: `redis://:${marker}@127.0.0.1:invalid` })
+      await using app = boot(dsh, root, 1, { [ref]: localUrl(redisUrl).href })
+      const exit = await until(
+        async () => (app.child.exitCode === null ? undefined : app.finished),
+        'stock dsh to refuse the malformed Redis credential',
+      )
+      expect(exit.code).not.toBe(0)
+      expect(exit.stderr.includes(marker)).toBe(false)
+      expect(exit.stderr).toContain(`Invalid Scribe connection URL in ${ref}`)
+      expect(existsSync(join(root, 'checkpoint'))).toBe(false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  },
+  10_000,
 )

@@ -1,5 +1,6 @@
 {
   "repository": "lz37/grimoire",
+  "npmjsScope": "grimoire-lab",
   "plugins": ["dsh-grimoire", "dsh-scribe"],
   "archives": ["grimoire", "weaved"],
   "platforms": { "linux-x64": "tar.gz", "windows-x64": "zip" },

@@ -1,3 +1,8 @@
+import {
+  credentialRef,
+  isCredentialRefName,
+  resolveCredentialRef,
+} from '@deepseek-ai/dsh-credentials'
 import { storageBackendServiceKey } from '@deepseek-ai/dsh-storage'
 import z from '@deepseek-ai/schemastery'
 
@@ -8,6 +13,7 @@ import { ScribeSessionLog } from '#scribe/session-log'
 import { ScribeSessions } from '#scribe/sessions'
 
 import type { Context, Fiber } from '@deepseek-ai/cordis'
+import type { Entry } from '@deepseek-ai/cordis-plugin-loader'
 
 import type { HistoryCacheStats } from '#scribe/cache'
 
@@ -20,13 +26,13 @@ export const inject = ['storage']
 export interface Config {
   /** Stable identity of one logical deploy, independent of DSH_HOME. */
   deployment: string
-  /** Name of the variable containing the PostgreSQL connection URL. */
+  /** Credential reference for the PostgreSQL connection URL. */
   postgresUrlEnv?: string
   /** Register the named KV backend for storage-domain to route. */
   kv?: boolean
   /** Provide sessionPersistence. Disable the native JSONL provider in the profile. */
   sessions?: boolean
-  /** Name of the variable containing a Redis URL; unset disables the optional cache. */
+  /** Credential reference for the Redis URL; unset disables the optional cache. */
   redisUrlEnv?: string
 }
 
@@ -50,17 +56,21 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-function connectionUrl(variable: string, protocols: readonly string[]): string {
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(variable))
-    throw new Error('Scribe connection setting must name an environment variable')
-  const value = process.env[variable]
-  if (!value) throw new Error(`Missing Scribe connection environment variable ${variable}`)
+async function connectionUrl(
+  ctx: Context,
+  ref: string,
+  protocols: readonly string[],
+): Promise<string> {
+  // credentialRef quotes invalid input, which might be a connection URL pasted by mistake.
+  if (!isCredentialRefName(ref)) throw new Error('Scribe connection setting must name a credential')
+  const value = await resolveCredentialRef(ctx, credentialRef(ref))
+  if (!value) throw new Error(`Missing Scribe connection credential ${ref}`)
   const parsed = URL.parse(value)
   if (parsed === null || !protocols.includes(parsed.protocol)) {
-    throw new Error(`Invalid Scribe connection URL in ${variable}`)
+    throw new Error(`Invalid Scribe connection URL in ${ref}`)
   }
   if (protocols[0] === 'postgresql:' && parsed.pathname.length <= 1) {
-    throw new Error(`Scribe PostgreSQL URL in ${variable} must name a database`)
+    throw new Error(`Scribe PostgreSQL URL in ${ref} must name a database`)
   }
   return value
 }
@@ -75,9 +85,22 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   if (sessions && ctx.get('sessionPersistence') !== undefined) {
     throw new Error('Scribe requires the other session persistence provider to be disabled')
   }
-  const url = connectionUrl(config.postgresUrlEnv ?? POSTGRES_ENV, ['postgresql:', 'postgres:'])
+  // Profile entries load concurrently. Join the credential store's import and activation
+  // before selecting a database. Headless deliberately disables this entry by default.
+  const store: Entry | undefined = ctx.fiber.entry?.parent.tree.store.credentials
+  if (store && !store.disabled && !ctx.get('credentials')) {
+    await store.refresh()
+    await store.fiber?.await()
+    if (!ctx.get('credentials')) throw new Error('Scribe credential provider is unavailable')
+  }
+  const url = await connectionUrl(ctx, config.postgresUrlEnv ?? POSTGRES_ENV, [
+    'postgresql:',
+    'postgres:',
+  ])
   const cacheUrl =
-    redisUrlEnv === undefined ? undefined : connectionUrl(redisUrlEnv, ['redis:', 'rediss:'])
+    redisUrlEnv === undefined
+      ? undefined
+      : await connectionUrl(ctx, redisUrlEnv, ['redis:', 'rediss:'])
   const opening = ScribeDatabase.connect(deployment, url)
   let cache: HistoryCache | undefined
   let persistence: ScribeSessions | undefined

@@ -15,7 +15,7 @@ import { pathToFileURL } from 'node:url'
 
 import {
   packageEnvironment,
-  publishedName,
+  pluginTarget,
   readJson,
   requirePinnedPnpm,
 } from '../portable/plugin-package.mjs'
@@ -26,6 +26,7 @@ const HOST = '@deepseek-ai/dsh'
 const GRIMOIRE = 'dsh-grimoire'
 const SCRIBE = 'dsh-scribe'
 const PROBE = new URL('./plugin-probe.mjs', import.meta.url)
+const REGISTRIES = ['github', 'npmjs']
 
 function installHost(scratch, identity, env) {
   requirePinnedPnpm(scratch, env)
@@ -49,44 +50,56 @@ function installHost(scratch, identity, env) {
   return join(host, installed.bin.dsh)
 }
 
-export function installPlugin(scratch, entry, env, artifacts, identity, plugin, profile, channel) {
-  const name = publishedName(plugin)
-  const archive = join(artifacts, `${plugin}.tgz`)
-  const tar = process.platform === 'win32' ? 'tar.exe' : 'tar'
+function installPlugin({
+  cwd,
+  entry,
+  env,
+  artifacts,
+  identity,
+  plugin,
+  profile,
+  registry,
+  channel,
+}) {
+  const { name, file, registry: origin } = pluginTarget(plugin, registry)
+  const archive = join(artifacts, file)
   const packed = JSON.parse(
-    execFileSync(tar, ['-xOzf', archive, '--', 'package/package.json'], {
+    execFileSync('tar', ['-xOzf', archive, '--', 'package/package.json'], {
       env,
       encoding: 'utf8',
       stdio: 'pipe',
     }),
   )
   assert.equal(packed.name, name)
-  if (identity) {
-    assert.equal(packed.version, identity.version)
-    assert.equal(packed.gitHead, identity.commit)
-    assert.equal(packed.engines.dsh, identity.dsh)
-  }
+  assert.equal(packed.version, identity.version)
+  assert.equal(packed.gitHead, identity.commit)
+  assert.equal(packed.engines.dsh, identity.dsh)
+  assert.equal(packed.publishConfig.registry, origin)
+  assert.equal(packed.publishConfig.tag, 'nightly')
+
   const path = join(env.DSH_HOME, 'profiles', profile)
   const specifier = channel
     ? `${name}@${channel === 'exact' ? identity.version : channel}`
     : archive
-  const config = join(scratch, 'plugin.npmrc')
+  let config
   let installEnv = env
   if (channel) {
     const scope = name.split('/')[0]
-    const registry = 'npm.pkg.github.com'
     mkdirSync(path, { recursive: true })
-    writeFileSync(
-      join(path, 'pnpm-workspace.yaml'),
-      `registries:\n  '${scope}': https://${registry}/\n`,
-      { flag: 'wx' },
-    )
-    writeFileSync(
-      config,
-      `${scope}:registry=https://${registry}/\n//${registry}/:${scope}:_authToken=${process.env.GH_TOKEN}\n`,
-      { flag: 'wx', mode: 0o600 },
-    )
-    installEnv = { ...env, PNPM_CONFIG_USERCONFIG: config, npm_config_userconfig: config }
+    writeFileSync(join(path, 'pnpm-workspace.yaml'), `registries:\n  '${scope}': ${origin}/\n`, {
+      flag: 'wx',
+    })
+    // The base environment excludes inherited npmrc files and token variables.
+    if (registry === 'github') {
+      const { host } = new URL(origin)
+      config = join(cwd, 'plugin.npmrc')
+      writeFileSync(
+        config,
+        `${scope}:registry=${origin}/\n//${host}/:${scope}:_authToken=${process.env.GH_TOKEN}\n`,
+        { flag: 'wx', mode: 0o600 },
+      )
+      installEnv = { ...env, PNPM_CONFIG_USERCONFIG: config, npm_config_userconfig: config }
+    }
   }
   try {
     execFileSync(
@@ -102,25 +115,26 @@ export function installPlugin(scratch, entry, env, artifacts, identity, plugin, 
         '--ignore-scripts',
         '--reporter=append-only',
       ],
-      { cwd: scratch, env: installEnv, stdio: 'pipe' },
+      { cwd, env: installEnv, stdio: 'pipe' },
     )
   } finally {
-    if (channel) rmSync(config)
+    if (config) rmSync(config)
   }
   const { dependencies, dsh } = readJson(join(path, 'package.json'))
   assert.deepEqual(Object.keys(dependencies), [name])
   assert(dsh.profile.bundles.includes(name), `dsh did not discover ${name}`)
   for (const other of products.plugins) {
     if (other === plugin) continue
-    for (const absent of [other, publishedName(other)]) {
+    for (const absent of [
+      other,
+      ...REGISTRIES.map((registry) => pluginTarget(other, registry).name),
+    ]) {
       assert(!lstatSync(join(path, 'node_modules', absent), { throwIfNoEntry: false }))
     }
   }
   const installed = readJson(join(path, 'node_modules', name, 'package.json'))
-  assert.equal(installed.name, packed.name)
-  assert.equal(installed.version, packed.version)
-  assert.equal(installed.gitHead, packed.gitHead)
-  return { dir: path, manifest: packed }
+  assert.deepEqual(installed, packed, `Installed metadata differs from ${file}`)
+  return { dir: path, name }
 }
 
 export function profilePatch(dir, probe, config) {
@@ -129,10 +143,10 @@ export function profilePatch(dir, probe, config) {
   writeFileSync(join(dir, 'cordis.patch.yml'), JSON.stringify(rows) + '\n')
 }
 
-export async function runProfile({ entry, cwd, profile, env, plugin, phase, args = [], refusal }) {
+async function runProfile({ entry, cwd, profile, env, packageName, phase, args = [], refusal }) {
   const child = fork(entry, ['--profile', profile, ...args], {
     cwd,
-    env: { ...env, GRIMOIRE_PLUGIN_CHECK: phase, GRIMOIRE_PLUGIN_PACKAGE: publishedName(plugin) },
+    env: { ...env, GRIMOIRE_PLUGIN_CHECK: phase, GRIMOIRE_PLUGIN_PACKAGE: packageName },
     execArgv: ['--expose-internals'],
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   })
@@ -221,84 +235,88 @@ async function withPostgres(scratch, env, check) {
 
 async function check(artifacts) {
   const channel = process.env.GRIMOIRE_REGISTRY_CHECK
-  if (channel) {
-    assert.ok(['exact', 'nightly'].includes(channel) && process.env.GH_TOKEN)
-    console.log(`Installing isolated profiles via GitHub Packages (${channel})`)
+  const selected = process.env.GRIMOIRE_PLUGIN_REGISTRY
+  assert.ok(
+    channel === undefined || ['exact', 'nightly'].includes(channel),
+    'GRIMOIRE_REGISTRY_CHECK must be exact or nightly',
+  )
+  assert.ok(
+    selected === undefined || REGISTRIES.includes(selected),
+    'GRIMOIRE_PLUGIN_REGISTRY must be github or npmjs',
+  )
+  if (channel && selected !== 'npmjs') {
+    assert.ok(process.env.GH_TOKEN, 'GH_TOKEN is required for a GitHub Packages registry check')
   }
+  const registries = selected || channel ? [selected ?? 'github'] : REGISTRIES
   const { candidate } = await import('./candidate.mjs')
   const identity = candidate()
   const scratch = mkdtempSync('/tmp/grimoire-plugin-check-')
   try {
     const env = { ...packageEnvironment(scratch), DSH_TELEMETRY_DISABLED: '1' }
-    const grimoireEnv = { ...env, DSH_HOME: join(scratch, 'grimoire-state') }
-    const scribeEnv = { ...env, DSH_HOME: join(scratch, 'scribe-state') }
     const probe = pathToFileURL(join(scratch, 'plugin-probe.mjs'))
     copyFileSync(PROBE, probe)
-    const entry = installHost(scratch, identity, env)
-    const { dir: grimoire } = installPlugin(
-      scratch,
-      entry,
-      grimoireEnv,
-      artifacts,
-      identity,
-      GRIMOIRE,
-      'web',
-      channel,
-    )
-    for (const enabled of [false, true]) {
-      profilePatch(grimoire, probe.href, [{ id: GRIMOIRE, config: { codeMode: { enabled } } }])
-      await runProfile({
-        entry,
-        cwd: scratch,
-        profile: 'web',
-        env: grimoireEnv,
+    const host = { cwd: scratch, entry: installHost(scratch, identity, env) }
+    for (const registry of registries) {
+      console.log(`Checking ${registry} plugins (${channel ?? 'local tarballs'})`)
+      const state = join(scratch, registry)
+      mkdirSync(state)
+      const install = { ...host, artifacts, identity, registry, channel }
+      const web = { profile: 'web', env: { ...env, DSH_HOME: join(state, 'grimoire-state') } }
+      const { dir: grimoire, name: grimoireName } = installPlugin({
+        ...install,
+        ...web,
         plugin: GRIMOIRE,
-        phase: enabled ? 'grimoire-kernel' : 'grimoire',
-        args: ['--host', '127.0.0.1', '--port', '0', '--no-open'],
       })
-    }
-    console.log(
-      'Grimoire alone: installed, served Web assets and ran node_ls and isolated Code Mode',
-    )
+      for (const enabled of [false, true]) {
+        profilePatch(grimoire, probe.href, [{ id: GRIMOIRE, config: { codeMode: { enabled } } }])
+        await runProfile({
+          ...host,
+          ...web,
+          packageName: grimoireName,
+          phase: enabled ? 'grimoire-kernel' : 'grimoire',
+          args: ['--host', '127.0.0.1', '--port', '0', '--no-open'],
+        })
+      }
+      console.log(
+        'Grimoire alone: installed, served Web assets and ran node_ls and isolated Code Mode',
+      )
 
-    const profile = 'scribe-check'
-    const { dir: scribe } = installPlugin(
-      scratch,
-      entry,
-      scribeEnv,
-      artifacts,
-      identity,
-      SCRIBE,
-      profile,
-      channel,
-    )
-    profilePatch(scribe, probe.href, [
-      { id: SCRIBE, config: { deployment: 'package-check', sessions: true } },
-      { id: 'session-persistence-jsonl', disabled: true },
-    ])
-    const scribeRun = { entry, cwd: scratch, plugin: SCRIBE, profile }
-    await runProfile({
-      ...scribeRun,
-      env: scribeEnv,
-      phase: 'scribe-refusal',
-      refusal: /Missing Scribe connection environment variable SCRIBE_POSTGRES_URL/u,
-    })
-    await withPostgres(scratch, env, async (url) => {
-      const scribeDb = { ...scribeEnv, SCRIBE_POSTGRES_URL: url }
-      await runProfile({ ...scribeRun, env: scribeDb, phase: 'scribe-write' })
-      // Move only the installed profile, not the prior Harness state.
-      const dshHome = join(scratch, 'scribe-reopen')
-      mkdirSync(join(dshHome, 'profiles'), { recursive: true })
-      renameSync(scribe, join(dshHome, 'profiles', profile))
+      const profile = 'scribe-check'
+      const scribeEnv = { ...env, DSH_HOME: join(state, 'scribe-state') }
+      const { dir: scribe, name: scribeName } = installPlugin({
+        ...install,
+        env: scribeEnv,
+        plugin: SCRIBE,
+        profile,
+      })
+      profilePatch(scribe, probe.href, [
+        { id: SCRIBE, config: { deployment: 'package-check', sessions: true } },
+        { id: 'session-persistence-jsonl', disabled: true },
+      ])
+      const scribeRun = { ...host, packageName: scribeName, profile }
       await runProfile({
         ...scribeRun,
-        env: { ...scribeDb, DSH_HOME: dshHome },
-        phase: 'scribe-read',
+        env: scribeEnv,
+        phase: 'scribe-refusal',
+        refusal: /Missing Scribe connection credential SCRIBE_POSTGRES_URL/u,
       })
-    })
-    console.log(
-      'Scribe alone: installed, refused missing configuration, and restored PostgreSQL state',
-    )
+      await withPostgres(state, env, async (url) => {
+        const scribeDb = { ...scribeEnv, SCRIBE_POSTGRES_URL: url }
+        await runProfile({ ...scribeRun, env: scribeDb, phase: 'scribe-write' })
+        // Move only the installed profile, not the prior Harness state.
+        const dshHome = join(state, 'scribe-reopen')
+        mkdirSync(join(dshHome, 'profiles'), { recursive: true })
+        renameSync(scribe, join(dshHome, 'profiles', profile))
+        await runProfile({
+          ...scribeRun,
+          env: { ...scribeDb, DSH_HOME: dshHome },
+          phase: 'scribe-read',
+        })
+      })
+      console.log(
+        'Scribe alone: installed, refused missing configuration, and restored PostgreSQL state',
+      )
+    }
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }

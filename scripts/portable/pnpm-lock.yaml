@@ -184,6 +184,9 @@ importers:
       '@deepseek-ai/dsh-agent-preset-registry':
         specifier: 0.4.0-rc.1
         version: 0.4.0-rc.1(0152ada5a22938b2beb175b93753f046)
+      '@deepseek-ai/dsh-credentials':
+        specifier: 0.4.0-rc.1
+        version: 0.4.0-rc.1(@deepseek-ai/cordis@4.3.0)(@deepseek-ai/dsh-launch-environment@0.4.0-rc.1(@deepseek-ai/cordis@4.3.0))
       '@deepseek-ai/dsh-error':
         specifier: 0.4.0-rc.1
         version: 0.4.0-rc.1(@deepseek-ai/cordis@4.3.0)

@@ -18,12 +18,7 @@ import { basename, join, resolve } from 'node:path'
 import { candidate, writeJson } from '../ci/candidate.mjs'
 import products from '../ci/products.json' with { type: 'json' }
 
-import {
-  packageEnvironment,
-  publishedName,
-  readJson,
-  requirePinnedPnpm,
-} from './plugin-package.mjs'
+import { packageEnvironment, pluginTarget, readJson, requirePinnedPnpm } from './plugin-package.mjs'
 import { plugins, root, runtimePackages } from './workspace.mjs'
 
 const PACKAGE_JSON = 'package.json'
@@ -90,8 +85,20 @@ function copyNativeNotices(source, file) {
   writeFileSync(file, included.join(''))
 }
 
-function rebind(file, original, replacement) {
-  const parts = readFileSync(file, 'utf8').split(original)
+function stageReadme(name, from, identity) {
+  const source = name === GRIMOIRE ? 'README.md' : `packages/${name}/README.md`
+  const base = `https://github.com/${identity.repository}/blob/${identity.commit ?? 'main'}/${source}`
+  const markdown = readFileSync(join(root, source), 'utf8')
+  // A registry page has no checkout to resolve Markdown links or the HTML navigation against.
+  const linked = markdown.replace(
+    /(\]\(|href=")(?!#|https?:)([^"\s)]+)/gu,
+    (_, prefix, href) => prefix + new URL(href, base).href,
+  )
+  writeFileSync(join(from, 'README.md'), linked)
+}
+
+function rebind(file, original, replacement, source = file) {
+  const parts = readFileSync(source, 'utf8').split(original)
   if (parts.length !== 2) throw new Error(`Expected one package reference in ${file}`)
   writeFileSync(file, parts.join(replacement))
 }
@@ -108,7 +115,6 @@ function stagePlugin(name, from, inputs, identity) {
   const bundled = new Set()
   const dependencies = Object.create(null)
   const peerDependencies = Object.create(null)
-  const nameInRegistry = publishedName(name)
 
   function stage(packageName, dest) {
     const src = join(modules, packageName)
@@ -148,14 +154,13 @@ function stagePlugin(name, from, inputs, identity) {
     throw new Error(`Wrong version in staged ${name}`)
   }
   delete manifest.private
-  manifest.name = nameInRegistry
   manifest.gitHead = identity.commit
   manifest.repository = {
     type: 'git',
     url: `git+https://github.com/${identity.repository}.git`,
     directory: `packages/${name}`,
   }
-  manifest.publishConfig = { registry: 'https://npm.pkg.github.com', tag: 'nightly' }
+  manifest.publishConfig = { registry: '', tag: 'nightly' }
   manifest.license = 'SEE LICENSE IN LICENSE'
 
   // Pack only private workspace packages; their public runtime dependencies
@@ -171,7 +176,6 @@ function stagePlugin(name, from, inputs, identity) {
   const declared = runtimePackages.get(name)
   deepStrictEqual(manifest.dsh, declared.dsh, `Wrong dsh metadata in staged ${name}`)
   deepStrictEqual(manifest.exports, declared.exports, `Wrong exports in staged ${name}`)
-  rebind(join(from, declared.dsh.bundle.patch), `name: ${name}\n`, `name: '${nameInRegistry}'\n`)
 
   if (name === GRIMOIRE) {
     const linuxKernel = regularFile(join(from, KERNEL))
@@ -180,12 +184,6 @@ function stagePlugin(name, from, inputs, identity) {
       throw new Error('Linux Familiar contains a build-host library list')
     }
     copyFileSync(regularFile(inputs.windowsKernel), `${linuxKernel}.exe`, constants.COPYFILE_EXCL)
-    rebind(join(from, declared.exports['./client']), `id: "${name}"`, `id: "${nameInRegistry}"`)
-    rebind(
-      join(from, 'lib/host/preset.js'),
-      /["']dsh-grimoire\/mode["']/u,
-      `"${nameInRegistry}/mode"`,
-    )
     const windowsNotices = 'THIRD_PARTY_NOTICES.windows.md'
     copyNativeNotices(inputs.linux, join(from, NOTICES))
     copyNativeNotices(inputs.windows, join(from, windowsNotices))
@@ -198,8 +196,35 @@ function stagePlugin(name, from, inputs, identity) {
     manifest.files = [...manifest.files, NOTICES, windowsNotices, 'licenses']
   }
   copyFileSync(join(root, 'LICENSE'), join(from, 'LICENSE'))
-  writeJson(join(from, PACKAGE_JSON), manifest)
-  return bundled
+  stageReadme(name, from, identity)
+  return { manifest, bundled }
+}
+
+function writePluginTarget(name, from, inputs, manifest, target, fresh) {
+  const modules = join(inputs.linux, 'node_modules')
+  const source = join(modules, name)
+  const declared = runtimePackages.get(name)
+  const patch = declared.dsh.bundle.patch
+  rebind(join(from, patch), `name: ${name}\n`, `name: '${target.name}'\n`, join(source, patch))
+  if (name === GRIMOIRE) {
+    const client = declared.exports['./client']
+    rebind(join(from, client), `id: "${name}"`, `id: "${target.name}"`, join(source, client))
+    const preset = 'lib/host/preset.js'
+    rebind(
+      join(from, preset),
+      /["']dsh-grimoire\/mode["']/u,
+      `"${target.name}/mode"`,
+      join(source, preset),
+    )
+  }
+  const file = join(from, PACKAGE_JSON)
+  const targetManifest = {
+    ...manifest,
+    name: target.name,
+    publishConfig: { registry: target.registry, tag: 'nightly' },
+  }
+  if (fresh) writeJson(file, targetManifest)
+  else writeFileSync(file, JSON.stringify(targetManifest, null, 2) + '\n')
 }
 
 function pack(artifacts) {
@@ -211,22 +236,28 @@ function pack(artifacts) {
       const env = packageEnvironment(scratch)
       requirePinnedPnpm(scratch, env)
       const inputs = unpack(artifacts, scratch, identity, env)
+      const outputs = []
       for (const name of plugins) {
         const from = join(scratch, name)
-        const bundled = stagePlugin(name, from, inputs, identity)
-        const output = join(pending, `${name}.tgz`)
-        execFileSync('pnpm', ['pack', '--out', output], { cwd: from, env, stdio: 'inherit' })
-        if (bundled.size === 0) continue
-        const files = execFileSync('tar', ['-tzf', output], { env, encoding: 'utf8' })
-        const paths = new Set(files.trimEnd().split('\n'))
-        for (const dep of bundled) {
-          if (!paths.has(`package/node_modules/${dep}/${PACKAGE_JSON}`)) {
-            throw new Error(`${name} is missing bundled ${dep}`)
+        const { manifest, bundled } = stagePlugin(name, from, inputs, identity)
+        for (const [index, registry] of ['github', 'npmjs'].entries()) {
+          const target = pluginTarget(name, registry)
+          writePluginTarget(name, from, inputs, manifest, target, index === 0)
+          const output = join(pending, target.file)
+          execFileSync('pnpm', ['pack', '--out', output], { cwd: from, env, stdio: 'inherit' })
+          const files = execFileSync('tar', ['-tzf', output], { env, encoding: 'utf8' })
+          const paths = new Set(files.trimEnd().split('\n'))
+          if (!paths.has('package/README.md'))
+            throw new Error(`${target.file} is missing README.md`)
+          for (const dep of bundled) {
+            if (!paths.has(`package/node_modules/${dep}/${PACKAGE_JSON}`)) {
+              throw new Error(`${name} is missing bundled ${dep}`)
+            }
           }
+          outputs.push(target.file)
         }
       }
-      for (const name of plugins) {
-        const file = `${name}.tgz`
+      for (const file of outputs) {
         renameSync(join(pending, file), join(artifacts, file))
       }
     } finally {
