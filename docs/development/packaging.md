@@ -23,13 +23,10 @@ an explicit PATH; the base controller does not silently inherit host tools.
 
 ## Portable archives and plugin packages
 
-The same locked workspace and candidate identity also produce the public nightly
-products. `scripts/ci/products.json` is the single catalog for the four archives,
-the two plugin package names, the four image names, and their fixed file names.
-The public release is a rolling prerelease at
-[the nightly release](https://github.com/lz37/grimoire/releases/tag/nightly), with
-fixed download paths under
-`https://github.com/lz37/grimoire/releases/download/nightly/`.
+The [Nightly workflow](ci.md#nightly-jobs) builds from the locked workspace on pushes to `main`.
+[`products.json`](../../scripts/ci/products.json) lists the portable archives, plugins, and OCI
+images. The [rolling GitHub prerelease](https://github.com/lz37/grimoire/releases/tag/nightly)
+uses fixed download paths under `https://github.com/lz37/grimoire/releases/download/nightly/`.
 
 ### Linux x64 archive
 
@@ -53,10 +50,7 @@ licenses, and `build.json`. The node archive has `weaved`, licenses, and
 `build.json`; it contains no controller. The Linux launcher fixes its PATH to
 the archive root plus `/usr/bin` and `/bin`; local Code Mode therefore needs a
 host `ldd` and `bwrap` in `/usr/bin` or `/bin` (the archive does not bundle bubblewrap)
-with user namespaces and seccomp. The portable archive was verified on clean
-Debian 13 and Fedora 44 x86-64 as an ordinary user without Nix for Web and
-Headless, fresh extraction, restart, and local Code Mode where isolation is
-available.
+with user namespaces and seccomp.
 
 For a local candidate build:
 
@@ -76,9 +70,8 @@ assembles the controller with `scripts/portable/prepare.mjs` and
 `scripts/portable/assemble.mjs`, stamps `build.json`, and writes
 `grimoire-controller.cmd`, `node.exe`, `launch.mjs`, licenses, and the runtime
 into the controller ZIP. The node ZIP contains `weaved.exe`, licenses, and
-`build.json`, with no controller. The packaging path was exercised natively on
-Windows Server 2025 x64; the PowerShell node-shell requirement is an unpackaged
-official PowerShell 7 executable (tested 7.7.1 ZIP), not a Store package.
+`build.json`, with no controller. The node shell requires an unpackaged official
+PowerShell 7 executable, not a Store package.
 Windows controller Code Mode uses a zero-capability AppContainer when available.
 
 ```powershell
@@ -87,9 +80,7 @@ $env:GRIMOIRE_CANDIDATE = "$env:TEMP\candidate-identity.json"
 ./scripts/windows/dev.ps1 ./scripts/windows/package.ps1 C:\absolute\new-output
 ```
 
-`scripts/ci/windows-ci.ps1 -OutputDirectory <output>` is the full Windows CI
-entry point that also runs the pinned toolchain checks, Clippy, and native
-tests before packaging.
+The Nightly Windows job also runs the [native code gates](ci.md#native-windows) before packaging.
 
 ### Plugin tarballs
 
@@ -113,10 +104,10 @@ package.
 
 ```sh
 GRIMOIRE_CANDIDATE=/absolute/candidate-identity.json \
-  bash scripts/ci/with-devshell.sh node scripts/portable/pack.mjs /absolute/artifact-directory
+  bash scripts/ci/with-devshell.sh --plugins node scripts/portable/pack.mjs /absolute/artifact-directory
 ```
 
-`scripts/ci/check-plugins.sh <artifact-directory>` runs as a non-root Linux
+For local verification, `scripts/ci/check-plugins.sh <artifact-directory>` runs as a non-root Linux
 user with the archive's official Node and `bubblewrap` available. It installs a
 clean stock dsh 0.4.0-rc.1 host and verifies all four local packages separately, including
 profile bundle discovery, Web assets, node listing, Code Mode, Scribe refusal without configuration,
@@ -128,30 +119,29 @@ matching candidate identity for comparison:
 
 ```sh
 GRIMOIRE_CANDIDATE=/absolute/candidate-identity.json \
-  bash scripts/ci/with-devshell.sh bash scripts/ci/check-plugins.sh /absolute/artifact-directory
+  bash scripts/ci/with-devshell.sh --plugins bash scripts/ci/check-plugins.sh /absolute/artifact-directory
 ```
 
 ### Manifest and public references
 
-From a checkout of the candidate, use the same positive CI run and attempt
-numbers for both operations (`GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` are the defaults):
+Nightly runs `manifest.mjs create` once in the publish job. To create and verify a manifest
+locally, use a checkout of the build's commit and the same positive run ID and attempt for
+both operations (`GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` are the defaults):
 
 ```sh
 node scripts/ci/manifest.mjs create "$directory" "$run_id" "$attempt"
 node scripts/ci/manifest.mjs verify "$directory" "$run_id" "$attempt"
 ```
 
-Creation requires the complete set: four
-archives, four plugin tarballs, and four `.oci.tar` images, with no extra files.
-It verifies each archive's `build.json` and expected program name, each plugin's
-package identity/version/`gitHead`, and each OCI archive's single-manifest
-digest. `manifest.json` records GitHub Packages under `packages` and the separate public npm
-tarballs under `npmjs`, even before public npm promotion is enabled. `SHA256SUMS` covers only
-the other Release attachments: the four archives, GitHub plugin tarballs and manifest.
-`manifest.mjs verify` checks the entire sealed candidate byte-for-byte.
+Creation requires four archives, four plugin tarballs, and four `.oci.tar` images in one flat
+directory with no extra files. It checks each archive's `build.json` and expected executable,
+each plugin's package identity, version and `gitHead`, and each OCI archive's single-manifest
+digest. `manifest.json` catalogs GitHub Packages under `packages` and npmjs tarballs under `npmjs`
+even when npmjs publication is disabled. `SHA256SUMS` covers the four archives, GitHub plugin
+tarballs, and manifest. `manifest.mjs verify` checks the full set against the recorded metadata.
 
-The version is `0.0.0-nightly.<UTC-commit-time>.g<commit12>` from
-`scripts/ci/candidate.mjs`; the manifest also records the full commit, Node
+The version is `0.0.0-nightly.<commit-epoch>.g<commit12>`, using the commit timestamp in seconds
+and the first 12 characters of its SHA. The manifest also records the full commit, Node
 24.24.0/dsh 0.4.0-rc.1 identities, workflow run/attempt, OCI digests, and
 capability notes. The public contract is:
 
@@ -159,22 +149,18 @@ capability notes. The public contract is:
   `grimoire-linux-x64.tar.gz`, `grimoire-windows-x64.zip`, `weaved-linux-x64.tar.gz`,
   `weaved-windows-x64.zip`, `dsh-grimoire.tgz`, `dsh-scribe.tgz`, `manifest.json`,
   and `SHA256SUMS`.
-- GitHub Packages `@lz37/dsh-grimoire` and `@lz37/dsh-scribe` at
-  `npm.pkg.github.com`, with the candidate version, `sha-<commit12>` dist-tag, and
-  `nightly` dist-tag.
+- GitHub Packages `@lz37/dsh-grimoire` and `@lz37/dsh-scribe` at `npm.pkg.github.com`, with the
+  commit-derived version and the `nightly` dist-tag.
 - [When enabled](ci.md#enable-public-npm), public npm `@grimoire-lab/dsh-grimoire` and
-  `@grimoire-lab/dsh-scribe` at `registry.npmjs.org`, with the same version and tags.
+  `@grimoire-lab/dsh-scribe` at `registry.npmjs.org`, with the same version and `nightly` dist-tag.
 - GHCR `ghcr.io/lz37/grimoire`, `ghcr.io/lz37/grimoire-docker`,
   `ghcr.io/lz37/grimoire-kubernetes`, and `ghcr.io/lz37/grimoire-kernel`, each
   linux/amd64, tagged `sha-<commit12>` and `nightly`; the manifest's per-image
   `digest` is the authoritative exact reference.
 
-After the one-time npm bootstrap, `scripts/ci/nightly/run.mjs` promotes the verified
-candidate. Exact versions, commit tags and digests are retained; only the `nightly`
-release/tag/dist-tag pointers move. There is no `latest` pointer, no stable release from this
-path, and no macOS or ARM artifact. Users should pin the exact package version,
-image digest, or checksummed archives; moving a pointer back is not a data
-rollback.
+Registry visibility can lag publication. For repeatable installs, keep the checksummed archives
+or pin the exact npm package version or image digest rather than `nightly`. There is no `latest`
+tag, stable release, or macOS or ARM artifact from this workflow.
 
 ## Controller profiles and modes
 
@@ -221,9 +207,8 @@ on the consumers independently of that bundle, as shown in the
 missing optional bundle from silently leaving those consumers on local storage.
 
 Only the domains and sessions explicitly routed to Scribe use PostgreSQL.
-Entering a shell or starting the default profile creates no database. The
-packaging smoke check uses a disposable Unix-socket-only PostgreSQL cluster
-for the two Scribe profiles, not an operator database.
+Entering a shell or starting the default profile creates no database. The local
+plugin check uses a disposable Unix-socket-only PostgreSQL cluster, not an operator database.
 
 ## Scribe deployment overlay
 

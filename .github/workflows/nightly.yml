@@ -1,113 +1,26 @@
 name: Nightly
 
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
+  push:
     branches: [main]
-  workflow_dispatch:
-    inputs:
-      run:
-        description: Successful push CI run ID for the current main commit
-        type: string
-        required: true
-      attempt:
-        description: Inspected CI attempt number for that run
-        type: string
-        required: true
-      publish:
-        description: Resume promotion of this exact candidate (otherwise inspect only)
-        type: boolean
-        default: false
 
-permissions: {}
+permissions:
+  contents: read
 
 concurrency:
   group: grimoire-nightly
   cancel-in-progress: false
 
 jobs:
-  source:
-    name: Select a successful push from this repository
-    if: >-
-      github.repository == 'lz37/grimoire' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.head_repository.full_name == github.repository &&
-        github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_sha == github.sha))
+  test:
+    name: TypeScript and Rust tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      run: ${{ steps.select.outputs.run }}
-      attempt: ${{ steps.select.outputs.attempt }}
-      artifact: ${{ steps.select.outputs.artifact }}
-      digest: ${{ steps.select.outputs.digest }}
-      publish: ${{ steps.select.outputs.publish }}
-      npmjs: ${{ vars.NPMJS_NIGHTLY == 'true' && 'true' || 'false' }}
     steps:
       - &checkout
-        name: Check out only the trusted workflow commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
-      - &node
-        name: Use pinned Node without package caches
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: package.json
-          package-manager-cache: false
-      - id: select
-        name: Verify deployment policy and resolve the candidate by run and artifact ID
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/ci/nightly/run.mjs select
-
-  audit:
-    name: Verify all bytes and inspect dry-run destinations
-    needs: source
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    steps:
-      - *checkout
-      - *node
-      - &download
-        name: Download the bound read-only CI artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ needs.source.outputs.run }}
-          artifact-ids: ${{ needs.source.outputs.artifact }}
-          digest-mismatch: error
-          merge-multiple: true
-          path: ${{ runner.temp }}/nightly
-      - &verify
-        name: Verify the sealed candidate without running the product
-        env:
-          CI_RUN: ${{ needs.source.outputs.run }}
-          CI_ATTEMPT: ${{ needs.source.outputs.attempt }}
-        run: node scripts/ci/manifest.mjs verify "$RUNNER_TEMP/nightly" "$CI_RUN" "$CI_ATTEMPT"
-      - name: Identify verified staging intent
-        if: needs.source.outputs.publish == 'true'
-        id: intent
-        run: echo "tag=sha-${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
-      - name: Retain staging provenance across an interrupted first release
-        if: needs.source.outputs.publish == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-intent-${{ steps.intent.outputs.tag }}
-          path: ${{ runner.temp }}/nightly/manifest.json
-          if-no-files-found: error
-          retention-days: 30
       - &nix
-        name: Install pinned Nix
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         with:
           determinate: false
@@ -116,140 +29,156 @@ jobs:
           extra-conf: |
             accept-flake-config = true
             experimental-features = nix-command flakes
-      - &skopeo
-        name: Resolve skopeo from the locked package set
+      - run: bash scripts/ci/with-devshell.sh bash scripts/ci/verify-workspace.sh
+
+  linux:
+    name: Linux x64
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - *checkout
+      - *nix
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Package Linux binaries
+        env:
+          GRIMOIRE_CANDIDATE: ${{ runner.temp }}/identity.json
+        run: |
+          node scripts/ci/candidate.mjs identity "$GRIMOIRE_CANDIDATE"
+          bash scripts/ci/with-devshell.sh bash scripts/ci/package-linux.sh "$RUNNER_TEMP/linux"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/linux/*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+
+  windows:
+    name: Windows x64 and native tests
+    runs-on: windows-2025
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - *checkout
+      - *node
+      - name: Test and package Windows binaries
+        env:
+          GRIMOIRE_CANDIDATE: ${{ runner.temp }}\identity.json
+        run: |
+          node scripts/ci/candidate.mjs identity "$env:GRIMOIRE_CANDIDATE"
+          ./scripts/ci/windows-ci.ps1 -OutputDirectory "$env:RUNNER_TEMP\windows"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows/*.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+
+  images:
+    name: OCI images and Cachix
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - *checkout
+      - *nix
+      - name: Build and export images
+        env:
+          GRIMOIRE_CACHE_ROOTS: ${{ runner.temp }}/cache-roots
+        run: bash scripts/ci/export-image.sh "$RUNNER_TEMP/images" --all
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: images-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/images/*.oci.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+      - name: Sign and cache Nix outputs
+        if: github.repository == 'lz37/grimoire'
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          CACHIX_SIGNING_KEY: ${{ secrets.CACHIX_SIGNING_KEY }}
         run: |
           rev=$(jq -er '.nodes[.nodes[.root].inputs.nixpkgs].locked.rev' flake.lock)
-          [[ $rev =~ ^[0-9a-f]{40}$ ]]
-          tool=$(nix build --print-out-paths --no-link "github:NixOS/nixpkgs/$rev#skopeo")
-          echo "$tool/bin" >> "$GITHUB_PATH"
-      - name: Inspect the existing distribution with read permission
-        if: needs.source.outputs.publish != 'true'
-        env: &publication
-          GH_TOKEN: ${{ github.token }}
-          CI_ARTIFACT: ${{ needs.source.outputs.artifact }}
-          CI_DIGEST: ${{ needs.source.outputs.digest }}
-          NPMJS_NIGHTLY: ${{ needs.source.outputs.npmjs }}
-        run: node scripts/ci/nightly/run.mjs audit "$RUNNER_TEMP/nightly"
+          nix run "github:NixOS/nixpkgs/$rev#cachix" -- push zerozawa < "$RUNNER_TEMP/cache-roots"
 
-  preflight:
-    # Contents-read tokens cannot enumerate drafts. Do this before touching
-    # registry pointers and without granting any package write permission.
-    name: Check drafts and restore interrupted fixed download URLs
-    needs: [source, audit]
-    if: needs.source.outputs.publish == 'true'
-    environment: nightly
+  publish:
+    needs: [test, linux, windows, images]
+    if: github.repository == 'lz37/grimoire'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    environment: nightly
     permissions:
-      actions: read
       contents: write
-    steps:
-      - *checkout
-      - *node
-      - *download
-      - *verify
-      - name: Reconcile prior assets and check first-release ownership
-        env: *publication
-        run: node scripts/ci/nightly/run.mjs preflight "$RUNNER_TEMP/nightly"
-
-  registries:
-    name: Publish exact artifacts and then advance verified registry pointers
-    needs: [source, preflight]
-    environment: nightly
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    permissions:
-      actions: read
-      contents: read
       packages: write
-    steps:
-      - *checkout
-      - *node
-      - *download
-      - *verify
-      - *nix
-      - *skopeo
-      - name: Record verified release and registry state before promotion
-        env: *publication
-        run: node scripts/ci/nightly/run.mjs audit "$RUNNER_TEMP/nightly"
-      - name: Reconcile GitHub Packages and GHCR
-        env: *publication
-        run: node scripts/ci/nightly/run.mjs registries "$RUNNER_TEMP/nightly"
-
-  npmjs:
-    name: Publish npmjs plugins with trusted publishing
-    needs: [source, registries]
-    if: needs.source.outputs.npmjs == 'true'
-    environment: nightly
-    runs-on: ubuntu-24.04
-    # Allow for both sequential public npm writes plus artifact download and verification.
-    timeout-minutes: 40
-    permissions:
-      actions: read
-      contents: read
       id-token: write
     steps:
       - *checkout
       - *node
-      - *download
-      - *verify
-      - name: Reconcile public npm versions and nightly tags
-        env: *publication
-        run: node scripts/ci/nightly/run.mjs npmjs "$RUNNER_TEMP/nightly"
-
-  release:
-    name: Update the single mutable prerelease
-    needs: [source, registries, npmjs]
-    if: >-
-      !cancelled() && needs.registries.result == 'success' &&
-      (needs.npmjs.result == 'success' ||
-       (needs.source.outputs.npmjs == 'false' && needs.npmjs.result == 'skipped'))
-    environment: nightly
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      actions: read
-      contents: write
-      packages: read
-    steps:
-      - *checkout
-      - *node
-      - *download
-      - *verify
       - *nix
-      - *skopeo
-      - name: Stage verified attachments and advance only the nightly prerelease
-        env: *publication
-        run: node scripts/ci/nightly/run.mjs release "$RUNNER_TEMP/nightly"
-
-  consume:
-    name: Install both plugins from ${{ matrix.registry }} (${{ matrix.channel }})
-    needs: [source, release]
-    if: ${{ !cancelled() && needs.release.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        registry: ${{ fromJSON(needs.source.outputs.npmjs == 'true' && '["github","npmjs"]' || '["github"]') }}
-        channel: [exact, nightly]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    permissions:
-      actions: read
-      contents: read
-      packages: read
-    steps:
-      - *checkout
-      - *node
-      - *download
-      - *verify
-      - *nix
-      - name: Set up the pinned consumer environment without credentials
-        run: bash scripts/ci/with-devshell.sh --plugins true
-      - name: Install in clean stock dsh profiles and exercise both plugins
+      - name: Require the current main commit
         env:
-          GH_TOKEN: ${{ matrix.registry == 'github' && github.token || '' }}
-          GRIMOIRE_PLUGIN_REGISTRY: ${{ matrix.registry }}
-          GRIMOIRE_CANDIDATE: ${{ runner.temp }}/nightly/manifest.json
-          GRIMOIRE_REGISTRY_CHECK: ${{ matrix.channel }}
-        run: bash scripts/ci/with-devshell.sh --plugins bash scripts/ci/check-plugins.sh "$RUNNER_TEMP/nightly"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          test "$head" = "$GITHUB_SHA"
+      - name: Download this run's build outputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.linux.outputs.artifact }},${{ needs.windows.outputs.artifact }},${{ needs.images.outputs.artifact }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/nightly
+      - name: Pack plugins and generate the download manifest
+        env:
+          GRIMOIRE_CANDIDATE: ${{ runner.temp }}/identity.json
+        run: |
+          node scripts/ci/candidate.mjs identity "$GRIMOIRE_CANDIDATE"
+          bash scripts/ci/with-devshell.sh --plugins node scripts/portable/pack.mjs "$RUNNER_TEMP/nightly"
+          node scripts/ci/manifest.mjs create "$RUNNER_TEMP/nightly"
+      - name: Publish to GitHub Packages
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/publish-plugins.mjs "$RUNNER_TEMP/nightly" github
+      - name: Publish to npmjs with OIDC
+        if: vars.NPMJS_NIGHTLY == 'true'
+        run: node scripts/ci/publish-plugins.mjs "$RUNNER_TEMP/nightly" npmjs
+      - name: Publish images to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          rev=$(jq -er '.nodes[.nodes[.root].inputs.nixpkgs].locked.rev' flake.lock)
+          skopeo=$(nix build --no-link --print-out-paths "github:NixOS/nixpkgs/$rev#skopeo")/bin/skopeo
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/ghcr.json"
+          trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
+          printf '%s' "$GH_TOKEN" | "$skopeo" login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          cd "$RUNNER_TEMP/nightly"
+          jq -r '.images[] | [.name,.file,.digest] | @tsv' manifest.json | while read -r name file digest; do
+            "$skopeo" copy --preserve-digests "oci-archive:$file:${name##*/}" "docker://$name:sha-${GITHUB_SHA:0:12}"
+            "$skopeo" copy --preserve-digests "docker://$name@$digest" "docker://$name:nightly"
+          done
+      - name: Update the rolling prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export GH_REPO="$GITHUB_REPOSITORY"
+          cd "$RUNNER_TEMP/nightly"
+          assets=(*.tar.gz *.zip dsh-grimoire.tgz dsh-scribe.tgz manifest.json SHA256SUMS)
+          notes="Nightly build of $GITHUB_SHA"
+          if gh release view nightly >/dev/null; then
+            gh release upload nightly --clobber "${assets[@]}"
+            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" >/dev/null
+            gh release edit nightly --prerelease --latest=false --notes "$notes"
+          else
+            gh release create nightly --target "$GITHUB_SHA" --title 'Grimoire Nightly' \
+              --prerelease --latest=false --notes "$notes" "${assets[@]}"
+          fi

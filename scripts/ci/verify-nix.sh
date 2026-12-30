@@ -63,12 +63,3 @@ nix build --no-link --print-out-paths --no-update-lock-file --option accept-flak
   "path:$candidate#checks.x86_64-linux.ci-artifacts" \
   "path:$candidate#checks.x86_64-linux.ci-workflows" \
   "path:$candidate#checks.x86_64-linux.ci-scripts"
-
-if [[ -n "${GRIMOIRE_CACHE_ROOTS:-}" ]]; then
-  cache_roots=("$weaved" "$controller")
-  for entry in "${image_checks[@]}"; do
-    [[ "$entry" == --product ]] && continue
-    cache_roots+=("${entry#*=}")
-  done
-  printf '%s\n' "${cache_roots[@]}" >"$GRIMOIRE_CACHE_ROOTS"
-fi

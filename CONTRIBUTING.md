@@ -101,7 +101,7 @@ build output out of the commit. `hk check --unstaged --check --no-stage` checks 
 `pnpm check` adds workspace-wide TypeScript, lint and format checks, not Rust or a runtime test. A
 hook passing is not evidence that the built plugin loaded or that a request reached a node.
 
-[CI](docs/development/ci.md) builds and checks products without publishing. A PR or manual CI run
-cannot promote nightly; a qualifying push to `main` can. For a transport, launcher, or packaging
-change, state which built artifact and platform you exercised. Keep live inference and personal
-profiles out of contributor checks.
+[Nightly](docs/development/ci.md) runs code tests and publishes builds on pushes to `main`.
+Run focused checks locally before submitting a PR. For changes to transport, launchers or packaging,
+state which artifact and platform you exercised. Keep live inference and personal profiles out of
+contributor checks.

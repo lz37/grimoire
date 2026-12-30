@@ -1,9 +1,10 @@
 # Standalone deployment
 
 Grimoire is distributed as Nix flake packages, portable Linux and Windows archives, public OCI
-images, and dsh plugins for an existing dsh installation. The public nightly is a rolling
-prerelease: it provides x86-64 Linux and Windows archives and Linux amd64 OCI images, does not
-use `latest`, and has no stable release, macOS/ARM build, or SLA.
+images, and dsh plugins for an existing dsh installation. The
+[Nightly workflow](development/ci.md) runs on pushes to `main` and updates one rolling GitHub
+prerelease. Nightly provides x86-64 Linux and Windows archives and Linux amd64 OCI images. It
+does not use `latest` or provide a stable release, macOS/ARM build, or SLA.
 
 Run the controller as a dedicated user with a private, absolute `DSH_HOME`. Keep writable state
 separate from the installation. The controller reads the operator patch at `GRIMOIRE_CONFIG` in place.
@@ -26,9 +27,8 @@ with fixed asset paths under
 `https://github.com/lz37/grimoire/releases/download/nightly/`. `manifest.json` records the commit,
 candidate version, runtime versions, sizes, SHA-256 checksums, package integrity, and OCI digests;
 `SHA256SUMS` covers the archives, plugin tarballs, and `manifest.json`. Download all files from the
-same nightly and verify them before installing; `nightly` moves on each qualified `main` candidate.
-Portable release validation covered Web and Headless, fresh extraction and restart with retained
-state, and local Code Mode on the supported isolated configurations below.
+same nightly and verify them before installing. The fixed names are replaced on publication;
+keep copies of the files and checksums if you need to reinstall that build.
 
 ## Install a portable controller and node
 
@@ -68,15 +68,14 @@ Use a non-root account on GNU/Linux x86-64. You need `/bin/sh`, the GNU loader
 `/lib64/ld-linux-x86-64.so.2`, glibc 2.28+, `libgcc_s.so.1` and `libstdc++.so.6` with
 GLIBCXX 3.4.22 or newer. Install Bash for the default node shell. For local Code Mode, make
 `ldd` and `bwrap` available in `/usr/bin` or `/bin` and allow user namespaces and seccomp.
-We tested the archives without Nix on Debian 13 and Fedora 44.
 
 ### Windows x64 archive
 
 The native x64 ZIPs need no WSL, installer or development tools. Use a short, private path.
-For the node install unpackaged PowerShell 7 (tested with the official 7.7.1 ZIP on Windows Server
-2025). Store-packaged PowerShell can launch commands outside the node's Job Object. Add `[shells]`
-to `weaved.toml` and set `pwsh` to the absolute path of the unpackaged executable, using TOML
-single quotes. The Windows controller can host local Code Mode in a zero-capability AppContainer.
+For the node, install an unpackaged PowerShell 7 build, such as the official ZIP. Store-packaged
+PowerShell can launch commands outside the node's Job Object. Add `[shells]` to `weaved.toml` and
+set `pwsh` to the absolute path of the unpackaged executable, using TOML single quotes. The
+Windows controller can host local Code Mode in a zero-capability AppContainer.
 
 ### Pair before starting the node
 
@@ -163,10 +162,10 @@ Redis setup. Installing the package alone does not migrate data.
 
 ## Install plugins in an existing dsh
 
-An existing dsh installation can consume the same verified plugin packages without downloading a
-controller archive. Install Grimoire into the dsh profile you already use. Install Scribe only in
-profiles that use PostgreSQL. Pick one source per plugin: the scopes are different package names
-for the same plugin, not different plugins to register together.
+An existing dsh installation can use the plugin packages without downloading a controller archive.
+Install Grimoire into the dsh profile you already use. Install Scribe only in profiles that use
+PostgreSQL. Pick one source per plugin: the scopes are different package names for the same plugin,
+not different plugins to register together.
 
 ### Host constraints and registration
 
@@ -199,10 +198,11 @@ dsh plugin --profile web add @grimoire-lab/dsh-grimoire@nightly --ignore-scripts
 dsh plugin --profile web add @grimoire-lab/dsh-scribe@nightly --ignore-scripts
 ```
 
-`manifest.json` lists the npmjs tarball integrity under `npmjs`, not `packages`. The catalog
-records what CI built, not whether publication has finished. If that version is unavailable,
-use a [Release tarball](#anonymous-release-tarballs) instead. If your mirror lags, set the
-`@grimoire-lab` registry to `https://registry.npmjs.org/` in the profile as shown below for GitHub.
+`manifest.json` lists the npmjs tarball integrity under `npmjs`, not `packages`. An entry does
+not guarantee availability: npmjs publication is opt-in, and registry visibility can lag a
+successful publish. If a version is unavailable, use a [Release tarball](#anonymous-release-tarballs)
+instead. If your mirror lags, set the `@grimoire-lab` registry to `https://registry.npmjs.org/` in
+the profile as shown below for GitHub Packages.
 
 ### GitHub Packages: exact version or `@nightly`
 
@@ -239,10 +239,10 @@ before starting the profile. For a pinned install replace `nightly` with the man
 )
 ```
 
-The `nightly` dist-tag moves with each qualified candidate. For a reproducible install, use the
-exact `version` from `manifest.json`; the profile's lockfile records the resolved version and
-integrity. Recreate the temporary auth config for later GitHub Packages installs or upgrades; a
-running profile does not need the token after installation.
+The `nightly` dist-tag moves as new package versions are published. For a reproducible install,
+use the exact `version` from `manifest.json`; the profile's lockfile records the resolved version
+and integrity. Recreate the temporary auth config for later GitHub Packages installs or upgrades;
+a running profile does not need the token after installation.
 
 ### Anonymous Release tarballs
 

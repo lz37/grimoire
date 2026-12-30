@@ -45,10 +45,7 @@ in {
       ];
     }
     ''
-      actionlint \
-        ${../.github/workflows/ci.yml} \
-        ${../.github/workflows/nightly.yml} \
-        ${../.github/workflows/deliver.yml}
+      actionlint ${../.github/workflows/nightly.yml}
       echo "workflows checked" > "$out"
     '';
 
@@ -67,7 +64,7 @@ in {
         bash -n "$script"
         shellcheck "$script"
       done
-      for script in ${../scripts/ci}/*.mjs ${../scripts/ci/nightly}/*.mjs ${../scripts/portable}/*.mjs; do
+      for script in ${../scripts/ci}/*.mjs ${../scripts/portable}/*.mjs; do
         node --check "$script"
       done
       export HOME=$(mktemp -d)

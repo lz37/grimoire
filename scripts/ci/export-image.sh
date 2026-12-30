@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 <output-directory> [image-name]" >&2
+  echo "usage: $0 <output-directory> [--all | image-name]" >&2
 }
 
 fail() {
@@ -17,6 +17,11 @@ fi
 
 output_dir=$1
 selected_name=${2:-}
+bulk=
+if [[ "$selected_name" == "--all" ]]; then
+  bulk=1
+  selected_name=
+fi
 repo_root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$repo_root"
 
@@ -28,7 +33,6 @@ unset LITELLM_BASE_URL LITELLM_API_KEY DEEPSEEK_API_KEY OPENAI_API_KEY OPENAI_BA
 
 command -v nix >/dev/null 2>&1 || fail "nix is required"
 command -v jq >/dev/null 2>&1 || fail "jq is required"
-command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required"
 
 products_file="$repo_root/scripts/ci/products.json"
 [[ -f "$products_file" ]] || fail "missing product catalog: $products_file"
@@ -39,12 +43,12 @@ if [[ -e "$output_dir" ]]; then
   fi
 fi
 
-if [[ -z "$selected_name" ]]; then
+if [[ -z "$bulk" && -z "$selected_name" ]]; then
   # Formal delivery keeps its single-archive layout and metadata files.
   if [[ -e "$output_dir" && -n "$(find "$output_dir" -mindepth 1 -print -quit)" ]]; then
     fail "output directory must be empty: $output_dir"
   fi
-else
+elif [[ -n "$selected_name" ]]; then
   [[ "$selected_name" =~ ^[a-z0-9][a-z0-9._-]*$ ]] ||
     fail "unexpected image product name: $selected_name"
   selected_attr=$(
@@ -54,10 +58,6 @@ else
     fail "unexpected image attribute in catalog: $selected_attr"
 fi
 mkdir -p -- "$output_dir"
-
-if [[ -n "${COMMIT:-}" ]]; then
-  [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "COMMIT must be a 40-character lowercase hexadecimal SHA"
-fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/grimoire-ci-export.XXXXXX")
 export_tmp=
@@ -71,6 +71,43 @@ trap cleanup EXIT
 
 candidate="$tmp/candidate"
 bash "$repo_root/scripts/ci/prepare-candidate.sh" "$candidate" >/dev/null
+
+if [[ -n "$bulk" ]]; then
+  [[ -n "${GRIMOIRE_CACHE_ROOTS:-}" && "$GRIMOIRE_CACHE_ROOTS" == /* ]] ||
+    fail "GRIMOIRE_CACHE_ROOTS must be an absolute path"
+  image_entries=$(jq -er '.images | to_entries[] | [.key, .value] | @tsv' "$products_file")
+  image_names=()
+  image_attrs=()
+  while IFS=$'\t' read -r name attr; do
+    image_names+=("$name")
+    image_attrs+=("$attr")
+  done <<<"$image_entries"
+  [[ ${#image_attrs[@]} -gt 0 ]] || fail "no image products in $products_file"
+
+  build_args=(
+    "path:$candidate#packages.x86_64-linux.weaved"
+    "path:$candidate#packages.x86_64-linux.grimoire-controller"
+  )
+  for attr in "${image_attrs[@]}"; do
+    build_args+=("path:$candidate#packages.x86_64-linux.$attr")
+  done
+  build_output=$(nix build --no-link --print-out-paths --no-update-lock-file \
+    --option accept-flake-config true "${build_args[@]}")
+  mapfile -t built_paths <<<"$build_output"
+
+  printf '%s\n' "${built_paths[@]}" >"$GRIMOIRE_CACHE_ROOTS"
+
+  for i in "${!image_attrs[@]}"; do
+    name=${image_names[$i]}
+    archive="$output_dir/$name.oci.tar"
+    rm -f -- "$archive"
+    echo "[ci] exporting ${name} to ${archive}"
+    nix run --no-update-lock-file --option accept-flake-config true \
+      "path:$candidate#packages.x86_64-linux.${image_attrs[$i]}.copyTo" \
+      -- "oci-archive:${archive}:${name}"
+  done
+  exit 0
+fi
 
 if [[ -n "$selected_name" ]]; then
   image=$(nix build --no-link --print-out-paths --no-update-lock-file --option accept-flake-config true \
@@ -104,6 +141,7 @@ fi
 
 base_attr=$(jq -er '.images["grimoire"] // empty' "$products_file") ||
   fail "catalog is missing the grimoire image"
+command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required"
 
 weaved=$(nix build --no-link --print-out-paths --no-update-lock-file --option accept-flake-config true \
   "path:$candidate#packages.x86_64-linux.weaved")
@@ -133,9 +171,6 @@ nix run --no-update-lock-file --option accept-flake-config true \
 
 printf '%s\n' "$image_name" >"$output_dir/image-name.txt"
 printf '%s\n' "$image_ref" >"$output_dir/image-ref.txt"
-if [[ -n "${COMMIT:-}" ]]; then
-  printf '%s\n' "$COMMIT" >"$output_dir/commit.txt"
-fi
 (
   cd "$output_dir"
   sha256sum image.tar >image.tar.sha256

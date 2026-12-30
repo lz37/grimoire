@@ -51,6 +51,7 @@ pnpm check
 
 echo "[ci] offline tests"
 pnpm test
+node --test scripts/ci/*.test.mjs
 
 echo "[ci] Rust format, clippy and tests"
 cargo fmt --all -- --check
