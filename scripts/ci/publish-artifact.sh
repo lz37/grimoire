@@ -30,7 +30,7 @@ cd "$repo_root"
 # The write-token publish path never receives live model or package-manager credentials.
 unset LITELLM_BASE_URL LITELLM_API_KEY DEEPSEEK_API_KEY OPENAI_API_KEY OPENAI_BASE_URL \
   ANTHROPIC_API_KEY ANTHROPIC_BASE_URL E2E_MEMORY_LIVE_URL E2E_MEMORY_LIVE_MODEL \
-  BENCH_MEMORY_HINDSIGHT_API_KEY HINDSIGHT_API_KEY CACHIX_AUTH_TOKEN NPM_TOKEN
+  BENCH_MEMORY_HINDSIGHT_API_KEY HINDSIGHT_API_KEY CACHIX_AUTH_TOKEN CACHIX_SIGNING_KEY NPM_TOKEN
 
 command -v nix >/dev/null 2>&1 || fail "nix is required"
 command -v jq >/dev/null 2>&1 || fail "jq is required"

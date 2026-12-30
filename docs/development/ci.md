@@ -15,8 +15,11 @@ install dependencies, but do not use live inference, personal services or a pers
 
 - **Offline workspace checks:** rebuild generated interfaces, build the plugin and node, then run
   the TypeScript and Rust gates and offline tests in the locked Linux devshell.
-- **Nix packages, artifacts and static CI checks:** build and assert the Nix node, controller and all
-  four image products, evaluate the node module, and check workflows and scripts.
+- **Nix packages, static CI checks and OCI image archives:** build and check the node, controller and
+  four image products, evaluate the node module, and check workflows and scripts. On the same runner,
+  export `grimoire`, `grimoire-docker`, `grimoire-kubernetes` and `grimoire-kernel` as single-manifest
+  `linux/amd64` OCI archives from that Nix store. Check their structure and digests without booting
+  the images.
 - **Linux standalone archives:** build the x86-64 glibc controller and node archives separately
   from the Nix products. The portable build checks ELF dependencies and the glibc baseline; the
   later plugin job runs against the official Node binary taken from the controller archive.
@@ -29,18 +32,27 @@ install dependencies, but do not use live inference, personal services or a pers
   then install each separately into clean stock dsh. Exercise Grimoire Web assets, `node_ls` and
   isolated Code Mode, plus Scribe startup refusal without configuration and write/read across a
   restart against disposable PostgreSQL. This CI step installs local tarballs, not packages from
-  the public registry.
-- **OCI image archives:** export `grimoire`, `grimoire-docker`, `grimoire-kubernetes` and
-  `grimoire-kernel` as single-manifest `linux/amd64` OCI archives and check their structure and
-  digests. This job does not boot the images.
+  the public registry. Both this job and Nightly's registry checks use the `plugins` shell
+  (`bash scripts/ci/with-devshell.sh --plugins <command>`) instead of building the Nix dsh host.
 
-**Verified nightly candidate (read-only)** is the final CI job. It requires success from all six
+**Verified nightly candidate (read-only)** is the final CI job. It requires success from all five
 jobs and the four producer artifact IDs; failure, cancellation or skipping is not a pass. It tests
 candidate and recovery scripts, downloads by artifact ID, checks the image-set receipt and exact
 product inventory, then writes and verifies `manifest.json` and `SHA256SUMS`. The manifest binds the
 full SHA, version, CI run and attempt, archives, plugin integrity and OCI manifest digests. The
 sealed artifact is named `nightly-<sha>-<run>-<attempt>` and retained for seven days. A sealed PR or
 manually dispatched CI artifact is still ineligible for promotion.
+
+### Nix binary caches
+
+The flake keeps the default `https://cache.nixos.org` and adds the public `devenv`, `nix-community`,
+`deepseek-harness-nix` and `zerozawa` Cachix caches. Review the signing keys in
+[`flake.nix`](../../flake.nix) before accepting its settings locally. Reading needs no token.
+
+Only a push to `lz37/grimoire` on `main` writes to `zerozawa`. After the Nix checks and OCI export,
+CI signs and uploads the runtime closures of the verified node, controller and four image outputs,
+not the runner's entire store. Only the upload step receives the `CACHIX_AUTH_TOKEN` and
+`CACHIX_SIGNING_KEY` repository secrets. PRs, manual runs and Nightly do not write to Cachix.
 
 ### Reproducible local commands
 

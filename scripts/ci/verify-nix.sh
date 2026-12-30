@@ -6,7 +6,8 @@ cd "$repo_root"
 
 unset LITELLM_BASE_URL LITELLM_API_KEY DEEPSEEK_API_KEY OPENAI_API_KEY OPENAI_BASE_URL \
   ANTHROPIC_API_KEY ANTHROPIC_BASE_URL E2E_MEMORY_LIVE_URL E2E_MEMORY_LIVE_MODEL \
-  BENCH_MEMORY_HINDSIGHT_API_KEY HINDSIGHT_API_KEY CACHIX_AUTH_TOKEN NPM_TOKEN GITHUB_TOKEN GH_TOKEN
+  BENCH_MEMORY_HINDSIGHT_API_KEY HINDSIGHT_API_KEY CACHIX_AUTH_TOKEN CACHIX_SIGNING_KEY \
+  NPM_TOKEN GITHUB_TOKEN GH_TOKEN
 
 if ! command -v nix >/dev/null 2>&1; then
   echo "missing nix; install Nix or run inside the flake environment" >&2
@@ -62,3 +63,12 @@ nix build --no-link --print-out-paths --no-update-lock-file --option accept-flak
   "path:$candidate#checks.x86_64-linux.ci-artifacts" \
   "path:$candidate#checks.x86_64-linux.ci-workflows" \
   "path:$candidate#checks.x86_64-linux.ci-scripts"
+
+if [[ -n "${GRIMOIRE_CACHE_ROOTS:-}" ]]; then
+  cache_roots=("$weaved" "$controller")
+  for entry in "${image_checks[@]}"; do
+    [[ "$entry" == --product ]] && continue
+    cache_roots+=("${entry#*=}")
+  done
+  printf '%s\n' "${cache_roots[@]}" >"$GRIMOIRE_CACHE_ROOTS"
+fi

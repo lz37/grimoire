@@ -51,29 +51,6 @@ jobs:
       - name: Verify locks, generated boundaries, plugin, node and tests
         run: bash scripts/ci/with-devshell.sh bash scripts/ci/verify-workspace.sh
 
-  packages:
-    name: Nix packages, artifacts and static CI checks
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - name: Check out candidate without persisted credentials
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Confirm checkout matches workflow SHA
-        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Install pinned Nix
-        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
-        with:
-          determinate: false
-          diagnostic-endpoint: ''
-          summarize: false
-          extra-conf: |
-            accept-flake-config = true
-            experimental-features = nix-command flakes
-      - name: Evaluate flake, build package outputs and check artifacts
-        run: bash scripts/ci/verify-nix.sh
-
   linux:
     name: Linux standalone archives
     outputs:
@@ -246,7 +223,7 @@ jobs:
           compression-level: 0
 
   images:
-    name: OCI image archives
+    name: Nix packages, static CI checks and OCI image archives
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
       receipt: ${{ steps.receipt.outputs.sha256 }}
@@ -268,6 +245,10 @@ jobs:
           extra-conf: |
             accept-flake-config = true
             experimental-features = nix-command flakes
+      - name: Evaluate flake, build package outputs and check artifacts
+        env:
+          GRIMOIRE_CACHE_ROOTS: ${{ runner.temp }}/cache-roots
+        run: bash scripts/ci/verify-nix.sh
       - name: Export four OCI image archives
         env:
           COMMIT: ${{ github.sha }}
@@ -295,12 +276,28 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+      - name: Resolve Cachix from the locked package set
+        if: &write_cache >-
+          github.event_name == 'push' && github.repository == 'lz37/grimoire' &&
+          github.ref == 'refs/heads/main'
+        run: |
+          rev=$(jq -er '.nodes[.nodes[.root].inputs.nixpkgs].locked.rev' flake.lock)
+          [[ $rev =~ ^[0-9a-f]{40}$ ]]
+          tool=$(nix build --print-out-paths --no-link "github:NixOS/nixpkgs/$rev#cachix")
+          echo "$tool/bin" >> "$GITHUB_PATH"
+      - name: Sign and cache the verified Nix outputs
+        if: *write_cache
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          CACHIX_SIGNING_KEY: ${{ secrets.CACHIX_SIGNING_KEY }}
+        run: |
+          : "${CACHIX_AUTH_TOKEN:?missing cache token}" "${CACHIX_SIGNING_KEY:?missing signing key}"
+          cachix push zerozawa < "$RUNNER_TEMP/cache-roots"
 
   candidate:
     name: Verified nightly candidate (read-only)
     needs:
       - workspace
-      - packages
       - linux
       - windows
       - plugins
