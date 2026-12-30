@@ -317,7 +317,7 @@ jobs:
           node-version-file: package.json
           package-manager-cache: false
       - name: Test candidate and manifest scripts
-        run: node --test scripts/ci/manifest.test.mjs
+        run: node --test scripts/ci/manifest.test.mjs scripts/ci/nightly/*.test.mjs
       - name: Require every verification job and producer receipt
         env:
           JOBS: ${{ toJSON(needs) }}

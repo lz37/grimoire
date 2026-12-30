@@ -1,0 +1,224 @@
+name: Nightly
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Successful push CI run ID for the current main commit
+        type: string
+        required: true
+      attempt:
+        description: Inspected CI attempt number for that run
+        type: string
+        required: true
+      publish:
+        description: Resume promotion of this exact candidate (otherwise inspect only)
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: grimoire-nightly
+  cancel-in-progress: false
+
+jobs:
+  source:
+    name: Select a successful push from this repository
+    if: >-
+      github.repository == 'lz37/grimoire' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_sha == github.sha))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.select.outputs.run }}
+      attempt: ${{ steps.select.outputs.attempt }}
+      artifact: ${{ steps.select.outputs.artifact }}
+      digest: ${{ steps.select.outputs.digest }}
+      publish: ${{ steps.select.outputs.publish }}
+    steps:
+      - &checkout
+        name: Check out only the trusted workflow commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - &node
+        name: Use pinned Node without package caches
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - id: select
+        name: Verify deployment policy and resolve the candidate by run and artifact ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/nightly/run.mjs select
+
+  audit:
+    name: Verify all bytes and inspect dry-run destinations
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    steps:
+      - *checkout
+      - *node
+      - &download
+        name: Download the bound read-only CI artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.source.outputs.run }}
+          artifact-ids: ${{ needs.source.outputs.artifact }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: ${{ runner.temp }}/nightly
+      - &verify
+        name: Verify the sealed candidate without running the product
+        env:
+          CI_RUN: ${{ needs.source.outputs.run }}
+          CI_ATTEMPT: ${{ needs.source.outputs.attempt }}
+        run: node scripts/ci/manifest.mjs verify "$RUNNER_TEMP/nightly" "$CI_RUN" "$CI_ATTEMPT"
+      - name: Identify verified staging intent
+        if: needs.source.outputs.publish == 'true'
+        id: intent
+        run: echo "tag=sha-${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+      - name: Retain staging provenance across an interrupted first release
+        if: needs.source.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-intent-${{ steps.intent.outputs.tag }}
+          path: ${{ runner.temp }}/nightly/manifest.json
+          if-no-files-found: error
+          retention-days: 30
+      - &nix
+        name: Install pinned Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          determinate: false
+          diagnostic-endpoint: ''
+          summarize: false
+          extra-conf: |
+            experimental-features = nix-command flakes
+      - &skopeo
+        name: Resolve skopeo from the locked package set
+        run: |
+          rev=$(jq -er '.nodes[.nodes[.root].inputs.nixpkgs].locked.rev' flake.lock)
+          [[ $rev =~ ^[0-9a-f]{40}$ ]]
+          tool=$(nix build --print-out-paths --no-link "github:NixOS/nixpkgs/$rev#skopeo")
+          echo "$tool/bin" >> "$GITHUB_PATH"
+      - name: Inspect the existing distribution with read permission
+        if: needs.source.outputs.publish != 'true'
+        env: &publication
+          GH_TOKEN: ${{ github.token }}
+          CI_ARTIFACT: ${{ needs.source.outputs.artifact }}
+          CI_DIGEST: ${{ needs.source.outputs.digest }}
+        run: node scripts/ci/nightly/run.mjs audit "$RUNNER_TEMP/nightly"
+
+  preflight:
+    # Contents-read tokens cannot enumerate drafts. Do this before touching
+    # registry pointers and without granting any package write permission.
+    name: Check drafts and restore interrupted fixed download URLs
+    needs: [source, audit]
+    if: needs.source.outputs.publish == 'true'
+    environment: nightly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - *checkout
+      - *node
+      - *download
+      - *verify
+      - name: Reconcile prior assets and check first-release ownership
+        env: *publication
+        run: node scripts/ci/nightly/run.mjs preflight "$RUNNER_TEMP/nightly"
+
+  registries:
+    name: Publish exact artifacts and then advance verified registry pointers
+    needs: [source, preflight]
+    environment: nightly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - *checkout
+      - *node
+      - *download
+      - *verify
+      - *nix
+      - *skopeo
+      - name: Record verified release and registry state before promotion
+        env: *publication
+        run: node scripts/ci/nightly/run.mjs audit "$RUNNER_TEMP/nightly"
+      - name: Reconcile GitHub Packages and GHCR
+        env: *publication
+        run: node scripts/ci/nightly/run.mjs registries "$RUNNER_TEMP/nightly"
+
+  release:
+    name: Update the single mutable prerelease
+    needs: [source, registries]
+    environment: nightly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+      packages: read
+    steps:
+      - *checkout
+      - *node
+      - *download
+      - *verify
+      - *nix
+      - *skopeo
+      - name: Stage verified attachments and advance only the nightly prerelease
+        env: *publication
+        run: node scripts/ci/nightly/run.mjs release "$RUNNER_TEMP/nightly"
+
+  consume:
+    name: Install both plugins from GitHub Packages (${{ matrix.channel }})
+    needs: [source, release]
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [exact, nightly]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    steps:
+      - *checkout
+      - *node
+      - *download
+      - *verify
+      - *nix
+      - name: Set up the pinned consumer environment without credentials
+        run: bash scripts/ci/with-devshell.sh true
+      - name: Install in clean stock dsh profiles and exercise both plugins
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GRIMOIRE_CANDIDATE: ${{ runner.temp }}/nightly/manifest.json
+          GRIMOIRE_REGISTRY_CHECK: ${{ matrix.channel }}
+        run: bash scripts/ci/with-devshell.sh bash scripts/ci/check-plugins.sh "$RUNNER_TEMP/nightly"
