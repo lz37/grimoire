@@ -127,35 +127,41 @@ function host(t) {
     assert.equal(options.headers.authorization, 'Bearer fixture')
     const path = decodeURIComponent(url.pathname.slice(1))
     if (path.startsWith('download/')) return new Response(blobs.get(path))
-    if (options.method === 'GET')
-      return packages.has(path)
-        ? Response.json(packages.get(path))
-        : new Response(null, { status: 404 })
-    const payload = JSON.parse(options.body)
-    if (path.startsWith('-/package/')) {
-      const [, name, tag] = /^-\/package\/(.+)\/dist-tags\/(.+)$/u.exec(path)
-      write(name, tag, () => {
-        packages.get(name)['dist-tags'][tag] = payload
-      })
-    } else {
-      const [[tag, version]] = Object.entries(payload['dist-tags'])
-      const metadata = payload.versions[version]
-      assert.equal(metadata.publishConfig.tag, tag)
-      const pack = packages.get(path) ?? { name: path, versions: {}, 'dist-tags': {} }
-      const key = `download/${path}/${version}`
-      write(path, tag, () => {
-        assert.equal(pack.versions[version], undefined)
-        blobs.set(key, Buffer.from(Object.values(payload._attachments)[0].data, 'base64'))
-        metadata.dist.tarball = `${url.origin}/${key}`
-        pack.versions[version] = metadata
-        pack['dist-tags'][tag] = version
-        packages.set(path, pack)
-      })
-    }
-    return new Response(null, { status: 201 })
+    return packages.has(path)
+      ? Response.json(packages.get(path))
+      : new Response(null, { status: 404 })
   }
-  const execute = async (_cmd, args, { env }) => {
+  const execute = async (cmd, args, { env }) => {
     assert.equal(env.GH_TOKEN, undefined)
+    if (cmd === 'npm') {
+      const config = env.npm_config_userconfig
+      authFiles.add(config)
+      assert.equal(statSync(config).mode & 0o777, 0o600)
+      assert.ok(args.includes('--registry=https://npm.pkg.github.com/'))
+      assert.ok(args.includes('--ignore-scripts'))
+      assert.equal(args.includes(env.NODE_AUTH_TOKEN), false)
+      if (args[0] === 'dist-tag') {
+        const [, name, version] = /^(.+)@([^@]+)$/u.exec(args[2])
+        write(name, args[3], () => {
+          packages.get(name)['dist-tags'][args[3]] = version
+        })
+      } else {
+        const metadata = JSON.parse(execFileSync('tar', ['-xOzf', args[1], 'package/package.json']))
+        const { name, version } = metadata
+        const tag = args[args.indexOf('--tag') + 1]
+        const pack = packages.get(name) ?? { name, versions: {}, 'dist-tags': {} }
+        const key = `download/${name}/${version}`
+        write(name, tag, () => {
+          assert.equal(pack.versions[version], undefined)
+          blobs.set(key, readFileSync(args[1]))
+          metadata.dist = { tarball: `https://npm.pkg.github.com/${key}` }
+          pack.versions[version] = metadata
+          pack['dist-tags'][tag] = version
+          packages.set(name, pack)
+        })
+      }
+      return
+    }
     const file = env.REGISTRY_AUTH_FILE
     authFiles.add(file)
     assert.equal(statSync(file).mode & 0o777, 0o600)

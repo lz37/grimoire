@@ -1,37 +1,31 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 
-import { hash } from './registry-common.mjs'
+import { owner } from './registry-common.mjs'
 
 const origin = 'https://npm.pkg.github.com'
 
-export function npmPackage(entry, { directory, token, request = fetch }, exactTag) {
+export function npmPackage(
+  entry,
+  { directory, token, request = fetch, execute = promisify(execFile) },
+  exactTag,
+) {
   const { name, version } = entry
   const escaped = name.replace('/', '%2f')
-  async function registry(path, document) {
-    const response = await request(`${origin}/${path}`, {
-      method: document ? 'PUT' : 'GET',
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: 'application/json',
-        ...(document && { 'content-type': 'application/json' }),
-      },
-      redirect: 'error',
-      body: JSON.stringify(document),
-    })
-    if (!document && response.status === 404) return null
-    if (!response.ok)
-      throw new Error(`${name}: GitHub npm ${document ? 'write' : 'read'} HTTP ${response.status}`)
-    if (document) return response.body?.cancel()
-    return response.json()
-  }
 
   async function inspect() {
-    const pack = await registry(escaped)
-    if (!pack) return null
+    const response = await request(`${origin}/${escaped}`, {
+      headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+      redirect: 'error',
+    })
+    if (response.status === 404) return null
+    if (!response.ok) throw new Error(`${name}: GitHub npm read HTTP ${response.status}`)
+    const pack = await response.json()
     assert.equal(pack.name, name)
     const tags = pack['dist-tags']
     const versions = pack.versions
@@ -70,43 +64,51 @@ export function npmPackage(entry, { directory, token, request = fetch }, exactTa
     assert.equal(sha.digest('hex'), entry.sha256, `Registry bytes differ for ${name}`)
   }
 
-  async function stage() {
-    const path = join(directory, entry.file)
-    const pkg = JSON.parse(
-      execFileSync('tar', ['-xOzf', path, '--occurrence=1', 'package/package.json']),
-    )
-    const bytes = readFileSync(path)
-    assert.equal(hash(bytes), entry.sha256)
-    const filename = `${name.slice(name.indexOf('/') + 1)}-${version}.tgz`
-    // Publish the already sealed tarball, not a directory. The non-rolling tag
-    // must override publishConfig.tag from the consumer-facing package.
-    const metadata = {
-      ...pkg,
-      _id: `${name}@${version}`,
-      publishConfig: { ...pkg.publishConfig, tag: exactTag },
-      dist: {
-        integrity: entry.integrity,
-        shasum: createHash('sha1').update(bytes).digest('hex'),
-        tarball: `${origin}/${name}/-/${filename}`,
-      },
-    }
-    await registry(escaped, {
-      _id: name,
-      name,
-      description: pkg.description,
-      access: 'public',
-      'dist-tags': { [exactTag]: version },
-      versions: { [version]: metadata },
-      _attachments: {
-        [filename]: {
-          content_type: 'application/octet-stream',
-          data: bytes.toString('base64'),
-          length: bytes.length,
+  // Use the registry client shipped with the pinned Node runtime. The input is
+  // the exact verified file; neither the checkout nor a package directory is used.
+  async function publish(args) {
+    const home = mkdtempSync(join(tmpdir(), 'nightly-npm-'))
+    try {
+      const config = join(home, '.npmrc')
+      writeFileSync(
+        config,
+        `@${owner}:registry=${origin}/\n//npm.pkg.github.com/:_authToken=\${NODE_AUTH_TOKEN}\n`,
+        { mode: 0o600 },
+      )
+      await execute(
+        'npm',
+        [
+          ...args,
+          `--registry=${origin}/`,
+          '--ignore-scripts',
+          '--fetch-retries=0',
+          '--no-update-notifier',
+          '--loglevel=error',
+        ],
+        {
+          cwd: home,
+          env: {
+            PATH: process.env.PATH,
+            HOME: home,
+            NODE_AUTH_TOKEN: token,
+            npm_config_userconfig: config,
+          },
         },
-      },
-    })
+      )
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   }
 
-  const tag = (label) => registry(`-/package/${escaped}/dist-tags/${label}`, version)
+  const stage = () =>
+    publish([
+      'publish',
+      join(directory, entry.file),
+      '--tag',
+      exactTag,
+      '--access=public',
+      '--no-provenance',
+    ])
+  const tag = (label) => publish(['dist-tag', 'add', `${name}@${version}`, label])
   return { inspect, verify, stage, tag }
 }
