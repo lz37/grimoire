@@ -236,12 +236,13 @@ check_oci_archive() {
   local contents="$tmp/$name.contents" licenses=usr/share/licenses/grimoire
   : >"$contents"
   while IFS=$'\t' read -r layer _; do
-    tar -xOf "$path" "blobs/sha256/${layer#sha256:}" | tar -tzf - >>"$contents" ||
+    # List only. GNU tar versions differ in how they display nix2container's leading slash.
+    tar -xOf "$path" "blobs/sha256/${layer#sha256:}" | tar --absolute-names -tzf - >>"$contents" ||
       fail "cannot read OCI layer contents in $path"
   done <"$tmp/layers"
   local notice
   for notice in LICENSE THIRD_PARTY_NOTICES.md licenses/rust/COPYRIGHT-library.html; do
-    grep -Fxq -e "$licenses/$notice" -e "./$licenses/$notice" "$contents" ||
+    grep -Fxq -e "$licenses/$notice" -e "./$licenses/$notice" -e "/$licenses/$notice" "$contents" ||
       fail "missing OCI notice: $licenses/$notice"
   done
   if [[ "$name" != grimoire-kernel ]]; then

@@ -66,7 +66,7 @@ function fixture(t, corruption) {
   text('libvips-notices.md')
   if (corruption !== 'unlicensed') text('libvips/SOURCE.md')
   if (corruption === 'speech') text('sherpa-onnx/unused.node')
-  const layerBytes = tool('tar', '-czf', '-', 'usr')
+  const layerBytes = tool('tar', '-czf', '-', '--transform=s,^usr/,/usr/,', 'usr')
   for (const image of Object.keys(products.images)) {
     const config = blob('config', {
       architecture: 'amd64',
