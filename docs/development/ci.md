@@ -1,28 +1,51 @@
 # CI and local verification
 
-The repository is hosted on GitHub, so the reviewable workflows live in
-[`.github/workflows`](../../.github/workflows/). The ordinary change workflow is read-only, uses
-no live model or personal services, and cannot publish artifacts. Controlled delivery is manual and
-disabled by default.
+[CI](../../.github/workflows/ci.yml) verifies candidates and uploads Actions artifacts, never public
+releases or registry packages. [Nightly](../../.github/workflows/nightly.yml) promotes a verified
+`main` push to the rolling prerelease. [Delivery](../../.github/workflows/deliver.yml) is a separate
+manual, approval-gated image path. For installing any published product, see
+[Deployment](../deployment.md).
 
 ## Ordinary change verification
 
-[`ci.yml`](../../.github/workflows/ci.yml) runs on `pull_request`, pushes to `main`, and a manual
-`workflow_dispatch`. It requests only `contents: read`, checks out without persisted credentials,
-does not reference repository secrets, and sets provider/live-test credential variables to empty
-strings. Its two jobs run on `ubuntu-24.04`:
+CI runs on `pull_request`, pushes to `main`, and manual `workflow_dispatch`. It requests only
+`contents: read`, confirms each checkout matches the workflow SHA, and does not persist checkout
+credentials. Third-party actions are pinned by commit SHA. Product checks can fetch locked build and
+install dependencies, but do not use live inference, personal services or a personal dsh profile.
 
-- **Offline workspace checks** run
-  `bash scripts/ci/with-devshell.sh bash scripts/ci/verify-workspace.sh`, which checks the snapshot
-  for tracked-file drift before removing it.
-- **Nix packages, artifacts and static CI checks** run `bash scripts/ci/verify-nix.sh`.
+- **Offline workspace checks:** rebuild generated interfaces, build the plugin and node, then run
+  the TypeScript and Rust gates and offline tests in the locked Linux devshell.
+- **Nix packages, artifacts and static CI checks:** build and assert the Nix node, controller and all
+  four image products, evaluate the node module, and check workflows and scripts.
+- **Linux standalone archives:** build the x86-64 glibc controller and node archives separately
+  from the Nix products. The portable build checks ELF dependencies and the glibc baseline; the
+  later plugin job runs against the official Node binary taken from the controller archive.
+- **Windows native tests and archives:** run native MSVC Clippy and tests on `windows-2025`, build
+  both ZIPs, and unpack them into a path with spaces and non-ASCII characters. Check build identity,
+  notices, node version and `identity`, bundled Node and kernel, actual Headless configuration
+  composition, and both plugin imports. A successful `--dump-config` is not a Web session or proof
+  of AppContainer enforcement.
+- **GitHub plugin packages:** use both archive producers' receipts to assemble the two tarballs,
+  then install each separately into clean stock dsh. Exercise Grimoire Web assets, `node_ls` and
+  isolated Code Mode, plus Scribe startup refusal without configuration and write/read across a
+  restart against disposable PostgreSQL. This CI step installs local tarballs, not packages from
+  the public registry.
+- **OCI image archives:** export `grimoire`, `grimoire-docker`, `grimoire-kubernetes` and
+  `grimoire-kernel` as single-manifest `linux/amd64` OCI archives and check their structure and
+  digests. This job does not boot the images.
 
-Both jobs use the locked Nix toolchain. All third-party actions are pinned by commit SHA. No
-hosted job runs live inference, the memory lab, or a user's personal dsh profile.
+**Verified nightly candidate (read-only)** is the final CI job. It requires success from all six
+jobs and the four producer artifact IDs; failure, cancellation or skipping is not a pass. It tests
+candidate and recovery scripts, downloads by artifact ID, checks the image-set receipt and exact
+product inventory, then writes and verifies `manifest.json` and `SHA256SUMS`. The manifest binds the
+full SHA, version, CI run and attempt, archives, plugin integrity and OCI manifest digests. The
+sealed artifact is named `nightly-<sha>-<run>-<attempt>` and retained for seven days. A sealed PR or
+manually dispatched CI artifact is still ineligible for promotion.
 
 ### Reproducible local commands
 
-Run from the repository root. These are the same commands the workflows use:
+Start with a focused check from [Testing](testing.md). For the two Linux workspace and Nix CI jobs,
+run these commands from the repository root:
 
 ```sh
 bash scripts/ci/with-devshell.sh bash scripts/ci/verify-workspace.sh
@@ -67,20 +90,17 @@ untracked non-ignored files under the declared source paths in
 and all tracked tests remain in the snapshot; pass `--include PATH` for an intentional new file
 outside the declared paths. Ignored caches, local profiles, private evidence and build output stay
 out. It then resolves the locked flake without updating `flake.lock` and builds
-`packages.x86_64-linux.weaved`,
-`packages.x86_64-linux.grimoire-controller` and `packages.x86_64-linux.grimoire-image`, runs
-`scripts/ci/check-artifacts.sh`, and builds
+`packages.x86_64-linux.weaved`, `packages.x86_64-linux.grimoire-controller` and all four images in
+[`products.json`](../../scripts/ci/products.json), runs `scripts/ci/check-artifacts.sh`, and builds
 `checks.x86_64-linux.ci-artifacts`, `checks.x86_64-linux.ci-workflows` and
 `checks.x86_64-linux.ci-scripts`.
 
-`ci-artifacts` also asserts that `nixosModules.weaved` evaluates with only the default module and
-`services.weaved.enable == false`, and that the image exposes `.copyTo`, `.copyToPodman` and
-`.imageRefUnsafe`. The artifact check verifies executable `bin/weaved` and
-`bin/grimoire-controller`, and validates the nix2container image JSON: version 1, `amd64`
-architecture, non-empty layers with digests, a non-empty entrypoint, a non-root `User`, and layer
-paths under `/nix/store` that do not name local home, `.dsh-dev`, `target` or `e2e/.artifacts`
-locations. `ci-workflows` runs `actionlint` (with `shellcheck`) on both workflow files;
-`ci-scripts` runs `bash -n` and `shellcheck` on the CI scripts.
+`ci-artifacts` also checks `nixosModules.weaved` with its default-disabled service and each image's
+exporter attributes. The artifact assertions check the node and controller executables and the
+nix2container image metadata, including platform, user, entrypoint, layers and absence of local
+build paths. `ci-workflows` runs `actionlint` (with `shellcheck`) on all three workflows.
+`ci-scripts` checks Bash syntax and lint, JavaScript syntax and PowerShell parsing; parsing a
+PowerShell script on Linux is not a native Windows test.
 
 The flake exposes these checks under `checks.x86_64-linux`. To create and inspect the final
 candidate snapshot locally:
@@ -89,7 +109,8 @@ candidate snapshot locally:
 candidate=$(mktemp -d)
 bash scripts/ci/prepare-candidate.sh "$candidate"
 nix flake metadata --json --no-update-lock-file "path:$candidate" >/dev/null
-nix build --no-link --print-out-paths "path:$candidate#packages.x86_64-linux.grimoire-image"
+nix build --no-link --print-out-paths --no-update-lock-file \
+  "path:$candidate#packages.x86_64-linux.grimoire-image"
 # Keep the candidate while running the remaining package/check commands, then remove it.
 rm -rf -- "$candidate"
 ```
@@ -98,10 +119,28 @@ The package outputs target `x86_64-linux`. Do not use development-tree shortcuts
 output to be in a Git index, a dirty checkout, a personal store path, or a development shell; the
 candidate snapshot and `--no-update-lock-file` keep the build input explicit.
 
+### Native Windows
+
+After [Windows setup](../../CONTRIBUTING.md#windows-x64-native-msvc), use the pinned MSVC shell.
+These are the native test and lint targets used by [Windows CI](../../scripts/ci/windows-ci.ps1):
+
+```powershell
+.\scripts\windows\dev.ps1 cargo clippy --locked -p weaved -p magehand -p familiar-kernel --all-targets '--' '-D' warnings
+.\scripts\windows\dev.ps1 cargo test --locked -p weaved -p magehand -p familiar-kernel
+```
+
+Build local ZIPs with `.\scripts\windows\dev.ps1 .\scripts\windows\package.ps1` followed by a new
+output directory outside the checkout. `windows-ci.ps1` wraps setup, packaging and the unpacked
+smoke checks with CI candidate and runner metadata; it is not the everyday development command.
+For runtime acceptance, use the actual archives outside the checkout, with clean state and an
+unpackaged PowerShell 7 executable for node shell checks. Exercise Web and Headless, including Scribe
+profiles when changing storage or required startup entries. Check process cleanup, the real command
+bridge and state recovery independently of a successful native build.
+
 ### Checking an exported image locally
 
-The static image check does not start a container. To inspect the exported docker archive and
-metadata locally without pushing anything:
+The static image check does not start a container. To export and inspect the base image in the
+formal delivery format without pushing anything:
 
 ```sh
 artifact=$(mktemp -d)
@@ -114,29 +153,102 @@ cat "$artifact/image-name.txt" "$artifact/image-ref.txt"
 the image name/reference from the flake output, and exports with
 `grimoire-image.copyTo -- "docker-archive:${artifact}/image.tar:${image_ref}"`. Loading or running
 that archive (`docker load`, `podman load`, or a NixOS service) needs a container runtime or VM
-and is deliberately not part of ordinary pull-request checks.
+and is not part of ordinary pull-request checks. Passing a product name as the second argument to
+`export-image.sh` selects a nightly-format `<product>.oci.tar` instead, using the product catalog.
 
 ## Capability-gated checks
 
-The hosted workflows exercise offline checks and static package/image metadata only. Some
-acceptance paths require additional local capabilities:
+Hosted CI combines static checks and selected runtime smoke tests. Full product acceptance needs
+additional isolated environments:
 
 - **Linux user namespaces / bubblewrap:** the Code Mode kernel and benchmark repair tests require
   unprivileged user namespaces. On GitHub-hosted Ubuntu runners, workspace verification uses
   `sudo apparmor_parser` to allow `userns` for the devshell's exact `bwrap` executable until the
   runner is discarded. It does not change the system-wide restriction. Local and self-hosted
   runners must provide this capability themselves; the tests fail rather than skip isolation.
-- **KVM / NixOS VM:** `checks.x86_64-linux.weaved-vm` (backed by
-  `nix/tests/weaved-service.nix`) requires `/dev/kvm`. GitHub-hosted pull-request runners do not
-  expose KVM, so this check is not part of `ci.yml`. Run
-  `nix build .#checks.x86_64-linux.weaved-vm` on a KVM-capable host after reviewing the target
-  candidate.
-- **Container runtime:** actually loading and starting the exported OCI image needs Docker, Podman,
-  containerd, or a NixOS VM with an OCI runtime. The image is not booted by `ci.yml`; the static
-  image JSON and export command are checked in the delivery path.
+- **KVM / NixOS VM:** `checks.x86_64-linux.weaved-vm` is not a hosted CI job. Run
+  `nix build .#checks.x86_64-linux.weaved-vm` on a KVM-capable host after reviewing the candidate.
+- **Containers and schedulers:** use a disposable engine or cluster, not a personal default context.
+  The [packaging guide](packaging.md) lists the Docker Engine, Podman and executor VM checks.
+  Exporting an archive or inspecting a registry digest does not start it.
+- **Published product acceptance:** for a release check, download the public artifacts rather than
+  reusing local builds or an Actions cache. Verify the manifest and checksums, then exercise fresh
+  state and restart in Web and Headless. Native coverage includes Windows Server 2025 x64 with the
+  unpackaged PowerShell 7.7.1 ZIP, and Debian 13 and Fedora 44 x86-64 as ordinary users without Nix.
+  Local Code Mode is conditional on AppContainer on Windows and bubblewrap with user namespaces and
+  seccomp on Linux. Public artifact checks include anonymous tarball installs into clean stock dsh
+  (dsh `0.4.0-rc.1` and Node `24.24.0` for the first nightly), and real runs of the four public
+  images in disposable VMs. These checks are separate from hosted CI and authenticated registry
+  installation; they do not establish macOS or ARM support or real-model routing.
 - **Memory lab and live inference:** the CUDA/memory-lab dependencies, paid model calls, live E2E
   and `benchmark:live` require explicit authorization and credentials outside this CI. They must
   not be added to ordinary pull-request checks.
+
+## Nightly promotion
+
+[The nightly prerelease](https://github.com/lz37/grimoire/releases/tag/nightly) is one rolling
+release, not a stable version or `latest`. `Nightly` can promote after `CI` completes, but only a
+successful `ci.yml` **push** from `lz37/grimoire` whose full SHA is still at `main` qualifies. PRs,
+including forks, manual CI runs, tags, and old `main` runs cannot supply a promotion candidate.
+Nightly writes are serialized; do not cancel a run in the middle of publication or assume that every
+queued commit will be promoted.
+
+1. **Select and audit (read-only).** Resolve the CI run and current attempt, bind the artifact ID and
+   digest, check the repository's `nightly` deployment policy, and redownload and verify the sealed
+   set without running the products. The policy must be configured explicitly with exactly one
+   allowed branch, `main`, not a tag or all protected branches. Do not rely on implicit environment
+   creation. Nightly uses trusted workflow scripts from `main`, not executables or lifecycle
+   scripts from the downloaded candidate. Publication rechecks source and artifact binding before
+   writes.
+2. **Preflight (`nightly`, `contents: write`, no package writes).** Inspect drafts and the release
+   journal, recover a provable missing fixed asset if needed, and refuse a foreign or conflicting
+   release. The read-only audit cannot enumerate drafts.
+3. **Registries (`nightly`, `packages: write`, contents read-only).** Verify or stage the exact npm
+   versions and image digests under their `sha-<sha12>` references, confirm public visibility and
+   association with this repository, then move the two npm and four GHCR `nightly` pointers. Npm
+   versions are derived from the commit timestamp and SHA, not from the run attempt. The job-scoped
+   `GITHUB_TOKEN` writes only to GitHub Packages and GHCR; there is no npmjs publication.
+4. **Release (`nightly`, `contents: write`, packages read-only).** Reverify the registry pointers,
+   stage all eight public attachments, then rotate the fixed names and advance the lightweight
+   `nightly` tag. An update must descend from the last published commit. The tag update is
+   conditional on the old ref; the workflow never force-moves it or touches another tag. A first
+   publication stages in a draft. During rotation the old assets are kept as verified backups until
+   the new prerelease is complete, but a fixed download URL can briefly be missing between renames.
+5. **Consume (read-only).** Install both plugins in clean stock dsh profiles from GitHub Packages
+   once by exact version and once by `@nightly`, using only a scoped read credential for installation.
+   A consumer failure means the workflow is not green even if public pointers already moved; it
+   does not unwind promotion. Verify the unauthenticated Release downloads separately.
+
+### Manual inspection and same-SHA recovery
+
+Dispatch **Nightly** from `main`, not **CI** or **Delivery**. Enter the decimal CI run ID in `run` and
+its current run attempt in `attempt` (not the Nightly run number or attempt). Leave `publish` false
+for read-only verification and destination inspection. Set `publish` true to resume that exact
+candidate after reviewing the discrepancy. The artifact must be unexpired and the original SHA
+must still be the tip of `main`. A dry run cannot repair anything or establish write permission.
+
+GitHub Packages, GHCR and Release are not one transaction. On an interrupted write or lost response:
+
+1. Let any active publisher finish. Record the CI SHA, run, attempt, artifact ID and digest; compare
+   the actual Release ID, journal, tag and asset receipts, and the six exact and `nightly` registry
+   references. An error or missing response is not proof that no write occurred.
+2. Reuse the original sealed candidate. Once the state is understood, rerun the failed Nightly jobs
+   or dispatch **Nightly** with the same `run` and `attempt` and `publish: true`. Do not rerun CI to
+   recover a staged release: a new attempt changes the manifest even at the same SHA, and a stale
+   selection is rejected. Matching versions, digests and attachments are reused; the workflow
+   reconciles only known missing steps. A first-release draft can resume only for its recorded
+   candidate. If a fixed download is missing between asset renames, preflight can restore it from
+   the verified predecessor backup while the tag still points at that predecessor. That repairs a
+   download URL, not every pointer or any user's persisted data.
+3. **Stop on conflicts.** An advanced `main`, changed or expired CI artifact, different pending
+   candidate, unexpected tag or asset, conflicting version bytes, unknown package ownership, or
+   rejected permission or protection needs operator review. For a newly staged package that is
+   private or not linked, verify the recorded package and exact version or digest before correcting
+   visibility or repository association; resume only confirmed project packages. Never take over a
+   foreign package or treat a read error as absence. Do not delete or replace published exact
+   objects, clear a draft or journal, force a tag, bypass protections, or grant broad credentials to
+   get a green run. If automatic reconciliation cannot prove the next write is safe, record what
+   differs and leave the state in place for authorized resolution.
 
 ## Controlled delivery
 
@@ -150,8 +262,9 @@ The workflow requires dispatch from `refs/heads/main` so the workflow definition
 has two stages:
 
 1. **Verify (read-only):** checks out the requested commit with read-only credentials, confirms the
-   clean checkout matches the SHA, runs the same offline workspace and Nix checks as `ci.yml`. If
-   `publish` is true it exports the image to a docker archive, writes `image-name.txt`,
+   clean checkout matches the SHA, and runs the Linux offline workspace and Nix checks from
+   `ci.yml`, not the full nightly product matrix. If `publish` is true it exports the base image to
+   a docker archive, writes `image-name.txt`,
    `image-ref.txt`, `commit.txt` and `image.tar.sha256`, and uploads that one-day artifact.
 2. **Publish (protected environment):** only runs when `publish` is true. It checks out the trusted
    default-branch workflow commit (`github.sha`) rather than candidate code, requests
@@ -162,7 +275,8 @@ has two stages:
    Skopeo comes from the nixpkgs revision locked by the root flake input
    (`nodes.root.inputs.nixpkgs`). The image name comes from the verified nix2container output
    (`grimoire` currently); the tag is
-   the exact commit SHA, not `latest`.
+   the exact commit SHA, not `nightly` or `latest`. It does not update the nightly release or npm
+   registry pointers.
 
 The repository owner must configure the `release` environment with required reviewers (and keep
 the default branch protected) for independent authorization; that repository setting is not in
@@ -184,6 +298,3 @@ deployment or pushing anything.
 5. Record the pushed digest and tag (`ghcr.io/<owner>/<imageName>:<commit>` as reported), and
    verify the package in GitHub Container Registry. Do not retag to `latest` or publish from an
    untrusted PR or fork.
-
-No remote workflow has been triggered by adding these files; remote execution, approval and
-publication remain the repository owner's action.

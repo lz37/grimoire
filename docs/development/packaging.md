@@ -21,6 +21,153 @@ container engine, database, or cluster. External backends are opt-in through
 the `-docker` and `-kubernetes` products because the controller launcher sets
 an explicit PATH; the base controller does not silently inherit host tools.
 
+## Portable archives and plugin packages
+
+The same locked workspace and candidate identity also produce the public nightly
+products. `scripts/ci/products.json` is the single catalog for the four archives,
+the two plugin package names, the four image names, and their fixed file names.
+The public release is a rolling prerelease at
+[the nightly release](https://github.com/lz37/grimoire/releases/tag/nightly), with
+fixed download paths under
+`https://github.com/lz37/grimoire/releases/download/nightly/`.
+
+### Linux x64 archive
+
+`scripts/ci/package-linux.sh` runs on an x86-64 Linux devshell and writes
+`grimoire-linux-x64.tar.gz` and `weaved-linux-x64.tar.gz` into a new output
+directory. It refuses to overwrite an existing artifact of either name. The
+packager downloads the official Node 24.24.0 Linux x64 distribution from
+`nodejs.org` and checks `scripts/portable/linux-node.sha256`; builds `weaved`
+and `familiar-kernel` for `x86_64-unknown-linux-gnu.2.28` with the pinned Zig
+sysroot; builds the workspace plugins; and runs `scripts/portable/prepare.mjs`,
+a frozen hoisted install, `scripts/portable/assemble.mjs`,
+`scripts/portable/linux-elf.mjs`, and `scripts/portable/notices.mjs`. The ELF
+audit checks relocatable RPATHs and interpreters, allowed standard system
+libraries, and the glibc 2.28 baseline for primary executables. It stamps
+`build.json` from the candidate identity and creates deterministic archives
+using `SOURCE_DATE_EPOCH`.
+
+The controller archive has the executable `grimoire-controller` at its root,
+the internal `launch.mjs`/`launcher/` files, bundled `node`, `node_modules/`,
+licenses, and `build.json`. The node archive has `weaved`, licenses, and
+`build.json`; it contains no controller. The Linux launcher fixes its PATH to
+the archive root plus `/usr/bin` and `/bin`; local Code Mode therefore needs a
+host `ldd` and `bwrap` in `/usr/bin` or `/bin` (the archive does not bundle bubblewrap)
+with user namespaces and seccomp. The portable archive was verified on clean
+Debian 13 and Fedora 44 x86-64 as an ordinary user without Nix for Web and
+Headless, fresh extraction, restart, and local Code Mode where isolation is
+available.
+
+For a local candidate build:
+
+```sh
+node scripts/ci/candidate.mjs identity /absolute/candidate-identity.json
+GRIMOIRE_CANDIDATE=/absolute/candidate-identity.json \
+  bash scripts/ci/with-devshell.sh bash scripts/ci/package-linux.sh /absolute/empty-output
+```
+
+### Windows x64 archive
+
+`scripts/windows/package.ps1`, invoked through `scripts/windows/dev.ps1` in the
+pinned MSVC environment, writes `grimoire-windows-x64.zip` and
+`weaved-windows-x64.zip`. It builds `weaved.exe` and `familiar-kernel.exe` as
+Windows x64 MSVC binaries with static CRT linkage, builds the workspace plugins,
+assembles the controller with `scripts/portable/prepare.mjs` and
+`scripts/portable/assemble.mjs`, stamps `build.json`, and writes
+`grimoire-controller.cmd`, `node.exe`, `launch.mjs`, licenses, and the runtime
+into the controller ZIP. The node ZIP contains `weaved.exe`, licenses, and
+`build.json`, with no controller. The packaging path was exercised natively on
+Windows Server 2025 x64; the PowerShell node-shell requirement is an unpackaged
+official PowerShell 7 executable (tested 7.7.1 ZIP), not a Store package.
+Windows controller Code Mode uses a zero-capability AppContainer when available.
+
+```powershell
+./scripts/windows/dev.ps1 node.exe scripts/ci/candidate.mjs identity "$env:TEMP\candidate-identity.json"
+$env:GRIMOIRE_CANDIDATE = "$env:TEMP\candidate-identity.json"
+./scripts/windows/dev.ps1 ./scripts/windows/package.ps1 C:\absolute\new-output
+```
+
+`scripts/ci/windows-ci.ps1 -OutputDirectory <output>` is the full Windows CI
+entry point that also runs the pinned toolchain checks, Clippy, and native
+tests before packaging.
+
+### Plugin tarballs
+
+`scripts/portable/pack.mjs <artifact-directory>` packs the two plugin tarballs
+from the already built controller archives in that directory. It requires both
+`grimoire-linux-x64.tar.gz` and `grimoire-windows-x64.zip`, extracts the Linux
+runtime and the Windows `familiar-kernel.exe` and notices, checks the candidate
+`build.json`, rewrites the package names to `@lz37/dsh-grimoire` and
+`@lz37/dsh-scribe`, records `gitHead` and repository metadata, sets
+`publishConfig` to `https://npm.pkg.github.com` with tag `nightly`, bundles
+private workspace dependencies, and writes `dsh-grimoire.tgz` and
+`dsh-scribe.tgz`. The same two `.tgz` files are published to GitHub Packages
+and attached to the Release; do not rebuild a separate variant for either
+channel. `dsh-grimoire` includes the Linux and Windows kernel binaries and
+`dsh-scribe` is independent, so Scribe is not forced on default installs.
+
+```sh
+GRIMOIRE_CANDIDATE=/absolute/candidate-identity.json \
+  bash scripts/ci/with-devshell.sh node scripts/portable/pack.mjs /absolute/artifact-directory
+```
+
+`scripts/ci/check-plugins.sh <artifact-directory>` runs as a non-root Linux
+user with the archive's official Node and `bubblewrap` available. It installs a
+clean stock dsh 0.4.0-rc.1 host and verifies both plugins separately, including
+profile bundle discovery, Web assets, node listing, Code Mode, Scribe refusal
+without configuration, and PostgreSQL write/restart readback. Setting
+`GRIMOIRE_REGISTRY_CHECK=exact` or `nightly` with `GH_TOKEN` (and the packages
+already published) installs from GitHub Packages. The check still needs both local
+tarballs, the Linux controller archive and the matching candidate identity:
+
+```sh
+GRIMOIRE_CANDIDATE=/absolute/candidate-identity.json \
+  bash scripts/ci/with-devshell.sh bash scripts/ci/check-plugins.sh /absolute/artifact-directory
+```
+
+### Manifest and public references
+
+From a checkout of the candidate, use the same positive CI run and attempt
+numbers for both operations (`GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` are the defaults):
+
+```sh
+node scripts/ci/manifest.mjs create "$directory" "$run_id" "$attempt"
+node scripts/ci/manifest.mjs verify "$directory" "$run_id" "$attempt"
+```
+
+Creation requires the complete set: four
+archives, two plugin tarballs, and four `.oci.tar` images, with no extra files.
+It verifies each archive's `build.json` and expected program name, each plugin's
+package identity/version/`gitHead`, and each OCI archive's single-manifest
+digest; it writes `manifest.json` and `SHA256SUMS` (the checksum file covers the
+archives, packages, and manifest, not itself). `manifest.mjs verify` checks the
+same set byte-for-byte.
+
+The version is `0.0.0-nightly.<UTC-commit-time>.g<commit12>` from
+`scripts/ci/candidate.mjs`; the manifest also records the full commit, Node
+24.24.0/dsh 0.4.0-rc.1 identities, workflow run/attempt, OCI digests, and
+capability notes. The public contract is:
+
+- GitHub Release tag `nightly`, marked prerelease, with fixed assets
+  `grimoire-linux-x64.tar.gz`, `grimoire-windows-x64.zip`, `weaved-linux-x64.tar.gz`,
+  `weaved-windows-x64.zip`, `dsh-grimoire.tgz`, `dsh-scribe.tgz`, `manifest.json`,
+  and `SHA256SUMS`.
+- GitHub Packages `@lz37/dsh-grimoire` and `@lz37/dsh-scribe` at
+  `npm.pkg.github.com`, with the candidate version, `sha-<commit12>` dist-tag, and
+  `nightly` dist-tag.
+- GHCR `ghcr.io/lz37/grimoire`, `ghcr.io/lz37/grimoire-docker`,
+  `ghcr.io/lz37/grimoire-kubernetes`, and `ghcr.io/lz37/grimoire-kernel`, each
+  linux/amd64, tagged `sha-<commit12>` and `nightly`; the manifest's per-image
+  `digest` is the authoritative exact reference.
+
+Publication is performed only by `scripts/ci/nightly/run.mjs` from the verified
+candidate after all products exist and validate. Exact versions, commit tags,
+and digests are retained; only the `nightly` release/tag/dist-tag pointers move.
+There is no npmjs publication, no `latest` pointer, no stable release from this
+path, and no macOS or ARM artifact. Users should pin the exact package version,
+image digest, or checksummed archives; moving a pointer back is not a data
+rollback.
+
 ## Controller profiles and modes
 
 The launcher selects one managed dsh profile per mode:
@@ -38,6 +185,16 @@ requires an absolute `DSH_HOME` and runs as a non-root user. Existing
 `web`/`headless` invocations, `DSH_HOME`, and `GRIMOIRE_CONFIG` usage are
 unchanged. Native controller packages use the plugin's namespace default; the
 OCI images run those same binaries with a default of `codeMode.isolation: stdio`.
+
+The portable launchers use the same four mode names and managed profile names
+(`nix-grimoire-web`, `nix-grimoire-headless`, `nix-dsh-scribe`,
+`nix-dsh-scribe-headless`). Their commands are `grimoire-controller` on Linux
+and `grimoire-controller.cmd` on Windows. They require `DSH_HOME` to be absolute
+and outside the extracted installation directory, hold an SQLite writer lock on
+the state directory, and refuse to take over an existing profile that lacks
+their `.grimoire-controller-profile` marker. `scribe` and `scribe-headless`
+require `GRIMOIRE_CONFIG`; stock `web` and `headless` never open a PostgreSQL or
+Redis connection.
 
 The `scribe` and `scribe-headless` profiles select the `dsh-scribe` bundle by
 its declared `dsh.bundle.patch`. They require `GRIMOIRE_CONFIG` and fail at
@@ -132,13 +289,42 @@ falling back to local storage.
 ## Code Mode backend and isolation
 
 `dsh-grimoire` accepts the operator-selected `codeMode` configuration. The
-default for desktop and native local deployments is `local` with `namespace`
-isolation (bubblewrap). The OCI image sets `GRIMOIRE_KERNEL_ISOLATION=stdio`
-for a single non-privileged container. Explicit `codeMode.isolation` wins.
-If enforcement fails the controller never switches to another policy.
-The controller passes the read-only operator overlay unchanged, without
-copying it to the state volume. The plugin ships its own executor and
-runtime libraries; do not mount a host store or source checkout.
+default for native local deployments is `local` with `namespace` isolation:
+bubblewrap on Linux x86_64, and a zero-capability AppContainer on Windows x86_64.
+The OCI image sets `GRIMOIRE_KERNEL_ISOLATION=stdio` for a single non-privileged
+container. Explicit `codeMode.isolation` wins. If enforcement fails the
+controller never switches to another policy. The controller passes the
+read-only operator overlay unchanged, without copying it to the state volume.
+The plugin ships its own executor and runtime libraries; do not mount a host
+store or source checkout.
+
+The flavor conditions are distinct:
+
+- **Nix controller:** `bubblewrap` is included in the package; the host must
+  permit unprivileged user namespaces and seccomp.
+- **Portable Linux archive:** `ldd` and `bwrap` must be on the
+  controller's fixed PATH (`/usr/bin` or `/bin`) with namespaces and seccomp.
+- **Portable Windows archive:** Windows x64 controller requires an operational
+  zero-capability AppContainer; it was exercised on Windows Server 2025 x64.
+- **Stock dsh plugin:** the host OS determines local isolation (Linux
+  `ldd` and `bubblewrap`, Windows x64 AppContainer). Other operating systems or
+  architectures have no local executor.
+- **OCI base image:** runs the packaged syscall-restricted `stdio` executor
+  inside the same unprivileged container, with no engine socket or separate
+  kernel image.
+- **OCI `-docker` / `-kubernetes` images:** also default to `local` and `stdio`.
+  Set `codeMode.backend` explicitly to schedule the separate `grimoire-kernel`
+  image with external `stdio` isolation. These backends require their
+  respective CLI and an explicit dedicated Docker socket or explicit
+  kubeconfig/context/namespace plus a deployment id. The guest image is loaded
+  or imported beforehand; `isolation: namespace` is rejected.
+
+In every local and external flavor, unavailable isolation with `enabled: auto`
+logs the reason and omits the tool and its instructions; `enabled: true` makes
+startup fail before a model request; `enabled: false` skips the probe. The
+packaged kernel image is Linux amd64 only, runs as UID/GID `10001:10001` in
+`/tmp`, has entrypoint `/bin/familiar-kernel` and no shell or service manager,
+and receives `--stdio-isolated --memory-bytes N` from the controller.
 
 ```yaml
 - id: dsh-grimoire
@@ -296,6 +482,10 @@ For read-only deployment diagnostics and size accounting:
   dependency closure), but stock profiles do not select or connect to it.
   The `-docker` and `-kubernetes` images add only the respective CLI; the
   kernel image is a separate product. Do not trade isolation for image size.
+- Portable archives and plugin tarballs are built from the same candidate
+  identity as the Nix packages and images. Do not mix an archive, plugin
+  tarball, image, and node from different nightly commits; the host-node
+  protocol requires matching versions.
 - Report unmeasured or unavailable evidence as unverified. Do not treat a
   successful Nix evaluation or an imported image as a real execution proof.
 
@@ -318,6 +508,8 @@ workspace `package.json` or the lockfile, the old hash is expected to mismatch:
 4. Rebuild the controller image and all affected image variants after the hash
    or source changes so no old bundle is mixed with a new runtime.
 
-The existing `docs/deployment.md` covers the base image's Podman example;
-the `-docker`/`-kubernetes` variants use the same UID/GID and state volume
-layout with their operator-selected socket or kubeconfig mount.
+The existing [deployment guide](../deployment.md) covers user installation
+for Nix, portable archives, existing dsh plugins, public OCI images, and the
+base image's Podman example; the `-docker`/`-kubernetes` variants use the same
+UID/GID and state volume layout with their operator-selected socket or
+kubeconfig mount.

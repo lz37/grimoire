@@ -1,8 +1,9 @@
 # Contributing to Grimoire
 
 Start with the [development rules](AGENTS.md) and the
-[architecture map](docs/development/architecture.md). For the current user-facing behavior, see
-[Grimoire](docs/index.md). Commands below run from the repository root.
+[architecture map](docs/development/architecture.md). This guide is for working on a checkout; to
+run a published archive, plugin or image, see [Deployment](docs/deployment.md). Commands below run
+from the repository root.
 
 ## Set up a checkout
 
@@ -41,18 +42,31 @@ command without opening a shell, try the protocol fixtures:
 .\scripts\windows\dev.ps1 cargo test --locked -p sigil-protocol --test fixtures
 ```
 
-Neither daily command requires a machine install. Run the native shell and command bridge checks with
+Neither daily command requires a machine install. Run native shell and command bridge checks with
 unpackaged PowerShell 7, not Windows PowerShell 5 or the Store executable. For a standalone node, set
-`[shells].pwsh` to the full path of that `pwsh.exe` as described in [Shell](docs/shell.md).
+`[shells].pwsh` to the full path of that `pwsh.exe` as described in [Shell](docs/shell.md). The
+protocol fixture checks the wire format, not native process cleanup, command delivery or the packaged
+controller. See [native Windows verification](docs/development/ci.md#native-windows) for the product
+checks.
+
+When changing the Windows controller, exercise the packaged dsh profiles, not just the development
+shell. `web` and `headless` use stock local storage; `scribe` and `scribe-headless` require a Scribe
+configuration overlay and use PostgreSQL. Use a disposable database for testing. A missing required
+plugin or invalid Scribe setup must fail startup, not fall back to an unmodified host or local
+storage. Test a fresh state directory and restart with the same state. Windows local Code Mode
+requires a working zero-capability AppContainer. Test isolation and its unavailable path separately
+from ordinary shell and transport: `auto` hides Code Mode, explicit `true` fails packaged startup,
+and `false` skips probing. See [Deployment](docs/deployment.md) for launch configuration.
 
 ### Nix development shell
 
 Review [.envrc](.envrc) and [flake.nix](flake.nix) before enabling the project's direnv environment.
 It prepares the Pkl cache, installs the project hooks and points `DSH_HOME` at `.dsh-dev` rather
-than a personal profile. Use a Linux host for Code Mode and shell bridge integration work; see
-[host requirements](docs/code-mode.md#host-configuration-and-requirements). For Hindsight acceptance,
-use the separate [local memory lab](docs/development/memory-lab.md); ordinary development needs no
-model files or memory services.
+than a personal profile. Use a Linux host for Linux namespace and OCI integration; use native
+Windows for MSVC, PowerShell and AppContainer behavior. See the
+[Code Mode host requirements](docs/code-mode.md#host-configuration-and-requirements). For Hindsight
+acceptance, use the separate [local memory lab](docs/development/memory-lab.md); ordinary development
+needs no model files or memory services.
 
 Use the versions in [package.json](package.json), [rust-toolchain.toml](rust-toolchain.toml) and
 [Cargo.toml](Cargo.toml). From a fresh checkout:
@@ -83,5 +97,11 @@ comparing them. Do not hand-edit generated output to get past an import or type 
 
 Keep each commit coherent: include affected callers, tests and intentional lockfile updates with
 its change. Separate unrelated cleanup. Leave private profiles, transcripts, temporary plans and
-build output out of the commit. A hook passing on the selected files is not evidence that the
-built plugin loaded or that a request reached a node.
+build output out of the commit. `hk check --unstaged --check --no-stage` checks a file selection;
+`pnpm check` adds workspace-wide TypeScript, lint and format checks, not Rust or a runtime test. A
+hook passing is not evidence that the built plugin loaded or that a request reached a node.
+
+[CI](docs/development/ci.md) builds and checks products without publishing. A PR or manual CI run
+cannot promote nightly; a qualifying push to `main` can. For a transport, launcher, or packaging
+change, state which built artifact and platform you exercised. Keep live inference and personal
+profiles out of contributor checks.

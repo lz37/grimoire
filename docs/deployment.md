@@ -1,10 +1,280 @@
 # Standalone deployment
 
-The `x86_64-linux` flake builds `weaved`, `grimoire-controller`, and `grimoire-image`.
-The image runs the same controller package as the native install. Build both sides from the same
-candidate. A build can fetch locked dependencies; an installed controller does not install plugins
-or download Web assets on first launch. Model providers and remote nodes still need their configured
+Grimoire is distributed as Nix flake packages, portable Linux and Windows archives, public OCI
+images, and dsh plugins for an existing dsh installation. The public nightly is a rolling
+prerelease: it provides x86-64 Linux and Windows archives and Linux amd64 OCI images, does not
+publish to npmjs or use `latest`, and has no stable release, macOS/ARM build, or SLA.
+
+Run the controller as a dedicated user with a private, absolute `DSH_HOME`. Keep writable state
+separate from the installation. The controller reads the operator patch at `GRIMOIRE_CONFIG` in place.
+A build can fetch locked dependencies; an installed controller does not install plugins or
+download Web assets on first launch. Model providers and remote nodes still need their configured
 network routes.
+
+## Delivery channels
+
+| Delivery                 | Public artifact or command                                                               | Use when                                                  |
+| ------------------------ | ---------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| Nix packages             | `packages.x86_64-linux.grimoire-controller`, `weaved`, and `nixosModules.weaved`         | Building and pairing from a Nix flake checkout            |
+| Portable archives        | `grimoire-linux-x64.tar.gz`, `weaved-linux-x64.tar.gz`, and the Windows x64 ZIP archives | Running without Nix, a repository, or a development shell |
+| Existing dsh plugins     | `@lz37/dsh-grimoire`; optional `@lz37/dsh-scribe`                                        | Adding Grimoire to an installed dsh 0.4.0-rc.1            |
+| OCI images (Linux amd64) | `ghcr.io/lz37/grimoire`, `grimoire-docker`, `grimoire-kubernetes`, `grimoire-kernel`     | Running the controller or a separate scheduler executor   |
+
+Public downloads live at
+[https://github.com/lz37/grimoire/releases/tag/nightly](https://github.com/lz37/grimoire/releases/tag/nightly)
+with fixed asset paths under
+`https://github.com/lz37/grimoire/releases/download/nightly/`. `manifest.json` records the commit,
+candidate version, runtime versions, sizes, SHA-256 checksums, package integrity, and OCI digests;
+`SHA256SUMS` covers the archives, plugin tarballs, and `manifest.json`. Download all files from the
+same nightly and verify them before installing; `nightly` moves on each qualified `main` candidate.
+Portable release validation covered Web and Headless, fresh extraction and restart with retained
+state, and local Code Mode on the supported isolated configurations below.
+
+## Install a portable controller and node
+
+### Download and verify
+
+On x86-64 Linux, download the controller, node, checksums, and manifest:
+
+```sh
+base=https://github.com/lz37/grimoire/releases/download/nightly
+mkdir -p "$HOME/grimoire-download"
+cd "$HOME/grimoire-download"
+curl -fLO "$base/grimoire-linux-x64.tar.gz"
+curl -fLO "$base/weaved-linux-x64.tar.gz"
+curl -fLO "$base/manifest.json"
+curl -fLO "$base/SHA256SUMS"
+sha256sum --ignore-missing --check SHA256SUMS
+```
+
+On x86-64 Windows, download the corresponding ZIP archives and metadata, then compare the SHA-256
+hashes with `SHA256SUMS` and `manifest.json`:
+
+```powershell
+$base = 'https://github.com/lz37/grimoire/releases/download/nightly'
+New-Item -ItemType Directory -Force "$HOME\grimoire-download" | Out-Null
+Set-Location "$HOME\grimoire-download"
+Invoke-WebRequest "$base/grimoire-windows-x64.zip" -OutFile .\grimoire-windows-x64.zip
+Invoke-WebRequest "$base/weaved-windows-x64.zip" -OutFile .\weaved-windows-x64.zip
+Invoke-WebRequest "$base/manifest.json" -OutFile .\manifest.json
+Invoke-WebRequest "$base/SHA256SUMS" -OutFile .\SHA256SUMS
+Get-FileHash -Algorithm SHA256 .\grimoire-windows-x64.zip, .\weaved-windows-x64.zip | Format-List Path,Hash
+Get-Content .\SHA256SUMS
+```
+
+### Linux x64 archive
+
+Use a non-root account on GNU/Linux x86-64. You need `/bin/sh`, the GNU loader
+`/lib64/ld-linux-x86-64.so.2`, glibc 2.28+, `libgcc_s.so.1` and `libstdc++.so.6` with
+GLIBCXX 3.4.22 or newer. Install Bash for the default node shell. For local Code Mode, make
+`ldd` and `bwrap` available in `/usr/bin` or `/bin` and allow user namespaces and seccomp.
+We tested the archives without Nix on Debian 13 and Fedora 44.
+
+### Windows x64 archive
+
+The native x64 ZIPs need no WSL, installer or development tools. Use a short, private path.
+For the node install unpackaged PowerShell 7 (tested with the official 7.7.1 ZIP on Windows Server
+2025). Store-packaged PowerShell can launch commands outside the node's Job Object. Add `[shells]`
+to `weaved.toml` and set `pwsh` to the absolute path of the unpackaged executable, using TOML
+single quotes. The Windows controller can host local Code Mode in a zero-capability AppContainer.
+
+### Pair before starting the node
+
+Follow the [first connection walkthrough](../README.md#first-connection) in the download directory.
+Both archives have files at the root: extract into **separate** empty directories. The controller
+includes the Node runtime, dsh, plugins, Web assets and kernel. The node archive is independent.
+
+1. Run `weaved init` once on the node. Redirect stdout to `weaved.toml`. Keep `identity.toml` and
+   the rest of the node state private. For a remote controller replace loopback with the reachable
+   `wss://` endpoint ending in `/sigil`.
+2. Copy the public trust entry printed on stderr into the `dsh-grimoire` row of the operator
+   patch. For an existing list append only the `name` and `key` pair. Set `DSH_HOME` and
+   `GRIMOIRE_CONFIG` to absolute paths **outside** the installation.
+3. Start or restart `grimoire-controller web` (`grimoire-controller.cmd web` on Windows) with that
+   patch. Keep the Web login URL private. Then start `weaved` (`weaved.exe` on Windows) with the
+   original state and config. A rejected key stops the node; fix trust, restart the controller,
+   then start the node again.
+
+For other launch modes see [controller options](#launch-the-installed-controller). Substitute
+these portable executable paths for the Nix `bin/` paths. Stop Web before reusing its state for
+Headless. Sending a prompt to Headless uses your configured model provider.
+
+### Scribe or the default local stores
+
+`web` and `headless` use dsh's stock local JSON/JSONL stores and never connect to PostgreSQL or
+Redis. `scribe` and `scribe-headless` select the bundled `dsh-scribe` profile and require an
+absolute `GRIMOIRE_CONFIG` containing the Scribe row and routing patch plus the configured
+PostgreSQL environment variable (`SCRIBE_POSTGRES_URL` by default) in the process environment.
+Optional Valkey/Redis caching uses `SCRIBE_REDIS_URL` when configured and `sessions: true`.
+Missing Scribe configuration or an unavailable PostgreSQL connection fails startup; it never
+falls back to local storage or an in-memory backend.
+
+For example, the operator patch can select both Scribe facets and route the Grimoire domains:
+
+```yaml
+- id: dsh-scribe
+  config:
+    deployment: my-controller
+    kv: true
+    sessions: true
+    # redisUrlEnv: SCRIBE_REDIS_URL
+- id: session-persistence-jsonl
+  disabled: true
+- id: storage-domain
+  config:
+    backend: json
+    routes:
+      grimoire_agents: scribe
+      grimoire_files: scribe
+      grimoire_releases: scribe
+```
+
+For KV-only, omit `sessions`, `redisUrlEnv`, and the JSONL patch; for sessions-only, omit `kv` and
+the storage-domain patch. Supply `SCRIBE_POSTGRES_URL` at runtime, not in the patch or archive.
+See the [Scribe deployment overlay](development/packaging.md#scribe-deployment-overlay) for the
+complete settings. Launch the packaged controller with `scribe` or `scribe-headless` instead of
+`web` or `headless`.
+
+**Stock dsh:** the packaged launcher adds readiness requirements independently of the bundle.
+When installing Scribe separately, include these rows in the profile patch too. Otherwise dsh
+can skip an unavailable bundle and start without durable sessions when JSONL is disabled.
+
+```yaml
+- id: agent-loop
+  inject: [scribeReady]
+- id: session-data-persisted
+  inject: [scribeReady]
+```
+
+See the [standalone Scribe configuration](../packages/dsh-scribe/README.md) before disabling the
+original store. Installing the package alone does not migrate data.
+
+## Install plugins in an existing dsh
+
+An existing dsh installation can consume the same verified plugin packages without downloading a
+controller archive. Install `@lz37/dsh-grimoire` into the dsh profile you already use. Install
+`@lz37/dsh-scribe` only in a profile that uses PostgreSQL; the two packages are separate, and
+`dsh-grimoire` does not require `dsh-scribe`.
+
+### Host constraints and registration
+
+- Use dsh `0.4.0-rc.1`. The packages declare `engines.dsh` `0.4.0-rc.1`, and dsh enforces that
+  against the runtime shown by `dsh --version`. Do not expect another dsh version to load them
+  without an explicit compatibility exemption.
+- Run dsh on an official Node build satisfying dsh's engine (dsh 0.4.0-rc.1 declares
+  `^24.22.3 || >=26.13.1`; tested with official Node 24.24.0). Stock dsh's native addon depends on
+  the official Node build, not merely the same version from a distribution package. Keep a `pnpm`
+  executable on `PATH` for `dsh plugin` (tested with pnpm 12.9.0); dsh forwards plugin management
+  to pnpm in the profile directory.
+- Supported platforms are x86-64 Linux and x86-64 Windows. There is no macOS or ARM package.
+- The target profile must be CLI-managed under `$DSH_HOME/profiles/<profile>` (the default dsh home
+  is `~/.dsh` when `DSH_HOME` is unset). The reserved `desktop` profile must be managed through
+  Desktop's bundled CLI, not the npm CLI. `dsh plugin add` registers the package in the profile's
+  dependency list and its `dsh.profile.bundles`; do not add a second dsh/Cordis installation or copy
+  plugin files into the host.
+- The plugin declares its dsh/Cordis peer dependencies and resolves them against the existing dsh
+  host. Run `dsh --profile <profile> --dump-config` to inspect the composed profile privately after
+  installation.
+
+### GitHub Packages: exact version or `@nightly`
+
+The packages are published only to GitHub Packages at `https://npm.pkg.github.com/` under the
+`@lz37` scope. Public visibility of a GitHub Packages npm package does not permit anonymous npm
+installs: GitHub Packages npm requires authentication. Use a temporary token with only
+`read:packages` permission, keep it out of profile files and shell history, and delete the
+temporary config afterward.
+
+Register the `@lz37` scope in the selected profile's `pnpm-workspace.yaml` so pnpm never looks for
+these names on npmjs. Merge this key into an existing file; do not overwrite other profile settings:
+
+```yaml
+registries:
+  '@lz37': https://npm.pkg.github.com/
+```
+
+After configuring that profile, supply a read-only token through `GH_TOKEN` in a private shell
+with tracing off. This POSIX example scopes the registry configuration to the install. To install
+Scribe instead, substitute `@lz37/dsh-scribe@nightly` and configure [Scribe readiness](#scribe-or-the-default-local-stores)
+before starting the profile. For a pinned install replace `nightly` with the manifest version.
+
+```sh
+(
+  set -eu
+  umask 077
+  auth=$(mktemp)
+  trap 'rm -f "$auth"' EXIT
+  printf '@lz37:registry=https://npm.pkg.github.com/\n//npm.pkg.github.com/:@lz37:_authToken=%s\n' \
+    "${GH_TOKEN:?GitHub Packages read token required}" > "$auth"
+  unset GH_TOKEN
+  PNPM_CONFIG_USERCONFIG="$auth" npm_config_userconfig="$auth" \
+    dsh plugin --profile web add @lz37/dsh-grimoire@nightly --ignore-scripts
+)
+```
+
+The `nightly` dist-tag moves with each qualified candidate. For a reproducible install, use the
+exact `version` from `manifest.json`; the profile's lockfile records the resolved version and
+integrity. Recreate the temporary auth config for later GitHub Packages installs or upgrades; a
+running profile does not need the token after installation.
+
+### Anonymous Release tarballs
+
+If you cannot use GitHub Packages authentication, download the fixed-name tarball from the public
+Release and install that file into the same dsh profile. This path needs no GitHub login, token,
+or private registry configuration; it still needs the dsh host constraints above:
+
+```sh
+(
+  set -eu
+  base=https://github.com/lz37/grimoire/releases/download/nightly
+  download=$(mktemp -d)
+  cd "$download"
+  file=dsh-grimoire.tgz  # or dsh-scribe.tgz
+  curl -fLO "$base/$file"
+  curl -fLO "$base/SHA256SUMS"
+  awk -v name="$file" '$2 == name {print}' SHA256SUMS | sha256sum --check -
+  printf 'Keep this directory for reinstalls: %s\n' "$download"
+  dsh plugin --profile web add "$download/$file" --ignore-scripts
+)
+```
+
+The tarball is the
+same artifact published to GitHub Packages, and its runtime dependencies resolve from public npm
+registry sources without a GitHub credential. On Windows PowerShell, save the same URL to an
+absolute path and pass that path to `dsh plugin --profile web add`. For optional Scribe, download
+`dsh-scribe.tgz` from the same Release and add that absolute path to the profile after configuring
+Scribe. Do not disable integrity checks or edit the profile lockfile by hand; keep the downloaded
+tarball and record its version if you need to reinstall or roll back.
+
+### Profile patch and verification
+
+The installed bundle inserts the `dsh-grimoire` host row. Add trusted nodes and optional settings in
+the profile's `cordis.patch.yml`, not in a workspace. The patch does not need a `name` override:
+
+```yaml
+- id: dsh-grimoire
+  config:
+    trusted: []
+    codeMode:
+      enabled: auto
+```
+
+`codeMode.enabled` follows the same host behavior as the packaged controller: `auto` hides the tool
+with a diagnostic when isolation is unavailable, `true` makes a separate dsh startup fail the
+Grimoire plugin, and `false` skips the probe. A separate dsh controls its own startup policy. Run
+`dsh --profile web --dump-config` privately to check the mounted row, then start the profile and
+choose the **Grimoire** preset for a session. Pair nodes by pasting only their public trust entries
+into `config.trusted`.
+
+## Nix packages
+
+The `x86_64-linux` flake builds `weaved`, `grimoire-controller`, `grimoire-controller-docker`,
+`grimoire-controller-kubernetes`, `dsh-scribe`, and the four OCI products `grimoire-image`,
+`grimoire-image-docker`, `grimoire-image-kubernetes`, and `grimoire-kernel-image`; see
+[Packaging and deployable products](development/packaging.md) for the table and controller
+variants. Nix packages are built from a clean candidate checkout, not from the portable archives.
+The native `grimoire-controller` includes `bubblewrap` and uses the local `namespace` isolation
+default; the `-docker` and `-kubernetes` variants add only the respective CLI to the controller's
+explicit `PATH`.
 
 ## Build and pair
 
@@ -54,6 +324,38 @@ not run both profiles on the same state directory at once; the launcher holds an
 until the controller stops. `--dump-config` after `web` or `headless` shows the composed profile;
 inspect it privately since it may contain configured values. Run outside the development shell to
 verify that no development package or source-tree link is in use.
+
+## Public OCI images
+
+The nightly publishes four public Linux amd64 images on GitHub Container Registry:
+
+| Image                              | Role and execution boundary                                                         |
+| ---------------------------------- | ----------------------------------------------------------------------------------- |
+| `ghcr.io/lz37/grimoire`            | Base controller image with the packaged `stdio` executor; no engine CLI or database |
+| `ghcr.io/lz37/grimoire-docker`     | Controller image with the Docker CLI for an explicit Docker socket backend          |
+| `ghcr.io/lz37/grimoire-kubernetes` | Controller image with `kubectl` for an explicit Kubernetes backend                  |
+| `ghcr.io/lz37/grimoire-kernel`     | Separate unprivileged `familiar-kernel` executor image, not a controller            |
+
+Each image is tagged `nightly` and `sha-<sha12>` (the commit's 12-character prefix); `nightly` is
+moving. Resolve an exact digest from `manifest.json`'s `images` entry and pull by digest for
+reproducible deployment. Public image pulls are anonymous:
+
+```sh
+digest=$(jq -er '.images[] | select(.name == "ghcr.io/lz37/grimoire") | .digest' manifest.json)
+docker pull "ghcr.io/lz37/grimoire@$digest"
+```
+
+The base image runs as UID/GID `10001:10001`, needs no database or engine socket, and includes the
+syscall-restricted local `stdio` executor, so it needs no separate kernel image. The `-docker` and
+`-kubernetes` variants also default to local execution. To schedule externally, explicitly set
+`codeMode.backend` and load the separate `grimoire-kernel` image into the chosen engine or
+cluster as described in
+[Code Mode backend and isolation](development/packaging.md#code-mode-backend-and-isolation).
+The kernel image has no controller, credentials, engine client, or network service; do not run it
+directly as a controller. Supply provider credentials at runtime according to the trusted dsh
+config; never bake them into an image or mount the project, host store, personal home, or engine
+socket. The Podman example below works with any already-loaded controller image (including one
+pulled from GHCR) and the same state-volume layout.
 
 ## Export and run the OCI image locally
 
@@ -145,11 +447,12 @@ container, network, or volume that has the same name without those labels.
 ## Execution and storage
 
 The base image runs a separate, syscall-restricted `stdio` executor on x86_64 Linux. It needs
-neither a database nor a Docker socket. The native controller defaults to bubblewrap. For an
-external executor, choose the [Docker or Kubernetes variant](development/packaging.md#code-mode-backend-and-isolation)
-and load the matching kernel image. The controller checks the selected policy, protocol and
-executor before sending code. Keep the private state volume across restarts: it holds the
-controller's cleanup records, not a saved JavaScript heap.
+neither a database nor a Docker socket. The native Linux controller defaults to bubblewrap; the
+Windows x64 controller uses AppContainer. For an external executor, choose the
+[Docker or Kubernetes variant](development/packaging.md#code-mode-backend-and-isolation) and load
+the matching kernel image. The controller checks the selected policy, protocol and executor before
+sending code. Keep the private state volume across restarts: it holds the controller's cleanup
+records, not a saved JavaScript heap.
 
 `web` and `headless` use the stock local stores. To opt in to PostgreSQL, select
 [`scribe` or `scribe-headless`](development/packaging.md#controller-profiles-and-modes) and
@@ -157,11 +460,74 @@ configure the participating domains and sessions. Valkey is optional and cannot 
 missing database. Back up the controller state alongside PostgreSQL; see
 [Scribe recovery](../packages/dsh-scribe/README.md#ownership-and-recovery).
 
-`code_mode` requires the container's runtime policy to permit the packaged sandbox to start.
-By default, if the startup probe fails, the host logs the reason and omits the tool and its
-instructions. Ordinary Grimoire tools remain available. The same image accepts
+`code_mode` requires the chosen platform to provide its isolation conditions. By default, if the
+startup probe fails, the host logs the reason and omits the tool and its instructions. Ordinary
+Grimoire tools remain available. The same configuration accepts
 [`codeMode.enabled`](code-mode.md#host-configuration-and-requirements) in the operator patch:
 use `false` to skip the probe or `true` to stop the packaged controller before any model
-request if isolation is unavailable. Check stderr or the container log for the reason.
-Do not add privileges, share host namespaces, or disable a security policy to run the executor. See
+request if isolation is unavailable. Check stderr or the container log for the reason. Do not add
+privileges, share host namespaces, or disable a security policy to run the executor. See
 [Code Mode isolation](development/decisions/0005-code-mode-isolation.md) for the execution boundary.
+
+## Code Mode isolation by delivery
+
+`codeMode.enabled` and `codeMode.isolation` are operator configuration, never model arguments. The
+plugin never silently switches to a looser executor.
+
+| Delivery                                   | Default local executor                                                | Requirement and failure mode                                                                                                              |
+| ------------------------------------------ | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Nix `grimoire-controller`                  | `local` with `namespace` isolation; the package includes `bubblewrap` | Host must allow unprivileged user namespaces and seccomp; otherwise `auto` hides Code Mode, `true` fails startup, and `false` disables it |
+| Portable Linux `grimoire-controller`       | `local` with `namespace` isolation                                    | `ldd` and `bwrap` on the fixed PATH (`/usr/bin` or `/bin`), with user namespaces and seccomp                                              |
+| Portable Windows `grimoire-controller.cmd` | `local` with AppContainer                                             | Working zero-capability AppContainer on Windows x64                                                                                       |
+| All three controller images                | `local` with `stdio` isolation                                        | No external engine needed; the container runtime must allow the packaged sandbox to start                                                 |
+| Existing dsh with `@lz37/dsh-grimoire`     | Linux x64 `namespace` or Windows x64 AppContainer                     | On Linux provide `ldd` and `bwrap` on PATH and allow user namespaces and seccomp. Other platforms have no local executor.                 |
+
+The standalone kernel image is Linux amd64 only: UID/GID `10001:10001`, working directory `/tmp`,
+entrypoint `/bin/familiar-kernel`, no shell or service manager. The controller supplies
+`--stdio-isolated --memory-bytes N`; do not replace those arguments. External backends force
+`stdio` isolation and reject an explicit `namespace` request instead of loosening it. The guest
+receives no host path, engine socket, or inherited environment.
+
+## Upgrade, rollback and data
+
+Upgrade one deployment at a time. Stop the controller and node before replacing their files or
+images; extract a new archive into a new directory or pull/load the new image rather than
+overwriting a running installation. Keep the previous install and a matching backup of state and
+databases before an upgrade. Reuse the same private `DSH_HOME`, node state directory, and operator
+patch for the replacement, and never point two live controllers or two live nodes with the same
+identity at the same state.
+
+- **Controller state:** Keep the private `DSH_HOME` across controller upgrades and container
+  recreation. It holds official sessions, local storage domains (`grimoire_agents`,
+  `grimoire_files`, `grimoire_releases`), the `grimoire-releases-required` marker, attachments,
+  host Result index and bodies under `grimoire/results`, memory state if configured, and cleanup
+  records. Do not delete it to reset an upgrade; use a consistent backup or copy after a clean stop
+  for rollback and recovery.
+- **Node state:** Keep the node state directory containing `identity.toml` (`0600`) and stored
+  results, plus its `weaved.toml` configuration, across node upgrades. Moving the directory keeps
+  the identity; deleting it creates a new key and requires re-trusting the node. The node archive
+  does not contain the controller.
+- **Node/controller protocol:** The current host plugin and `weaved` protocol is exactly `"5"`.
+  Upgrade `@lz37/dsh-grimoire` (or the packaged controller) and every `weaved` node together; a
+  version-`4` peer is rejected at the handshake and there is no mixed-version deployment.
+- **Scribe:** Back up PostgreSQL and the matching controller `DSH_HOME` together before an upgrade,
+  including the Scribe schema metadata, deployment identities, headers, event chunks, and routed
+  KV records. Redis/Valkey is a disposable history cache and does not need a backup; it cannot
+  replace PostgreSQL. Scribe does not import local JSON or JSONL, and an incompatible or
+  unversioned schema is refused rather than migrated; restore the matching pre-upgrade backup if
+  rolling back across a schema change. Do not run against a partial restore.
+- **Existing dsh plugins:** For an upgrade, download the new tarball or use a new temporary GitHub
+  Packages auth config with `dsh plugin --profile <profile> add ...`, keeping the profile's
+  `package.json`, lockfile, and `cordis.patch.yml`. To roll back, install the previous exact
+  version (or the saved `.tgz`) into the same profile; do not disable lockfile integrity checks or
+  hand-edit the profile manifest. Remove a plugin with
+  `dsh plugin --profile <profile> remove @lz37/dsh-grimoire` (or `@lz37/dsh-scribe`) while keeping
+  `DSH_HOME`; back up Scribe PostgreSQL as above before changing Scribe packages.
+- **Rollback is not a pointer move:** Changing an image tag, npm dist-tag, or archive back to an
+  earlier release does not undo data written by the newer version. Start the previous binary or
+  image with a state/database backup that matches it, and test recovery on a disposable copy before
+  using the only copy.
+- **Removal:** Stop the controller and nodes, then remove extracted install directories, containers,
+  images, and networks you no longer need. Keep `DSH_HOME` and node state unless you intentionally
+  destroy sessions, results, and node identity; remove a Scribe database only after confirming its
+  backup and that no controller owns its deployment writer lock.
