@@ -23,9 +23,11 @@ three artifact sets from the same run once into one directory, packs the plugins
 `plugins` shell, and creates `manifest.json` and `SHA256SUMS` using the current workflow run ID
 and attempt. It publishes the two `@lz37` GitHub Packages and, [when enabled](#enable-public-npm),
 the two `@grimoire-lab` packages to npmjs. Both registries receive the commit-derived package
-version with `npm publish --tag nightly`. Only the GHCR images get an additional `sha-<commit12>`
-tag. The job also replaces the eight fixed-name assets of the rolling GitHub prerelease and
-moves only the `nightly` Git tag. No product uses `latest`.
+version with `npm publish --tag nightly`. On npmjs only, `latest` follows `nightly` while the
+plugin's source `package.json` version is `0.0.0`. Bump that version before publishing the first
+stable release so Nightly stops moving `latest`. Only GHCR images get a `sha-<commit12>` tag.
+The job replaces the eight fixed-name assets of the rolling GitHub prerelease and moves only the
+`nightly` Git tag.
 
 Nightly does not install the packaged plugins or read back public artifacts after publication.
 Registry visibility can lag a successful publish, and the registries and GitHub Release update
@@ -36,8 +38,8 @@ names and pinning options.
 
 Each `@grimoire-lab` package must exist on npmjs and have a
 [trusted publisher](https://docs.npmjs.com/trusted-publishers/) for GitHub owner `lz37`, repository
-`grimoire`, workflow `nightly.yml`, and environment `nightly`. Allow **npm publish** for each package;
-no separate dist-tag grant or long-lived npm token is needed. Set `NPMJS_NIGHTLY=true` in repository
+`grimoire`, workflow `nightly.yml`, and environment `nightly`. Allow **npm publish** and
+**npm dist-tag** for each package. Set `NPMJS_NIGHTLY=true` in repository
 Actions variables to enable npmjs publication using GitHub Actions OIDC. Without it, Nightly still
 builds both variants for the manifest and publishes to GitHub Packages, GHCR, and the Release.
 

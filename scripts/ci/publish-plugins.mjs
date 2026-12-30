@@ -85,6 +85,10 @@ const packages = products.plugins.map((id) => {
     path: resolve(directory, plugin.file),
     version: entry.version,
     integrity: entry.integrity,
+    // The first stable source version ends this plugin's nightly-only period.
+    mirrorLatest:
+      !github &&
+      readJson(new URL(`../../packages/${id}/package.json`, import.meta.url)).version === '0.0.0',
   }
 })
 
@@ -135,6 +139,14 @@ try {
       'public',
     ])
     if (result.status !== 0) throw new Error(`npm publish failed for ${name}@${version}`)
+  }
+  // A rerun may need to finish tagging an already published tarball.
+  for (const { name, version, mirrorLatest } of packages) {
+    if (!mirrorLatest) continue
+    const spec = `${name}@${version}`
+    if (npm(['dist-tag', 'add', spec, 'latest']).status !== 0) {
+      throw new Error(`Failed to tag ${spec} as latest`)
+    }
   }
 } finally {
   rmSync(cwd, { recursive: true, force: true })

@@ -21,20 +21,32 @@ const exact = (entry) => ({
   'dist-tags.nightly': version,
 })
 
-function publish(t, attempt, responses) {
+function publish(t, attempt, responses, target = 'npmjs') {
   const directory = mkdtempSync(join(tmpdir(), 'publish-plugins-test-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const log = join(directory, 'npm-calls')
   writeFileSync(log, '')
-  writeFileSync(join(directory, 'manifest.json'), JSON.stringify({ version, npmjs: entries }))
+  const packages = products.plugins.map((id) => ({
+    ...pluginTarget(id, 'github'),
+    version,
+    integrity,
+  }))
+  writeFileSync(
+    join(directory, 'manifest.json'),
+    JSON.stringify({ version, npmjs: entries, packages }),
+  )
   writeFileSync(
     join(directory, 'npm'),
     String.raw`#!${process.execPath}
-    const { appendFileSync } = require('node:fs')
-const [command, target] = process.argv.slice(2)
-appendFileSync(${JSON.stringify(log)}, command + ' ' + target + '\n')
+const { appendFileSync } = require('node:fs')
+const [command, target, ...args] = process.argv.slice(2)
+const call = [command, target]
+if (command === 'publish' || command === 'dist-tag') call.push(...args.slice(0, 2))
+appendFileSync(${JSON.stringify(log)}, call.join(' ') + '\n')
+const responses = ${JSON.stringify(responses)}
+if (command === 'dist-tag' && args[0] === responses.failTag) process.exitCode = 1
 if (command === 'view') {
-  const response = ${JSON.stringify(responses)}[target]
+  const response = responses[target]
   console.log(JSON.stringify(response ?? { error: { code: 'E404' } }))
   if (response === undefined) process.exitCode = 1
 }
@@ -42,11 +54,11 @@ if (command === 'view') {
     { mode: 0o700 },
   )
   const script = fileURLToPath(new URL('./publish-plugins.mjs', import.meta.url))
-  const result = spawnSync(process.execPath, [script, directory, 'npmjs'], {
+  const result = spawnSync(process.execPath, [script, directory, target], {
     encoding: 'utf8',
     env: {
-      ...process.env,
       PATH: `${directory}${delimiter}${process.env.PATH}`,
+      NODE_AUTH_TOKEN: 'unused-by-test-cli',
       GITHUB_RUN_ATTEMPT: attempt,
     },
   })
@@ -54,16 +66,38 @@ if (command === 'view') {
     ...result,
     calls: readFileSync(log, 'utf8').trimEnd().split('\n').filter(Boolean),
     directory,
+    packages,
   }
 }
 
-test('a first attempt publishes each tarball without inspecting the registry', (t) => {
+const latest = entries.map((entry) => `dist-tag add ${spec(entry)} latest`)
+
+test('public npm promotes both exact nightlies to latest without polling', (t) => {
   const result = publish(t, '1', {})
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(result.calls, [
+    ...entries.map((entry) => `publish ${join(result.directory, entry.file)} --tag nightly`),
+    ...latest,
+  ])
+})
+
+test('GitHub Packages publishes nightly without moving latest', (t) => {
+  const result = publish(t, '1', {}, 'github')
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(
     result.calls,
-    entries.map((entry) => `publish ${join(result.directory, entry.file)}`),
+    result.packages.map((entry) => `publish ${join(result.directory, entry.file)} --tag nightly`),
   )
+})
+
+test('a failed latest update is reported and a rerun can finish without republishing', (t) => {
+  const result = publish(t, '1', { failTag: spec(entries[1]) })
+  assert.equal(result.status, 1)
+  assert.ok(result.stderr.includes(`Failed to tag ${spec(entries[1])} as latest`))
+  const published = Object.fromEntries(entries.map((entry) => [spec(entry), exact(entry)]))
+  const retry = publish(t, '2', published)
+  assert.equal(retry.status, 0, retry.stderr)
+  assert.deepEqual(retry.calls, [...entries.map((entry) => `view ${spec(entry)}`), ...latest])
 })
 
 test('a rerun skips exact published versions and publishes missing tarballs', (t) => {
@@ -73,7 +107,8 @@ test('a rerun skips exact published versions and publishes missing tarballs', (t
   assert.deepEqual(result.calls, [
     `view ${spec(first)}`,
     `view ${spec(second)}`,
-    `publish ${join(result.directory, second.file)}`,
+    `publish ${join(result.directory, second.file)} --tag nightly`,
+    ...latest,
   ])
 })
 

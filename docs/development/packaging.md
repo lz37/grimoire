@@ -153,14 +153,15 @@ capability notes. The public contract is:
   commit-derived version and the `nightly` dist-tag.
 - [When enabled](ci.md#enable-public-npm), public npm `@grimoire-lab/dsh-grimoire` and
   `@grimoire-lab/dsh-scribe` at `registry.npmjs.org`, with the same version and `nightly` dist-tag.
+  Until each plugin's first stable release, its `latest` tag points to that nightly too.
 - GHCR `ghcr.io/lz37/grimoire`, `ghcr.io/lz37/grimoire-docker`,
   `ghcr.io/lz37/grimoire-kubernetes`, and `ghcr.io/lz37/grimoire-kernel`, each
   linux/amd64, tagged `sha-<commit12>` and `nightly`; the manifest's per-image
   `digest` is the authoritative exact reference.
 
 Registry visibility can lag publication. For repeatable installs, keep the checksummed archives
-or pin the exact npm package version or image digest rather than `nightly`. There is no `latest`
-tag, stable release, or macOS or ARM artifact from this workflow.
+or pin the exact npm package version or image digest instead of using a moving tag. This workflow
+does not publish stable releases or macOS or ARM artifacts.
 
 ## Controller profiles and modes
 

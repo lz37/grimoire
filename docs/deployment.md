@@ -4,7 +4,7 @@ Grimoire is distributed as Nix flake packages, portable Linux and Windows archiv
 images, and dsh plugins for an existing dsh installation. The
 [Nightly workflow](development/ci.md) runs on pushes to `main` and updates one rolling GitHub
 prerelease. Nightly provides x86-64 Linux and Windows archives and Linux amd64 OCI images. It
-does not use `latest` or provide a stable release, macOS/ARM build, or SLA.
+does not provide a stable release, macOS/ARM build, or SLA.
 
 Run the controller as a dedicated user with a private, absolute `DSH_HOME`. Keep writable state
 separate from the installation. The controller reads the operator patch at `GRIMOIRE_CONFIG` in place.
@@ -189,7 +189,8 @@ not different plugins to register together.
 
 ### Public npm: exact version or `@nightly`
 
-Public npm installs need no token. Use `@nightly` explicitly or replace `nightly` with the exact
+Public npm installs need no token. Until a plugin's first stable release, the default `latest`
+tag points to `nightly`. Use `@nightly` to stay on this channel after that, or pin an exact
 version. Omit the second command unless the profile is configured for
 [Scribe](#scribe-or-the-default-local-stores).
 
