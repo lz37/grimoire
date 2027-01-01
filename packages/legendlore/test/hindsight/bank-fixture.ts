@@ -21,21 +21,51 @@ export const REVISION = '2026-06-04T10:01:02.123450+00:00'
 export const REFRESHED = '2026-06-04T10:01:03.123450+00:00'
 const REVISION_KEY = 'grimoire_legend_revision'
 
-type Source = { id: string; revision: string }
-type Fact = {
+export type TestSource = { id: string; revision: string }
+export type TestFact = {
   id: string
   text: string
-  fact_type: 'world'
-  document_id: string
-  metadata: Record<string, string>
+  fact_type: 'world' | 'experience' | 'observation'
+  document_id?: string
+  metadata?: Record<string, string>
   tags: string[]
   state: 'valid' | 'invalidated'
   updated_at: string
+  mentioned_at?: string
   edited_at?: string
+  invalidated_at?: string
+  source_memory_ids?: string[]
 }
-type Bank = { name: string; facts: Map<string, Fact>; operations: Set<string> }
+export type TestBank = { name: string; facts: Map<string, TestFact>; operations: Set<string> }
 
-function bank(name: string): Bank {
+export interface OpenConfig {
+  bankMode?: 'per-space' | 'shared'
+  apiKey?: string
+  rawlessBankGuard?: boolean
+  namespace?: string
+  writer?: string
+  sourceKey?: string
+  provisionBanks?: boolean
+}
+
+export interface HindsightFixture {
+  url: string
+  requests: Request[]
+  close: () => Promise<void>
+  open: (path: string, config?: OpenConfig) => MemoryService
+  banks: Map<string, TestBank>
+  aliases: Map<string, string>
+  controls: {
+    before?: (request: Request, response: ServerResponse) => boolean
+    loseRetain?: boolean
+    failDelete?: boolean
+  }
+  retained: Array<{ bankId: string; sourceId: string; operationId: string }>
+  deleted: string[]
+  bank: (name: string) => TestBank
+}
+
+export function bank(name: string): TestBank {
   return { name, facts: new Map(), operations: new Set() }
 }
 
@@ -65,18 +95,18 @@ export function context(overrides: Partial<LegendContext> = {}): LegendContext {
   }
 }
 
-export function receipt(result: MemoryResult): Source {
+export function receipt(result: MemoryResult): TestSource {
   assert(result.id && result.revision, 'expected a memory receipt')
   return { id: result.id, revision: result.revision }
 }
 
 function field(input: unknown, key: string): unknown {
   return input !== null && typeof input === 'object' && key in input
-    ? (input as Record<string, unknown>)[key]
+    ? Reflect.get(input, key)
     : undefined
 }
 
-export async function fixture() {
+export async function fixture(): Promise<HindsightFixture> {
   const banks = new Map([[LEGACY_BANK, bank(LEGACY_BANK)]])
   const aliases = new Map<string, string>()
   const retained: Array<{ bankId: string; sourceId: string; operationId: string }> = []
@@ -137,22 +167,30 @@ export async function fixture() {
       assert(typeof operationId === 'string' && Array.isArray(items) && items.length === 1)
       const input: unknown = items[0]
       const sourceId = field(input, 'document_id')
-      const revision = field(field(input, 'metadata'), REVISION_KEY)
+      const rawMetadata = field(input, 'metadata')
+      assert(rawMetadata !== null && typeof rawMetadata === 'object' && !Array.isArray(rawMetadata))
+      const metadata: Record<string, string> = {}
+      for (const [key, value] of Object.entries(rawMetadata)) {
+        assert(typeof value === 'string')
+        metadata[key] = value
+      }
+      const revision = field(metadata, REVISION_KEY)
       const content = field(input, 'content')
       const inputTags = field(input, 'tags')
       assert(
         typeof sourceId === 'string' && typeof revision === 'string' && typeof content === 'string',
       )
       assert(Array.isArray(inputTags) && inputTags.length === 1 && typeof inputTags[0] === 'string')
-      const fact: Fact = {
+      const fact: TestFact = {
         id: randomUUID(),
         text: content,
         fact_type: 'world',
         document_id: sourceId,
-        metadata: { [REVISION_KEY]: revision },
+        metadata,
         tags: [inputTags[0]],
         state: 'valid',
         updated_at: REVISION,
+        mentioned_at: REVISION,
       }
       entry.facts.set(fact.id, fact)
       entry.operations.add(operationId)
@@ -200,19 +238,30 @@ export async function fixture() {
     }
     if (req.method === 'GET' && route === '/documents') {
       const q = req.url.searchParams.get('q')
-      list(
-        req,
-        res,
-        scoped()
-          .filter((fact) => q === null || fact.document_id === q)
-          .map((fact) => ({
-            id: fact.document_id,
-            bank_id: bankId,
-            tags: fact.tags,
-            document_metadata: fact.metadata,
-            memory_unit_count: 1,
-          })),
-      )
+      const documents = new Map<
+        string,
+        {
+          id: string
+          bank_id: string
+          tags: string[]
+          document_metadata: Record<string, string>
+          memory_unit_count: number
+        }
+      >()
+      for (const fact of scoped()) {
+        if (fact.document_id === undefined || fact.fact_type === 'observation') continue
+        if (q !== null && fact.document_id !== q) continue
+        const doc = documents.get(fact.document_id) ?? {
+          id: fact.document_id,
+          bank_id: bankId,
+          tags: fact.tags,
+          document_metadata: fact.metadata ?? {},
+          memory_unit_count: 0,
+        }
+        if (fact.state === 'valid') doc.memory_unit_count++
+        documents.set(fact.document_id, doc)
+      }
+      list(req, res, [...documents.values()])
       return
     }
     if (req.method === 'DELETE' && route.startsWith('/documents/')) {
@@ -240,6 +289,7 @@ export async function fixture() {
       } else {
         assert(field(req.body, 'state') === 'invalidated')
         fact.state = 'invalidated'
+        fact.invalidated_at = REFRESHED
       }
       reply(res, { ...fact, type: fact.fact_type })
       return
@@ -251,19 +301,18 @@ export async function fixture() {
     reply(res, {}, 404)
   })
   resources.push(http.close)
-  const open = (
-    path: string,
-    config: {
-      bankMode?: 'per-space' | 'shared'
-      apiKey?: string
-      fallback?: boolean
-      rawlessBankGuard?: boolean
-    } = {},
-  ): MemoryService => {
-    const { bankMode = 'per-space', apiKey, fallback = false, rawlessBankGuard } = config
+  const open = (path: string, config: OpenConfig = {}): MemoryService => {
+    const {
+      bankMode = 'per-space',
+      apiKey,
+      rawlessBankGuard,
+      namespace,
+      writer,
+      sourceKey,
+      provisionBanks,
+    } = config
     const service = createMemoryService(path, {
       provider: 'hindsight',
-      fallback,
       options: {
         url: http.url,
         bank: LEGACY_BANK,
@@ -271,10 +320,25 @@ export async function fixture() {
         apiKey,
         singleTagGuard: true,
         rawlessBankGuard,
+        ...(namespace === undefined ? {} : { namespace }),
+        ...(writer === undefined ? {} : { writer }),
+        ...(sourceKey === undefined ? {} : { sourceKey }),
+        ...(provisionBanks === undefined ? {} : { provisionBanks }),
       },
     })
     resources.push(() => service.close())
     return service
   }
-  return { ...http, open, banks, aliases, controls, retained, deleted, bank }
+  return {
+    url: http.url,
+    requests: http.requests,
+    close: http.close,
+    open,
+    banks,
+    aliases,
+    controls,
+    retained,
+    deleted,
+    bank,
+  }
 }

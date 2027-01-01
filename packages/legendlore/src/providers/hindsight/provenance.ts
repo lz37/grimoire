@@ -1,4 +1,11 @@
 import { ProviderError } from '#legendlore/common/remote'
+import {
+  ORIGIN_KEY,
+  PROOF_KEY,
+  REVISION_KEY,
+  WRITER_KEY,
+  verifySourceMetadata,
+} from '#legendlore/common/source-domain'
 import { pathSegment } from '#legendlore/providers/hindsight/config'
 
 import type {
@@ -8,8 +15,9 @@ import type {
 } from '@vectorize-io/hindsight-client'
 
 import type { SourceVersion } from '#legendlore/common/remote'
+import type { SourceDomain } from '#legendlore/common/source-domain'
 
-export const REVISION_KEY = 'grimoire_legend_revision'
+export { ORIGIN_KEY, PROOF_KEY, REVISION_KEY, WRITER_KEY }
 export const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu
 
 export function exactTag(tags: unknown, tag: string): boolean {
@@ -22,16 +30,47 @@ export function sourceRevision(metadata: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined
 }
 
-export function sourceOf(row: unknown): SourceVersion | undefined {
+export function sourceOf(
+  row: unknown,
+  domain?: SourceDomain,
+  space?: string,
+): SourceVersion | undefined {
   if (row === null || typeof row !== 'object' || Array.isArray(row)) return undefined
   const id = 'document_id' in row ? row.document_id : undefined
-  const revision = sourceRevision('metadata' in row ? row.metadata : undefined)
-  if (pathSegment(id) && revision !== undefined) return { id, revision }
+  const metadata = 'metadata' in row ? row.metadata : undefined
+  if (!pathSegment(id)) return undefined
+  if (domain !== undefined) {
+    if (space === undefined) return undefined
+    const verified = verifySourceMetadata(domain, space, id, metadata)
+    if (verified === undefined) return undefined
+    return {
+      id,
+      revision: verified.revision,
+      origin: verified.origin,
+      writer: verified.writer,
+      proof: verified.proof,
+    }
+  }
+  const revision = sourceRevision(metadata)
+  if (revision !== undefined) return { id, revision }
   return undefined
 }
 
 export function sameSource(left: SourceVersion, right: SourceVersion): boolean {
   return left.id === right.id && left.revision === right.revision
+}
+
+export function sameProvenance(left: SourceVersion, right: SourceVersion): boolean {
+  if (
+    left.origin === undefined &&
+    left.writer === undefined &&
+    left.proof === undefined &&
+    right.origin === undefined &&
+    right.writer === undefined &&
+    right.proof === undefined
+  )
+    return true
+  return left.origin === right.origin && left.writer === right.writer && left.proof === right.proof
 }
 
 export function count(value: unknown): value is number {
@@ -104,6 +143,8 @@ export function rankedMemories(
   value: RecallResponse,
   tag: string,
   observations: boolean,
+  domain?: SourceDomain,
+  space?: string,
 ): Map<string, RankedMemory> {
   if (value === null || typeof value !== 'object' || Array.isArray(value))
     throw new ProviderError('contract', 'Hindsight returned an invalid object')
@@ -120,7 +161,7 @@ export function rankedMemories(
     if (memory.type === 'observation') {
       ranked.set(memory.id, memory)
     } else {
-      const source = sourceOf(entry)
+      const source = sourceOf(entry, domain, space)
       if (source !== undefined) ranked.set(memory.id, { ...memory, source })
     }
   }
@@ -131,6 +172,8 @@ export function listedMemory(
   value: ListMemoryUnitsResponse['items'][number],
   tag: string,
   observations = false,
+  domain?: SourceDomain,
+  space?: string,
 ): ListedMemory | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value))
     throw new ProviderError('contract', 'Hindsight returned an invalid object')
@@ -149,7 +192,7 @@ export function listedMemory(
     if (!Array.isArray(proof) || proof.length === 0 || !proof.every(pathSegment)) return undefined
     return { ...memory, kind: 'observation', revision: updated, time, proof }
   }
-  const source = sourceOf(value)
+  const source = sourceOf(value, domain, space)
   if (source !== undefined) return { ...memory, kind: 'fact', revision: updated, time, source }
   return undefined
 }
@@ -159,6 +202,8 @@ export function matchesRank(row: ListedMemory, rank: RankedMemory): boolean {
     row.type === rank.type &&
     row.text === rank.text &&
     (row.kind === 'observation' ||
-      (rank.source !== undefined && sameSource(row.source, rank.source)))
+      (rank.source !== undefined &&
+        sameSource(row.source, rank.source) &&
+        sameProvenance(row.source, rank.source)))
   )
 }

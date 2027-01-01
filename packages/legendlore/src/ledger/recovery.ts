@@ -26,7 +26,6 @@ export interface ReplayHost {
   write<T>(work: (db: DatabaseSync) => T): T
   remote(): RemoteMemory
   remoteScope(ctx: LegendContext): RemoteScope
-  submitRecord(ctx: LegendContext, id: string, revision: string): Promise<unknown>
 }
 
 type CleanupState = RemoteOpRow['state']
@@ -65,28 +64,15 @@ export class LegendReplay {
     const now = Date.now()
     const { db, maxAttempts, activeSends } = this.#host
     const remote = this.#host.remote()
-    const work = nextRecoveryWork(
-      db,
-      ctx.space,
-      ctx.binding,
-      now,
-      maxAttempts,
-      activeSends,
-      remote.isForgotten !== undefined,
-    )
+    const work = nextRecoveryWork(db, ctx.space, ctx.binding, now, maxAttempts, activeSends)
     if (work === undefined) return
     const { kind, id, revision } = work
 
     switch (kind) {
-      case 'retain':
-        await this.#host.submitRecord(ctx, id, revision)
-        return
-      case 'verify_record':
       case 'verify_source': {
         const receipt = this.#host.write((inner) =>
           reserveReceiptCheck(
             inner,
-            kind,
             ctx.space,
             ctx.binding,
             id,
@@ -210,7 +196,7 @@ export class LegendReplay {
       } else {
         if (reference === undefined) return retry(initial, '缺少外部记录引用', true)
         if (verify) {
-          if (!(await remote.isForgotten?.(effectScope, reference))) {
+          if (!(await remote.isForgotten(effectScope, reference))) {
             return retry('unknown', '外部遗忘结果未知')
           }
         } else {

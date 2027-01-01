@@ -19,7 +19,7 @@ import type {
 } from '#legendlore/common/remote'
 import type { LegendContext, RemoteMemory } from '#legendlore/common/types'
 
-const OPTIONS = { name: 'fixture', namespace: 'fixture-recovery', fallback: false }
+const OPTIONS = { name: 'fixture', namespace: 'fixture-recovery' }
 const directories: string[] = []
 const stores: MemoryService[] = []
 
@@ -95,8 +95,13 @@ class RecoveryRemote implements RemoteMemory {
     throw new Error('unexpected edit')
   }
 
-  async deleteRecord(): Promise<void> {
-    throw new Error('unexpected record deletion')
+  async deleteRecord(scope: RemoteScope, item: RemoteReference): Promise<void> {
+    const index = this.records.findIndex(
+      ({ id, revision }) => id === item.id && revision === item.revision,
+    )
+    if (index === -1) throw new ProviderError('not_found', 'no matching record')
+    scope.beforeWrite?.()
+    this.records.splice(index, 1)
   }
 }
 
@@ -106,8 +111,8 @@ function directory(): string {
   return path
 }
 
-function open(path: string, remote: RecoveryRemote, options = OPTIONS): MemoryService {
-  const store = compose(new FactProvider(new Ledger(path, { ...options, client: remote })))
+function open(path: string, remote: RecoveryRemote): MemoryService {
+  const store = compose(new FactProvider(new Ledger(path, { ...OPTIONS, client: remote })))
   stores.push(store)
   return store
 }
@@ -348,84 +353,140 @@ describe('LegendLore cleanup recovery', () => {
     expect(remote.statuses).toEqual([source, source])
   })
 
-  it.each(['external-only', 'dual'])(
-    'rejects unrecognized persisted %s receipt status without querying the provider',
-    async (mode) => {
-      const path = directory()
-      const remote = new RecoveryRemote()
-      const fallback = mode === 'dual'
-      const store = open(path, remote, { ...OPTIONS, fallback })
-      const ctx = context()
-      const { id, revision } = credential(
-        await store.execute(ctx, { action: 'retain', text: 'status input' }),
-      )
-      const update = fallback
-        ? 'UPDATE records SET remote_status = ? WHERE space = ? AND remote_doc_id = ?'
-        : 'UPDATE sources SET status = ? WHERE space = ? AND id = ?'
-      const db = openFixtureDatabase(path)
-      try {
-        const { changes } = db.prepare(update).run('unrecognized-status', ctx.space, id)
-        expect(Number(changes)).toBe(1)
-      } finally {
-        db.close()
-      }
-      await expect(store.status(ctx, id, revision)).rejects.toThrow()
-      expect(remote.statuses).toEqual([])
-    },
-  )
-
-  it('retires an unsent replay if a fallback edit wins during preflight', async () => {
-    let now = 4_500_000
-    vi.spyOn(Date, 'now').mockImplementation(() => now)
+  it('rejects an unrecognized persisted source receipt status without querying the provider', async () => {
     const path = directory()
-    const options = { ...OPTIONS, fallback: true }
-    const ctx = context()
     const remote = new RecoveryRemote()
-    const entered = Promise.withResolvers<void>()
-    const resume = Promise.withResolvers<void>()
-    const send = remote.retain.bind(remote)
-    const retain = vi
-      .spyOn(remote, 'retain')
-      .mockRejectedValueOnce(new ProviderError('unavailable', 'not sent'))
-      .mockImplementationOnce(async (...args) => {
-        entered.resolve()
-        await resume.promise
-        return send(...args)
-      })
-    const store = open(path, remote, options)
-    const saved = await store.execute(ctx, { action: 'retain', text: 'first version' })
-    expect(saved.status).toBe('pending_sync')
-    const old = credential(saved)
-    vi.spyOn(remote, 'recall').mockRejectedValueOnce(new ProviderError('unavailable', 'offline'))
-    now += 120_000
-    const original = (await store.execute(ctx, { action: 'recall' })).items?.[0]
-    if (!original) throw new Error('missing original')
-    await entered.promise
-    const next = credential(
-      await store.execute(ctx, {
-        action: 'memory_edit',
-        id: original.id,
-        revision: original.revision,
-        text: 'second version',
-      }),
+    const store = open(path, remote)
+    const ctx = context()
+    const { id, revision } = credential(
+      await store.execute(ctx, { action: 'retain', text: 'status input' }),
     )
-    resume.resolve()
-    await expect(retain.mock.results[1].value).rejects.toMatchObject({
-      data: { reason: 'stale_claim' },
-    })
-    store.close()
-    const reopened = open(path, remote, options)
-    now += 120_000
-    await reopened.execute(ctx, { action: 'recall' })
-    await expect(reopened.status(ctx, old.id)).rejects.toMatchObject({ code: 'gone' })
-    expect(remote.statuses).not.toContainEqual(old)
-    expect([...remote.documents.keys()]).toEqual([next.id])
-    expect((await reopened.status(ctx, next.id)).status).toBe('ready')
+    const db = openFixtureDatabase(path)
+    try {
+      db.prepare('UPDATE sources SET status = ? WHERE space = ? AND id = ?').run(
+        'unrecognized-status',
+        ctx.space,
+        id,
+      )
+    } finally {
+      db.close()
+    }
+    await expect(store.status(ctx, id, revision)).rejects.toThrow('unknown remote status')
+    expect(remote.statuses).toEqual([])
   })
 
-  it('reconciles and deletes a superseded source without resubmitting it or deleting the new one', async () => {
+  it('does not surface, submit or reconcile legacy records during external recovery', async () => {
     const path = directory()
-    const options = { ...OPTIONS, fallback: true }
+    const remote = new RecoveryRemote()
+    open(path, remote).close()
+    const ctx = context()
+    const revision = 'legacy-revision'
+    const time = '1970-01-01T00:00:00.000Z'
+    const text = 'old dual original'
+    const db = openFixtureDatabase(path)
+    try {
+      const insert = db.prepare(
+        `INSERT INTO records (id, space, binding, revision, text, time, time_ms, seq, state,
+          fallback, remote_doc_id, remote_revision, remote_status, remote_operation_id)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 1, 'active', 1, ?, ?, ?, ?)`,
+      )
+      for (const status of ['pending', 'sending']) {
+        insert.run(
+          `legacy-record-${status}`,
+          ctx.space,
+          ctx.binding,
+          revision,
+          text,
+          time,
+          `legacy-source-${status}`,
+          revision,
+          status,
+          `legacy-op-${status}`,
+        )
+      }
+    } finally {
+      db.close()
+    }
+
+    const reopened = open(path, remote)
+    expect(await reopened.execute(ctx, { action: 'recall' })).toMatchObject({
+      source: 'fixture',
+      items: [],
+    })
+    expect(
+      reopened.current(ctx.space, {
+        id: 'legacy-record-pending',
+        revision,
+        text,
+        time,
+        kind: 'record',
+        actions: [],
+      }),
+    ).toBe(false)
+    await expect(reopened.status(ctx, 'legacy-source-sending', revision)).rejects.toMatchObject({
+      code: 'gone',
+    })
+    expect(remote.documents.size).toBe(0)
+    expect(remote.statuses).toEqual([])
+
+    const migration = openFixtureDatabase(path)
+    try {
+      expect(
+        migration.prepare('SELECT text, remote_status FROM records ORDER BY id').all(),
+      ).toEqual([
+        { text, remote_status: 'pending' },
+        { text, remote_status: 'sending' },
+      ])
+    } finally {
+      migration.close()
+    }
+  })
+
+  it('fences a retain on preflight revocation and leaves no phantom receipt after restart', async () => {
+    const path = directory()
+    const remote = new RecoveryRemote()
+    const store = open(path, remote)
+    const ctx = context()
+    let writable = true
+    const guarded: LegendContext = {
+      ...ctx,
+      get canWrite() {
+        return writable
+      },
+    }
+    const entered = Promise.withResolvers<SourceVersion>()
+    const resume = Promise.withResolvers<void>()
+    const send = remote.retain.bind(remote)
+    vi.spyOn(remote, 'retain').mockImplementationOnce(async (...args) => {
+      entered.resolve(args[1])
+      await resume.promise
+      return send(...args)
+    })
+    const retaining = store.execute(guarded, { action: 'retain', text: 'never sent' })
+    try {
+      const unsent = await entered.promise
+      writable = false
+      resume.resolve()
+      await expect(retaining).rejects.toMatchObject({ code: 'target_denied' })
+      store.close()
+
+      const reopened = open(path, remote)
+      await reopened.execute(ctx, { action: 'recall' })
+      await expect(reopened.status(ctx, unsent.id)).rejects.toMatchObject({ code: 'gone' })
+      expect(remote.statuses).toEqual([])
+      expect(remote.documents.size).toBe(0)
+      const next = credential(
+        await reopened.execute(ctx, { action: 'retain', text: 'fresh input' }),
+      )
+      expect((await reopened.status(ctx, next.id)).status).toBe('ready')
+      expect([...remote.documents.keys()]).toEqual([next.id])
+    } finally {
+      resume.resolve()
+    }
+  })
+
+  it('reconciles and deletes a source with a lost acknowledgement without touching another source', async () => {
+    const path = directory()
     const ctx = context()
     const remote = new RecoveryRemote()
     const retain = vi.spyOn(remote, 'retain')
@@ -434,27 +495,18 @@ describe('LegendLore cleanup recovery', () => {
     remote.afterRetain = async () => {
       throw new ProviderError('unknown', 'lost acknowledgement')
     }
-    const store = open(path, remote, options)
+    const store = open(path, remote)
     const lost = await store.execute(ctx, { action: 'retain', text: 'original' })
     expect(lost.status).toBe('pending_verify')
     const original = credential(lost)
     const operationId = retain.mock.calls[0][3]
     remote.afterRetain = undefined
-    vi.spyOn(remote, 'recall').mockRejectedValueOnce(new ProviderError('unavailable', 'offline'))
-    const fallback = await store.execute(context({ canWrite: false }), { action: 'recall' })
-    const item = fallback.items?.[0]
-    if (!item) throw new Error('missing fallback original')
     const replacement = credential(
-      await store.execute(ctx, {
-        action: 'memory_edit',
-        id: item.id,
-        revision: item.revision,
-        text: 'corrected',
-      }),
+      await store.execute(ctx, { action: 'retain', text: 'corrected' }),
     )
     store.close()
 
-    const reopened = open(path, remote, options)
+    const reopened = open(path, remote)
     remote.receiptStatus = 'ready'
     status.mockClear()
     expect((await reopened.execute(ctx, { action: 'recall', receipt: original.id })).status).toBe(
@@ -463,8 +515,10 @@ describe('LegendLore cleanup recovery', () => {
     expect(status).toHaveBeenCalledWith(expect.anything(), original, operationId)
     remote.records = [fact(original), { ...fact(replacement), id: 'corrected' }]
     const recalled = await reopened.execute(ctx, { action: 'recall' })
-    expect(recalled.items?.map((row) => row.id)).toEqual(['corrected'])
+    expect(recalled.items?.map((row) => row.id)).toEqual(['corrected', 'external-fact'])
     expect((await reopened.execute(ctx, deleteRequest(original))).status).toBe('deleted')
+    const remaining = await reopened.execute(ctx, { action: 'recall' })
+    expect(remaining.items?.map((row) => row.id)).toEqual(['corrected'])
     expect(remote.deletes).toEqual([original])
     expect(remote.documents.get(replacement.id)).toBe(replacement.revision)
     expect(retain.mock.calls.map((call) => call[1])).toEqual([original, replacement])
@@ -474,69 +528,99 @@ describe('LegendLore cleanup recovery', () => {
     ['unavailable', 'pending_delete'],
     ['unknown', 'pending_verify'],
     ['rejected', 'partial'],
-  ] as const)(
-    'keeps a %s source deletion distinct from the local scrub across restarts',
-    async (fault, expected) => {
-      const path = directory()
-      const options = { ...OPTIONS, fallback: true }
-      const remote = new RecoveryRemote()
-      const remove = vi.spyOn(remote, 'deleteSource')
-      const ctx = context()
-      const store = open(path, remote, options)
-      const source = credential(
-        await store.execute(ctx, { action: 'retain', text: 'to be deleted' }),
-      )
-      await store.status(ctx, source.id)
-      remote.deleteError = new ProviderError(fault, 'external deletion not confirmed')
-      const request = deleteRequest(source)
-      const receipt = { action: 'recall', receipt: source.id } as const
-      expect((await store.execute(ctx, request)).status).toBe(expected)
-      expect((await store.execute(ctx, receipt)).status).toBe(expected)
-      expect(remote.documents.has(source.id)).toBe(true)
-      store.close()
-
-      const reopened = open(path, remote, options)
-      expect((await reopened.execute(context({ canWrite: false }), receipt)).status).toBe(expected)
-      remote.deleteError = undefined
-      expect((await reopened.execute(ctx, request)).status).toBe('deleted')
-      expect(remote.documents.has(source.id)).toBe(false)
-      reopened.close()
-
-      const confirmed = open(path, remote, options)
-      expect((await confirmed.execute(ctx, receipt)).status).toBe('deleted')
-      expect((await confirmed.execute(ctx, request)).status).toBe('deleted')
-      await expect(
-        confirmed.execute(ctx, deleteRequest({ ...source, revision: 'stale' })),
-      ).rejects.toMatchObject({
-        code: 'precondition_failed',
-      })
-      expect(remove).toHaveBeenCalledTimes(2)
-    },
-  )
-
-  it('keeps the submitted source available after a record-only deletion', async () => {
+  ] as const)('keeps a %s source deletion unconfirmed across restarts', async (fault, expected) => {
+    const path = directory()
     const remote = new RecoveryRemote()
-    const store = open(directory(), remote, { ...OPTIONS, fallback: true })
+    const remove = vi.spyOn(remote, 'deleteSource')
+    const status = vi.spyOn(remote, 'status')
+    const ctx = context()
+    const store = open(path, remote)
+    const source = credential(await store.execute(ctx, { action: 'retain', text: 'to be deleted' }))
+    await store.status(ctx, source.id)
+    remote.deleteError = new ProviderError(fault, 'external deletion not confirmed')
+    const request = deleteRequest(source)
+    const receipt = { action: 'recall', receipt: source.id } as const
+    expect((await store.execute(ctx, request)).status).toBe(expected)
+    expect((await store.execute(ctx, receipt)).status).toBe(expected)
+    expect(remote.documents.has(source.id)).toBe(true)
+    store.close()
+
+    const reopened = open(path, remote)
+    expect((await reopened.execute(context({ canWrite: false }), receipt)).status).toBe(expected)
+    remote.deleteError = undefined
+    expect((await reopened.execute(ctx, request)).status).toBe('deleted')
+    expect(remote.documents.has(source.id)).toBe(false)
+    reopened.close()
+
+    status.mockClear()
+    const confirmed = open(path, remote)
+    expect((await confirmed.execute(ctx, receipt)).status).toBe('deleted')
+    expect((await confirmed.execute(ctx, request)).status).toBe('deleted')
+    await expect(
+      confirmed.execute(ctx, deleteRequest({ ...source, revision: 'stale' })),
+    ).rejects.toMatchObject({
+      code: 'precondition_failed',
+    })
+    expect(remove).toHaveBeenCalledTimes(2)
+    expect(status).not.toHaveBeenCalled()
+  })
+
+  it('keeps the submitted source and siblings available after a record-only deletion', async () => {
+    const remote = new RecoveryRemote()
+    const store = open(directory(), remote)
     const ctx = context()
     const source = credential(await store.execute(ctx, { action: 'retain', text: 'original' }))
-    vi.spyOn(remote, 'recall').mockRejectedValueOnce(new ProviderError('unavailable', 'outage'))
-    const original = (await store.execute(ctx, { action: 'recall' })).items?.[0]
-    if (!original) throw new Error('missing original')
-    await store.execute(ctx, {
-      action: 'memory_delete',
-      scope: 'record',
-      id: original.id,
-      revision: original.revision,
-    })
+    const item = fact(source)
+    remote.records = [item, { ...item, id: 'sibling-fact' }]
+    await store.execute(ctx, { action: 'recall' })
+    expect(
+      await store.execute(ctx, {
+        action: 'memory_delete',
+        scope: 'record',
+        id: item.id,
+        revision: item.revision,
+      }),
+    ).toMatchObject({ status: 'deleted' })
+    expect(remote.records.map((record) => record.id)).toEqual(['sibling-fact'])
+    expect(remote.deletes).toEqual([])
     expect((await store.status(ctx, source.id)).status).toBe('ready')
     expect(remote.documents.has(source.id)).toBe(true)
+    expect((await store.execute(ctx, { action: 'recall' })).items?.map((row) => row.id)).toEqual([
+      'sibling-fact',
+    ])
     expect((await store.execute(ctx, deleteRequest(source))).status).toBe('deleted')
+    expect(remote.deletes).toEqual([source])
+    expect((await store.execute(ctx, { action: 'recall' })).items).toEqual([])
+  })
+
+  it('only verifies a lost deletion acknowledgement when the source is no longer present', async () => {
+    const path = directory()
+    const remote = new RecoveryRemote()
+    const ctx = context()
+    const store = open(path, remote)
+    const source = credential(await store.execute(ctx, { action: 'retain', text: 'source input' }))
+    await store.status(ctx, source.id, source.revision)
+    remote.afterDelete = async () => {
+      throw new ProviderError('unknown', 'delete receipt lost')
+    }
+    const request = deleteRequest(source)
+    expect(await store.execute(ctx, request)).toMatchObject({ status: 'pending_verify' })
+    expect(remote.documents.has(source.id)).toBe(false)
+    store.close()
+
+    const reopened = open(path, remote)
+    const before = remote.statuses.length
+    expect(await reopened.execute(ctx, request)).toMatchObject({ status: 'pending_verify' })
+    expect(await reopened.status(ctx, source.id, source.revision)).toMatchObject({
+      status: 'pending_verify',
+    })
+    expect(remote.statuses.slice(before)).toEqual([source])
     expect(remote.deletes).toEqual([source])
   })
 
   it('does not report a repeated source deletion as complete while the retain may still land', async () => {
     const remote = new RecoveryRemote()
-    const store = open(directory(), remote, { ...OPTIONS, fallback: true })
+    const store = open(directory(), remote)
     const ctx = context()
     const dispatched = Promise.withResolvers<SourceVersion>()
     const receipt = Promise.withResolvers<void>()
@@ -545,7 +629,7 @@ describe('LegendLore cleanup recovery', () => {
       dispatched.resolve(source)
       await receipt.promise
     }
-    const retaining = store.execute(ctx, { action: 'retain', text: 'in-flight dual input' })
+    const retaining = store.execute(ctx, { action: 'retain', text: 'in-flight external input' })
     const source = await dispatched.promise
     const request = deleteRequest(source)
     try {
@@ -556,6 +640,7 @@ describe('LegendLore cleanup recovery', () => {
       receipt.resolve()
       await retaining
     }
+    expect(await store.status(ctx, source.id)).toMatchObject({ status: 'pending_verify' })
     remote.receiptStatus = 'ready'
     expect((await store.execute(ctx, request)).status).toBe('deleted')
     expect(remote.deletes).toEqual([source])
@@ -569,8 +654,9 @@ describe('LegendLore cleanup recovery', () => {
     const ctx = context()
     const remote = new RecoveryRemote()
     const store = open(path, remote)
-    const source = credential(await store.execute(ctx, { action: 'retain', text: 'origin' }))
-    await store.status(ctx, source.id, source.revision)
+    const received = credential(await store.execute(ctx, { action: 'retain', text: 'origin' }))
+    await store.status(ctx, received.id, received.revision)
+    const source = { ...received, origin: 'origin-1', writer: 'writer-1', proof: 'source-proof' }
     const item = fact(source)
     remote.records = [item]
     expect((await store.execute(ctx, { action: 'recall' })).items?.[0]?.id).toBe(item.id)

@@ -8,9 +8,9 @@ import {
   listedMemory,
   newer,
   page,
+  sameProvenance,
   sameSource,
   sourceOf,
-  sourceRevision,
   timestamp,
 } from '#legendlore/providers/hindsight/provenance'
 
@@ -22,6 +22,7 @@ import type {
   RemoteRecord,
   SourceVersion,
 } from '#legendlore/common/remote'
+import type { SourceDomain } from '#legendlore/common/source-domain'
 import type { BankSession } from '#legendlore/providers/hindsight/bank'
 import type { ListedMemory } from '#legendlore/providers/hindsight/provenance'
 
@@ -31,7 +32,7 @@ type Grounding = Map<string, Fact>
 type ExactScope = { tags: [string]; tags_match: 'exact' }
 interface Authority {
   verify(): Promise<void>
-  hasSource(source: SourceVersion): Promise<boolean>
+  hasSource(source: SourceVersion, facts: readonly Fact[]): Promise<boolean>
 }
 
 const MAX_FACTS = 100
@@ -72,7 +73,7 @@ async function liveFacts(call: BankSession, scope: ExactScope): Promise<Groundin
   for (const item of items) {
     if (!exactTag(item?.tags, call.tag) || item.state !== 'valid') return undefined
     if (item.fact_type === 'observation') continue
-    const row = listedMemory(item, call.tag)
+    const row = listedMemory(item, call.tag, false, call.domain, call.space)
     if (row?.kind !== 'fact' || facts.has(row.id)) return undefined
     facts.set(row.id, { ...row, edited: item.edited_at != null })
   }
@@ -80,15 +81,19 @@ async function liveFacts(call: BankSession, scope: ExactScope): Promise<Groundin
 }
 
 async function currentSources(facts: Iterable<Fact>, authority: Authority): Promise<boolean> {
-  const sources = new Map<string, SourceVersion>()
-  for (const { source } of facts) {
+  const sources = new Map<string, { source: SourceVersion; rows: Fact[] }>()
+  for (const fact of facts) {
+    const { source } = fact
     const seen = sources.get(source.id)
-    if (seen !== undefined && !sameSource(seen, source)) return false
-    sources.set(source.id, source)
+    if (seen === undefined) sources.set(source.id, { source, rows: [fact] })
+    else {
+      if (!sameSource(seen.source, source) || !sameProvenance(seen.source, source)) return false
+      seen.rows.push(fact)
+    }
   }
-  for (const source of sources.values()) {
+  for (const { source, rows } of sources.values()) {
     // oxlint-disable-next-line no-await-in-loop -- Each proof uses the same request deadline; stop on the first lost source.
-    if (!(await authority.hasSource(source))) return false
+    if (!(await authority.hasSource(source, rows))) return false
   }
   return true
 }
@@ -136,6 +141,8 @@ function reflectFacts(
   response: ReflectResponse,
   facts: Grounding,
   tag: string,
+  domain?: SourceDomain,
+  space?: string,
 ): Grounding | undefined {
   const based = response.based_on
   const calls = response.trace?.tool_calls
@@ -163,12 +170,15 @@ function reflectFacts(
     for (const candidate of output.memories as unknown[]) {
       if (!object(candidate) || typeof candidate.id !== 'string') return undefined
       const fact = facts.get(candidate.id)
+      const candidateSource = sourceOf(candidate, domain, space)
       if (
         fact === undefined ||
         candidate.fact_type !== fact.type ||
         candidate.text !== fact.text ||
         !exactTag(candidate.tags, tag) ||
-        sourceRevision(candidate.metadata) !== fact.source.revision ||
+        candidateSource === undefined ||
+        !sameSource(candidateSource, fact.source) ||
+        !sameProvenance(candidateSource, fact.source) ||
         candidate.attachments != null
       )
         return undefined
@@ -177,7 +187,7 @@ function reflectFacts(
   }
   for (const row of based.memories) {
     const fact = typeof row?.id === 'string' ? seen.get(row.id) : undefined
-    const source = sourceOf(row)
+    const source = sourceOf(row, domain, space)
     if (
       fact === undefined ||
       row.type !== fact.type ||
@@ -185,6 +195,7 @@ function reflectFacts(
       !exactTag(row.tags, tag) ||
       source === undefined ||
       !sameSource(fact.source, source) ||
+      !sameProvenance(fact.source, source) ||
       row.attachments?.length
     )
       return undefined
@@ -237,7 +248,7 @@ async function reflect(
     },
   })
   if (!text(response?.text)) return []
-  const grounds = reflectFacts(response, before, call.tag)
+  const grounds = reflectFacts(response, before, call.tag, call.domain, call.space)
   if (grounds === undefined) return []
   const after = await liveFacts(call, scope)
   if (after === undefined) return []

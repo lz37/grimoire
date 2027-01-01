@@ -50,6 +50,7 @@ export async function edit(
       { reason: 'multi_source' },
     )
   }
+  ledger.assertMutationOwner(ctx, sources)
   const claim: FactClaim = {
     space: ctx.space,
     itemId: item.id,
@@ -110,7 +111,7 @@ export async function edit(
     const kind = errorKindOf(error)
     const unconfirmed = dispatched && (kind === 'unknown' || kind === undefined)
     if (dispatched) {
-      ledger.write((db) => settleFactEditDispatch(db, claim, unconfirmed ? sources : undefined))
+      ledger.write((db) => settleFactEditDispatch(db, claim, unconfirmed))
     } else {
       releaseFactClaim(ledger.db, claim.space, claim.itemId, claim.revision, claim.token)
     }
@@ -120,7 +121,7 @@ export async function edit(
         source: ledger.remoteName,
         id: item.id,
         status: 'pending_verify',
-        note: '外部编辑结果未知；旧事实与对应原文已排除出召回和回退',
+        note: '外部编辑结果未知；旧事实已排除出本机召回',
       }
     }
     if (
@@ -131,7 +132,7 @@ export async function edit(
     }
     throw translateError(error)
   }
-  ledger.write((db) => settleFactEditDispatch(db, claim, sources))
+  ledger.write((db) => settleFactEditDispatch(db, claim, true))
   await ctx.verify()
   ctx.check()
   return { source: ledger.remoteName, id: item.id, status: 'edited' }

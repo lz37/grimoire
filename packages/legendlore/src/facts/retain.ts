@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 
 import { MemoryError } from '#legendlore/common/errors'
 import { assertWrite, staleClaim } from '#legendlore/ledger/mutation'
-import { bumpGeneration, findSource, isSourceInvalid } from '#legendlore/ledger/sqlite'
+import { bumpGeneration, isSourceInvalid } from '#legendlore/ledger/sqlite'
 import { classifySubmitFailure, errorKindOf, translateError } from '#legendlore/ledger/transitions'
 
 import type { MemoryResult } from '#legendlore/common/memory'
@@ -10,23 +10,27 @@ import type { Action } from '#legendlore/common/provider'
 import type { SourceVersion } from '#legendlore/common/remote'
 import type { LegendContext } from '#legendlore/common/types'
 import type { Ledger } from '#legendlore/ledger/ledger'
+import type { SourceRow } from '#legendlore/ledger/sqlite'
 
 export async function retain(
   ledger: Ledger,
   ctx: LegendContext,
   request: Action<'retain'>,
 ): Promise<MemoryResult> {
+  return submitSource(ledger, ctx, stageSource(ledger, ctx), request.text)
+}
+
+export function stageSource(ledger: Ledger, ctx: LegendContext, queued = false): SourceRow {
   const now = Date.now()
-  const revision = randomUUID()
   const operationId = randomUUID()
   const sourceId = randomUUID()
-  // Pure external mode stores only source metadata, never the body, a
-  // recoverable body queue or a log copy.
+  const revision = ledger.issueRevision(ctx, sourceId)
+  const time = new Date(now).toISOString()
   ledger.write((db) => {
     db.prepare(
       `INSERT INTO sources (
-         id, space, revision, binding, node_id, status, operation_id, attempts, next_ms, time, time_ms
-       ) VALUES (?, ?, ?, ?, ?, 'pending', ?, 0, 0, ?, ?)`,
+         id, space, revision, binding, node_id, status, operation_id, delivery_pending, attempts, next_ms, time, time_ms
+       ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, 0, 0, ?, ?)`,
     ).run(
       sourceId,
       ctx.space,
@@ -34,66 +38,61 @@ export async function retain(
       ctx.binding,
       ctx.nodeId ?? null,
       operationId,
-      new Date(now).toISOString(),
+      Number(queued),
+      time,
       now,
     )
     bumpGeneration(db)
   })
-  return submitSource(ledger, ctx, sourceId, revision, request.text, operationId)
+  return {
+    id: sourceId,
+    space: ctx.space,
+    revision,
+    binding: ctx.binding,
+    node_id: ctx.nodeId ?? null,
+    status: 'pending',
+    operation_id: operationId,
+    delivery_pending: queued,
+    attempts: 0,
+    next_ms: 0,
+    time,
+    time_ms: now,
+  }
 }
 
-async function submitSource(
+export async function submitSource(
   ledger: Ledger,
   ctx: LegendContext,
-  sourceId: string,
-  revision: string,
+  row: SourceRow,
   text: string,
-  operationId: string,
 ): Promise<MemoryResult> {
-  const claim = ledger.write((db) => {
-    const row = findSource(db, ctx.space, sourceId)
-    if (
-      row === undefined ||
-      row.revision !== revision ||
-      row.status !== 'pending' ||
-      row.binding !== ctx.binding ||
-      row.operation_id !== operationId
-    ) {
-      return undefined
-    }
-    const attempts = row.attempts + 1
-    db.prepare(
-      `UPDATE sources SET status = 'sending', attempts = ?
-       WHERE space = ? AND id = ? AND status = 'pending'`,
-    ).run(attempts, ctx.space, sourceId)
-    return attempts
-  })
-  if (claim === undefined) {
-    throw new MemoryError('gone', 'memory source is no longer eligible for submission', {
-      reason: 'not_pending',
-    })
-  }
+  const { id: sourceId, revision, operation_id: operationId, delivery_pending: queued } = row
+  const claim = row.attempts + 1
   const source: SourceVersion = { id: sourceId, revision }
+  let dispatched = false
   const fence = (): void => {
     assertWrite(ctx)
-    const current = findSource(ledger.db, ctx.space, sourceId)
-    if (
-      current === undefined ||
-      current.revision !== revision ||
-      current.operation_id !== operationId ||
-      current.status !== 'sending' ||
-      current.binding !== ctx.binding ||
-      isSourceInvalid(ledger.db, ctx.space, sourceId)
-    ) {
-      throw staleClaim()
-    }
+    ctx.check()
+    ctx.signal.throwIfAborted()
+    ledger.assertMutationOwner(ctx, [row])
+    ledger.write((db) => {
+      if (isSourceInvalid(db, ctx.space, sourceId)) throw staleClaim()
+      const marked = db
+        .prepare(`UPDATE sources SET status = 'sending', attempts=?
+        WHERE space=? AND id=? AND binding=? AND revision=? AND operation_id=? AND status='pending' AND attempts=?`)
+        .run(claim, ctx.space, sourceId, ctx.binding, revision, operationId, row.attempts)
+      if (!marked.changes) throw staleClaim()
+    })
+    dispatched = true
   }
   const discardClaim = (): void => {
-    ledger.write((db) => {
-      db.prepare(
-        "DELETE FROM sources WHERE space = ? AND id = ? AND revision = ? AND status = 'sending'",
-      ).run(ctx.space, sourceId, revision)
-    })
+    if (!queued) {
+      ledger.write((db) => {
+        db.prepare(
+          "DELETE FROM sources WHERE space = ? AND id = ? AND revision = ? AND status = 'pending'",
+        ).run(ctx.space, sourceId, revision)
+      })
+    }
   }
   const sendKey = `source:${ctx.space}:${sourceId}`
   ledger.activeSends.add(sendKey)
@@ -115,11 +114,12 @@ async function submitSource(
       .remote()
       .retain(ledger.remoteScope(ctx, fence), source, text, operationId)
   } catch (error) {
-    if (error instanceof MemoryError) {
+    if (!dispatched && error instanceof MemoryError) {
       discardClaim()
       throw error
     }
     if (
+      !dispatched &&
       errorKindOf(error) === undefined &&
       (ctx.signal.aborted || (error instanceof Error && error.name === 'AbortError'))
     ) {
@@ -127,7 +127,36 @@ async function submitSource(
       throw new MemoryError('cancelled', 'memory retention was cancelled before dispatch')
     }
     const failure = classifySubmitFailure(error, ctx.signal.aborted)
-    if (failure.category === 'unknown') {
+    if (queued && failure.category === 'unavailable' && (dispatched || !ctx.signal.aborted)) {
+      if (dispatched) {
+        // The provider classified this request as proven unsent even after the fence.
+        ledger.write((db) => {
+          const { changes } = db
+            .prepare(`UPDATE sources SET status = 'pending', next_ms = 0, verify_attempts = 0
+            WHERE space = ? AND id = ? AND operation_id = ? AND status = 'sending' AND attempts = ?`)
+            .run(ctx.space, sourceId, operationId, claim)
+          if (!changes) {
+            db.prepare(`UPDATE remote_ops SET state = 'pending', metadata = json_set(metadata, '$.delivery', 'cancel')
+              WHERE space = ? AND kind = 'delete_source' AND target_id = ? AND target_revision = ?
+                AND json_extract(metadata, '$.operationId') = ? AND json_extract(metadata, '$.delivery') = 'purge'`).run(
+              ctx.space,
+              sourceId,
+              revision,
+              operationId,
+            )
+          }
+        })
+      }
+      return {
+        source: ledger.remoteName,
+        id: sourceId,
+        revision,
+        status: 'pending_sync',
+        note: 'The provider did not receive this attempt. Check the receipt to resume.',
+      }
+    }
+    if (queued && !dispatched && failure.category !== 'rejected') throw translateError(error)
+    if (failure.category === 'unknown' || (dispatched && failure.category === 'unavailable')) {
       try {
         ledger.write((db) => {
           db.prepare(
@@ -147,7 +176,11 @@ async function submitSource(
       }
     }
     ledger.write((db) => {
-      db.prepare('DELETE FROM sources WHERE space = ? AND id = ?').run(ctx.space, sourceId)
+      db.prepare(
+        queued
+          ? "UPDATE sources SET status = 'failed' WHERE space = ? AND id = ?"
+          : 'DELETE FROM sources WHERE space = ? AND id = ?',
+      ).run(ctx.space, sourceId)
     })
     throw translateError(error)
   } finally {
@@ -188,7 +221,11 @@ async function submitSource(
       note: '外部已受理但本地回执写入失败，结果待核实，不会重复提交',
     }
   }
-  await ctx.verify()
-  ctx.check()
+  // Once a queued write is accepted, its receipt must survive a cancellation
+  // during queue settlement. The dispatch itself was already authorized.
+  if (!queued) {
+    await ctx.verify()
+    ctx.check()
+  }
   return { source: ledger.remoteName, id: sourceId, revision, status: 'accepted' }
 }

@@ -4,6 +4,7 @@ import { forget } from '#legendlore/facts/forget'
 import { recall } from '#legendlore/facts/recall'
 import { retain } from '#legendlore/facts/retain'
 
+import type { MemoryDelivery } from '#legendlore/common/delivery'
 import type { MemoryEnhancement, MemoryResult } from '#legendlore/common/memory'
 import type { Action, MemoryProvider, ProviderRecall } from '#legendlore/common/provider'
 import type { LegendContext } from '#legendlore/common/types'
@@ -37,7 +38,11 @@ export class FactProvider implements MemoryProvider {
     return forget(this.ledger, ctx, request)
   }
 
-  delete(ctx: LegendContext, request: Action<'memory_delete'>): Promise<MemoryResult> {
-    return removeMemory(this.ledger, ctx, request)
+  delete(
+    ctx: LegendContext,
+    request: Action<'memory_delete'>,
+    delivery?: MemoryDelivery,
+  ): Promise<MemoryResult> {
+    return removeMemory(this.ledger, ctx, request, delivery)
   }
 }

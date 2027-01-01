@@ -27,6 +27,12 @@ function strictObject<Fields extends Record<string, unknown>>(
       if (typeof input === 'object' && input !== null && !Array.isArray(input)) {
         for (const key of Reflect.ownKeys(input)) {
           if (!Object.hasOwn(fields, key)) {
+            if (key === 'fallback' && section === 'memory') {
+              throw new z.ValidationError(
+                'memory.fallback was removed: back up the old ledger, preview migration, then choose direct or durable delivery',
+                { path: [section, key] },
+              )
+            }
             throw new z.ValidationError('unrecognized key', { path: [section, key] })
           }
         }
@@ -59,7 +65,14 @@ export const memoryConfig = strictObject(
     rootRecall: z.union([z.const('recall'), z.const('reflect')]).default('recall'),
     childRecall: z.union([z.const('recall'), z.const('reflect')]).default('recall'),
     mentalModels: z.boolean().default(false),
-    fallback: z.boolean().default(true),
+    machines: z.transform(
+      z.any<Record<string, string> | undefined>(),
+      (v): Record<string, string> | undefined =>
+        v === undefined ? undefined : z.dict(z.string().required())(v),
+      true,
+    ),
+    prepareSwitchOnClose: z.boolean().default(false),
+    delivery: z.union([z.const('direct'), z.const('durable')]).default('direct'),
   },
   'memory',
 ).default({})

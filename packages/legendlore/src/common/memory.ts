@@ -37,7 +37,7 @@ export type MemoryContextItem = {
 }
 
 export type MemoryResult = {
-  /** The provider ID, or 'fallback' when an eligible local copy was used. */
+  /** The configured provider that handled this request. */
   source: string
   items?: MemoryItem[]
   context?: MemoryContextItem[]
@@ -47,7 +47,7 @@ export type MemoryResult = {
   note?: string
 }
 
-/** One storage domain with one primary provider and optional original-text fallback. */
+/** One storage domain with one searchable provider. */
 export interface MemoryService {
   readonly generation: number
   /** An explicitly configured provider request deadline, if present. */

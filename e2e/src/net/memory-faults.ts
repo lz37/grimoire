@@ -79,18 +79,25 @@ export async function memoryFaults(test: Case) {
   const plan = script(test)
   plan.step('get_default_target', {}, ['default target not set'])
   for (const [query, expected] of [
-    [denied, /401|auth|permission|rejected/iu],
-    [unavailable, /"source":"fallback"/u],
+    [denied, /upstream_error|rejected/iu],
+    [unavailable, /upstream_error|memory_unavailable|unavailable/iu],
     [empty, /"source":"hindsight"/u],
   ] as const) {
     plan.step('recall', { target: 'global', query, selector: ['raw'] }, (row) => {
       assert.match(row.result, expected)
       assert(!row.result.includes(upstreamPrivate), 'upstream diagnostic leaked')
-      if (query === denied)
+      assert(!row.result.includes('"source":"local"'), 'external memory returned a local fallback')
+      assert(!row.result.includes('"source":"fallback"'), 'removed fallback source reappeared')
+      if (query === empty) {
+        assert.match(row.result, /"source":"hindsight"/u)
+        assert(!row.result.includes('"items":['), 'healthy zero hits must be an empty result')
+      } else {
+        assert.match(row.result, /upstream_error|memory_unavailable/iu)
         assert(
-          !row.result.includes('"source":"fallback"'),
-          'authentication error triggered fallback',
+          !row.result.includes('"items"'),
+          'explicit failure must not be disguised as a result',
         )
+      }
     })
   }
   plan.step('recall', { target: 'result', query: 'cannot reach provider' }, (row) => {
@@ -105,10 +112,17 @@ export async function memoryFaults(test: Case) {
       assert(!JSON.stringify(body).includes(upstreamPrivate))
     }
     const calls = correlatedResults(requests.at(-1)?.body.messages ?? [])
+    for (const call of calls.filter(({ args }) => args.query === empty)) assertSdk(rows, call)
     for (const call of calls.filter(
-      ({ args }) => args.query === unavailable || args.query === empty,
-    ))
-      assertSdk(rows, call)
+      ({ args }) => args.query === denied || args.query === unavailable,
+    )) {
+      const row = rows.find(
+        (candidate) => object(candidate.input) && candidate.input.query === call.args.query,
+      )
+      assert(row, `missing SDK row for ${String(call.args.query)}`)
+      assert.equal(row.result, call.content)
+      assert.match(row.result, /upstream_error|memory_unavailable/iu)
+    }
     const queryHits = hits.filter(
       ({ method, path: requestPath }) => method === 'POST' && requestPath === endpoint,
     )
@@ -116,7 +130,15 @@ export async function memoryFaults(test: Case) {
       queryHits.map(({ body }) => body?.query),
       [task, denied, unavailable, empty],
     )
-    assert.equal(hits.length, 8, 'unexpected upstream retry, list, write, or invalid-route request')
+    const versionHits = hits.filter(
+      ({ method, path: requestPath }) => method === 'GET' && requestPath === '/version',
+    )
+    assert.equal(versionHits.length, 4, 'each provider open checked the API version once')
+    assert.equal(
+      hits.length,
+      queryHits.length + versionHits.length,
+      'unexpected upstream retry, list, write, or invalid-route request',
+    )
     for (const hit of queryHits) {
       assert.equal(hit.body?.tags_match, 'exact')
       const tags = hit.body?.tags

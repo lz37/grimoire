@@ -252,38 +252,28 @@ try {
   store.close()
   store = createMemoryService(directory, config)
   await duringOutage(async () => {
-    const fallback = await call({ action: 'recall' })
-    assert.equal(fallback.source, 'fallback')
-    assert.deepEqual(fallback.items, [], 'obsolete originals were delivered after restart')
-    const pending = await call({
-      action: 'retain',
-      text: 'The Atlas temporary review location is Geneva.',
+    await assert.rejects(call({ action: 'recall' }), { code: 'upstream_error' })
+    await assert.rejects(call({ action: 'retain', text: 'The review location is Geneva.' }), {
+      code: 'upstream_error',
     })
-    assert.equal(pending.status, 'pending_sync')
-    assert(
-      (await call({ action: 'recall', query: 'Geneva' })).items?.some(
-        (item) => item.sourceId === pending.id,
-      ),
-    )
   })
   store.close()
   store = createMemoryService(directory, config)
-  const restored = await awaitFacts((rows) => rows.some((item) => /Geneva/iu.test(item.text)))
+  const restored = await awaitFacts((rows) => rows.some((item) => /Friday/iu.test(item.text)))
   assert(
     !restored.some(
       (item) => item.id === owner.id || item.sourceId === chinese.id || /Tuesday/iu.test(item.text),
     ),
   )
   store.close()
-  const external = { ...config, fallback: false }
-  store = createMemoryService(directory, external)
+  store = createMemoryService(directory, config)
   const strict = await call({ action: 'retain', text: 'The Aurora handbook is stored in Bergen.' })
   await settle(strict, 'ready')
   store.close()
-  store = createMemoryService(directory, external)
+  store = createMemoryService(directory, config)
   const strictResult = await call({ action: 'recall' })
   assert(strictResult.items && strictResult.items.some((item) => /Bergen/iu.test(item.text)))
-  assert(!strictResult.items.some((item) => /Geneva|Atlas/iu.test(item.text)))
+  assert(!strictResult.items.some((item) => /Geneva/iu.test(item.text)))
   service('fault', 'model')
   try {
     const interrupted = await call({ action: 'retain', text: 'The offline job belongs to Anna.' })

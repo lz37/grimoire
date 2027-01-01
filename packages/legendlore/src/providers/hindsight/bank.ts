@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { sdk } from '@vectorize-io/hindsight-client'
 
 import { ProviderError } from '#legendlore/common/remote'
+import { parseSourceDomain } from '#legendlore/common/source-domain'
 import { configureHindsight } from '#legendlore/providers/hindsight/policy'
 import { count } from '#legendlore/providers/hindsight/provenance'
 
@@ -124,6 +125,10 @@ async function waitForBank(call: HindsightSession, pending: Promise<boolean>): P
 
 export function configureBank(options: HindsightConnection, continuity?: BankContinuity): OpenBank {
   const open = configureHindsight(options)
+  const domain = parseSourceDomain(options)
+  // Standalone deployments keep their legacy implicit provisioning. A shared
+  // domain provisions only from the explicitly configured owner.
+  const mayProvision = domain === undefined || domain.provisionBanks
   const shared = { bank_id: options.bank }
   if (options.bankMode !== 'per-space') {
     return async (scope: RemoteScope): Promise<BankSession> => ({
@@ -153,6 +158,11 @@ export function configureBank(options: HindsightConnection, continuity?: BankCon
           // A process using the same ledger advanced the fence during this read.
           if (!(await owned(call, path, owner))) throw wrongOwner()
         } else if (create) {
+          if (!mayProvision)
+            throw new ProviderError(
+              'rejected',
+              'Hindsight bank is not provisioned and this client is not its configured owner',
+            )
           await provision(call, path, owner, continuity)
         } else return false
       }

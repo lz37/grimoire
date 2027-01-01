@@ -2,6 +2,12 @@ import type { MemoryContextItem, MemoryEnhancement } from '#legendlore/common/me
 
 export interface RemoteScope {
   key: string
+  /** Opaque logical space token used for authenticated source proofs (shared domain). */
+  space?: string
+  /** Trusted origin node marker for writes; empty when the caller is not node-bound. */
+  origin?: string
+  /** Writer identity that created the scope; mutations require the configured writer. */
+  writer?: string
   signal: AbortSignal
   enhancementSignal?: AbortSignal
   check: () => void
@@ -10,7 +16,19 @@ export interface RemoteScope {
   beforeWrite?: () => void
 }
 
-export type SourceVersion = { id: string; revision: string }
+export interface SourceProvenance {
+  origin: string
+  writer: string
+  proof: string
+}
+export type SourceVersion = {
+  id: string
+  revision: string
+  /** Verified shared-domain provenance; absent in standalone mode and on unverified sources. */
+  origin?: string
+  writer?: string
+  proof?: string
+}
 export interface RemoteRecord {
   id: string
   revision: string

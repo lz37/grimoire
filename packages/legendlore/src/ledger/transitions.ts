@@ -16,10 +16,6 @@ export function errorKindOf(error: unknown): ProviderError['kind'] | undefined {
   return error instanceof ProviderError ? error.kind : undefined
 }
 
-export function isAvailability(error: unknown): boolean {
-  return error instanceof ProviderError && error.kind === 'unavailable'
-}
-
 export function translateError(error: unknown): MemoryError {
   if (error instanceof MemoryError) return error
   if (error instanceof ProviderError) {

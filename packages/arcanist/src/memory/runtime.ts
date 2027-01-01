@@ -1,4 +1,4 @@
-import { MemoryError, createMemoryService } from 'legendlore'
+import { MemoryError, createMemoryService, pendingMemoryReceipts } from 'legendlore'
 
 import { CoreError } from '#arcanist/domain/errors'
 import { isRecord } from '#arcanist/domain/json'
@@ -9,6 +9,7 @@ import { memoryRequestAccess } from '#arcanist/memory/visibility'
 
 import type {
   LegendContext,
+  MemoryDelivery,
   MemoryOptions,
   MemoryRequest,
   MemoryResult,
@@ -25,6 +26,9 @@ import type { Arcanist } from '#arcanist/runtime/types'
 export interface MemoryConfig extends MemoryOptions {
   readonly enabled?: boolean
   readonly projects?: readonly ProjectBinding[]
+  readonly machines?: Readonly<Record<string, string>>
+  readonly delivery?: 'direct' | 'durable'
+  readonly prepareSwitchOnClose?: boolean
   readonly autoRecall?: boolean
   readonly rootRecall?: 'recall' | 'reflect'
   readonly childRecall?: 'recall' | 'reflect'
@@ -32,6 +36,7 @@ export interface MemoryConfig extends MemoryOptions {
 }
 
 interface MemoryHost extends BindingPorts {
+  readonly delivery?: MemoryDelivery
   readonly access: Pick<AgentAccessStore, 'get'>
   readonly arcanist: () => Pick<Arcanist, 'checkMemory' | 'memoryTargets'>
   isRoot(agentId: string): boolean
@@ -125,13 +130,25 @@ export class MemoryRuntime implements MemoryPort {
   constructor(host: MemoryHost, directory: string, config: MemoryConfig) {
     this.#host = host
     this.#directory = directory
-    const { provider, options, fallback } = config
-    this.#options = { provider, options, fallback }
+    if ('fallback' in config) {
+      throw new CoreError(
+        'scope_invalid',
+        'Remove memory.fallback and preview migration of the old ledger before upgrading.',
+      )
+    }
+    if ((config.delivery === 'durable') !== !!host.delivery) {
+      throw new CoreError(
+        'scope_invalid',
+        'Durable memory delivery requires a matching host queue.',
+      )
+    }
+    const { provider, options } = config
+    this.#options = { provider, options }
     this.#autoRecall = config.autoRecall !== false
     this.#rootReflect = config.rootRecall === 'reflect'
     this.#childReflect = config.childRecall === 'reflect'
     this.#mentalModels = config.mentalModels === true
-    this.#bindings = new ProjectBindings(host, directory, config.projects ?? [])
+    this.#bindings = new ProjectBindings(host, directory, config.projects ?? [], config.machines)
   }
 
   claim(agentId: string): void {
@@ -252,7 +269,11 @@ export class MemoryRuntime implements MemoryPort {
       }
       check()
     }
-    const store = (this.#store ??= createMemoryService(this.#directory, this.#options))
+    const store = (this.#store ??= createMemoryService(
+      this.#directory,
+      this.#options,
+      this.#host.delivery,
+    ))
     const ctx: LegendContext = {
       ...identity,
       signal,
@@ -362,7 +383,11 @@ export class MemoryRuntime implements MemoryPort {
     let timeoutMs = 900
     if (plan.enhance !== undefined) {
       try {
-        const store = (this.#store ??= createMemoryService(this.#directory, this.#options))
+        const store = (this.#store ??= createMemoryService(
+          this.#directory,
+          this.#options,
+          this.#host.delivery,
+        ))
         const configured = store.requestTimeoutMs
         if (typeof configured === 'number' && Number.isSafeInteger(configured) && configured > 0) {
           timeoutMs = Math.min(configured, 2_147_483_647)
@@ -466,6 +491,10 @@ export class MemoryRuntime implements MemoryPort {
       if (parent.aborted) plan.retry()
       else if (this.#sessions.get(agentId) === context) plan.admit()
     }
+  }
+
+  deliveryDrained(): boolean {
+    return pendingMemoryReceipts(this.#directory).length === 0
   }
 
   async close(): Promise<void> {

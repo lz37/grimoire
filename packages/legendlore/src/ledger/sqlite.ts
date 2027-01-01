@@ -13,22 +13,12 @@ export type SqlRow = Record<string, SQLOutputValue>
 
 export interface RecordRow {
   id: string
-  space: string
-  binding: string
   revision: string
   text: string
   time: string
   time_ms: number
   seq: number
   node_id: string | null
-  state: string
-  fallback: number
-  remote_doc_id: string | null
-  remote_revision: string | null
-  remote_status: LegendRemoteStatus
-  remote_operation_id: string | null
-  remote_attempts: number
-  remote_next_ms: number
 }
 
 export interface SourceRow {
@@ -39,6 +29,7 @@ export interface SourceRow {
   node_id: string | null
   status: LegendRemoteStatus
   operation_id: string
+  delivery_pending: boolean
   attempts: number
   next_ms: number
   time: string
@@ -56,6 +47,8 @@ export interface RemoteItemRow {
 
 export interface RemoteOpMetadata {
   operationId?: string
+  /** Queue removal must precede a deletion receipt or provider cleanup. */
+  delivery?: 'cancel' | 'purge'
   ref?: {
     id: string
     revision: string
@@ -78,20 +71,15 @@ export interface RemoteOpRow {
   claim_token: string | null
 }
 
-type ReceiptKind = 'verify_record' | 'verify_source'
-
 interface RecoveryWork {
-  kind: 'retain' | ReceiptKind | RemoteOpRow['kind']
+  kind: 'verify_source' | RemoteOpRow['kind']
   id: string
   revision: string
 }
 
 interface ReceiptCheck {
-  kind: ReceiptKind
   space: string
   binding: string
-  id: string
-  revision: string
   source: SourceVersion
   operationId: string
   attempt: number
@@ -111,6 +99,7 @@ export interface RememberedRemoteItem {
   text: string
 }
 
+// Keep the version-one records layout readable by the offline legacy migration.
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -146,6 +135,7 @@ CREATE TABLE IF NOT EXISTS sources (
   node_id TEXT,
   status TEXT NOT NULL,
   operation_id TEXT NOT NULL,
+  delivery_pending INTEGER NOT NULL DEFAULT 0 CHECK (delivery_pending IN (0, 1)),
   attempts INTEGER NOT NULL DEFAULT 0,
   next_ms INTEGER NOT NULL DEFAULT 0,
   verify_attempts INTEGER NOT NULL DEFAULT 0,
@@ -230,22 +220,12 @@ function remoteStatus(row: SqlRow, key: string): LegendRemoteStatus {
 function decodeRecord(row: SqlRow): RecordRow {
   return {
     id: asString(row, 'id'),
-    space: asString(row, 'space'),
-    binding: asString(row, 'binding'),
     revision: asString(row, 'revision'),
     text: asString(row, 'text'),
     time: asString(row, 'time'),
     time_ms: asNumber(row, 'time_ms'),
     seq: asNumber(row, 'seq'),
     node_id: asOptionalString(row, 'node_id'),
-    state: asString(row, 'state'),
-    fallback: asNumber(row, 'fallback'),
-    remote_doc_id: asOptionalString(row, 'remote_doc_id'),
-    remote_revision: asOptionalString(row, 'remote_revision'),
-    remote_status: remoteStatus(row, 'remote_status'),
-    remote_operation_id: asOptionalString(row, 'remote_operation_id'),
-    remote_attempts: asNumber(row, 'remote_attempts'),
-    remote_next_ms: asNumber(row, 'remote_next_ms'),
   }
 }
 
@@ -258,6 +238,7 @@ function decodeSource(row: SqlRow): SourceRow {
     node_id: asOptionalString(row, 'node_id'),
     status: remoteStatus(row, 'status'),
     operation_id: asString(row, 'operation_id'),
+    delivery_pending: asNumber(row, 'delivery_pending') === 1,
     attempts: asNumber(row, 'attempts'),
     next_ms: asNumber(row, 'next_ms'),
     time: asString(row, 'time'),
@@ -322,7 +303,11 @@ function sourceList(value: unknown): SourceVersion[] {
     if (typeof entry !== 'object' || entry === null) continue
     if (!('id' in entry) || typeof entry.id !== 'string') continue
     if (!('revision' in entry) || typeof entry.revision !== 'string') continue
-    sources.push({ id: entry.id, revision: entry.revision })
+    const source: SourceVersion = { id: entry.id, revision: entry.revision }
+    if ('origin' in entry && typeof entry.origin === 'string') source.origin = entry.origin
+    if ('writer' in entry && typeof entry.writer === 'string') source.writer = entry.writer
+    if ('proof' in entry && typeof entry.proof === 'string') source.proof = entry.proof
+    sources.push(source)
   }
   return sources
 }
@@ -342,6 +327,9 @@ export function decodeRemoteOpMetadata(raw: string): RemoteOpMetadata {
     const metadata: RemoteOpMetadata = {}
     if ('operationId' in parsed && typeof parsed.operationId === 'string') {
       metadata.operationId = parsed.operationId
+    }
+    if ('delivery' in parsed && (parsed.delivery === 'cancel' || parsed.delivery === 'purge')) {
+      metadata.delivery = parsed.delivery
     }
     if ('ref' in parsed && typeof parsed.ref === 'object' && parsed.ref !== null) {
       const ref = parsed.ref
@@ -388,6 +376,15 @@ export function openLegendDatabase(path: string): { db: DatabaseSync; salt: stri
     let salt = ''
     writeTransaction(db, (inner) => {
       inner.exec(SCHEMA)
+      if (
+        !inner
+          .prepare('PRAGMA table_info(sources)')
+          .all()
+          .some((column) => column.name === 'delivery_pending')
+      ) {
+        inner.exec(`ALTER TABLE sources ADD COLUMN delivery_pending INTEGER NOT NULL DEFAULT 0
+          CHECK (delivery_pending IN (0, 1))`)
+      }
       inner.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1')")
       inner.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('generation', '0')")
       inner.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('seq', '0')")
@@ -442,45 +439,17 @@ export function writeTransaction<T>(db: DatabaseSync, work: (db: DatabaseSync) =
   }
 }
 
-export function ownsOriginal(db: DatabaseSync, space: string, id: string): boolean {
-  return (
-    db
-      .prepare('SELECT 1 FROM records WHERE space = ? AND (id = ? OR remote_doc_id = ?) LIMIT 1')
-      .get(space, id, id) !== undefined
-  )
-}
-
-// A dispatched edit may already have landed. Keep the original intact until the
-// outcome is known, but never serve or modify it through a concurrent handle.
-const NO_EDIT_IN_FLIGHT = `NOT EXISTS (
-  SELECT 1 FROM fact_edit_dispatches d WHERE d.space = r.space
-    AND d.source_id = r.remote_doc_id AND d.source_revision = r.remote_revision
-)`
-
-export function findRecord(db: DatabaseSync, space: string, id: string): RecordRow | undefined {
-  const row = db
-    .prepare(
-      `SELECT r.*, ${NO_EDIT_IN_FLIGHT} AS available FROM records r WHERE space = ? AND id = ?`,
-    )
-    .get(space, id)
-  if (row === undefined) return undefined
-  if (!row.available) row.fallback = 0
-  return decodeRecord(row)
-}
-
-export function findRecordByRemoteDoc(
+export function findRecord(
   db: DatabaseSync,
   space: string,
-  sourceId: string,
-  activeOnly: boolean,
-): RecordRow | undefined {
+  id: string,
+): { revision: string; state: string } | undefined {
   const row = db
-    .prepare(
-      `SELECT * FROM records WHERE space = ? AND remote_doc_id = ?
-       ${activeOnly ? "AND state = 'active'" : ''} ORDER BY seq DESC LIMIT 1`,
-    )
-    .get(space, sourceId)
-  return row === undefined ? undefined : decodeRecord(row)
+    .prepare('SELECT revision, state FROM records WHERE space = ? AND id = ?')
+    .get(space, id)
+  return row === undefined
+    ? undefined
+    : { revision: asString(row, 'revision'), state: asString(row, 'state') }
 }
 
 export function findSource(db: DatabaseSync, space: string, id: string): SourceRow | undefined {
@@ -529,52 +498,8 @@ export function isItemInvalid(
   return invalid !== undefined || sources.some((source) => isSourceInvalid(db, space, source.id))
 }
 
-/**
- * Block every known observation that cites a mutated fact's source, even when
- * it cites nothing but that source document. Its old revision is quarantined so
- * a stale provider answer cannot restore it; a recomputed observation with a
- * new revision is accepted normally.
- */
-export function invalidateObservationsForSources(
-  db: DatabaseSync,
-  space: string,
-  sources: readonly SourceVersion[],
-): void {
-  if (sources.length === 0) return
-  const affected = new Set(sources.map((source) => source.id))
-  const rows = db
-    .prepare("SELECT * FROM remote_items WHERE space = ? AND kind = 'observation'")
-    .all(space)
-    .map(decodeRemoteItem)
-  const invalidate = db.prepare(
-    'INSERT OR IGNORE INTO invalid_versions (space, item_id, revision) VALUES (?, ?, ?)',
-  )
-  const remove = db.prepare('DELETE FROM remote_items WHERE space = ? AND id = ? AND revision = ?')
-  for (const row of rows) {
-    const cited = decodeSources(row.sources)
-    if (!cited.some((source) => affected.has(source.id))) continue
-    invalidate.run(space, row.id, row.revision)
-    remove.run(space, row.id, row.revision)
-  }
-}
-
-export function excludeSourceFallback(
-  db: DatabaseSync,
-  space: string,
-  sources: readonly SourceVersion[],
-): void {
-  const statement = db.prepare(
-    `UPDATE records SET fallback = 0
-     WHERE space = ? AND remote_doc_id = ? AND remote_revision = ? AND state = 'active'`,
-  )
-  for (const source of sources) statement.run(space, source.id, source.revision)
-}
-
-const ELIGIBLE_ORIGINALS = `SELECT * FROM records r
-  WHERE r.space = ? AND r.state = 'active' AND r.fallback = 1
-    AND (r.remote_doc_id IS NULL OR (${NO_EDIT_IN_FLIGHT} AND NOT EXISTS (
-      SELECT 1 FROM invalid_sources i WHERE i.space = r.space AND i.source_id = r.remote_doc_id
-    )))`
+const ACTIVE_LOCAL_RECORDS = `SELECT id, revision, text, time, time_ms, seq, node_id
+  FROM records WHERE space = ? AND state = 'active'`
 
 export function selectRecentLocalRecords(
   db: DatabaseSync,
@@ -582,24 +507,13 @@ export function selectRecentLocalRecords(
   limit: number,
 ): RecordRow[] {
   return db
-    .prepare(`${ELIGIBLE_ORIGINALS} ORDER BY r.time_ms DESC, r.seq DESC, r.id ASC LIMIT ?`)
+    .prepare(`${ACTIVE_LOCAL_RECORDS} ORDER BY time_ms DESC, seq DESC, id ASC LIMIT ?`)
     .all(space, limit)
     .map(decodeRecord)
 }
 
 export function selectLocalRecords(db: DatabaseSync, space: string): RecordRow[] {
-  return db.prepare(ELIGIBLE_ORIGINALS).all(space).map(decodeRecord)
-}
-
-export function countPendingRecords(db: DatabaseSync, space: string): number {
-  const row = db
-    .prepare(
-      `SELECT COUNT(*) AS count FROM records
-       WHERE space = ? AND state = 'active'
-         AND remote_status IN ('pending', 'sending', 'unknown')`,
-    )
-    .get(space)
-  return row === undefined ? 0 : asNumber(row, 'count')
+  return db.prepare(ACTIVE_LOCAL_RECORDS).all(space).map(decodeRecord)
 }
 
 export function rememberRemoteItems(
@@ -646,109 +560,52 @@ export function nextRecoveryWork(
   now: number,
   maxAttempts: number,
   activeSends: ReadonlySet<string>,
-  canVerifyForget: boolean,
 ): RecoveryWork | undefined {
   // A retry takes its place at the time it becomes due, not at its original age.
   const rows = db
     .prepare(
       `SELECT kind, id, revision FROM (
-       SELECT CASE remote_status WHEN 'pending' THEN 'retain' ELSE 'verify_record' END AS kind,
-         id, revision, time_ms AS created_ms, remote_next_ms AS next_ms
-       FROM records
-       WHERE space = $space AND binding = $binding AND state = 'active'
-         AND remote_doc_id IS NOT NULL AND remote_operation_id IS NOT NULL AND remote_next_ms <= $now
-         AND ((remote_status = 'pending' AND fallback = 1 AND remote_attempts < $maxAttempts
-               AND NOT EXISTS (SELECT 1 FROM invalid_sources i
-                 WHERE i.space = records.space AND i.source_id = records.remote_doc_id))
-           OR (remote_status IN ${UNSETTLED_RECEIPT_STATES} AND verify_attempts < $maxAttempts))
-       UNION ALL
-       SELECT 'verify_source', id, revision, time_ms, next_ms FROM sources
+       SELECT 'verify_source' AS kind, id, revision, time_ms AS created_ms, next_ms FROM sources
        WHERE space = $space AND binding = $binding AND next_ms <= $now
          AND status IN ${UNSETTLED_RECEIPT_STATES} AND verify_attempts < $maxAttempts
        UNION ALL
        SELECT kind, target_id, target_revision, created_ms, next_ms FROM remote_ops
        WHERE space = $space AND binding = $binding AND next_ms <= $now
          AND claim_until_ms <= $now AND attempts < $maxAttempts
-         AND (state = 'pending' OR (state IN ('verify', 'unknown')
-           AND (kind = 'delete_source' OR $canVerifyForget)))
+         AND state IN ('pending', 'verify', 'unknown')
+         AND json_extract(metadata, '$.delivery') IS NULL
      ) ORDER BY COALESCE(NULLIF(next_ms, 0), created_ms), created_ms, kind, id`,
     )
-    .iterate({
-      $space: space,
-      $binding: binding,
-      $now: now,
-      $maxAttempts: maxAttempts,
-      $canVerifyForget: Number(canVerifyForget),
-    })
+    .iterate({ $space: space, $binding: binding, $now: now, $maxAttempts: maxAttempts })
   for (const row of rows) {
     const kind = asString(row, 'kind')
-    if (
-      kind !== 'retain' &&
-      kind !== 'verify_record' &&
-      kind !== 'verify_source' &&
-      !isRemoteOpKind(kind)
-    ) {
+    if (kind !== 'verify_source' && !isRemoteOpKind(kind)) {
       throw new Error('legend store: unknown recovery operation')
     }
     const id = asString(row, 'id')
-    if (kind === 'verify_record' && activeSends.has(`record:${space}:${id}`)) continue
     if (kind === 'verify_source' && activeSends.has(`source:${space}:${id}`)) continue
     return { kind, id, revision: asString(row, 'revision') }
   }
   return undefined
 }
 
-export function setRecordRemoteStatus(
-  db: DatabaseSync,
-  space: string,
-  id: string,
-  revision: string,
-  status: LegendRemoteStatus,
-): boolean {
-  const result = db
-    .prepare('UPDATE records SET remote_status = ? WHERE space = ? AND id = ? AND revision = ?')
-    .run(status, space, id, revision)
-  return Number(result.changes) > 0
-}
-
 export function setSourceStatus(
   db: DatabaseSync,
   space: string,
-  id: string,
+  source: SourceVersion,
   status: LegendRemoteStatus,
 ): boolean {
   const result = db
-    .prepare('UPDATE sources SET status = ? WHERE space = ? AND id = ?')
-    .run(status, space, id)
+    .prepare(
+      'UPDATE sources SET status = ? WHERE space = ? AND id = ? AND revision = ? AND status != ?',
+    )
+    .run(status, space, source.id, source.revision, status)
   return Number(result.changes) > 0
 }
-
-const RECEIPT_COLUMNS = {
-  verify_record: {
-    table: 'records',
-    eligible: `state = 'active' AND remote_status IN ${UNSETTLED_RECEIPT_STATES}
-      AND remote_doc_id IS NOT NULL AND remote_operation_id IS NOT NULL`,
-    sourceId: 'remote_doc_id',
-    sourceRevision: 'COALESCE(remote_revision, revision)',
-    operation: 'remote_operation_id',
-    status: 'remote_status',
-    nextMs: 'remote_next_ms',
-  },
-  verify_source: {
-    table: 'sources',
-    eligible: `status IN ${UNSETTLED_RECEIPT_STATES}`,
-    sourceId: 'id',
-    sourceRevision: 'revision',
-    operation: 'operation_id',
-    status: 'status',
-    nextMs: 'next_ms',
-  },
-} as const
 
 /** Reserve the next receipt check before I/O without advancing submission attempts. */
 export function reserveReceiptCheck(
   db: DatabaseSync,
-  kind: ReceiptKind,
   space: string,
   binding: string,
   id: string,
@@ -757,30 +614,27 @@ export function reserveReceiptCheck(
   maxAttempts: number,
   backoffMs: (attempt: number) => number,
 ): ReceiptCheck | undefined {
-  const columns = RECEIPT_COLUMNS[kind]
   const row = db
     .prepare(
-      `SELECT ${columns.sourceId} AS source_id, ${columns.sourceRevision} AS source_revision,
-       ${columns.operation} AS operation_id, verify_attempts
-     FROM ${columns.table} WHERE space = ? AND binding = ? AND id = ? AND revision = ?
-       AND ${columns.eligible} AND ${columns.nextMs} <= ? AND verify_attempts < ?`,
+      `SELECT operation_id, verify_attempts FROM sources
+       WHERE space = ? AND binding = ? AND id = ? AND revision = ?
+         AND status IN ${UNSETTLED_RECEIPT_STATES} AND next_ms <= ? AND verify_attempts < ?`,
     )
     .get(space, binding, id, revision, now, maxAttempts)
   if (row === undefined) return undefined
   const attempt = asNumber(row, 'verify_attempts') + 1
-  db.prepare(
-    `UPDATE ${columns.table} SET verify_attempts = ?, ${columns.nextMs} = ?
-     WHERE space = ? AND id = ?`,
-  ).run(attempt, now + backoffMs(attempt), space, id)
+  db.prepare('UPDATE sources SET verify_attempts = ?, next_ms = ? WHERE space = ? AND id = ?').run(
+    attempt,
+    now + backoffMs(attempt),
+    space,
+    id,
+  )
   return {
-    kind,
     space,
     binding,
-    id,
-    revision,
-    attempt,
-    source: { id: asString(row, 'source_id'), revision: asString(row, 'source_revision') },
+    source: { id, revision },
     operationId: asString(row, 'operation_id'),
+    attempt,
   }
 }
 
@@ -789,19 +643,18 @@ export function settleReceiptCheck(
   check: ReceiptCheck,
   status: LegendRemoteStatus,
 ): boolean {
-  const columns = RECEIPT_COLUMNS[check.kind]
   const result = db
     .prepare(
-      `UPDATE ${columns.table} SET ${columns.status} = ?
-     WHERE space = ? AND binding = ? AND id = ? AND revision = ? AND verify_attempts = ?
-       AND ${columns.eligible} AND ${columns.operation} = ? AND ${columns.status} != ?`,
+      `UPDATE sources SET status = ?
+       WHERE space = ? AND binding = ? AND id = ? AND revision = ? AND verify_attempts = ?
+         AND status IN ${UNSETTLED_RECEIPT_STATES} AND operation_id = ? AND status != ?`,
     )
     .run(
       status,
       check.space,
       check.binding,
-      check.id,
-      check.revision,
+      check.source.id,
+      check.source.revision,
       check.attempt,
       check.operationId,
       status,
@@ -860,7 +713,9 @@ export function claimRemoteOp(
   maxAttempts: number,
   explicit = false,
 ): RemoteOpClaim | undefined {
-  if (op.state === 'deleted') return undefined
+  if (op.state === 'deleted' || decodeRemoteOpMetadata(op.metadata).delivery !== undefined) {
+    return undefined
+  }
   if (!explicit && (op.state === 'failed' || op.attempts >= maxAttempts || op.next_ms > now)) {
     return undefined
   }
@@ -933,7 +788,7 @@ export function settleRemoteOp(
     claim.claim_token,
   ]
   // Keep a terminal receipt for source deletion, not the submission metadata.
-  // Both explicit retries and status reads must distinguish this from a scrubbed original.
+  // Explicit retries and status reads can answer without another provider call.
   if (retry === null && claim.kind === 'delete_source') {
     const result = db
       .prepare(
@@ -942,6 +797,12 @@ export function settleRemoteOp(
       )
       .run(...key)
     return Number(result.changes) > 0
+  }
+  if (retry === null && claim.kind === 'forget_record') {
+    db.prepare(`INSERT OR REPLACE INTO fact_receipts (space,item_id,revision,status)
+      SELECT space,target_id,target_revision,'forgotten' FROM remote_ops WHERE ${CLAIM_MATCH}`).run(
+      ...key,
+    )
   }
   const result =
     retry === null

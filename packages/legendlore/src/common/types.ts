@@ -39,7 +39,7 @@ export type LegendContext = {
 }
 
 /** The store deployment mode. */
-export type LegendMode = 'local' | 'dual' | 'external'
+export type LegendMode = 'local' | 'external'
 
 /** Durable submission state of one local record or external source. */
 export const REMOTE_STATUSES = [
@@ -62,7 +62,7 @@ export interface MutationOutcome {
   readonly kind: string
 }
 
-/** Remote operations only. The store decides when to use local originals. */
+/** Remote operations only. */
 export interface RemoteMemory {
   recall(
     scope: RemoteScope,

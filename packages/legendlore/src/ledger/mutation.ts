@@ -3,11 +3,10 @@ import {
   dropObservationProofs,
   invalidateObservationsForFact,
 } from '#legendlore/ledger/fact-claims'
-import { bumpGeneration, excludeSourceFallback, saveRemoteOp } from '#legendlore/ledger/sqlite'
+import { bumpGeneration, saveRemoteOp } from '#legendlore/ledger/sqlite'
 
 import type { DatabaseSync } from 'node:sqlite'
 
-import type { SourceVersion } from '#legendlore/common/remote'
 import type { LegendContext } from '#legendlore/common/types'
 import type { Ledger } from '#legendlore/ledger/ledger'
 import type { RemoteItemRow, RemoteOpMetadata, RemoteOpRow } from '#legendlore/ledger/sqlite'
@@ -32,12 +31,7 @@ export function requireText(text: string, label: string): void {
   }
 }
 
-export function suppressRemoteItem(
-  db: DatabaseSync,
-  space: string,
-  item: RemoteItemRow,
-  sources: readonly SourceVersion[],
-): void {
+export function suppressRemoteItem(db: DatabaseSync, space: string, item: RemoteItemRow): void {
   db.prepare('DELETE FROM remote_items WHERE space = ? AND id = ? AND revision = ?').run(
     space,
     item.id,
@@ -52,7 +46,6 @@ export function suppressRemoteItem(
   ).run(space, item.id, item.revision)
   if (item.kind === 'fact') {
     invalidateObservationsForFact(db, space, item.id)
-    excludeSourceFallback(db, space, sources)
   } else {
     dropObservationProofs(db, space, item.id)
   }

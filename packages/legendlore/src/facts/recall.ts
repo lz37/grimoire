@@ -1,8 +1,11 @@
+import {
+  originMarker,
+  saveSourceProvenance,
+  verifySourceVersion,
+} from '#legendlore/common/source-domain'
 import { saveObservationProof } from '#legendlore/ledger/fact-claims'
 import {
   bumpGeneration,
-  countPendingRecords,
-  findRecordByRemoteDoc,
   findSource,
   isItemInvalid,
   rememberRemoteItems,
@@ -24,7 +27,13 @@ function recordSources(record: RemoteReference): SourceVersion[] {
   const sources: SourceVersion[] = []
   for (const source of record.sources) {
     if (typeof source.id === 'string' && typeof source.revision === 'string') {
-      sources.push({ id: source.id, revision: source.revision })
+      sources.push({
+        id: source.id,
+        revision: source.revision,
+        ...(typeof source.origin === 'string' ? { origin: source.origin } : {}),
+        ...(typeof source.writer === 'string' ? { writer: source.writer } : {}),
+        ...(typeof source.proof === 'string' ? { proof: source.proof } : {}),
+      })
     }
   }
   return sources
@@ -55,16 +64,21 @@ export async function recall(
     enhance === undefined || remote.recallWithContext === undefined
       ? { records: await remote.recall(scope, query, limit, accept) }
       : await remote.recallWithContext(scope, { query, limit, enhance, accept })
+  if (ledger.archive && recalled.records.length < limit) {
+    await ctx.verify()
+    ctx.check()
+    const archived = await ledger.archive.recall(ctx, query, limit - recalled.records.length)
+    for (const record of archived) {
+      if (record.kind === 'fact' && ledger.archive.allows(ctx.space, record))
+        recalled.records.push(record)
+    }
+  }
   await ctx.verify()
   ctx.check()
   ctx.signal.throwIfAborted()
   const items = acceptRemoteRecall(ledger, ctx, recalled.records, query, limit)
   const result: ProviderRecall = { source: ledger.remoteName, items }
   if (recalled.context !== undefined) result.grounding = recalled.context
-  if (ledger.mode === 'dual') {
-    const pending = countPendingRecords(ledger.db, ctx.space)
-    if (pending > 0) result.note = `${pending} 条本机记录待同步`
-  }
   return result
 }
 
@@ -85,7 +99,15 @@ function acceptRemoteRecall(
   for (const record of records) {
     if (record.kind !== 'fact' && record.kind !== 'observation') continue
     if (seen.has(record.id)) continue
-    if (!remoteRecordEligible(ledger, ctx.space, record)) continue
+    if (
+      !remoteRecordEligible(ledger, ctx.space, record) &&
+      !(
+        record.kind === 'fact' &&
+        ledger.archive?.allows(ctx.space, record) &&
+        !isItemInvalid(ledger.db, ctx.space, record.id, record.revision, record.sources)
+      )
+    )
+      continue
     const sources = recordSources(record)
     seen.add(record.id)
     accepted.push({
@@ -132,19 +154,23 @@ function acceptRemoteRecall(
             ? ['memory_edit', 'forget']
             : ['memory_edit', 'forget', 'memory_delete'],
     }
+    if (!ledger.canMutate(ctx, sources)) item.actions = []
     if (single !== undefined) {
       item.sourceId = single.id
       item.sourceRevision = single.revision
     }
     if (ctx.nodeId !== undefined && sources.length > 0) {
-      for (const source of sources) {
-        const record = findRecordByRemoteDoc(ledger.db, ctx.space, source.id, false)
-        const sourceRow =
-          record === undefined ? findSource(ledger.db, ctx.space, source.id) : undefined
-        const nodeId = record?.node_id ?? sourceRow?.node_id ?? null
-        if (nodeId !== null && nodeId !== ctx.nodeId) {
-          item.differentEnvironment = true
-          break
+      if (ledger.domain !== undefined) {
+        const own = originMarker(ledger.domain, ctx.nodeId)
+        if (sources.some((source) => source.origin !== own)) item.differentEnvironment = true
+      } else {
+        for (const source of sources) {
+          const sourceRow = findSource(ledger.db, ctx.space, source.id)
+          const nodeId = sourceRow?.node_id ?? null
+          if (nodeId !== null && nodeId !== ctx.nodeId) {
+            item.differentEnvironment = true
+            break
+          }
         }
       }
     }
@@ -172,6 +198,12 @@ export function remoteRecordEligible(
   ) {
     return false
   }
+  const domain = ledger.domain
+  if (domain !== undefined) {
+    // Shared domain: admission rests on authenticated provenance verified against
+    // the current remote source; local rows are only optional cache/suppression.
+    return record.sources.every((source) => verifySourceVersion(domain, space, source))
+  }
   return remoteSourcesAllowed(ledger, space, record.sources)
 }
 
@@ -187,19 +219,6 @@ function remoteSourcesAllowed(
   sources: readonly SourceVersion[],
 ): boolean {
   for (const source of sources) {
-    const record = findRecordByRemoteDoc(ledger.db, space, source.id, false)
-    if (record !== undefined) {
-      if (record.remote_revision !== source.revision) return false
-      if (record.state === 'forgotten') return false
-      if (
-        record.remote_status === 'pending' ||
-        record.remote_status === 'local' ||
-        record.remote_status === 'failed'
-      ) {
-        return false
-      }
-      continue
-    }
     const row = findSource(ledger.db, space, source.id)
     if (row === undefined) return false
     if (row.revision !== source.revision) return false
@@ -222,6 +241,7 @@ function rememberResults(
   ledger.write((db) => {
     const changed = rememberRemoteItems(db, space, items)
     for (const item of items) {
+      for (const source of item.sources) saveSourceProvenance(db, space, source)
       if (item.row.kind === 'observation') {
         saveObservationProof(db, space, item.row.id, item.row.revision, item.proof)
       }

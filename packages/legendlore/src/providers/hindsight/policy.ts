@@ -1,11 +1,13 @@
 import { createClient, sdk } from '@vectorize-io/hindsight-client'
 
 import { ProviderError } from '#legendlore/common/remote'
+import { parseSourceDomain } from '#legendlore/common/source-domain'
 import { pathSegment } from '#legendlore/providers/hindsight/config'
 
 import type { Client } from '@vectorize-io/hindsight-client'
 
 import type { RemoteScope } from '#legendlore/common/remote'
+import type { SourceDomain } from '#legendlore/common/source-domain'
 import type { HindsightConnection } from '#legendlore/providers/hindsight/config'
 
 function networkFault(error: unknown): 'unsent' | 'lost' | undefined {
@@ -79,11 +81,20 @@ export type HindsightSession = {
   tag: string
   observations: boolean
   rawlessBankGuard: boolean
+  /** Trusted cross-client domain; absent in standalone mode. */
+  domain?: SourceDomain
+  /** Opaque logical space token for authenticated proofs. */
+  space?: string
+  /** Opaque origin marker of the caller; empty when not node-bound. */
+  origin: string
+  /** Writer the scope was created under. */
+  writer?: string
 }
 
 export function configureHindsight(
   options: HindsightConnection,
 ): (scope: RemoteScope) => Promise<HindsightSession> {
+  const domain = parseSourceDomain(options)
   const url = URL.parse(options.url)
   if (
     url === null ||
@@ -119,6 +130,9 @@ export function configureHindsight(
     if (!scope.key.trim() || scope.key.includes('*')) {
       throw new ProviderError('rejected', 'Hindsight requires a nonempty, literal scope tag')
     }
+    if (domain !== undefined && (typeof scope.space !== 'string' || scope.space.length === 0)) {
+      throw new ProviderError('rejected', 'Hindsight shared domain requires a logical space')
+    }
     const deadline = AbortSignal.timeout(timeoutMs)
     const signal = AbortSignal.any([scope.signal, deadline])
     const client = createClient({
@@ -138,7 +152,15 @@ export function configureHindsight(
     const dispatch =
       (mode: 'read' | 'write' | 'provision', fence?: ProvisionFence): typeof fetch =>
       async (request, init) => {
-        if (mode !== 'read') await scope.verify()
+        if (mode !== 'read') {
+          if (
+            domain !== undefined &&
+            (typeof scope.origin !== 'string' || scope.writer !== domain.writer)
+          ) {
+            throw new ProviderError('rejected', 'Hindsight write is fenced to a different writer')
+          }
+          await scope.verify()
+        }
         check()
         if (deadline.aborted) throw unavailable()
         if (mode === 'write') scope.beforeWrite?.()
@@ -216,6 +238,10 @@ export function configureHindsight(
       tag: scope.key,
       observations,
       rawlessBankGuard: options.rawlessBankGuard === true,
+      ...(domain === undefined ? {} : { domain }),
+      ...(scope.space === undefined ? {} : { space: scope.space }),
+      origin: scope.origin ?? '',
+      ...(scope.writer === undefined ? {} : { writer: scope.writer }),
     }
   }
 }

@@ -8,7 +8,7 @@ orchestration stay here even when dsh events trigger them.
 - Own memory access, target binding, automatic recall decisions and context assembly.
   Use the public [LegendLore](../legendlore/AGENTS.md) service; pass opaque provider
   settings through unchanged. Do not select a vendor, interpret its faults or implement
-  storage fallback. The host provides the directory and translates dsh events.
+  a second provider. The host supplies the directory and optional delivery port and translates dsh events.
 
 - Change public names, argument schemas, target and selector metadata, and
   execution flags in `conformance/tools/*.pkl` using the [shared declaration](../../conformance/tools/shared/Tool.pkl).

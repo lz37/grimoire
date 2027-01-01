@@ -1,4 +1,4 @@
-import { REMOTE_CLAIM_MS, bumpGeneration, excludeSourceFallback } from '#legendlore/ledger/sqlite'
+import { REMOTE_CLAIM_MS, bumpGeneration } from '#legendlore/ledger/sqlite'
 
 import type { DatabaseSync } from 'node:sqlite'
 
@@ -38,6 +38,13 @@ CREATE TABLE IF NOT EXISTS fact_edit_dispatches (
 );
 CREATE INDEX IF NOT EXISTS fact_edit_dispatches_source
   ON fact_edit_dispatches(space, source_id, source_revision);
+CREATE TABLE IF NOT EXISTS fact_receipts (
+  space TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  revision TEXT NOT NULL,
+  status TEXT NOT NULL,
+  PRIMARY KEY (space, item_id)
+);
 CREATE TABLE IF NOT EXISTS observation_proofs (
   space TEXT NOT NULL,
   observation_id TEXT NOT NULL,
@@ -133,10 +140,10 @@ export function releaseFactClaim(
 export function settleFactEditDispatch(
   db: DatabaseSync,
   claim: FactClaim,
-  suppressSources?: readonly SourceVersion[],
+  suppress: boolean,
 ): void {
   const { space, itemId, revision, token } = claim
-  if (suppressSources !== undefined) {
+  if (suppress) {
     db.prepare('DELETE FROM remote_items WHERE space = ? AND id = ? AND revision = ?').run(
       space,
       itemId,
@@ -146,7 +153,6 @@ export function settleFactEditDispatch(
       'INSERT OR IGNORE INTO invalid_versions (space, item_id, revision) VALUES (?, ?, ?)',
     ).run(space, itemId, revision)
     invalidateObservationsForFact(db, space, itemId, revision)
-    excludeSourceFallback(db, space, suppressSources)
   }
   db.prepare(
     'DELETE FROM fact_edit_dispatches WHERE space = ? AND item_id = ? AND revision = ?',

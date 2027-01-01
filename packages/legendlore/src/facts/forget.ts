@@ -8,13 +8,7 @@ import {
   staleClaim,
   suppressRemoteItem,
 } from '#legendlore/ledger/mutation'
-import {
-  decodeSources,
-  findRecordByRemoteDoc,
-  findRemoteItem,
-  findSource,
-  isItemInvalid,
-} from '#legendlore/ledger/sqlite'
+import { decodeSources, findRemoteItem, findSource, isItemInvalid } from '#legendlore/ledger/sqlite'
 import { errorKindOf } from '#legendlore/ledger/transitions'
 
 import type { MemoryResult } from '#legendlore/common/memory'
@@ -41,6 +35,7 @@ export async function forget(
   if (isItemInvalid(ledger.db, ctx.space, item.id, request.revision, sources)) {
     throw new MemoryError('gone', 'memory record is no longer valid', { reason: 'not_found' })
   }
+  ledger.assertMutationOwner(ctx, sources)
   const claimToken = randomUUID()
   const claimed = ledger.write((db) => {
     const current = findRemoteItem(db, ctx.space, item.id)
@@ -75,15 +70,13 @@ export async function forget(
         },
       )
     }
-    suppressRemoteItem(db, ctx.space, current, currentSources)
+    suppressRemoteItem(db, ctx.space, current)
     const primary = currentSources[0]
-    const ownerRecord =
-      primary === undefined ? undefined : findRecordByRemoteDoc(db, ctx.space, primary.id, false)
     const ownerSource = primary === undefined ? undefined : findSource(db, ctx.space, primary.id)
     return {
       kind: current.kind,
       sources: currentSources,
-      operationId: ownerRecord?.remote_operation_id ?? ownerSource?.operation_id ?? undefined,
+      operationId: ownerSource?.operation_id,
     }
   })
   const reference: RemoteReference = {

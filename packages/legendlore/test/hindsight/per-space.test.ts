@@ -159,7 +159,7 @@ it('reconciles lost Bank creation acknowledgements in the original tenant withou
 
 it('fences first provisioning on current authorization', async () => {
   const remote = await fixture()
-  const store = remote.open(directory(), { fallback: true })
+  const store = remote.open(directory())
   let denied = false
   const target = context({
     check() {
@@ -179,22 +179,19 @@ it('fences first provisioning on current authorization', async () => {
   expect(remote.retained).toEqual([])
 })
 
-it('does not provision a Bank during manual recall with due work', async () => {
-  const now = Date.now()
-  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+it('does not provision a Bank during manual recall after an unprovisioned write', async () => {
   const remote = await fixture()
-  const store = remote.open(directory(), { fallback: true })
+  const store = remote.open(directory())
   const target = context()
   remote.controls.before = ({ url }, res) => {
     if (!url.pathname.endsWith('/config')) return false
     reply(res, {}, 503)
     return true
   }
-  expect((await store.execute(target, { action: 'retain', text: 'pending write' })).status).toBe(
-    'pending_sync',
-  )
+  await expect(
+    store.execute(target, { action: 'retain', text: 'pending write' }),
+  ).rejects.toMatchObject({ code: 'upstream_error', data: { reason: 'unavailable' } })
   delete remote.controls.before
-  clock.mockReturnValue(now + 120_000)
   expect((await store.execute(target, recall)).items).toEqual([])
   expect(remote.requests.filter(({ method }) => method === 'PUT')).toEqual([])
   expect(remote.retained).toEqual([])

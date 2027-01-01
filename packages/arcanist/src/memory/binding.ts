@@ -54,10 +54,29 @@ export class ProjectBindings {
   readonly #ports: BindingPorts
   readonly #directory: string
   readonly #projects = new Map<string, ProjectMapping>()
+  readonly #machines?: ReadonlyMap<string, string>
   #db?: DatabaseSync
 
-  constructor(ports: BindingPorts, directory: string, projects: readonly ProjectBinding[]) {
+  constructor(
+    ports: BindingPorts,
+    directory: string,
+    projects: readonly ProjectBinding[],
+    machines?: Readonly<Record<string, string>>,
+  ) {
     this.#ports = ports
+    if (machines) {
+      const entries = Object.entries(machines)
+      if (
+        entries.some(([id, name]) => !id.trim() || !name.trim()) ||
+        new Set(Object.values(machines)).size !== entries.length
+      ) {
+        throw new CoreError(
+          'scope_invalid',
+          'Memory machine IDs and logical names must be nonempty and unique.',
+        )
+      }
+      this.#machines = new Map(entries)
+    }
     this.#directory = directory
     for (const entry of projects) {
       const key = JSON.stringify([entry.node, entry.path])
@@ -78,7 +97,12 @@ export class ProjectBindings {
 
   candidate({ target, root, nodeId, registration }: MemoryBinding): boolean {
     if (target.kind === 'global') return true
-    if (!nodeId || !this.#ports.isNodeOnline(nodeId)) return false
+    if (
+      !nodeId ||
+      (this.#machines && !this.#machines.has(nodeId)) ||
+      !this.#ports.isNodeOnline(nodeId)
+    )
+      return false
     if (target.kind === 'node') return true
     return !!registration && this.#projects.has(JSON.stringify([target.node, root]))
   }
@@ -104,7 +128,10 @@ export class ProjectBindings {
     const { target, nodeId, registration, root } = route
     if (target.kind === 'global') return { space: 'global', binding: 'global' }
     if (!nodeId || !this.#ports.isNodeOnline(nodeId)) return unavailable()
-    if (target.kind === 'node') return { space: `node:${nodeId}`, binding: nodeId, nodeId }
+    const machine = this.#machines ? this.#machines.get(nodeId) : nodeId
+    if (!machine) return unavailable()
+    if (target.kind === 'node')
+      return { space: `node:${machine}`, binding: nodeId, nodeId: machine }
     const mapping = this.#projects.get(JSON.stringify([target.node, root]))
     if (!mapping || !registration) return unavailable()
     const { entry, generation } = mapping
@@ -161,7 +188,7 @@ export class ProjectBindings {
     return {
       space: `project:${entry.project}`,
       binding: JSON.stringify([target.workspace, approval, physical]),
-      nodeId,
+      nodeId: machine,
       check: checkIdentity,
     }
   }

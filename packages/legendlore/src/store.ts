@@ -1,4 +1,5 @@
 import { MemoryError } from '#legendlore/common/errors'
+import { resumeDelivery, retainDurably } from '#legendlore/facts/delivery'
 import { remoteRecordEligible } from '#legendlore/facts/recall'
 import { assertWrite, requireText } from '#legendlore/ledger/mutation'
 import { readReceipt } from '#legendlore/ledger/receipts'
@@ -8,11 +9,10 @@ import {
   findRemoteItem,
   isItemInvalid,
   isSourceInvalid,
-  ownsOriginal,
 } from '#legendlore/ledger/sqlite'
-import { submitRecord } from '#legendlore/ledger/submission'
-import { isAvailability, translateError } from '#legendlore/ledger/transitions'
+import { translateError } from '#legendlore/ledger/transitions'
 
+import type { MemoryDelivery } from '#legendlore/common/delivery'
 import type {
   MemoryContextItem,
   MemoryItem,
@@ -20,7 +20,7 @@ import type {
   MemoryResult,
   MemoryService,
 } from '#legendlore/common/memory'
-import type { Action, MemoryProvider, OriginalProvider } from '#legendlore/common/provider'
+import type { Action, MemoryProvider } from '#legendlore/common/provider'
 import type { RemoteContext } from '#legendlore/common/remote'
 import type { LegendContext } from '#legendlore/common/types'
 import type { Ledger } from '#legendlore/ledger/ledger'
@@ -28,17 +28,17 @@ import type { Ledger } from '#legendlore/ledger/ledger'
 export class LegendLore implements MemoryService {
   readonly #ledger: Ledger
   readonly #primary: MemoryProvider
-  readonly #fallback?: OriginalProvider
+  readonly #delivery?: MemoryDelivery
   readonly #grounds = new WeakMap<
     MemoryContextItem,
     { space: string; proof: RemoteContext['proof'] }
   >()
   readonly requestTimeoutMs?: number
 
-  constructor(primary: MemoryProvider, fallback?: OriginalProvider) {
+  constructor(primary: MemoryProvider, delivery?: MemoryDelivery) {
     this.#ledger = primary.ledger
     this.#primary = primary
-    this.#fallback = fallback
+    this.#delivery = delivery
     if (primary.requestTimeoutMs !== undefined) this.requestTimeoutMs = primary.requestTimeoutMs
   }
 
@@ -50,24 +50,21 @@ export class LegendLore implements MemoryService {
     this.#ledger.close()
   }
 
-  status(ctx: LegendContext, id: string, revision?: string): Promise<MemoryResult> {
-    return readReceipt(this.#ledger, ctx, id, revision)
+  async status(ctx: LegendContext, id: string, revision?: string): Promise<MemoryResult> {
+    const receipt = await readReceipt(this.#ledger, ctx, id, revision)
+    if (this.#delivery && ctx.canWrite) {
+      return (await resumeDelivery(this.#ledger, this.#delivery, ctx, id)) ?? receipt
+    }
+    return receipt
   }
 
   /** Recheck suppression after parallel lookups, immediately before delivery. */
   current(space: string, item: MemoryItem): boolean {
     if (this.#ledger.closed || space.length === 0) return false
     if (item.kind === 'record') {
+      if (this.#ledger.mode !== 'local') return false
       const row = findRecord(this.#ledger.db, space, item.id)
-      if (
-        row === undefined ||
-        row.state !== 'active' ||
-        row.fallback !== 1 ||
-        row.revision !== item.revision
-      ) {
-        return false
-      }
-      return !isSourceInvalid(this.#ledger.db, space, row.remote_doc_id)
+      return row?.state === 'active' && row.revision === item.revision
     }
     if (isItemInvalid(this.#ledger.db, space, item.id, item.revision, [])) return false
     const row = findRemoteItem(this.#ledger.db, space, item.id)
@@ -115,9 +112,9 @@ export class LegendLore implements MemoryService {
       requireText(request.text, 'memory text')
     }
     if (request.action === 'retain') {
-      if (!this.#fallback) return this.#primary.retain(ctx, request)
-      const saved = this.#fallback.retain(ctx, request)
-      return submitRecord(ledger, ctx, saved.id, saved.revision)
+      return this.#delivery
+        ? retainDurably(ledger, this.#delivery, ctx, request.text)
+        : this.#primary.retain(ctx, request)
     }
     if (typeof request.id !== 'string' || !request.id.length) {
       throw new MemoryError('scope_invalid', 'memory object id must not be empty')
@@ -125,29 +122,34 @@ export class LegendLore implements MemoryService {
     if (typeof request.revision !== 'string' || !request.revision.length) {
       throw new MemoryError('scope_invalid', 'memory revision must not be empty')
     }
-    // A fact and its backing original have different credentials and effects.
-    const original =
-      this.#fallback && ownsOriginal(ledger.db, ctx.space, request.id) ? this.#fallback : undefined
-    if (request.action === 'memory_edit') {
-      if (!original) return this.#primary.edit(ctx, request)
-      const saved = original.edit(ctx, request)
-      return submitRecord(ledger, ctx, saved.id, saved.revision)
+    if (request.action === 'memory_delete' && request.scope === 'source') {
+      // Source deletion already owns a durable remote_ops receipt, including crash recovery.
+      return this.#primary.delete(ctx, request, this.#delivery)
     }
-    if (request.action === 'forget') return (original ?? this.#primary).forget(ctx, request)
-    if (request.scope !== 'record' && request.scope !== 'source') {
-      throw new MemoryError('scope_invalid', 'memory delete scope must be record or source')
+    const saveReceipt = (status: string) => {
+      if (ledger.mode === 'external')
+        ledger.db
+          .prepare(
+            'INSERT OR REPLACE INTO fact_receipts (space,item_id,revision,status) VALUES (?,?,?,?)',
+          )
+          .run(ctx.space, request.id, request.revision, status)
     }
-    if (!original) return this.#primary.delete(ctx, request)
-    // Stage and claim in one turn; yielding here lets recovery take the caller's cleanup.
-    const result = original.delete(ctx, request)
-    if (!result.cleanup) return result
-    const cleanup = await ledger.replay.deleteSource(ctx, result.cleanup)
-    return {
-      source: result.source,
-      id: result.id,
-      revision: result.revision,
-      status: cleanup.status,
-      note: result.source === 'local' ? `本地原文已清除；${cleanup.note}` : cleanup.note,
+    try {
+      const result =
+        request.action === 'memory_edit'
+          ? await this.#primary.edit(ctx, request)
+          : request.action === 'forget'
+            ? await this.#primary.forget(ctx, request)
+            : request.scope === 'record'
+              ? await this.#primary.delete(ctx, request, this.#delivery)
+              : undefined
+      if (!result)
+        throw new MemoryError('scope_invalid', 'memory delete scope must be record or source')
+      if (result.status) saveReceipt(result.status)
+      return result
+    } catch (error) {
+      if (error instanceof MemoryError && error.data?.reason === 'conflict') saveReceipt('conflict')
+      throw error
     }
   }
 
@@ -179,15 +181,10 @@ export class LegendLore implements MemoryService {
       }
       return result
     } catch (error) {
+      await ctx.verify()
+      ctx.check()
       if (ctx.signal.aborted) throw new MemoryError('cancelled', 'memory recall was cancelled')
-      if (!this.#fallback || !isAvailability(error)) throw translateError(error)
+      throw translateError(error)
     }
-    // Remote I/O may have outlived the caller's binding. A fallback is a new read.
-    await ctx.verify()
-    ctx.check()
-    if (ctx.signal.aborted) throw new MemoryError('cancelled', 'memory recall was cancelled')
-    const result = await this.#fallback.recall(ctx, query, limit)
-    result.source = 'fallback'
-    return result
   }
 }

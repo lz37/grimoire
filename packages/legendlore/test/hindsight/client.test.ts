@@ -125,7 +125,7 @@ describe('configured memory service', () => {
     }
   })
 
-  it('reopens originals after credential rotation but never falls back on denial or across banks', async () => {
+  it('keeps one external data domain across credentials and never falls back to a local store', async () => {
     let code = 503
     const fixture = await listen((req, res) => {
       if (
@@ -170,9 +170,9 @@ describe('configured memory service', () => {
         ...config,
         options: { ...config.options, apiKey: AUTH },
       })
-      expect(await service.execute(reader, recall)).toMatchObject({
-        source: 'fallback',
-        items: [{ text: 'private orchard', sourceId: saved.id }],
+      await expect(service.execute(reader, recall)).rejects.toMatchObject({
+        code: 'upstream_error',
+        data: { reason: 'unavailable' },
       })
       expect(fixture.requests.at(-1)?.authorization).toBe(`Bearer ${AUTH}`)
       code = 401
@@ -186,9 +186,6 @@ describe('configured memory service', () => {
         ...config,
         options: { ...config.options, bank: 'other-bank' },
       })
-      expect(await service.execute(reader, recall)).toEqual({ source: 'fallback', items: [] })
-      service.close()
-      service = createMemoryService(directory, { ...config, fallback: false })
       await expect(service.execute(reader, recall)).rejects.toMatchObject({
         code: 'upstream_error',
         data: { reason: 'unavailable' },
@@ -1038,7 +1035,6 @@ describe('Hindsight provider faults', () => {
       service = createMemoryService(directory, {
         provider: 'hindsight',
         options: { url: fixture.url, bank: 'test-bank', apiKey: AUTH, singleTagGuard: true },
-        fallback: false,
       })
       const ctx = {
         space: 'project',

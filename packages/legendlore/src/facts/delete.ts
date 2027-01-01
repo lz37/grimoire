@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 
 import { MemoryError } from '#legendlore/common/errors'
+import { cancelDelivery } from '#legendlore/facts/delivery'
 import { claimFact, factClaimHeld, releaseFactClaim } from '#legendlore/ledger/fact-claims'
 import {
   assertWrite,
@@ -10,6 +11,7 @@ import {
 } from '#legendlore/ledger/mutation'
 import {
   bumpGeneration,
+  decodeRemoteOpMetadata,
   decodeSources,
   findRemoteItem,
   findRemoteOp,
@@ -19,21 +21,26 @@ import {
 } from '#legendlore/ledger/sqlite'
 import { errorKindOf } from '#legendlore/ledger/transitions'
 
+import type { MemoryDelivery } from '#legendlore/common/delivery'
 import type { MemoryResult } from '#legendlore/common/memory'
 import type { Action } from '#legendlore/common/provider'
 import type { RemoteReference, SourceVersion } from '#legendlore/common/remote'
 import type { LegendContext, LegendRemoteStatus } from '#legendlore/common/types'
 import type { Ledger } from '#legendlore/ledger/ledger'
-import type { SourceRow } from '#legendlore/ledger/sqlite'
+import type { RemoteOpRow, SourceRow } from '#legendlore/ledger/sqlite'
 
 export async function removeMemory(
   ledger: Ledger,
   ctx: LegendContext,
   request: Action<'memory_delete'>,
+  delivery?: MemoryDelivery,
 ): Promise<MemoryResult> {
   if (request.scope === 'source') {
     const source = findSource(ledger.db, ctx.space, request.id)
-    if (source !== undefined) return deleteSourceRow(ledger, ctx, source, request.revision)
+    if (source !== undefined) {
+      ledger.assertMutationOwner(ctx, [source])
+      return deleteSourceRow(ledger, ctx, source, request.revision, delivery)
+    }
     const item = findRemoteItem(ledger.db, ctx.space, request.id)
     if (item !== undefined) {
       throw new MemoryError(
@@ -42,24 +49,39 @@ export async function removeMemory(
         { reason: 'source_reference_required' },
       )
     }
-    const pendingDelete = findRemoteOp(ledger.db, ctx.space, 'delete_source', request.id)
+    let pendingDelete = findRemoteOp(ledger.db, ctx.space, 'delete_source', request.id)
+    if (!pendingDelete && ledger.domain && ledger.sourceProvenance(ctx.space, request)) {
+      ledger.assertMutationOwner(ctx, [request])
+      pendingDelete = ledger.write((db) => {
+        const active = findRemoteOp(db, ctx.space, 'delete_source', request.id)
+        if (active) return active
+        if (isSourceInvalid(db, ctx.space, request.id)) return undefined
+        queueRemoteOp(
+          ledger,
+          ctx,
+          {
+            kind: 'delete_source',
+            targetId: request.id,
+            targetRevision: request.revision,
+            metadata: {},
+            state: 'pending',
+          },
+          db,
+        )
+        db.prepare(
+          'INSERT INTO invalid_sources (space,source_id,source_revision) VALUES (?,?,?)',
+        ).run(ctx.space, request.id, request.revision)
+        bumpGeneration(db)
+        return findRemoteOp(db, ctx.space, 'delete_source', request.id)
+      })
+    }
     if (pendingDelete !== undefined) {
       if (pendingDelete.target_revision !== request.revision) {
         throw new MemoryError('precondition_failed', 'memory revision is stale', {
           reason: 'stale_version',
         })
       }
-      const cleanup = await ledger.replay.deleteSource(ctx, {
-        id: request.id,
-        revision: request.revision,
-      })
-      return {
-        source: ledger.remoteName,
-        id: request.id,
-        revision: request.revision,
-        status: cleanup.status,
-        note: cleanup.note,
-      }
+      return advanceSourceDelete(ledger, ctx, pendingDelete, delivery)
     }
     if (isSourceInvalid(ledger.db, ctx.space, request.id)) {
       throw new MemoryError('gone', 'memory source is no longer valid', { reason: 'not_found' })
@@ -88,6 +110,7 @@ export async function removeMemory(
   if (isItemInvalid(ledger.db, ctx.space, item.id, request.revision, sources)) {
     throw new MemoryError('gone', 'memory object is no longer valid', { reason: 'not_found' })
   }
+  ledger.assertMutationOwner(ctx, sources)
   const claimToken = randomUUID()
   const claimed = ledger.write((db) => {
     const current = findRemoteItem(db, ctx.space, item.id)
@@ -122,7 +145,7 @@ export async function removeMemory(
         },
       )
     }
-    suppressRemoteItem(db, ctx.space, current, currentSources)
+    suppressRemoteItem(db, ctx.space, current)
     return { kind: current.kind, sources: currentSources }
   })
   const reference: RemoteReference = {
@@ -174,15 +197,18 @@ async function deleteSourceRow(
   ctx: LegendContext,
   row: SourceRow,
   revision: string,
+  delivery?: MemoryDelivery,
 ): Promise<MemoryResult> {
   if (row.revision !== revision) {
     throw new MemoryError('precondition_failed', 'memory revision is stale', {
       reason: 'stale_version',
     })
   }
-  const needsCleanup = ledger.write((db) => {
+  const intent = ledger.write((db) => {
     const current = findSource(db, ctx.space, row.id)
     if (current === undefined) {
+      const existing = findRemoteOp(db, ctx.space, 'delete_source', row.id)
+      if (existing?.target_revision === revision) return existing
       throw new MemoryError('gone', 'memory source was not found', { reason: 'not_found' })
     }
     if (current.revision !== revision) {
@@ -190,29 +216,59 @@ async function deleteSourceRow(
         reason: 'stale_version',
       })
     }
-    if (current.status !== 'pending') {
-      queueRemoteOp(
-        ledger,
-        ctx,
-        {
-          kind: 'delete_source',
-          targetId: current.id,
-          targetRevision: current.revision,
-          metadata: { operationId: current.operation_id },
-          state: sourceDeleteState(current.status),
-        },
-        db,
-      )
+    if (current.delivery_pending && current.binding !== ctx.binding) {
+      throw new MemoryError('target_denied', 'Delivery belongs to another binding')
     }
+    const unsent = current.status === 'pending'
+    queueRemoteOp(
+      ledger,
+      ctx,
+      {
+        kind: 'delete_source',
+        targetId: current.id,
+        targetRevision: current.revision,
+        metadata: current.delivery_pending
+          ? { operationId: current.operation_id, delivery: unsent ? 'cancel' : 'purge' }
+          : unsent
+            ? {}
+            : { operationId: current.operation_id },
+        state: unsent
+          ? current.delivery_pending
+            ? 'pending'
+            : 'deleted'
+          : sourceDeleteState(current.status),
+      },
+      db,
+    )
     db.prepare(
       'INSERT OR IGNORE INTO invalid_sources (space, source_id, source_revision) VALUES (?, ?, ?)',
     ).run(ctx.space, row.id, current.revision)
     db.prepare('DELETE FROM sources WHERE space = ? AND id = ?').run(ctx.space, row.id)
     bumpGeneration(db)
-    return current.status !== 'pending'
+    return findRemoteOp(db, ctx.space, 'delete_source', row.id)
   })
-  const source: SourceVersion = { id: row.id, revision }
-  if (!needsCleanup) return { source: ledger.remoteName, ...source, status: 'deleted' }
+  if (intent === undefined) throw new Error('Source deletion intent was not recorded')
+  return advanceSourceDelete(ledger, ctx, intent, delivery)
+}
+
+async function advanceSourceDelete(
+  ledger: Ledger,
+  ctx: LegendContext,
+  intent: RemoteOpRow,
+  delivery?: MemoryDelivery,
+): Promise<MemoryResult> {
+  const source: SourceVersion = { id: intent.target_id, revision: intent.target_revision }
+  if (
+    decodeRemoteOpMetadata(intent.metadata).delivery &&
+    !(await cancelDelivery(ledger, delivery, ctx, intent))
+  ) {
+    return {
+      source: ledger.remoteName,
+      ...source,
+      status: 'pending_delete',
+      note: 'Further delivery is blocked; removal of the queued payload is not yet confirmed.',
+    }
+  }
   const cleanup = await ledger.replay.deleteSource(ctx, source)
   return { source: ledger.remoteName, ...source, ...cleanup }
 }

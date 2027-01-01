@@ -14,7 +14,7 @@ const models = { action: 'recall', automatic: true, enhance: 'mental_models', li
 async function grounded(bankMode: 'per-space' | 'shared' = 'per-space') {
   const remote = await fixture()
   const path = directory()
-  const store = remote.open(path, { bankMode, fallback: true, rawlessBankGuard: true })
+  const store = remote.open(path, { bankMode, rawlessBankGuard: true })
   const root = context()
   await store.execute(root, { action: 'retain', text: factText })
   const sent = remote.retained[0]
@@ -112,6 +112,52 @@ it.each(['unattributed tool input', 'stale revision', 'enhancement unavailable']
   },
 )
 
+it('drops a synthesis when a shared fact changes during final document verification', async () => {
+  const remote = await fixture()
+  const options = {
+    namespace: 'shared-enhancement',
+    sourceKey: 'fixture-proof-key',
+    bankMode: 'per-space',
+    rawlessBankGuard: true,
+  } as const
+  const writer = remote.open(directory(), { ...options, writer: 'writer', provisionBanks: true })
+  await writer.execute(context(), { action: 'retain', text: factText })
+  const sent = remote.retained[0]
+  assert(sent)
+  const bank = remote.banks.get(sent.bankId)
+  const fact = bank?.facts.values().next().value
+  assert(fact)
+  const reader = remote.open(directory(), { ...options, writer: 'other' })
+  const ctx = context({ canWrite: false })
+  let synthesis = false
+  let change = false
+  remote.controls.before = ({ url }, res) => {
+    if (url.pathname.endsWith('/reflect')) {
+      synthesis = true
+      reply(res, {
+        text: synthetic,
+        based_on: {
+          memories: [{ ...fact, type: fact.fact_type }],
+          mental_models: [],
+          directives: [],
+        },
+        trace: { tool_calls: [{ tool: 'recall', output: { memories: [fact], chunks: {} } }] },
+      })
+      return true
+    }
+    if (synthesis && change && url.pathname.endsWith('/documents')) {
+      fact.text = 'Corrected between listing and document lookup'
+      fact.updated_at = REFRESHED
+      change = false
+    }
+    return false
+  }
+  expect((await reader.execute(ctx, reflect)).context?.[0]?.text).toBe(synthetic)
+  synthesis = false
+  change = true
+  expect((await reader.execute(ctx, reflect)).context).toBeUndefined()
+  expect(change).toBe(false)
+})
 it('does not send Reflect in a shared Bank even if normal fact retrieval succeeds', async () => {
   const { remote, store, reader } = await grounded('shared')
   const result = await store.execute(reader, reflect)
@@ -265,7 +311,7 @@ it('reads only a fully attributable existing model, and never replays its contex
   model.content = synthetic
 
   // A flag on the current trigger does not establish how this model was generated.
-  const unguarded = remote.open(path, { fallback: true })
+  const unguarded = remote.open(path)
   const unguardedRead = await unguarded.execute(reader, models)
   expect(unguardedRead.items?.map(({ text }) => text)).toEqual([factText])
   expect(unguardedRead.context).toBeUndefined()
@@ -286,7 +332,7 @@ it('reads only a fully attributable existing model, and never replays its contex
   expect((await store.execute(reader, models)).context).toBeUndefined()
   stale = false
   store.close()
-  const reopened = remote.open(path, { fallback: true, rawlessBankGuard: true })
+  const reopened = remote.open(path, { rawlessBankGuard: true })
   expect(reopened.currentContext(reader.space, proof)).toBe(false)
   const fresh = (await reopened.execute(reader, models)).context?.[0]
   assert(fresh)
