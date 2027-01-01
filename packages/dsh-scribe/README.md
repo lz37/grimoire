@@ -23,6 +23,14 @@ instead of installing another copy.
 **Existing sessions aren't imported.** Keep your JSONL and JSON files. Try a fresh profile before
 switching an existing one.
 
+## Optional queue connection
+
+Set `exposePostgres: true` in the Scribe entry to let trusted host components open a separate
+connection pool after Scribe obtains deployment ownership. This works without the KV, Session
+or Redis facets. It is off by default. The [durable memory queue](../../docs/memory.md#delivery)
+owns its schema, leases and temporary bodies. Scribe never consumes jobs. Stop and drain the old
+queue before changing this setting; a failed selected database does not trigger local delivery.
+
 ## Connect PostgreSQL
 
 Use a dedicated UTF-8 database. On an existing PostgreSQL server, run this once in `psql` as a

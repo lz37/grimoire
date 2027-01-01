@@ -52,6 +52,7 @@ export class ScribeDatabase implements ScribeSql {
   private ending?: Promise<void>
   private closing?: Promise<void>
   private identity = ''
+  private readonly lossListeners = new Set<(error: ScribeWriterLostError) => void>()
 
   private constructor(
     private readonly client: Client,
@@ -65,6 +66,18 @@ export class ScribeDatabase implements ScribeSql {
 
   get storeId(): string {
     return this.identity
+  }
+
+  /** Observe loss of the writer session before the next operation notices it. */
+  onLost(listener: (error: ScribeWriterLostError) => void): () => void {
+    if (this.lost !== undefined) {
+      listener(this.lost)
+      return () => {}
+    }
+    this.lossListeners.add(listener)
+    return () => {
+      this.lossListeners.delete(listener)
+    }
   }
 
   static async connect(deployment: string, connectionString: string): Promise<ScribeDatabase> {
@@ -179,7 +192,11 @@ export class ScribeDatabase implements ScribeSql {
   }
 
   private loseOwnership(): ScribeWriterLostError {
-    this.lost ??= new ScribeWriterLostError()
+    if (this.lost === undefined) {
+      this.lost = new ScribeWriterLostError()
+      for (const listener of this.lossListeners) listener(this.lost)
+      this.lossListeners.clear()
+    }
     // With no COMMIT, ending the session discards any open transaction. With
     // an unobserved COMMIT, never use this connection or repeat its work.
     void this.end().catch(() => undefined)

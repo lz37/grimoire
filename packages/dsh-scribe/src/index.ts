@@ -9,6 +9,7 @@ import z from '@deepseek-ai/schemastery'
 import { HistoryCache } from '#scribe/cache'
 import { ScribeDatabase } from '#scribe/database'
 import { ScribeKvBackend } from '#scribe/kv'
+import { createScribePostgres, ScribePostgresRevokedError } from '#scribe/postgres'
 import { ScribeSessionLog } from '#scribe/session-log'
 import { ScribeSessions } from '#scribe/sessions'
 
@@ -16,6 +17,7 @@ import type { Context, Fiber } from '@deepseek-ai/cordis'
 import type { Entry } from '@deepseek-ai/cordis-plugin-loader'
 
 import type { HistoryCacheStats } from '#scribe/cache'
+import type { ScribePostgres, ScribePostgresHandle } from '#scribe/postgres'
 
 const POSTGRES_ENV = 'SCRIBE_POSTGRES_URL'
 const BACKEND = 'scribe'
@@ -28,6 +30,8 @@ export interface Config {
   deployment: string
   /** Credential reference for the PostgreSQL connection URL. */
   postgresUrlEnv?: string
+  /** Expose a controlled PostgreSQL pool factory through ScribeReady.postgres. */
+  exposePostgres?: boolean
   /** Register the named KV backend for storage-domain to route. */
   kv?: boolean
   /** Provide sessionPersistence. Disable the native JSONL provider in the profile. */
@@ -39,6 +43,7 @@ export interface Config {
 export const Config: z<Config> = z.object({
   deployment: z.string().required(),
   postgresUrlEnv: z.string(),
+  exposePostgres: z.boolean().default(false),
   kv: z.boolean().default(false),
   sessions: z.boolean().default(false),
   redisUrlEnv: z.string(),
@@ -46,9 +51,11 @@ export const Config: z<Config> = z.object({
 
 export interface ScribeReady {
   cacheStats(): HistoryCacheStats | undefined
+  postgres?: ScribePostgres
 }
 
 export type { HistoryCacheStats } from '#scribe/cache'
+export type { ScribePostgres } from '#scribe/postgres'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -76,10 +83,11 @@ async function connectionUrl(
 }
 
 export async function apply(ctx: Context, config: Config): Promise<void> {
-  const { deployment, kv = false, sessions = false, redisUrlEnv } = config
+  const { deployment, kv = false, sessions = false, exposePostgres = false, redisUrlEnv } = config
   if (!/^[A-Za-z0-9_-]{1,48}$/.test(deployment))
     throw new Error('Scribe deployment must be 1-48 ASCII letters, digits, underscores, or hyphens')
-  if (!kv && !sessions) throw new Error('Enable at least one Scribe facet: kv or sessions')
+  if (!kv && !sessions && !exposePostgres)
+    throw new Error('Enable at least one Scribe facet: kv, sessions, or exposePostgres')
   if (!sessions && redisUrlEnv !== undefined)
     throw new Error('Scribe Redis cache requires the sessions facet')
   if (sessions && ctx.get('sessionPersistence') !== undefined) {
@@ -107,6 +115,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   let sessionService: Fiber | undefined
   let backend: ScribeKvBackend | undefined
   let unregister: (() => void) | undefined
+  let postgres: ScribePostgresHandle | undefined
   // Cordis unloads sibling effects concurrently and stops a grouped disposer
   // at the first rejection. Every resource must close in ownership order.
   ctx.effect(
@@ -119,6 +128,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           failures.push(error)
         }
       }
+      // Revoke the capability synchronously before draining anything else.
+      const closingPostgres =
+        postgres === undefined
+          ? undefined
+          : postgres.revoke(new ScribePostgresRevokedError()).then(
+              () => ({ ok: true as const }),
+              (error: unknown) => ({ ok: false as const, error }),
+            )
       await release(async () => {
         unregister?.()
         await backend?.close()
@@ -140,11 +157,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           () => undefined,
         ),
       )
+      if (closingPostgres !== undefined) {
+        const result = await closingPostgres
+        if (!result.ok) failures.push(result.error)
+      }
       if (failures.length > 0) throw new AggregateError(failures, 'Scribe shutdown failed')
     },
     'scribe storage resources',
   )
   const db = await opening
+  if (exposePostgres) postgres = createScribePostgres(db, url)
   if (sessions) {
     if (cacheUrl !== undefined) {
       cache = new HistoryCache(cacheUrl, [db.storeId, deployment], (message) =>
@@ -169,5 +191,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     unregister = ctx.storage.backend.register(BACKEND, backend)
     ctx.provide(storageBackendServiceKey(BACKEND), backend)
   }
-  ctx.provide('scribeReady', { cacheStats: () => cache?.stats() })
+  const ready: ScribeReady = { cacheStats: () => cache?.stats() }
+  if (postgres !== undefined) ready.postgres = postgres.capability
+  ctx.provide('scribeReady', ready)
 }
