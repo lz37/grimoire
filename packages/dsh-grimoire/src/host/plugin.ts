@@ -36,6 +36,11 @@ import {
 import { buildPorts } from '#dsh-grimoire/host/ports'
 import { DEFAULT_PRESET_CONFIG, grimoirePreset } from '#dsh-grimoire/host/preset'
 import { createAgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
+import {
+  deferredDelivery,
+  openMemoryDelivery,
+  retainScribeLifecycle,
+} from '#dsh-grimoire/host/sending'
 import { createSubagentTools } from '#dsh-grimoire/host/subagent'
 import { createWaitPort, HostBroker } from '#dsh-grimoire/host/wait'
 import { DEFAULT_KERNEL_SETTINGS, resolveKernelSettings } from '#dsh-grimoire/kernel/config'
@@ -62,6 +67,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Arcanist, HostMcpPort, MemoryConfig, MemoryRuntime, PushPort } from 'arcanist'
+import type { Sending } from 'sending'
 import type { HeartbeatBudget } from 'sigil'
 
 import type { GrimoireHost } from '#dsh-grimoire/contract'
@@ -225,6 +231,7 @@ export const Config: z<Record<string, unknown>, Config> = z.object({
       description: z.string().default(DEFAULT_PRESET_CONFIG.description),
       order: z.number().default(DEFAULT_PRESET_CONFIG.order),
       groups: z.boolean().default(DEFAULT_PRESET_CONFIG.groups),
+      modifyMemory: z.any<Record<string, unknown>>(),
     })
     .default({}),
   // Keep unknown fields for the same network-only validator at startup and
@@ -288,7 +295,42 @@ export const Config: z<Record<string, unknown>, Config> = z.object({
  *   here, before the upgrade route exists, so a broken configuration serves
  *   nothing instead of serving half of it.
  */
-export function apply(ctx: Context, config?: Config): void {
+export function apply(ctx: Context, config?: Config): void | Promise<void> {
+  const settings = config?.memory
+  if (
+    settings?.prepareSwitchOnClose &&
+    (settings.enabled === false || settings.delivery !== 'durable')
+  )
+    throw new Error('A backend switch requires the original durable delivery profile.')
+  if (settings?.enabled !== false && settings?.delivery === 'durable') {
+    if (!settings.provider || settings.provider === 'local')
+      throw new Error('Durable delivery requires an external memory provider.')
+    return startMemoryDelivery(ctx, config)
+  }
+  install(ctx, config)
+}
+
+/**
+ * Install the host surface and preset synchronously, then finish opening the
+ * selected delivery backend. Tools and presets must exist before dsh starts a
+ * task, even while PostgreSQL or PGlite is still opening.
+ * @param ctx - host plugin context.
+ * @param config - validated configuration.
+ * @returns after the selected backend is ready; rejects if a declared Scribe failed.
+ */
+async function startMemoryDelivery(ctx: Context, config?: Config): Promise<void> {
+  const opening = openMemoryDelivery(ctx, dshHomePath('grimoire', 'sending'))
+  const delivery = deferredDelivery(opening)
+  try {
+    install(ctx, config, delivery)
+  } catch (error) {
+    void delivery.stop().catch(() => {})
+    throw error
+  }
+  await opening
+}
+
+function install(ctx: Context, config?: Config, delivery?: Sending): void {
   const trusted = parseTrustedKeys(config?.trusted ?? [])
   const log = ctx.logger(name)
   const codeMode = config?.codeMode ?? Config({}).codeMode
@@ -364,7 +406,13 @@ export function apply(ctx: Context, config?: Config): void {
 
   const admit = openStorageDomains(host)
   installHostPlane(host)
-  const parts = installArcanist(host, codeMode, config?.memory ?? {}, codeModeDecision.settings)
+  const parts = installArcanist(
+    host,
+    codeMode,
+    config?.memory ?? {},
+    codeModeDecision.settings,
+    delivery,
+  )
   const { arcanist } = parts
   const delegation = createSubagentTools({
     service: () => ctx.get('subagents'),
@@ -749,6 +797,7 @@ function installArcanist(
   limits: KernelLimits,
   settings: MemoryConfig,
   kernelSettings: KernelSettings,
+  delivery?: Sending,
 ): ArcanistParts {
   const { ctx, hub, log, access, releases, disposeHooks, compactHooks } = host
   const { formatOnWrite, configHints } = host
@@ -839,6 +888,7 @@ function installArcanist(
   const memory = createMemoryRuntime(
     {
       access,
+      delivery,
       isRoot: (id) => access.isRoot(id),
       isNodeOnline: (nodeId) => hub.linkFor(nodeId) !== undefined,
       rpc: ports.rpc,
@@ -850,7 +900,25 @@ function installArcanist(
   const initialTasks = memory === undefined ? undefined : new InitialDelegationTasks()
   if (memory) {
     compactHooks.add((id) => memory.compacted(id))
-    ctx.effect(() => () => memory.close())
+    let closing: Promise<void> | undefined
+    const closeMemory = (): Promise<void> =>
+      (closing ??= (async () => {
+        try {
+          await memory.close()
+          if (settings.prepareSwitchOnClose && delivery) {
+            await delivery.prepareSwitch(() => memory.deliveryDrained())
+            ctx
+              .logger(name)
+              .info(
+                'Memory delivery drained. Remove prepareSwitchOnClose before starting the new backend.',
+              )
+          }
+        } finally {
+          await delivery?.stop()
+        }
+      })())
+    ctx.effect(() => closeMemory)
+    if (delivery) retainScribeLifecycle(ctx, closeMemory)
   }
   if (initialTasks !== undefined) {
     ctx.on('agent/created', ({ agent, source }) => {
@@ -1055,10 +1123,14 @@ function installPreset(host: Host, presetConfig: PresetConfig): void {
       return scope.agentPresets.register(grimoirePreset(presetConfig))
     })()
     void registration.catch((error: unknown) => {
-      log.warn(
-        `sigil: the bundled ${presetConfig.id} preset was not registered: ${describeError(error)}. ` +
-          'A composition that declares this id must also set preset.enabled: false.',
-      )
+      const reason = `sigil: the bundled ${presetConfig.id} preset was not registered: ${describeError(error)}.`
+      if (presetConfig.modifyMemory) {
+        log.error(
+          `${reason} Check that dsh-modify-memory is installed in this profile and preset.modifyMemory is valid.`,
+        )
+        return
+      }
+      log.warn(`${reason} A composition that declares this id must also set preset.enabled: false.`)
     })
     // The retraction is returned, so unloading waits for it: a reload must not
     // race the next instance's registration into a duplicate, and it must not
@@ -1179,7 +1251,10 @@ function installAgentPlane(host: Host, arcanist: Arcanist): void {
       if (type === 'agent-preset/selected') {
         for (const hooks of agentPresetChanged) hooks.leave(agent)
         for (const hooks of agentPresetChanged) hooks.enter(agent)
-      } else if (type === 'compaction/end') {
+      } else if (
+        type === 'compaction/end' &&
+        !(event.data && 'error' in event.data && event.data.error !== undefined)
+      ) {
         for (const listener of compactHooks) listener(String(agent.id))
       }
     })

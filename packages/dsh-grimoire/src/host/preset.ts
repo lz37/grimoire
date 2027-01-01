@@ -33,6 +33,8 @@ export interface PresetConfig {
    * supplies its own context management.
    */
   readonly groups: boolean
+  /** Select one independently installed compression backend without changing delegation. */
+  readonly modifyMemory?: Record<string, unknown>
 }
 
 /** The values a deployment gets when it writes no `preset` section. */
@@ -65,6 +67,8 @@ export const DEFAULT_PRESET_CONFIG: PresetConfig = {
  */
 export function grimoirePreset(config: PresetConfig): PresetDefinition {
   const id = config.id
+  if (config.modifyMemory && !config.groups)
+    throw new Error('preset.modifyMemory requires preset.groups')
   return {
     id,
     name: config.name,
@@ -109,19 +113,28 @@ export function grimoirePreset(config: PresetConfig): PresetDefinition {
               name: 'cordis:group',
               group: true,
               isolate: { compaction: true, toolResultPruner: true } as const,
-              config: [
-                {
-                  id: 'compaction-basic',
-                  name: '@deepseek-ai/dsh-compaction-basic',
-                  // Preserve original tail messages rather than quoting them in a checkpoint.
-                  config: { retainTail: true },
-                },
-                { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
-                {
-                  id: 'tool-result-pruner',
-                  name: '@deepseek-ai/dsh-compaction-tool-result-pruner',
-                },
-              ],
+              config: config.modifyMemory
+                ? [
+                    {
+                      id: 'modify-memory',
+                      name: 'dsh-modify-memory',
+                      config: { ...config.modifyMemory, archive: false },
+                    },
+                    { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
+                  ]
+                : [
+                    {
+                      id: 'compaction-basic',
+                      name: '@deepseek-ai/dsh-compaction-basic',
+                      // Preserve original tail messages rather than quoting them in a checkpoint.
+                      config: { retainTail: true },
+                    },
+                    { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
+                    {
+                      id: 'tool-result-pruner',
+                      name: '@deepseek-ai/dsh-compaction-tool-result-pruner',
+                    },
+                  ],
             },
             {
               id: 'delegation',

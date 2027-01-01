@@ -99,6 +99,21 @@ describe('the bundled declaration', () => {
     }
   })
 
+  it('keeps the command and delegation while selecting only one history owner', () => {
+    const preset = grimoirePreset({ ...DEFAULT_PRESET_CONFIG, modifyMemory: { mode: 'strict' } })
+    expect(preset.plugins.find((row) => row.id === 'compaction')?.config).toEqual([
+      {
+        id: 'modify-memory',
+        name: 'dsh-modify-memory',
+        config: { mode: 'strict', archive: false },
+      },
+      { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
+    ])
+    expect(preset.plugins.some((row) => row.id === 'delegation')).toBe(true)
+    expect(() =>
+      grimoirePreset({ ...DEFAULT_PRESET_CONFIG, groups: false, modifyMemory: {} }),
+    ).toThrow(/requires preset.groups/)
+  })
   it('keeps only the required rows when the optional groups are off', () => {
     const lean = grimoirePreset({ ...DEFAULT_PRESET_CONFIG, groups: false }).plugins
     expect(lean.some((row) => row.group === true)).toBe(false)
@@ -153,6 +168,27 @@ describe('registration', () => {
       host.logs.some((line) => line.message.includes('Duplicate agent preset: grimoire')),
     ).toBe(true)
     expect(host.logs.some((line) => line.level === 'error')).toBe(false)
+  })
+
+  it('identifies an unavailable requested compaction plugin rather than advising a duplicate preset fix', async () => {
+    const agentPresets: RegistryDouble = {
+      async list() {
+        return []
+      },
+      async register() {
+        throw new Error('Failed to resolve plugin')
+      },
+    }
+    const host = await start({
+      trusted: [],
+      preset: { modifyMemory: {} },
+      services: { agentPresets },
+    })
+    await waitFor(() => host.logs.some((line) => line.level === 'error'))
+    const problem = host.logs.find((line) => line.level === 'error')?.message
+    expect(problem).toContain('Failed to resolve plugin')
+    expect(problem).toContain('dsh-modify-memory')
+    expect(problem).not.toContain('preset.enabled: false')
   })
 
   it('reports a retraction that fails instead of rejecting the unload', async () => {

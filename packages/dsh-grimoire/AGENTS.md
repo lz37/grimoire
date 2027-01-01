@@ -6,7 +6,9 @@ Keep host services independent of which tools an Agent sees.
 - This package adapts dsh; [Arcanist](../arcanist/AGENTS.md) owns reusable behavior.
   For memory, supply trusted settings and a data directory, adapt lifecycle events and
   message formats, and deliver the resulting context. Do not import the memory engine or
-  a provider SDK, authorize a space, choose automatic recall queries or implement fallback.
+  a provider SDK, authorize a space or choose automatic recall queries. The host binds Sending
+  once on startup for durable delivery and waits for the configured Scribe capability; it does
+  not decide which receipts to replay. Select one compaction engine per preset group.
 
 - Wire the Sigil hub, Agent access and lease lifecycle, global storage, MCP and
   results in the [host plugin](src/host/plugin.ts). Implement deployment I/O in
