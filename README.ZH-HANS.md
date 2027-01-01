@@ -166,6 +166,8 @@ return { sameLockfile: source === check }
 
 前台等待结束后，仍可跟进[后台任务](docs/jobs.md)。输出太大时，创建它的 Agent 可以分页[读取结果](docs/index.md#results)，不用重跑命令，其他 Agent 也不能凭一个 ID 读取它。[长期记忆](docs/memory.md)是另一回事：主 Agent 可以主动保存经验，子 Agent 只能在授权范围内回忆。
 
+[ModifyMemory](packages/dsh-modify-memory/README.md) 可以压缩对话上下文，但不会主动保存长期记忆。[OMP 扩展](packages/omp-legendlore/README.md) 可以用独立配置共享已验证的远端记忆。两者均按需启用。
+
 </details>
 
 ## 选择部署方式

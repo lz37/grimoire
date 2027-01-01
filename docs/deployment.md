@@ -14,12 +14,13 @@ network routes.
 
 ## Delivery channels
 
-| Delivery                 | Public artifact or command                                                                 | Use when                                                  |
-| ------------------------ | ------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
-| Nix packages             | `packages.x86_64-linux.grimoire-controller`, `weaved`, and `nixosModules.weaved`           | Building and pairing from a Nix flake checkout            |
-| Portable archives        | `grimoire-linux-x64.tar.gz`, `weaved-linux-x64.tar.gz`, and the Windows x64 ZIP archives   | Running without Nix, a repository, or a development shell |
-| Existing dsh plugins     | `dsh-grimoire` and optional `dsh-scribe` under `@lz37` (GitHub) or `@grimoire-lab` (npmjs) | Adding Grimoire to an installed dsh 0.4.0-rc.1            |
-| OCI images (Linux amd64) | `ghcr.io/lz37/grimoire`, `grimoire-docker`, `grimoire-kubernetes`, `grimoire-kernel`       | Running the controller or a separate scheduler executor   |
+| Delivery                 | Public artifact or command                                                                                                                          | Use when                                                  |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| Nix packages             | `packages.x86_64-linux.grimoire-controller`, `weaved`, and `nixosModules.weaved`                                                                    | Building and pairing from a Nix flake checkout            |
+| Portable archives        | `grimoire-linux-x64.tar.gz`, `weaved-linux-x64.tar.gz`, and the Windows x64 ZIP archives                                                            | Running without Nix, a repository, or a development shell |
+| Existing dsh plugins     | `dsh-grimoire`, optional `dsh-scribe` and [ModifyMemory](../packages/dsh-modify-memory/README.md) under `@lz37` (GitHub) or `@grimoire-lab` (npmjs) | Adding Grimoire to an installed dsh 0.4.0-rc.1            |
+| Existing OMP             | [omp-legendlore](../packages/omp-legendlore/README.md) and Node 24                                                                                  | Sharing approved memory with Grimoire; not a dsh plugin   |
+| OCI images (Linux amd64) | `ghcr.io/lz37/grimoire`, `grimoire-docker`, `grimoire-kubernetes`, `grimoire-kernel`                                                                | Running the controller or a separate scheduler executor   |
 
 Public downloads live at
 [https://github.com/lz37/grimoire/releases/tag/nightly](https://github.com/lz37/grimoire/releases/tag/nightly)
@@ -199,6 +200,11 @@ dsh plugin --profile web add @grimoire-lab/dsh-grimoire@nightly --ignore-scripts
 dsh plugin --profile web add @grimoire-lab/dsh-scribe@nightly --ignore-scripts
 ```
 
+For standalone [ModifyMemory](../packages/dsh-modify-memory/README.md#choose-one-installation),
+install `@grimoire-lab/dsh-modify-memory@nightly` in a dedicated Headless profile, not Web.
+Install [OMP LegendLore](../packages/omp-legendlore/README.md#install) separately from
+`@grimoire-lab/omp-legendlore@nightly`; it is an OMP extension, not a dsh plugin.
+
 `manifest.json` lists the npmjs tarball integrity under `npmjs`, not `packages`. An entry does
 not guarantee availability: npmjs publication is opt-in, and registry visibility can lag a
 successful publish. If a version is unavailable, use a [Release tarball](#anonymous-release-tarballs)
@@ -273,6 +279,12 @@ absolute path and pass that path to `dsh plugin --profile web add`. For optional
 `dsh-scribe.tgz` from the same Release and add that absolute path to the profile after configuring
 Scribe. Do not disable integrity checks or edit the profile lockfile by hand; keep the downloaded
 tarball and record its version if you need to reinstall or roll back.
+
+For [history compaction](../packages/dsh-modify-memory/README.md), use `dsh-modify-memory.tgz`
+in a dedicated single-engine profile, or provide its package alongside Grimoire without
+activating the global bundle in Web. A Grimoire-only selection needs `preset.modifyMemory`;
+Standard keeps its native engine. The [OMP extension](../packages/omp-legendlore/README.md)
+uses its own profile and a separate package directory. Do not install it as a dsh plugin.
 
 ### Profile patch and verification
 

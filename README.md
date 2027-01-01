@@ -203,6 +203,10 @@ Follow [background jobs](docs/jobs.md) independently of the foreground wait. Pag
 can read it. [Memory](docs/memory.md) is separate: the root agent can save knowledge deliberately;
 subagents can recall it within their grants.
 
+[ModifyMemory](packages/dsh-modify-memory/README.md) can shorten the model's conversation window
+without saving facts. [OMP users](packages/omp-legendlore/README.md) can opt into the same verified
+remote memory from an independent profile. Neither integration is required.
+
 </details>
 
 ## Deployment paths

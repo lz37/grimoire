@@ -288,7 +288,9 @@ Field-validation failures are schema errors raised before the call, not `path_in
 - `docs/workspaces.md` — `ws_open`/`ws_close`/`ws_ls`/`ws_stat`, leases, services, the `open` context push, MCP.
 - `docs/files.md` — `read` (files and stored results), `write`, `edit`, `delete`, `apply_patch`, `present`, `transfer`, images, path shapes.
 - `docs/code-mode.md` — `code_mode`, receivers, Kernel lifetime, budgets, host configuration, results.
-- [Memory](memory.md) — project confirmation, explicit saves, recall, correction, fallback and privacy.
+- [Memory](memory.md) — project confirmation, verified recall, correction, durable delivery and privacy.
+- [History compaction](../packages/dsh-modify-memory/README.md) — local maintenance, Snap, summaries and native replay.
+- [OMP extension](../packages/omp-legendlore/README.md) — explicit shared memory without a shared workspace or queue.
 - `docs/shell.md` — the `shell` tool, families, workdirs, environment, results, command bridge.
 - `docs/jobs.md` — `job_ls`, `job_kill`, `wait`, `subagent`/`subagent_fork`, background jobs and notifications.
 - `docs/search.md` — `glob` and `grep`, including `grep.include`.
