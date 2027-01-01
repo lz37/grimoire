@@ -1,0 +1,42 @@
+{
+  "name": "omp-legendlore",
+  "version": "0.0.0",
+  "private": true,
+  "description": "OMP adapter for explicitly shared scoped memory",
+  "files": [
+    "lib",
+    "examples"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "imports": {
+    "#omp-legendlore/*": {
+      "types": "./src/*.ts",
+      "default": "./lib/*.js"
+    }
+  },
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "pnpm build && tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "legendlore": "workspace:*",
+    "sending": "workspace:*"
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-coding-agent": "19.9.1"
+  },
+  "omp": {
+    "extensions": [
+      "lib/index.js"
+    ]
+  }
+}

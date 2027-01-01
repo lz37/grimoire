@@ -1,0 +1,7 @@
+# Minimal isolated OMP profile overlay for omp-legendlore.
+# Put this in <profile>/agent/config.yml (or pass it with --config).
+# Model/provider credentials are intentionally omitted; use your own model.
+memory:
+  backend: off
+autolearn:
+  enabled: true

@@ -1,0 +1,121 @@
+import type { MemoryResult } from 'legendlore'
+
+export type BridgeOp = 'recall' | 'retain' | 'memory_edit' | 'forget' | 'memory_delete' | 'status'
+
+export interface BridgeRequestBase {
+  readonly id: number
+  readonly configPath: string
+  readonly cwd: string
+  /** True only for the host-confirmed main agent. */
+  readonly root: boolean
+  readonly space?: string
+  readonly scope?: 'project' | 'global'
+  /** Per-call deadline in milliseconds. Automatic recall has a configured small bound. */
+  readonly timeoutMs?: number
+}
+
+export interface BridgeRecallRequest extends BridgeRequestBase {
+  readonly op: 'recall'
+  readonly query?: string
+  readonly limit?: number
+  readonly automatic?: boolean
+}
+
+export interface BridgeRetainRequest extends BridgeRequestBase {
+  readonly op: 'retain'
+  readonly text: string
+}
+
+export interface BridgeEditRequest extends BridgeRequestBase {
+  readonly op: 'memory_edit'
+  readonly targetId: string
+  readonly revision: string
+  readonly text: string
+}
+
+export interface BridgeForgetRequest extends BridgeRequestBase {
+  readonly op: 'forget'
+  readonly targetId: string
+  readonly revision: string
+}
+
+export interface BridgeDeleteRequest extends BridgeRequestBase {
+  readonly op: 'memory_delete'
+  readonly targetId: string
+  readonly revision: string
+  readonly target: 'record' | 'source'
+}
+
+export interface BridgeStatusRequest extends BridgeRequestBase {
+  readonly op: 'status'
+  readonly targetId: string
+  readonly revision?: string
+}
+
+export type BridgeRequest =
+  | BridgeRecallRequest
+  | BridgeRetainRequest
+  | BridgeEditRequest
+  | BridgeForgetRequest
+  | BridgeDeleteRequest
+  | BridgeStatusRequest
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
+
+/** A tool call before the client assigns its request id and trusted config path. */
+export type BridgeCallRequest = DistributiveOmit<BridgeRequest, 'id' | 'configPath'>
+
+export interface BridgeResult {
+  readonly space: string
+  readonly result: MemoryResult
+  /** Present when an automatic recall ran but the space was not configured. */
+  readonly skipped?: boolean
+}
+
+export interface BridgeErrorPayload {
+  readonly code: string
+  readonly message: string
+}
+
+export type BridgeResponse =
+  | { readonly id: number; readonly ok: true; readonly result: BridgeResult }
+  | { readonly id: number; readonly ok: false; readonly error: BridgeErrorPayload }
+  | { readonly id: null; readonly ok: false; readonly error: BridgeErrorPayload }
+
+export interface BridgeEvent {
+  readonly id: number
+  readonly op: 'cancel' | 'shutdown'
+}
+
+export type BridgeInput = BridgeRequest | BridgeEvent
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+export function isBridgeResponse(value: unknown): value is BridgeResponse {
+  if (!isRecord(value)) return false
+  if (value.id !== null && (typeof value.id !== 'number' || !Number.isSafeInteger(value.id))) {
+    return false
+  }
+  if (value.ok === true) return 'result' in value && isBridgeResult(value.result)
+  if (value.ok === false) {
+    const error = value.error
+    return (
+      isRecord(error) &&
+      typeof error.code === 'string' &&
+      typeof error.message === 'string' &&
+      error.code.length > 0
+    )
+  }
+  return false
+}
+
+export function isBridgeResult(value: unknown): value is BridgeResult {
+  return (
+    isRecord(value) &&
+    typeof value.space === 'string' &&
+    isRecord(value.result) &&
+    typeof value.result.source === 'string'
+  )
+}

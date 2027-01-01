@@ -1,0 +1,8 @@
+# Apply after the base bundle, not to a multi-preset host's Standard group.
+- id: compaction-basic
+  disabled: true
+- id: tool-result-pruner
+  disabled: true
+- insert:
+    - id: dsh-modify-memory
+      name: dsh-modify-memory

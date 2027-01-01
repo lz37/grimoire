@@ -1,0 +1,115 @@
+import { describe, expect, it } from 'vitest'
+
+import { createAutomaticRecall } from '#omp-legendlore/recall'
+
+import type { BridgeCallRequest, BridgeResult } from '#omp-legendlore/protocol'
+import type { RecallBridge } from '#omp-legendlore/recall'
+
+function recallResult(text: string): BridgeResult {
+  return {
+    space: 'project:atlas',
+    result: {
+      source: 'hindsight',
+      items: [
+        {
+          id: 'fact-1',
+          revision: 'revision-1',
+          kind: 'fact',
+          text,
+          time: '2027-01-01T00:00:00.000Z',
+          actions: ['memory_edit'],
+        },
+      ],
+    },
+  }
+}
+
+type Step = BridgeResult | Error | 'skipped'
+
+class ScriptedBridge implements RecallBridge {
+  readonly calls: Array<{ request: BridgeCallRequest; deadlineMs: number | undefined }> = []
+  readonly #steps: Step[]
+
+  constructor(steps: readonly Step[]) {
+    this.#steps = [...steps]
+  }
+
+  async call(request: BridgeCallRequest, deadlineMs?: number): Promise<BridgeResult> {
+    this.calls.push({ request, deadlineMs })
+    const step = this.#steps.shift()
+    if (step === undefined) throw new Error('unexpected bridge call')
+    if (step instanceof Error) throw step
+    if (step === 'skipped') {
+      return { space: '', result: { source: 'hindsight', items: [] }, skipped: true }
+    }
+    return step
+  }
+}
+
+function controller(bridge: RecallBridge) {
+  return createAutomaticRecall(bridge, () => '/nonexistent/omp-legendlore/config.json')
+}
+
+describe('automatic recall retry validation', () => {
+  it('revalidates repeated same-prompt attempts instead of replaying cached text', async () => {
+    const bridge = new ScriptedBridge([
+      recallResult('old synthetic fact'),
+      recallResult('corrected synthetic fact'),
+      new Error('target_denied: revoked mapping'),
+      recallResult('new session synthetic fact'),
+    ])
+    const recall = createAutomaticRecall(bridge, () => '/nonexistent/omp-legendlore/config.json')
+    const initial = await recall.prepare('same prompt', '/workspace')
+    expect(initial).toContain('old synthetic fact')
+    expect(bridge.calls).toHaveLength(1)
+
+    const retried = await recall.prepare('same prompt', '/workspace')
+    expect(retried).toContain('corrected synthetic fact')
+    expect(retried).not.toContain('old synthetic fact')
+    expect(bridge.calls).toHaveLength(2)
+
+    const revoked = await recall.prepare('same prompt', '/workspace')
+    expect(revoked).toBeUndefined()
+    expect(bridge.calls).toHaveLength(3)
+
+    recall.accepted()
+    expect(await recall.prepare('same prompt', '/workspace')).toBeUndefined()
+    expect(bridge.calls).toHaveLength(3)
+
+    recall.reset()
+    const fresh = await recall.prepare('same prompt', '/workspace')
+    expect(fresh).toContain('new session synthetic fact')
+    expect(bridge.calls).toHaveLength(4)
+    for (const { request, deadlineMs } of bridge.calls) {
+      expect(request).toMatchObject({
+        op: 'recall',
+        cwd: '/workspace',
+        root: true,
+        query: 'same prompt',
+        automatic: true,
+      })
+      expect(deadlineMs).toBe(1400)
+    }
+  })
+
+  it('retries a prompt that first found nothing or was denied and skips other prompts', async () => {
+    const bridge = new ScriptedBridge([
+      'skipped',
+      recallResult('appeared synthetic fact'),
+      new Error('target_denied: revoked mapping'),
+    ])
+    const recall = controller(bridge)
+    expect(await recall.prepare('prompt', '/workspace')).toBeUndefined()
+    expect(bridge.calls).toHaveLength(1)
+
+    const appeared = await recall.prepare('prompt', '/workspace')
+    expect(appeared).toContain('appeared synthetic fact')
+    expect(bridge.calls).toHaveLength(2)
+
+    expect(await recall.prepare('another prompt', '/workspace')).toBeUndefined()
+    expect(bridge.calls).toHaveLength(2)
+
+    expect(await recall.prepare('prompt', '/workspace')).toBeUndefined()
+    expect(bridge.calls).toHaveLength(3)
+  })
+})

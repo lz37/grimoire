@@ -1,0 +1,40 @@
+{
+  "name": "sending",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Durable delivery leases over embedded and managed PostgreSQL",
+  "files": [
+    "lib"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "imports": {
+    "#sending/*": {
+      "types": "./src/*.ts",
+      "default": "./lib/*.js"
+    }
+  },
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "pnpm build && tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:delivery": "node --test scripts/delivery.test.ts"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.6.4",
+    "@opentelemetry/api": "1.9.1",
+    "pg": "8.23.1",
+    "pg-boss": "12.44.1"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1",
+    "legendlore": "workspace:*"
+  }
+}

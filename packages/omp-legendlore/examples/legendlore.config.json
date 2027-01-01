@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "clientId": "omp-client-a",
+  "nodeId": "machine-a",
+  "writer": "omp-writer-a",
+  "stateDirectory": "/var/lib/omp-legendlore/client-a",
+  "delivery": "direct",
+  "hindsight": {
+    "url": "http://127.0.0.1:8888",
+    "bank": "shared-memory",
+    "bankMode": "shared",
+    "namespace": "team-memory",
+    "sourceKey": "replace-with-a-long-independent-hmac-key",
+    "provisionBanks": false,
+    "singleTagGuard": true,
+    "migrationCatalog": "/var/lib/omp-legendlore/migration-catalog.json",
+    "timeoutMs": 5000
+  },
+  "spaces": {
+    "global": false,
+    "node": true,
+    "projects": [
+      {
+        "path": "/absolute/path/to/workspace",
+        "project": "atlas",
+        "confirmation": "initial-workspace-2027-01"
+      }
+    ],
+    "extra": []
+  },
+  "recall": {
+    "auto": true,
+    "limit": 5,
+    "timeoutMs": 900
+  }
+}

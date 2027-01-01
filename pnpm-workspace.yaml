@@ -23,3 +23,6 @@ allowBuilds:
 patchedDependencies:
   '@pkl-community/pkl-typescript@0.0.17': patches/@pkl-community__pkl-typescript@0.0.17.patch
   unplugin-macros@0.23.6: patches/unplugin-macros@0.23.6.patch
+
+minimumReleaseAgeExclude:
+  - pg-boss@12.44.1
