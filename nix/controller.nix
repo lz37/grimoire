@@ -2,6 +2,7 @@
   pkgs,
   dsh,
   plugin,
+  modifyMemory,
   scribe ? null,
   familiarKernel,
   extraRuntimeInputs ? [],
@@ -111,10 +112,16 @@
       {
         grimoire-web = {
           requiresWeb = true;
-          bundles = [plugin];
+          bundles = [
+            plugin
+            modifyMemory
+          ];
         };
         grimoire-headless = {
-          bundles = [plugin];
+          bundles = [
+            plugin
+            modifyMemory
+          ];
           patch = headlessPatch;
         };
       }
@@ -124,12 +131,14 @@
           patch = scribeGate;
           bundles = [
             plugin
+            modifyMemory
             scribe
           ];
         };
         dsh-scribe-headless = {
           bundles = [
             plugin
+            modifyMemory
             scribe
           ];
           patch = headlessPatch ++ scribeGate;

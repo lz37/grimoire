@@ -58,18 +58,29 @@ inputs: {
       pnpmDeps
       ;
   };
-  scribe = import ./scribe.nix {
-    inherit
-      inputs
-      pkgs
-      dsh
-      node
-      pnpm
-      pnpmDeps
-      ;
-  };
+  hostBundle = options:
+    import ./host-bundle.nix (
+      {
+        inherit
+          inputs
+          pkgs
+          dsh
+          node
+          pnpm
+          pnpmDeps
+          ;
+      }
+      // options
+    );
+  scribe = hostBundle {dir = ../packages/dsh-scribe;};
+  modifyMemory = presetOnly:
+    hostBundle {
+      dir = ../packages/dsh-modify-memory;
+      inherit presetOnly;
+    };
   mkController = extraRuntimeInputs:
     import ./controller.nix {
+      modifyMemory = modifyMemory true;
       inherit
         pkgs
         dsh
@@ -95,6 +106,7 @@ inputs: {
 in {
   inherit (rust) weaved;
   dsh-scribe = scribe;
+  dsh-modify-memory = modifyMemory false;
   grimoire-controller = controller;
   grimoire-controller-docker = controllerDocker;
   grimoire-controller-kubernetes = controllerKubernetes;
