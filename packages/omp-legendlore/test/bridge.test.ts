@@ -11,6 +11,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -190,236 +191,253 @@ class BridgeProcess {
   }
 }
 
+// Durable restarts span multiple processes and PGlite opens. Let the 20s RPC deadline fire first.
+const durableRestartTimeout = 30_000
+
+async function closeForRetry(bridge: BridgeProcess) {
+  // PGlite uses the child process's SQL clock. Its 1s backoff already runs at pending_sync.
+  await Promise.all([bridge.close(), delay(1200)])
+}
+
 describe('node bridge protocol', () => {
-  it('keeps one durable PGlite owner, resumes an unsent task after restart and never duplicates it', async () => {
-    const remote = await hindsightFixture()
-    cleanups.push(() => remote.close())
-    const root = tempDir()
-    const workspace = join(root, 'workspace')
-    mkdirSync(workspace, { recursive: true, mode: 0o700 })
-    const path = join(root, 'bridge.json')
-    writeClientConfig(path, {
-      clientId: 'bridge-x',
-      nodeId: 'node-x',
-      writer: 'writer-x',
-      stateDirectory: join(root, 'state'),
-      hindsightUrl: remote.url,
-      bank: 'test-bank',
-      bankMode: 'shared',
-      namespace: 'atlas-synthetic-team',
-      sourceKey: 'synthetic-source-domain-key-0001',
-      workspace,
-      project: 'atlas',
-      delivery: 'durable',
-      timeoutMs: 1500,
-    })
-    remote.control.offline = true
-    const first = new BridgeProcess()
-    const queued = await first.call({
-      op: 'retain',
-      configPath: path,
-      cwd: workspace,
-      root: true,
-      text: 'Durable synthetic fact',
-    })
-    expect(queued.ok, JSON.stringify(queued)).toBe(true)
-    expect(queued.result?.result.status).toBe('pending_sync')
-    const sourceId = queued.result?.result.id
-    const revision = queued.result?.result.revision
-    expect(typeof sourceId).toBe('string')
-    expect(typeof revision).toBe('string')
-    expect(remote.retained).toHaveLength(0)
-    await first.close()
+  it(
+    'keeps one durable PGlite owner, resumes an unsent task after restart and never duplicates it',
+    async () => {
+      const remote = await hindsightFixture()
+      cleanups.push(() => remote.close())
+      const root = tempDir()
+      const workspace = join(root, 'workspace')
+      mkdirSync(workspace, { recursive: true, mode: 0o700 })
+      const path = join(root, 'bridge.json')
+      writeClientConfig(path, {
+        clientId: 'bridge-x',
+        nodeId: 'node-x',
+        writer: 'writer-x',
+        stateDirectory: join(root, 'state'),
+        hindsightUrl: remote.url,
+        bank: 'test-bank',
+        bankMode: 'shared',
+        namespace: 'atlas-synthetic-team',
+        sourceKey: 'synthetic-source-domain-key-0001',
+        workspace,
+        project: 'atlas',
+        delivery: 'durable',
+        timeoutMs: 1500,
+      })
+      remote.control.offline = true
+      const first = new BridgeProcess()
+      const queued = await first.call({
+        op: 'retain',
+        configPath: path,
+        cwd: workspace,
+        root: true,
+        text: 'Durable synthetic fact',
+      })
+      expect(queued.ok, JSON.stringify(queued)).toBe(true)
+      expect(queued.result?.result.status).toBe('pending_sync')
+      const sourceId = queued.result?.result.id
+      const revision = queued.result?.result.revision
+      expect(typeof sourceId).toBe('string')
+      expect(typeof revision).toBe('string')
+      expect(remote.retained).toHaveLength(0)
+      await closeForRetry(first)
 
-    remote.control.offline = false
-    // pg-boss schedules an unsent release with its real 1-second retry backoff; wait past it.
-    await new Promise<void>((resolve) => setTimeout(resolve, 1200))
-    const second = new BridgeProcess()
-    const status = await second.call({
-      op: 'status',
-      configPath: path,
-      cwd: workspace,
-      root: true,
-      ...(sourceId === undefined ? {} : { targetId: sourceId }),
-      ...(revision === undefined ? {} : { revision }),
-    })
-    expect(status.ok, JSON.stringify(status)).toBe(true)
-    expect(status.result?.result.status).toBe('accepted')
-    expect(remote.retained).toHaveLength(1)
-    const posts = remote.requests.filter(
-      (request) => request.method === 'POST' && request.pathname.endsWith('/memories'),
-    )
-    expect(posts).toHaveLength(1)
+      remote.control.offline = false
+      const second = new BridgeProcess()
+      const status = await second.call({
+        op: 'status',
+        configPath: path,
+        cwd: workspace,
+        root: true,
+        ...(sourceId === undefined ? {} : { targetId: sourceId }),
+        ...(revision === undefined ? {} : { revision }),
+      })
+      expect(status.ok, JSON.stringify(status)).toBe(true)
+      expect(status.result?.result.status).toBe('accepted')
+      expect(remote.retained).toHaveLength(1)
+      const posts = remote.requests.filter(
+        (request) => request.method === 'POST' && request.pathname.endsWith('/memories'),
+      )
+      expect(posts).toHaveLength(1)
 
-    const third = new BridgeProcess()
-    const contention = await third.call({
-      op: 'retain',
-      configPath: path,
-      cwd: workspace,
-      root: true,
-      text: 'Second owner must not send',
-    })
-    expect(contention.ok, JSON.stringify(contention)).toBe(true)
-    expect(contention.result?.result.status).toBe('pending_verify')
-    expect(remote.retained).toHaveLength(1)
-    const postsAfter = remote.requests.filter(
-      (request) => request.method === 'POST' && request.pathname.endsWith('/memories'),
-    )
-    expect(postsAfter).toHaveLength(1)
-    await third.close()
-    await second.close()
-  })
+      const third = new BridgeProcess()
+      const contention = await third.call({
+        op: 'retain',
+        configPath: path,
+        cwd: workspace,
+        root: true,
+        text: 'Second owner must not send',
+      })
+      expect(contention.ok, JSON.stringify(contention)).toBe(true)
+      expect(contention.result?.result.status).toBe('pending_verify')
+      expect(remote.retained).toHaveLength(1)
+      const postsAfter = remote.requests.filter(
+        (request) => request.method === 'POST' && request.pathname.endsWith('/memories'),
+      )
+      expect(postsAfter).toHaveLength(1)
+      await third.close()
+      await second.close()
+    },
+    durableRestartTimeout,
+  )
 
-  it('rechecks the trusted mapping after a restart and refuses to resume a revoked space', async () => {
-    const remote = await hindsightFixture()
-    cleanups.push(() => remote.close())
-    const root = tempDir()
-    const workspace = join(root, 'workspace')
-    mkdirSync(workspace, { recursive: true, mode: 0o700 })
-    const path = join(root, 'bridge.json')
-    const base = {
-      clientId: 'bridge-x',
-      nodeId: 'node-x',
-      writer: 'writer-x',
-      stateDirectory: join(root, 'state'),
-      hindsightUrl: remote.url,
-      bank: 'test-bank',
-      bankMode: 'shared' as const,
-      namespace: 'atlas-synthetic-team',
-      sourceKey: 'synthetic-source-domain-key-0001',
-      workspace,
-      project: 'atlas',
-      delivery: 'durable' as const,
-      timeoutMs: 1500,
-    }
-    writeClientConfig(path, base)
-    remote.control.offline = true
-    const first = new BridgeProcess()
-    const queued = await first.call({
-      op: 'retain',
-      configPath: path,
-      cwd: workspace,
-      root: true,
-      text: 'Revoked pending fact',
-    })
-    expect(queued.ok).toBe(true)
-    const sourceId = queued.result?.result.id
-    const revision = queued.result?.result.revision
-    await first.close()
+  it(
+    'rechecks the trusted mapping after a restart and refuses to resume a revoked space',
+    async () => {
+      const remote = await hindsightFixture()
+      cleanups.push(() => remote.close())
+      const root = tempDir()
+      const workspace = join(root, 'workspace')
+      mkdirSync(workspace, { recursive: true, mode: 0o700 })
+      const path = join(root, 'bridge.json')
+      const base = {
+        clientId: 'bridge-x',
+        nodeId: 'node-x',
+        writer: 'writer-x',
+        stateDirectory: join(root, 'state'),
+        hindsightUrl: remote.url,
+        bank: 'test-bank',
+        bankMode: 'shared' as const,
+        namespace: 'atlas-synthetic-team',
+        sourceKey: 'synthetic-source-domain-key-0001',
+        workspace,
+        project: 'atlas',
+        delivery: 'durable' as const,
+        timeoutMs: 1500,
+      }
+      writeClientConfig(path, base)
+      remote.control.offline = true
+      const first = new BridgeProcess()
+      const queued = await first.call({
+        op: 'retain',
+        configPath: path,
+        cwd: workspace,
+        root: true,
+        text: 'Revoked pending fact',
+      })
+      expect(queued.ok).toBe(true)
+      const sourceId = queued.result?.result.id
+      const revision = queued.result?.result.revision
+      await first.close()
 
-    writeClientConfig(path, { ...base, workspace: undefined, project: undefined })
-    remote.control.offline = false
-    const second = new BridgeProcess()
-    const status = await second.call({
-      op: 'status',
-      configPath: path,
-      cwd: workspace,
-      root: true,
-      ...(sourceId === undefined ? {} : { targetId: sourceId }),
-      ...(revision === undefined ? {} : { revision }),
-    })
-    expect(status.ok).toBe(false)
-    expect(status.error?.code).toBe('target_denied')
-    expect(remote.retained).toHaveLength(0)
-    await second.close()
-  })
+      writeClientConfig(path, { ...base, workspace: undefined, project: undefined })
+      remote.control.offline = false
+      const second = new BridgeProcess()
+      const status = await second.call({
+        op: 'status',
+        configPath: path,
+        cwd: workspace,
+        root: true,
+        ...(sourceId === undefined ? {} : { targetId: sourceId }),
+        ...(revision === undefined ? {} : { revision }),
+      })
+      expect(status.ok).toBe(false)
+      expect(status.error?.code).toBe('target_denied')
+      expect(remote.retained).toHaveLength(0)
+      await second.close()
+    },
+    durableRestartTimeout,
+  )
 
-  it('pins the physical workspace across same-path replacement until reconfirmed', async () => {
-    const remote = await hindsightFixture()
-    cleanups.push(() => remote.close())
-    const root = tempDir()
-    const workspace = join(root, 'workspace')
-    mkdirSync(workspace, { recursive: true, mode: 0o700 })
-    const path = join(root, 'bridge.json')
-    const base = {
-      clientId: 'bridge-x',
-      nodeId: 'node-x',
-      writer: 'writer-x',
-      stateDirectory: join(root, 'state'),
-      hindsightUrl: remote.url,
-      bank: 'test-bank',
-      bankMode: 'shared' as const,
-      namespace: 'atlas-synthetic-team',
-      sourceKey: 'synthetic-source-domain-key-0001',
-      workspace,
-      project: 'atlas',
-      delivery: 'durable' as const,
-      timeoutMs: 1500,
-    }
-    writeClientConfig(path, base)
-    remote.control.offline = true
-    const first = new BridgeProcess()
-    const queued = await first.call({
-      op: 'retain',
-      configPath: path,
-      cwd: workspace,
-      root: true,
-      text: 'Workspace-bound pending fact',
-    })
-    expect(queued.ok, JSON.stringify(queued)).toBe(true)
-    expect(queued.result?.result.status).toBe('pending_sync')
-    const sourceId = queued.result?.result.id
-    const revision = queued.result?.result.revision
-    await first.close()
+  it(
+    'pins the physical workspace across same-path replacement until reconfirmed',
+    async () => {
+      const remote = await hindsightFixture()
+      cleanups.push(() => remote.close())
+      const root = tempDir()
+      const workspace = join(root, 'workspace')
+      mkdirSync(workspace, { recursive: true, mode: 0o700 })
+      const path = join(root, 'bridge.json')
+      const base = {
+        clientId: 'bridge-x',
+        nodeId: 'node-x',
+        writer: 'writer-x',
+        stateDirectory: join(root, 'state'),
+        hindsightUrl: remote.url,
+        bank: 'test-bank',
+        bankMode: 'shared' as const,
+        namespace: 'atlas-synthetic-team',
+        sourceKey: 'synthetic-source-domain-key-0001',
+        workspace,
+        project: 'atlas',
+        delivery: 'durable' as const,
+        timeoutMs: 1500,
+      }
+      writeClientConfig(path, base)
+      remote.control.offline = true
+      const first = new BridgeProcess()
+      const queued = await first.call({
+        op: 'retain',
+        configPath: path,
+        cwd: workspace,
+        root: true,
+        text: 'Workspace-bound pending fact',
+      })
+      expect(queued.ok, JSON.stringify(queued)).toBe(true)
+      expect(queued.result?.result.status).toBe('pending_sync')
+      const sourceId = queued.result?.result.id
+      const revision = queued.result?.result.revision
+      await closeForRetry(first)
 
-    renameSync(workspace, `${workspace}-old`)
-    mkdirSync(workspace, { recursive: true, mode: 0o700 })
-    remote.control.offline = false
-    await new Promise<void>((resolve) => setTimeout(resolve, 1200))
-    const replaced = new BridgeProcess()
-    const deniedStatus = await replaced.call({
-      op: 'status',
-      configPath: path,
-      cwd: workspace,
-      root: true,
-      ...(sourceId === undefined ? {} : { targetId: sourceId }),
-      ...(revision === undefined ? {} : { revision }),
-    })
-    expect(deniedStatus.ok).toBe(false)
-    expect(deniedStatus.error?.code).toBe('target_denied')
-    expect(deniedStatus.error?.message).toContain('Workspace directory changed')
-    const deniedRecall = await replaced.call({
-      op: 'recall',
-      configPath: path,
-      cwd: workspace,
-      root: true,
-    })
-    expect(deniedRecall.ok).toBe(false)
-    expect(deniedRecall.error?.code).toBe('target_denied')
-    const deniedRetain = await replaced.call({
-      op: 'retain',
-      configPath: path,
-      cwd: workspace,
-      root: true,
-      text: 'Replacement must not write before confirmation',
-    })
-    expect(deniedRetain.ok).toBe(false)
-    expect(deniedRetain.error?.code).toBe('target_denied')
-    expect(remote.retained).toHaveLength(0)
-    await replaced.close()
+      renameSync(workspace, `${workspace}-old`)
+      mkdirSync(workspace, { recursive: true, mode: 0o700 })
+      remote.control.offline = false
+      const replaced = new BridgeProcess()
+      const deniedStatus = await replaced.call({
+        op: 'status',
+        configPath: path,
+        cwd: workspace,
+        root: true,
+        ...(sourceId === undefined ? {} : { targetId: sourceId }),
+        ...(revision === undefined ? {} : { revision }),
+      })
+      expect(deniedStatus.ok).toBe(false)
+      expect(deniedStatus.error?.code).toBe('target_denied')
+      expect(deniedStatus.error?.message).toContain('Workspace directory changed')
+      const deniedRecall = await replaced.call({
+        op: 'recall',
+        configPath: path,
+        cwd: workspace,
+        root: true,
+      })
+      expect(deniedRecall.ok).toBe(false)
+      expect(deniedRecall.error?.code).toBe('target_denied')
+      const deniedRetain = await replaced.call({
+        op: 'retain',
+        configPath: path,
+        cwd: workspace,
+        root: true,
+        text: 'Replacement must not write before confirmation',
+      })
+      expect(deniedRetain.ok).toBe(false)
+      expect(deniedRetain.error?.code).toBe('target_denied')
+      expect(remote.retained).toHaveLength(0)
+      await replaced.close()
 
-    writeClientConfig(path, { ...base, confirmation: 'replacement-confirmed-1' })
-    const reconfirmed = new BridgeProcess()
-    const allowed = await reconfirmed.call({
-      op: 'recall',
-      configPath: path,
-      cwd: workspace,
-      root: true,
-    })
-    expect(allowed.ok, JSON.stringify(allowed)).toBe(true)
-    const oldStatus = await reconfirmed.call({
-      op: 'status',
-      configPath: path,
-      cwd: workspace,
-      root: true,
-      ...(sourceId === undefined ? {} : { targetId: sourceId }),
-      ...(revision === undefined ? {} : { revision }),
-    })
-    expect(oldStatus.ok, JSON.stringify(oldStatus)).toBe(true)
-    expect(oldStatus.result?.result.status).toBe('pending_sync')
-    expect(remote.retained).toHaveLength(0)
-    await reconfirmed.close()
-  })
+      writeClientConfig(path, { ...base, confirmation: 'replacement-confirmed-1' })
+      const reconfirmed = new BridgeProcess()
+      const allowed = await reconfirmed.call({
+        op: 'recall',
+        configPath: path,
+        cwd: workspace,
+        root: true,
+      })
+      expect(allowed.ok, JSON.stringify(allowed)).toBe(true)
+      const oldStatus = await reconfirmed.call({
+        op: 'status',
+        configPath: path,
+        cwd: workspace,
+        root: true,
+        ...(sourceId === undefined ? {} : { targetId: sourceId }),
+        ...(revision === undefined ? {} : { revision }),
+      })
+      expect(oldStatus.ok, JSON.stringify(oldStatus)).toBe(true)
+      expect(oldStatus.result?.result.status).toBe('pending_sync')
+      expect(remote.retained).toHaveLength(0)
+      await reconfirmed.close()
+    },
+    durableRestartTimeout,
+  )
 
   it('accepts and forwards a trusted migration catalog for historical facts', async () => {
     const remote = await hindsightFixture()
