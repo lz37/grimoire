@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "description": "Scoped memory providers, source ownership and durable recovery",
+  "bin": {
+    "legendlore-migrate": "lib/migration/index.js"
+  },
   "files": [
     "lib"
   ],
