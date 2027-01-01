@@ -50,7 +50,7 @@ export interface MemoryAuditOptions {
 
 const BLOCK = /<memories>[\s\S]*?<\/memories>/gu
 const RECORD =
-  /^\[(global|(?:ws|node):[\w.-]+), [^\s,\]]+, (local|hindsight|fallback)\]( \(from another environment; verify here\))? ("[^\n]*")$/gmu
+  /^\[(global|(?:ws|node):[\w.-]+), [^\s,\]]+, (local|hindsight)\]( \(from another environment; verify here\))? ("[^\n]*")$/gmu
 const MEMORY_TOOLS = {
   recall: true,
   retain: true,
@@ -105,7 +105,7 @@ function memoryRecords(block: string, probes: readonly string[]): MemoryAuditRec
   const records: MemoryAuditRecord[] = []
   for (const [, target, source, warning, payload] of block.matchAll(RECORD)) {
     if (target === undefined || payload === undefined) continue
-    if (source !== 'local' && source !== 'hindsight' && source !== 'fallback') continue
+    if (source !== 'local' && source !== 'hindsight') continue
     try {
       const text: unknown = JSON.parse(payload)
       if (typeof text === 'string') {

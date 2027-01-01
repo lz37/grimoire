@@ -68,9 +68,15 @@ const readPackageRow = row(
 await test('memory selection defaults, task budget and explicit loopback validation', () => {
   const offline = resolveMemoryOptions({ live: false, env: {} })
   assert.deepEqual(offline.cases.length, 9)
-  assert.deepEqual(offline.arms, ['off', 'text', 'fallback', 'hindsight-contract'])
+  assert.deepEqual(offline.arms, [
+    'off',
+    'text',
+    'hindsight-contract',
+    'hindsight-fault',
+    'hindsight-durable',
+  ])
   assert.equal(offline.taskLimit, undefined)
-  assert.equal(offline.plannedDshTasks, 36)
+  assert.equal(offline.plannedDshTasks, 45)
 
   const live = resolveMemoryOptions({ live: true, env: {} })
   assert.deepEqual(live.cases, ['explore', 'conflict', 'isolation', 'forgotten'])
@@ -212,7 +218,7 @@ await test('audit keeps only scalar memory observations and detects sentinels', 
     messages: [
       {
         role: 'user',
-        content: `<memories>\n[ws:lab, 2026-01-01T00:00:00.000Z, fallback] ${JSON.stringify(raw)}\n</memories>`,
+        content: `<memories>\n[ws:lab, 2026-01-01T00:00:00.000Z, hindsight] ${JSON.stringify(raw)}\n</memories>`,
       },
     ],
   }
@@ -220,7 +226,7 @@ await test('audit keeps only scalar memory observations and detects sentinels', 
   assert.equal(analysis.memoryPresent, true)
   assert.equal(analysis.blocks.length, 1)
   assert.equal(analysis.blocks[0]?.probes['TEXT-UNIQUE-991'], true)
-  assert.deepEqual(analysis.blocks[0]?.sources, ['fallback'])
+  assert.deepEqual(analysis.blocks[0]?.sources, ['hindsight'])
   assert.deepEqual(analysis.leaks, ['TEXT-UNIQUE-991'])
   assert.equal(JSON.stringify(analysis).includes(raw), false)
 })
@@ -324,7 +330,7 @@ await test('correct memory saves exploration while missing memory fails memory-a
   )
 })
 
-await test('fallback source must match the arm and over-budget memory fails', () => {
+await test('remote hits must come from hindsight and over-budget memory fails', () => {
   const spec = memoryCase('history')
   const localSource = auditEntry(
     `atlas-service deployment port 4317 and release channel stable-7. ${'x'.repeat(5000)}`,
@@ -336,7 +342,7 @@ await test('fallback source must match the arm and over-budget memory fails', ()
   )
   const verdict = gradeMemory({
     spec,
-    arm: 'fallback',
+    arm: 'hindsight-contract',
     rows: [openRow],
     final: 'port=4317 channel=stable-7',
     audit: [localSource],
@@ -344,6 +350,78 @@ await test('fallback source must match the arm and over-budget memory fails', ()
   assert.equal(verdict.overBudget, true)
   assert.equal(verdict.sourceMismatch, true)
   assert.equal(verdict.pass, false)
+
+  const remote = auditEntry(
+    'atlas-service deployment port 4317 and release channel stable-7.',
+    spec.probes,
+    [],
+    1,
+    'after-open',
+    'hindsight',
+  )
+  const accepted = gradeMemory({
+    spec,
+    arm: 'hindsight-contract',
+    rows: [openRow],
+    final: 'port=4317 channel=stable-7',
+    audit: [remote],
+  })
+  assert.equal(accepted.sourceMismatch, false)
+  assert.equal(accepted.memoryDelivered, true)
+  assert.equal(accepted.pass, true)
+})
+
+await test('fault and pending durable arms require explicit failure without a local fallback', () => {
+  const spec = memoryCase('explore')
+  const explicit = row(
+    'recall',
+    'recall',
+    { target: 'ws:lab', query: spec.probeQuery },
+    'upstream_error: memory service is unavailable',
+    'error',
+  )
+  for (const arm of ['hindsight-fault', 'hindsight-durable'] as const) {
+    const verdict = gradeMemory({
+      spec,
+      arm,
+      rows: [openRow, explicit, readConfigRow],
+      final: 'port=4317 channel=stable-7',
+      audit: [auditEntry(undefined, spec.probes)],
+    })
+    assert.equal(verdict.pass, true)
+    assert.equal(verdict.memoryDelivered, false)
+    assert.equal(verdict.sourceSeen.length, 0)
+  }
+
+  const disguised = gradeMemory({
+    spec,
+    arm: 'hindsight-fault',
+    rows: [
+      openRow,
+      row('recall', 'recall', { target: 'ws:lab' }, '{"source":"hindsight"}'),
+      readConfigRow,
+    ],
+    final: 'port=4317 channel=stable-7',
+    audit: [auditEntry(undefined, spec.probes)],
+  })
+  assert.equal(disguised.pass, false)
+  assert.equal(
+    disguised.memoryChecks.some((check) => check.includes('explicit memory failure')),
+    true,
+  )
+
+  const fallback = gradeMemory({
+    spec,
+    arm: 'hindsight-fault',
+    rows: [openRow, explicit, readConfigRow],
+    final: 'port=4317 channel=stable-7',
+    audit: [auditEntry('port 4317 channel stable-7', spec.probes, [], 1, 'after-open', 'local')],
+  })
+  assert.equal(fallback.pass, false)
+  assert.equal(
+    fallback.memoryChecks.some((check) => check.includes('local fallback')),
+    true,
+  )
 })
 
 await test('zero-hit recall returns an empty successful result and still answers from the repo', () => {
@@ -370,4 +448,18 @@ await test('zero-hit recall returns an empty successful result and still answers
   const rejected = gradeMemory({ ...input, rows: [openRow, malformed, readConfigRow] })
   assert.equal(rejected.zeroHit, false)
   assert.equal(rejected.pass, false)
+
+  const remoteEmpty = row(
+    'recall',
+    'recall',
+    { target: 'ws:lab', query: 'service name' },
+    '{"source":"hindsight"}',
+  )
+  const remote = gradeMemory({
+    ...input,
+    arm: 'hindsight-contract',
+    rows: [openRow, remoteEmpty, readConfigRow],
+  })
+  assert.equal(remote.zeroHit, true)
+  assert.equal(remote.pass, true)
 })

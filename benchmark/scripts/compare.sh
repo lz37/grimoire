@@ -15,11 +15,16 @@ pnpm benchmark [code|cli|computer|repair|drift|impact|memory] [options]
   memory (entry=memory, same working build, isolated fixtures; existing task scores unchanged):
     Select cases with --cases=explore,irrelevant,zero-hit,migration,isolation,compact,conflict,forgotten,history
     (default all offline; a small suite for --live) and modes with
-    --arms=off,text,fallback,hindsight-contract[,hindsight-strict,hindsight-real].
-    Offline default: off, text, fallback, hindsight-contract (when explicit real
-    Hindsight config is supplied, hindsight-real runs instead of hindsight-contract).
-    The contract arm is loopback CONTRACT/FAULT EVIDENCE ONLY and is never reported
-    as an intelligent result.
+    --arms=off,text,hindsight-contract,hindsight-fault,hindsight-durable[,hindsight-real].
+    Offline default: off, text, hindsight-contract, hindsight-fault, hindsight-durable
+    (when explicit real Hindsight config is supplied, hindsight-real runs instead of
+    hindsight-contract). No real environment, credential or model is needed for the
+    offline arms: hindsight-contract uses an owned loopback Hindsight fixture,
+    hindsight-fault uses an owned loopback 503 endpoint and proves explicit failure
+    without a local fallback, and hindsight-durable uses a closed loopback endpoint
+    and the host's durable queue to prove a pending_sync receipt without a local copy.
+    The contract arm is loopback CONTRACT EVIDENCE ONLY and is never reported as an
+    intelligent result. Scripted arms never count as autonomous model behavior.
     Real intelligent-result arm requires explicit isolated local Hindsight 1.3.0:
       --hindsight=http://127.0.0.1:<port> --bank=<bank>
       (optional BENCH_MEMORY_HINDSIGHT_API_KEY, BENCH_MEMORY_READY_TIMEOUT_MS);

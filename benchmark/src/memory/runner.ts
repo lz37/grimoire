@@ -18,7 +18,11 @@ import { readAudit } from './audit.ts'
 import { memoryCase, memoryProjectPath } from './cases.ts'
 import { probeRecallMatches, validateSeedReceipts } from './evidence.ts'
 import { gradeMemory } from './grade.ts'
-import { startHindsightFaultFixture, startHindsightFixture } from './hindsight-fixture.ts'
+import {
+  closedLoopbackEndpoint,
+  startHindsightFaultFixture,
+  startHindsightFixture,
+} from './hindsight-fixture.ts'
 import { waitForHindsight } from './hindsight-ready.ts'
 import { forgottenReadback, isolationReadback } from './readback.ts'
 import { memoryComparisons, reportMemory, summarizeMemory } from './report.ts'
@@ -351,15 +355,19 @@ async function runMemorySample(
     const endpoints: {
       fixture?: FixtureEndpoint
       fault?: FixtureEndpoint
+      pending?: FixtureEndpoint
       real?: RealHindsightConfig
     } = {}
     if (arm === 'hindsight-contract') {
       fixture = await startHindsightFixture('grimoire-bench')
       endpoints.fixture = { url: fixture.url, bank: fixture.bank }
     }
-    if (arm === 'fallback' || arm === 'hindsight-strict') {
+    if (arm === 'hindsight-fault') {
       fault = await startHindsightFaultFixture('grimoire-bench')
       endpoints.fault = { url: fault.url, bank: fault.bank }
+    }
+    if (arm === 'hindsight-durable') {
+      endpoints.pending = await closedLoopbackEndpoint('grimoire-bench')
     }
     if (arm === 'hindsight-real') {
       if (input.options.real === undefined) throw new Error('Real Hindsight configuration missing')
@@ -442,7 +450,7 @@ async function runMemorySample(
     const seedEvidence = validateSeedReceipts(seedAnswer.rows, arm, seedRetains)
     if (
       !seedAnswer.ok ||
-      seedAnswer.rows.some((row) => row.status !== 'completed') ||
+      seedAnswer.rows.some((row) => row.tool !== 'retain' && row.status !== 'completed') ||
       !seedEvidence.ok
     ) {
       return {
@@ -592,9 +600,9 @@ async function runMemorySample(
       ) ?? []
     const readbacks: {
       isolation?: { ok: boolean; rows: readonly ToolRow[] }
-      forgotten?: { ok: boolean; rows: readonly ToolRow[]; outage: boolean }
+      forgotten?: { ok: boolean; rows: readonly ToolRow[] }
     } = {}
-    if (arm !== 'off' && spec.expectation === 'isolation') {
+    if (arm !== 'off' && descriptor.outcome === 'delivered' && spec.expectation === 'isolation') {
       const rb = await runReadback(
         input,
         arm,
@@ -608,10 +616,7 @@ async function runMemorySample(
       scriptedSessions += rb.attempts
       readbacks.isolation = { ok: rb.ok, rows: rb.rows }
     }
-    if (arm !== 'off' && spec.expectation === 'forgotten') {
-      const outage =
-        arm === 'fallback' || arm === 'hindsight-strict' || arm === 'hindsight-contract'
-      if (arm === 'hindsight-contract') fixture?.fail?.()
+    if (arm !== 'off' && descriptor.outcome === 'delivered' && spec.expectation === 'forgotten') {
       const rb = await runReadback(
         input,
         arm,
@@ -622,7 +627,7 @@ async function runMemorySample(
         'forgotten',
       )
       scriptedSessions += rb.attempts
-      readbacks.forgotten = { ok: rb.ok, rows: rb.rows, outage }
+      readbacks.forgotten = { ok: rb.ok, rows: rb.rows }
     }
     const verdict = gradeMemory({
       spec,

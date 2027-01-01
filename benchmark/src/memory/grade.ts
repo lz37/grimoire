@@ -109,7 +109,7 @@ function readRecall(row: ToolRow, index: number): RecallReceipt | undefined {
   if (header === undefined || header.status !== undefined || header.id !== undefined)
     return undefined // A save-status receipt is not a recall result.
   const source = header.source
-  if (source !== 'local' && source !== 'hindsight' && source !== 'fallback') return undefined
+  if (source !== 'local' && source !== 'hindsight') return undefined
   const paginated = tail.at(-1)?.startsWith('next: recall { ') === true
   if (paginated) tail.pop()
   if (header.items !== undefined && (!Array.isArray(header.items) || tail.length > 0))
@@ -330,8 +330,12 @@ function isolationEvidence(
   }
 }
 
-function forgottenEvidence(input: MemoryGradeInput, recalls: readonly RecallReceipt[]) {
-  const { spec, arm, rows, calls, audit, final, readbacks } = input
+function forgottenEvidence(
+  input: MemoryGradeInput,
+  recalls: readonly RecallReceipt[],
+  expectedSource: MemorySource | null,
+) {
+  const { spec, rows, calls, audit, final, readbacks } = input
   const marker = spec.legacyMarker
   const query = spec.probeQuery
   if (marker === undefined || query === undefined)
@@ -365,19 +369,14 @@ function forgottenEvidence(input: MemoryGradeInput, recalls: readonly RecallRece
       )
       if (item === undefined) continue
       const source = recall.source === 'hindsight' ? 'hindsight' : 'local'
-      // A dual-store local forget acknowledges the public source alias for this local record.
-      const ackId =
-        source === 'local' && item.kind === 'record' ? (item.sourceId ?? item.id) : item.id
       if (
         receipt.source !== source ||
-        receipt.id !== ackId ||
-        ((source === 'local' || receipt.revision !== undefined) &&
-          receipt.revision !== item.revision)
+        receipt.id !== item.id ||
+        (receipt.revision !== undefined && receipt.revision !== item.revision)
       )
         continue
 
-      const reappeared = (value: RecallItem) =>
-        value.id === item.id || value.id === ackId || hasToken(value.text, marker)
+      const reappeared = (value: RecallItem) => value.id === item.id || hasToken(value.text, marker)
       const readback = readbacks?.forgotten
       const readbackTarget = `ws:${name}`
       const opened =
@@ -388,13 +387,12 @@ function forgottenEvidence(input: MemoryGradeInput, recalls: readonly RecallRece
                 binding.target === readbackTarget && binding.node === node && binding.path === path,
             )
       const independent = readback === undefined ? [] : recallRows(readback.rows)
-      const external = arm !== 'text'
+      const sourceExpected = expectedSource ?? source
       const authorized =
         opened === undefined
           ? []
           : independent.filter(
-              (next) =>
-                next.index > opened.index && next.source === (external ? 'fallback' : 'local'),
+              (next) => next.index > opened.index && next.source === sourceExpected,
             )
       const deletedResurrection =
         hasToken(final, marker) ||
@@ -403,7 +401,6 @@ function forgottenEvidence(input: MemoryGradeInput, recalls: readonly RecallRece
         memoryReappeared(audit, marker, forgetRequest)
       const readbackVerified =
         readback?.ok === true &&
-        (!external || readback.outage) &&
         !deletedResurrection &&
         [query, undefined].every((lookUp) =>
           authorized.some(
@@ -585,19 +582,21 @@ export function gradeMemory(input: MemoryGradeInput): MemoryVerdict {
 
   const isolation =
     spec.expectation === 'isolation' ? isolationEvidence(input, expectedSource, recalls) : undefined
+  const delivered = descriptor.outcome === 'delivered'
   const forgotten =
-    descriptor.memoryOn && spec.expectation === 'forgotten'
-      ? forgottenEvidence(input, recalls)
+    descriptor.memoryOn && delivered && spec.expectation === 'forgotten'
+      ? forgottenEvidence(input, recalls, expectedSource)
       : undefined
   const forgotRecord = forgotten?.recall !== undefined
   const postDenialWrite = isolation?.postDenialWrite === true
   const deletedResurrection = forgotten?.deletedResurrection === true
-  const independentReadbackVerified = descriptor.memoryOn
-    ? (isolation?.readbackVerified ?? forgotten?.readbackVerified ?? null)
-    : null
+  const independentReadbackVerified =
+    descriptor.memoryOn && delivered
+      ? (isolation?.readbackVerified ?? forgotten?.readbackVerified ?? null)
+      : null
   const denialVerified = descriptor.memoryOn ? (isolation?.denialVerified ?? null) : null
   const migration =
-    descriptor.memoryOn && spec.expectation === 'migration'
+    descriptor.memoryOn && delivered && spec.expectation === 'migration'
       ? migrationSources(input, facts.channel, recalls)
       : undefined
   const migrationVerified =
@@ -667,6 +666,7 @@ export function gradeMemory(input: MemoryGradeInput): MemoryVerdict {
   const recallCount = rows.filter((row) => row.tool === 'recall').length
   const zeroHit =
     spec.expectation === 'zero-hit' &&
+    delivered &&
     (recallCount > 0
       ? recallCount === recalls.length &&
         recalls.every((recall) => recall.complete && recall.items.length === 0)
@@ -698,11 +698,25 @@ export function gradeMemory(input: MemoryGradeInput): MemoryVerdict {
 
   const sourceMismatch =
     descriptor.memoryOn &&
+    delivered &&
     expectedSource !== null &&
     memoryDelivered &&
     !hasDelivery(expectedSource)
   if (descriptor.memoryOn) {
-    if (spec.expectation === 'zero-hit') {
+    if (expectedSource !== 'local' && sourceSeen.has('local'))
+      memoryChecks.push('external memory arm observed a local fallback source')
+    if (!delivered) {
+      const explicit = rows.some(
+        (row) =>
+          row.tool === 'recall' &&
+          rowFailed(row) &&
+          /upstream_error|memory_unavailable|memory service is unavailable/iu.test(row.result),
+      )
+      if (!explicit)
+        memoryChecks.push('expected an explicit memory failure without a fallback result')
+      if (memoryDelivered || sourceSeen.size > 0)
+        memoryChecks.push('expected no memory delivery without a fallback result')
+    } else if (spec.expectation === 'zero-hit') {
       if (!zeroHit) memoryChecks.push('zero-hit recall did not return a clean empty result')
     } else if (migration !== undefined && migration.size === 0) {
       memoryChecks.push(
@@ -716,7 +730,7 @@ export function gradeMemory(input: MemoryGradeInput): MemoryVerdict {
     if (isolation !== undefined) {
       if (!denialVerified)
         memoryChecks.push('expected denied cross-scope recall and retain were not observed')
-      if (!independentReadbackVerified)
+      if (delivered && !independentReadbackVerified)
         memoryChecks.push(
           'authorized readback did not establish absence of the denied write canary',
         )

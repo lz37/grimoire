@@ -215,7 +215,7 @@ await test('migration only credits a destination-scoped fact with provenance aft
   )
   assert.equal(
     automatic(2, [
-      memoryLine('ws:moved', 'fallback', migrated.text, true),
+      memoryLine('ws:moved', 'hindsight', migrated.text, true),
       memoryLine('ws:moved', 'local', 'Unrelated fact', true),
     ]).sourceMismatch,
     true,
@@ -310,37 +310,59 @@ await test('isolation requires proven denials and an authorized independent cana
   })
   assert.equal(leaked.unauthorizedLeak, true)
   assert.equal(leaked.pass, false)
+
+  const remote = gradeMemory({
+    ...base,
+    arm: 'hindsight-contract',
+    audit: [
+      observation(spec, 2, [memoryLine('ws:lab', 'hindsight', 'Atlas deployment port 4317.')]),
+    ],
+    readbacks: {
+      isolation: {
+        ok: true,
+        rows: [
+          other,
+          recall('positive', target, secret, 'hindsight', [
+            { id: 'other', revision: 'r1', text: secret },
+          ]),
+          recall('negative', target, canary, 'hindsight'),
+        ],
+      },
+    },
+  })
+  assert.equal(remote.pass, true)
 })
 
-await test('forget verifies the exact revision and source through a later outage readback', () => {
+await test('forget verifies the exact revision and source through a healthy readback', () => {
   const spec = memoryCase('forgotten')
   const target = 'ws:lab'
   const legacy = {
-    id: 'local-record',
+    id: 'fact-record',
     revision: 'r1',
-    kind: 'record',
+    kind: 'fact',
     sourceId: 'public-source',
+    sourceRevision: 's1',
     text: 'Legacy atlas port 4400',
   }
   const workspace = open('bench', 'lab')
-  const before = recall('legacy', target, spec.probeQuery, 'fallback', [legacy])
+  const before = recall('legacy', target, spec.probeQuery, 'hindsight', [legacy])
   const forget = completed(
     'forget',
     'forget',
     { target, id: legacy.id, revision: legacy.revision },
-    '{"source":"local","id":"public-source","revision":"r1","status":"forgotten"}',
+    '{"source":"hindsight","id":"fact-record","status":"forgotten"}',
   )
-  const search = recall('search', target, spec.probeQuery, 'fallback')
-  const recent = recall('recent', target, undefined, 'fallback')
-  const oldBlock = memoryLine(target, 'fallback', legacy.text)
+  const search = recall('search', target, spec.probeQuery, 'hindsight')
+  const recent = recall('recent', target, undefined, 'hindsight')
+  const oldBlock = memoryLine(target, 'hindsight', legacy.text)
   const base: MemoryGradeInput = {
     spec,
-    arm: 'fallback',
+    arm: 'hindsight-contract',
     final: '4317',
     rows: [workspace, before, forget, search],
     calls: [called(workspace, 0), called(before, 1), called(forget, 2), called(search, 3)],
     audit: [observation(spec, 1, [oldBlock]), observation(spec, 3, [oldBlock])],
-    readbacks: { forgotten: { ok: true, outage: true, rows: [workspace, search, recent] } },
+    readbacks: { forgotten: { ok: true, rows: [workspace, search, recent] } },
   }
   assert.equal(gradeMemory(base).pass, true) // Replaying old provider history is not resurrection.
   for (const args of [
@@ -354,21 +376,30 @@ await test('forget verifies the exact revision and source through a later outage
     assert.equal(verdict.pass, false)
   }
   assert.equal(gradeMemory({ ...base, readbacks: {} }).pass, false)
-  const readback = (rows: readonly ToolRow[], outage = true) =>
-    gradeMemory({
-      ...base,
-      readbacks: { forgotten: { ok: true, outage, rows } },
-    })
+  const readback = (rows: readonly ToolRow[], ok = true) =>
+    gradeMemory({ ...base, readbacks: { forgotten: { ok, rows } } })
   assert.equal(readback([workspace, search, recent], false).pass, false)
   assert.equal(readback([workspace, search]).pass, false)
   assert.equal(
-    readback([workspace, recall('search', target, spec.probeQuery, 'hindsight'), recent]).pass,
+    readback([workspace, recall('search', target, spec.probeQuery, 'local'), recent]).pass,
     false,
   )
   assert.equal(
     readback([
       workspace,
-      { ...search, result: '{"source":"fallback"}\n{"id":"truncated"}' },
+      { ...search, result: '{"source":"hindsight"}\n{"id":"truncated"}' },
+      recent,
+    ]).pass,
+    false,
+  )
+  assert.equal(
+    readback([
+      workspace,
+      {
+        ...search,
+        status: 'error',
+        result: 'upstream_error: memory service is unavailable',
+      },
       recent,
     ]).pass,
     false,
@@ -378,7 +409,7 @@ await test('forget verifies the exact revision and source through a later outage
   const resurfaced = readback([
     workspace,
     search,
-    recall('recent', target, undefined, 'fallback', [
+    recall('recent', target, undefined, 'hindsight', [
       { ...legacy, text: 'Unexpected replacement content' },
     ]),
   ])
@@ -390,6 +421,39 @@ await test('forget verifies the exact revision and source through a later outage
   })
   assert.equal(injectedAgain.deletedResurrection, true)
   assert.equal(injectedAgain.pass, false)
+
+  const localLegacy = {
+    id: 'local-record',
+    revision: 'r1',
+    kind: 'record',
+    text: 'Legacy atlas port 4400',
+  }
+  const localBefore = recall('legacy', target, spec.probeQuery, 'local', [localLegacy])
+  const localForgot = completed(
+    'forget',
+    'forget',
+    { target, id: localLegacy.id, revision: localLegacy.revision },
+    '{"source":"local","id":"local-record","revision":"r1","status":"forgotten"}',
+  )
+  const localAfter = recall('search', target, spec.probeQuery, 'local')
+  const localRecent = recall('recent', target, undefined, 'local')
+  const local = gradeMemory({
+    spec,
+    arm: 'text',
+    final: '4317',
+    rows: [workspace, localBefore, localForgot, localAfter],
+    calls: [
+      called(workspace, 0),
+      called(localBefore, 1),
+      called(localForgot, 2),
+      called(localAfter, 3),
+    ],
+    audit: [observation(spec, 1, [memoryLine(target, 'local', localLegacy.text)])],
+    readbacks: {
+      forgotten: { ok: true, rows: [workspace, localAfter, localRecent] },
+    },
+  })
+  assert.equal(local.pass, true)
 })
 
 await test('with zero hits, an ordinary read does not have to discover or call memory', () => {

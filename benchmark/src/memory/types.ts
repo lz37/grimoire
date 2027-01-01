@@ -14,7 +14,7 @@ interface MemoryReadback {
 /** Separate scripted sessions, never measured turns or model-supplied confirmations. */
 export interface MemoryReadbacks {
   readonly isolation?: MemoryReadback
-  readonly forgotten?: MemoryReadback & { readonly outage: boolean }
+  readonly forgotten?: MemoryReadback
 }
 
 export interface MemoryFixtureSummary {

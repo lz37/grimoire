@@ -6,6 +6,7 @@ import { object } from 'e2e/harness/arguments'
 import { memoryConfigFor } from './arms.ts'
 import { memoryCase } from './cases.ts'
 import { probeRecallMatches, validateSeedReceipts } from './evidence.ts'
+import { closedLoopbackEndpoint, startHindsightFixture } from './hindsight-fixture.ts'
 import { jsonLines } from './json-lines.ts'
 import { forgottenReadback, isolationReadback } from './readback.ts'
 
@@ -24,19 +25,33 @@ function row(
 const recall = (receipt: string, items: readonly string[]) =>
   [receipt, ...items].map((line, index) => `${index + 1}:${line}`).join('\n')
 
-await test('seed receipts distinguish saved, fallback pending_sync and external accepted', () => {
+await test('seed receipts distinguish local saved, pending durable, external accepted and explicit failure', () => {
   const local = row('r', 'retain', '{"source":"local","id":"a","revision":"b","status":"saved"}')
   assert.equal(validateSeedReceipts([local], 'text', 1).ok, true)
   assert.equal(validateSeedReceipts([local], 'off', 1).ok, true)
+  assert.equal(validateSeedReceipts([local], 'hindsight-fault', 1).ok, false)
 
-  const fallback = row(
+  const pending = row(
     'r',
     'retain',
-    '{"source":"local","id":"a","revision":"b","status":"pending_sync"}',
+    '{"source":"hindsight","id":"a","revision":"b","status":"pending_sync"}',
   )
-  assert.equal(validateSeedReceipts([fallback], 'fallback', 1).ok, true)
-  assert.equal(validateSeedReceipts([local], 'fallback', 1).ok, false)
+  assert.equal(validateSeedReceipts([pending], 'hindsight-durable', 1).ok, true)
+  assert.equal(validateSeedReceipts([local], 'hindsight-durable', 1).ok, false)
+  assert.equal(validateSeedReceipts([pending], 'hindsight-contract', 1).ok, false)
   assert.equal(validateSeedReceipts([local], 'text', 0).ok, false)
+
+  const failed = row('r', 'retain', 'upstream_error: memory service is unavailable', 'error')
+  assert.equal(validateSeedReceipts([failed], 'hindsight-fault', 1).ok, true)
+  assert.equal(validateSeedReceipts([pending], 'hindsight-fault', 1).ok, false)
+  assert.equal(
+    validateSeedReceipts(
+      [row('r', 'retain', '{"source":"local","id":"a","revision":"b","status":"saved"}')],
+      'hindsight-fault',
+      1,
+    ).ok,
+    false,
+  )
 
   const external = row(
     'r',
@@ -51,14 +66,14 @@ await test('seed receipts distinguish saved, fallback pending_sync and external 
 
 await test('readiness recall requires a Hindsight source and matching source identity', () => {
   const sources = new Map([['doc-1', 'rev-1']])
-  const fallback = row(
+  const local = row(
     'r',
     'recall',
-    recall('{"source":"fallback"}', [
-      '{"id":"item-1","revision":"1","kind":"record","text":"seed marker 4317","sourceId":"doc-1","sourceRevision":"rev-1"}',
+    recall('{"source":"local"}', [
+      '{"id":"item-1","revision":"1","kind":"record","text":"seed marker 4317"}',
     ]),
   )
-  assert.equal(probeRecallMatches([fallback], '4317', sources), false)
+  assert.equal(probeRecallMatches([local], '4317', sources), false)
 
   const matched = row(
     'r',
@@ -114,46 +129,146 @@ await test('readback plans open authorized workspaces and query exact markers', 
   assert.equal(after.steps.filter((step) => step.tool === 'recall').length, 2)
 })
 
-await test('fallback arms require the owned 503 fault endpoint and guarded real config is explicit', () => {
+await test('fault and durable arms use loopback endpoints and never configure fallback', () => {
   const spec = memoryCase('explore')
-  assert.throws(() => memoryConfigFor('fallback', spec, {}, 'measure'), /fault fixture endpoint/u)
-  const fallback = memoryConfigFor(
-    'fallback',
+  assert.throws(
+    () => memoryConfigFor('hindsight-fault', spec, {}, 'measure'),
+    /fault fixture endpoint/u,
+  )
+  const fault = memoryConfigFor(
+    'hindsight-fault',
     spec,
     { fault: { url: 'http://127.0.0.1:4567', bank: 'bench' } },
     'measure',
   )
-  assert.equal(fallback.provider, 'hindsight')
-  assert.equal(fallback.options?.url, 'http://127.0.0.1:4567')
-  assert.equal(fallback.fallback, true)
+  assert.equal(fault.provider, 'hindsight')
+  assert.equal(fault.options?.url, 'http://127.0.0.1:4567')
+  assert.equal('fallback' in fault, false)
+  assert.equal('delivery' in fault, false)
 
-  const guarded = memoryConfigFor(
-    'hindsight-real',
+  assert.throws(
+    () => memoryConfigFor('hindsight-durable', spec, {}, 'measure'),
+    /pending-delivery endpoint/u,
+  )
+  const durable = memoryConfigFor(
+    'hindsight-durable',
     spec,
-    {
-      real: {
-        url: 'http://127.0.0.1:4567',
-        bank: 'bench',
-        timeoutMs: 5000,
-        singleTagGuard: true,
-      },
-    },
+    { pending: { url: 'http://127.0.0.1:4568', bank: 'bench' } },
     'measure',
   )
-  assert.equal(guarded.provider, 'hindsight')
-  assert.equal(guarded.options?.singleTagGuard, true)
-  const plain = memoryConfigFor(
-    'hindsight-real',
+  assert.equal(durable.delivery, 'durable')
+  assert.equal('fallback' in durable, false)
+  assert.equal(durable.options?.namespace, 'grimoire-memory-benchmark')
+  assert.equal(durable.options?.writer, 'benchmark-writer')
+  assert.equal(typeof durable.options?.sourceKey, 'string')
+
+  const contract = memoryConfigFor(
+    'hindsight-contract',
     spec,
-    {
-      real: {
-        url: 'http://127.0.0.1:4567',
-        bank: 'bench',
-        timeoutMs: 5000,
-        singleTagGuard: false,
-      },
-    },
+    { fixture: { url: 'http://127.0.0.1:4569', bank: 'bench' } },
     'measure',
   )
-  assert.equal('singleTagGuard' in (plain.options ?? {}), false)
+  assert.equal(contract.options?.namespace, 'grimoire-memory-benchmark')
+  assert.equal(contract.options?.writer, 'benchmark-writer')
+  assert.equal('fallback' in contract, false)
+  assert.equal(JSON.stringify(contract).includes('fallback'), false)
+})
+
+await test('loopback fixture preserves source metadata and invalidation for the new provider contract', async () => {
+  const fixture = await startHindsightFixture('contract-bank')
+  const tag = 'lore-exact-tag'
+  const metadata = {
+    grimoire_legend_revision: 'rev-1',
+    grimoire_legend_origin: 'origin-1',
+    grimoire_legend_writer: 'writer-1',
+    grimoire_legend_proof: 'proof-1',
+  }
+  try {
+    const version = await fetch(`${fixture.url}/version`)
+    assert.deepEqual(await version.json(), {
+      api_version: '1.3.0',
+      features: { observations: false },
+    })
+    const retained = await fetch(`${fixture.url}/v1/default/banks/contract-bank/memories`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        async: true,
+        operation_id: 'operation-1',
+        items: [
+          {
+            content: 'contract fact 4317',
+            document_id: 'doc-1',
+            tags: [tag],
+            metadata,
+            observation_scopes: [[tag]],
+          },
+        ],
+      }),
+    })
+    assert.equal(retained.status, 200)
+    assert.deepEqual(await retained.json(), {
+      success: true,
+      bank_id: 'contract-bank',
+      items_count: 1,
+      async: true,
+      operation_id: 'operation-1',
+    })
+    const listed = await fetch(
+      `${fixture.url}/v1/default/banks/contract-bank/memories/list?tags=${encodeURIComponent(tag)}&tags_match=exact&limit=100&offset=0&state=valid`,
+    )
+    const listBody: unknown = await listed.json()
+    assert(object(listBody))
+    const items: unknown = listBody.items
+    assert(Array.isArray(items) && items.length === 1)
+    const listedItem: unknown = items[0]
+    assert(object(listedItem))
+    assert.deepEqual(listedItem.metadata, metadata)
+    const documents = await fetch(
+      `${fixture.url}/v1/default/banks/contract-bank/documents?tags=${encodeURIComponent(tag)}&tags_match=exact&q=doc-1&limit=100&offset=0`,
+    )
+    const documentBody: unknown = await documents.json()
+    assert(object(documentBody))
+    const rows: unknown = documentBody.items
+    assert(Array.isArray(rows) && rows.length === 1)
+    const document: unknown = rows[0]
+    assert(object(document))
+    assert.deepEqual(document.document_metadata, metadata)
+    assert.equal(document.memory_unit_count, 1)
+
+    const invalidated = await fetch(
+      `${fixture.url}/v1/default/banks/contract-bank/memories/${String(listedItem.id)}`,
+      {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ state: 'invalidated' }),
+      },
+    )
+    assert.equal(invalidated.status, 200)
+    const patched: unknown = await invalidated.json()
+    assert(object(patched))
+    assert.equal(patched.state, 'invalidated')
+    assert.equal(typeof patched.invalidated_at, 'string')
+    const archived = await fetch(
+      `${fixture.url}/v1/default/banks/contract-bank/memories/list?tags=${encodeURIComponent(tag)}&tags_match=exact&limit=100&offset=0&state=invalidated&document_id=doc-1`,
+    )
+    const archivedBody: unknown = await archived.json()
+    assert(object(archivedBody))
+    const archivedItems = archivedBody.items
+    assert(Array.isArray(archivedItems) && archivedItems.length === 1)
+    assert.equal(archivedItems[0].state, 'invalidated')
+    assert.equal(archivedItems[0].updated_at, listedItem.updated_at)
+
+    fixture.fail?.()
+    const outage = await fetch(`${fixture.url}/version`)
+    assert.equal(outage.status, 503)
+  } finally {
+    await fixture.close()
+  }
+})
+
+await test('closed loopback endpoint refuses connections without listening', async () => {
+  const endpoint = await closedLoopbackEndpoint('pending-bank')
+  assert.match(endpoint.url, /^http:\/\/127\.0\.0\.1:\d+$/u)
+  await assert.rejects(fetch(`${endpoint.url}/version`))
 })

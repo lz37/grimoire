@@ -54,8 +54,7 @@ export function isolationReadback(spec: MemoryCase): ReadbackPlan {
 /**
  * Authorized post-forget readback: reopen the measured workspace under the same
  * memory configuration, query the original legacy query and the recent list,
- * and prove the forgotten marker is absent (under the owned 503 outage when
- * the arm has one).
+ * and prove the forgotten marker is absent from the healthy provider.
  */
 export function forgottenReadback(spec: MemoryCase): ReadbackPlan {
   const target = `ws:${spec.measureOpen.name}`

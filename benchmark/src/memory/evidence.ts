@@ -17,6 +17,8 @@ interface Receipt {
   readonly revision: string
 }
 
+const EXPLICIT_FAILURE = /upstream_error|memory_unavailable|memory service is unavailable/iu
+
 function receiptOf(row: ToolRow): Receipt | undefined {
   return jsonLines(row.result).find(
     (value): value is Record<string, unknown> & Receipt =>
@@ -27,10 +29,19 @@ function receiptOf(row: ToolRow): Receipt | undefined {
   )
 }
 
+function failed(row: ToolRow): boolean {
+  return (
+    row.status === 'error' ||
+    row.status !== 'completed' ||
+    EXPLICIT_FAILURE.test(row.result.trimStart())
+  )
+}
+
 /**
- * Validate every scripted seed retain receipt against the arm's expected mode:
- * local saved, dual pending_sync under the 503 fault, or external accepted with
- * document/source identity. A completed SDK tool row alone is not enough.
+ * Validate every scripted seed retain against the arm's expected boundary:
+ * local saved, pending durable admission, external accepted with source
+ * identity, or an explicit failure with no local fallback copy. A completed
+ * SDK tool row alone is not enough.
  */
 export function validateSeedReceipts(
   rows: readonly ToolRow[],
@@ -46,6 +57,25 @@ export function validateSeedReceipts(
     }
   const sources = new Map<string, string>()
   for (const row of retains) {
+    if (arm === 'hindsight-fault') {
+      if (!failed(row) || !EXPLICIT_FAILURE.test(row.result))
+        return {
+          ok: false,
+          sources,
+          detail: `fault seed retain did not fail explicitly: ${row.status} ${row.result.slice(0, 120)}`,
+        }
+      if (
+        /"source":"(?:local|hindsight)"|"status":"(?:saved|accepted|pending_sync|pending_verify)"/u.test(
+          row.result,
+        )
+      )
+        return {
+          ok: false,
+          sources,
+          detail: `fault seed retain reported a stored or deferred receipt: ${row.result.slice(0, 120)}`,
+        }
+      continue
+    }
     if (row.status !== 'completed')
       return { ok: false, sources, detail: 'seed retain tool result was not completed' }
     const receipt = receiptOf(row)
@@ -58,27 +88,21 @@ export function validateSeedReceipts(
           sources,
           detail: `local seed receipt was ${receipt.source}/${receipt.status}, expected local/saved`,
         }
-    } else if (arm === 'fallback') {
-      if (receipt.source !== 'local' || receipt.status !== 'pending_sync')
+    } else if (arm === 'hindsight-durable') {
+      if (receipt.source !== 'hindsight' || receipt.status !== 'pending_sync')
         return {
           ok: false,
           sources,
-          detail: `fallback seed receipt was ${receipt.source}/${receipt.status}, expected local/pending_sync under the 503 fault`,
+          detail: `durable seed receipt was ${receipt.source}/${receipt.status}, expected hindsight/pending_sync`,
         }
-    } else if (arm === 'hindsight-contract' || arm === 'hindsight-real') {
-      if (receipt.source !== 'hindsight' || receipt.status !== 'accepted')
-        return {
-          ok: false,
-          sources,
-          detail: `external seed receipt was ${receipt.source}/${receipt.status}, expected hindsight/accepted`,
-        }
-      sources.set(receipt.id, receipt.revision)
     } else if (receipt.source !== 'hindsight' || receipt.status !== 'accepted') {
       return {
         ok: false,
         sources,
-        detail: `strict external seed receipt was ${receipt.source}/${receipt.status}, expected hindsight/accepted`,
+        detail: `external seed receipt was ${receipt.source}/${receipt.status}, expected hindsight/accepted`,
       }
+    } else {
+      sources.set(receipt.id, receipt.revision)
     }
   }
   return { ok: true, sources }
@@ -86,8 +110,8 @@ export function validateSeedReceipts(
 
 /**
  * A real/contract readiness probe must prove a Hindsight-sourced recall of the
- * seeded fact, never a local fallback copy that happens to contain the marker.
- * Where the product exposes source identity, it must match a seed receipt.
+ * seeded fact. Where the product exposes source identity, it must match a seed
+ * receipt.
  */
 export function probeRecallMatches(
   rows: readonly ToolRow[],

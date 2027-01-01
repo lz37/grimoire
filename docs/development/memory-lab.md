@@ -94,8 +94,9 @@ increase the reranking count is not evidence that reranking ran.
 
 To deliberately stop **only** the tracked model process, use `memory-lab fault model`; use
 `memory-lab restore model` to load it again. `fault hindsight` and `restore hindsight` let you exercise
-store fallback and recovery without resetting PostgreSQL. These faults deliberately kill the process;
-normal `stop` is graceful. `health` must report unhealthy while a service is down. To exercise missing
+explicit service-unavailability failures and recovery without resetting PostgreSQL; there is no
+local fallback. These faults deliberately kill the process; normal `stop` is graceful. `health` must
+report unhealthy while a service is down. To exercise missing
 weights, use `enter --empty-models -- memory-lab start`. Keep both cases separate from any live test
 verdict. To delete all scratch runtime data and logs (including the lab dsh home), exit the lab and run
 `nix develop --offline --impure .#memory -c memory-lab clean`. This keeps the prepared assets and
@@ -122,7 +123,8 @@ node /checkout/e2e/src/bin/mode.ts s1-fs-cycle    # Example focused scripted-pro
 ```
 
 `memory-lab dsh -- ...` selects the private `memory-lab` profile in `/lab/dsh-home`. It uses the
-`legend-lab` Hindsight bank and the local model only. Except for `--dump-config`, the launcher
+`legend-lab` Hindsight bank, `singleTagGuard: true`, and the local model only; external memory has no
+local fallback. Except for `--dump-config`, the launcher
 requires the lab-owned listeners to be healthy before starting dsh. A prompt can invoke real
 inference; only do so within the current acceptance authorization. The reference URLs available to
 trusted harness scripts are `GRIMOIRE_MEMORY_URL`, `GRIMOIRE_MEMORY_MODEL_URL` and
@@ -135,13 +137,17 @@ nix develop --offline --impure .#memory -c memory-lab enter --checkout --bench-r
 # Inside the lab (Hindsight runs real local inference for the synthetic seeds):
 memory-lab start
 cd /checkout
-node benchmark/src/run.ts memory --cases=explore --arms=off,text,fallback,hindsight-real \
+node benchmark/src/run.ts memory --cases=explore --arms=off,text,hindsight-real \
   --hindsight="$GRIMOIRE_MEMORY_URL" --bank=grimoire-bench --single-tag-guard
 ```
 
 The launcher sets `BENCH_RUNTIME` and supplies the exact closure required by the nested node
 sandbox, not the host Nix daemon. Omitting `--hindsight` and `--bank` selects offline contract/fault
-coverage rather than a real Hindsight arm. Do not mix results from the two.
+coverage rather than a real Hindsight arm. The current arms are `off`, `text`,
+`hindsight-contract`, `hindsight-fault`, `hindsight-durable` and `hindsight-real`; the retired
+`fallback` arm does not exist. `hindsight-fault` checks explicit failure without fallback,
+`hindsight-durable` checks pending durable delivery without a local copy, and `hindsight-real` is the
+only real-service arm. Do not mix results from different evidence classes.
 
 Run the no-inference boundary checks after the Nix environment is prepared:
 

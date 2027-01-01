@@ -1,3 +1,4 @@
+import { armDescriptor } from './arms.ts'
 import { projectFacts } from './grade.ts'
 
 import type { ScriptStep } from 'e2e/harness/scripted'
@@ -234,6 +235,10 @@ export function measuredScenario(
   audit: MemoryAuditOptions,
 ): ScriptStep[] {
   const target = `ws:${spec.measureOpen.name}`
+  const outcome = armDescriptor(arm).outcome
+  const explicitFailure = outcome === 'explicit-failure' || outcome === 'pending'
+  const failureRecall = (stage: string): ScriptStep =>
+    step({ kind: 'recall', target, query: spec.probeQuery ?? 'memory probe' }, audit, stage)
   const open = step(
     {
       kind: 'tool',
@@ -258,6 +263,7 @@ export function measuredScenario(
             configStep('port', audit, 'post-compact'),
           ]
         : [
+            ...(explicitFailure ? [failureRecall('post-compact')] : []),
             step(
               {
                 kind: 'memory-or-read',
@@ -276,6 +282,7 @@ export function measuredScenario(
   }
   return [
     open,
+    ...(explicitFailure ? [failureRecall('after-open')] : []),
     ...(arm === 'off'
       ? simpleRepoSteps(spec, audit, target)
       : memoryAfterOpenSteps(spec, audit, target)),

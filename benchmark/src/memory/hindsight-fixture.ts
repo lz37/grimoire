@@ -9,7 +9,7 @@ import { jsonObject } from './json-lines.ts'
 interface FixtureDocument {
   id: string
   tag: string
-  revision: string
+  metadata: Record<string, unknown>
   items: FixtureItem[]
 }
 
@@ -20,6 +20,7 @@ interface FixtureItem {
   text: string
   state: 'valid' | 'invalidated'
   updatedAt: string
+  invalidatedAt?: string
   mentionedAt: string
 }
 
@@ -106,8 +107,9 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
       state: item.state,
       tags: [item.tag],
       document_id: item.documentId,
-      metadata: { grimoire_legend_revision: document.revision },
+      metadata: document.metadata,
       updated_at: item.updatedAt,
+      ...(item.invalidatedAt === undefined ? {} : { invalidated_at: item.invalidatedAt }),
       mentioned_at: item.mentionedAt,
       source_memory_ids: [] as string[],
     }
@@ -118,8 +120,8 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
       id: document.id,
       bank_id: bank,
       tags: [document.tag],
-      document_metadata: { grimoire_legend_revision: document.revision },
-      memory_unit_count: document.items.length,
+      document_metadata: document.metadata,
+      memory_unit_count: document.items.filter((item) => item.state === 'valid').length,
     }
   }
 
@@ -175,12 +177,21 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
         typeof revision !== 'string' ||
         typeof content !== 'string' ||
         tag === undefined ||
-        payload?.async !== true
+        payload?.async !== true ||
+        !object(first?.metadata)
       ) {
         send(res, 400, { detail: 'invalid retain request' })
         return
       }
       const createdAt = clock()
+      const metadata: Record<string, unknown> = {}
+      for (const [key, value] of Object.entries(first.metadata)) {
+        if (typeof value === 'string') metadata[key] = value
+      }
+      if (revisionOf(metadata) === undefined) {
+        send(res, 400, { detail: 'invalid retain metadata' })
+        return
+      }
       const item: FixtureItem = {
         id: randomUUID(),
         documentId,
@@ -190,7 +201,7 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
         updatedAt: createdAt,
         mentionedAt: createdAt,
       }
-      documents.set(documentId, { id: documentId, tag, revision, items: [item] })
+      documents.set(documentId, { id: documentId, tag, metadata, items: [item] })
       operations.set(operationId, { id: operationId, type: 'batch_retain', status: 'completed' })
       send(res, 200, {
         success: true,
@@ -246,7 +257,7 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
           type: 'world',
           tags: [item.tag],
           document_id: item.documentId,
-          metadata: { grimoire_legend_revision: document.revision },
+          metadata: document.metadata,
         })),
       })
       return
@@ -344,22 +355,25 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
       }
       if (typeof payload?.text === 'string') {
         entry.item.text = payload.text
+        entry.item.updatedAt = clock()
       } else if (payload?.state === 'invalidated') {
         entry.item.state = 'invalidated'
+        entry.item.invalidatedAt = clock()
       } else {
         send(res, 400, { detail: 'unsupported memory change' })
         return
       }
-      entry.item.updatedAt = clock()
       send(res, 200, {
         id: entry.item.id,
         text: entry.item.text,
         type: 'world',
         document_id: entry.item.documentId,
         tags: [entry.item.tag],
-        metadata: { grimoire_legend_revision: entry.document.revision },
+        metadata: entry.document.metadata,
         state: entry.item.state,
-        edited_at: entry.item.updatedAt,
+        ...(entry.item.invalidatedAt === undefined
+          ? { edited_at: entry.item.updatedAt }
+          : { invalidated_at: entry.item.invalidatedAt }),
       })
       return
     }
@@ -390,9 +404,8 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
 
 /**
  * Owned loopback endpoint that consistently returns HTTP 503. The Hindsight
- * transport classifies 503 as an availability fault, unlike fetch-blocked port
- * 1 or an unrecognized transport rejection, so the fallback arm proves the
- * real fallback path rather than a rejected request.
+ * transport classifies 503 as an availability fault, so the fault arm proves
+ * an explicit failure without a local fallback result.
  */
 export async function startHindsightFaultFixture(
   bank = 'grimoire-bench',
@@ -421,4 +434,23 @@ export async function startHindsightFaultFixture(
       await closed
     },
   }
+}
+
+/**
+ * Reserve an owned loopback port and close it again. Connecting to the returned
+ * URL is refused before any bytes are sent, which makes a durable retain stay
+ * queued with a pending_sync receipt instead of being accepted or deferred as
+ * an unknown write outcome.
+ */
+export async function closedLoopbackEndpoint(bank = 'grimoire-bench') {
+  const server = http.createServer()
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address()
+  if (address === null || typeof address === 'string')
+    throw new Error('pending fixture address unavailable')
+  const closed = once(server, 'close')
+  server.close()
+  await closed
+  return { url: `http://127.0.0.1:${address.port}`, bank }
 }

@@ -13,11 +13,16 @@ Own task fixtures, isolated workspaces, independent graders, review feedback and
 - `pnpm benchmark:live impact` compares revisions with paid inference. Require explicit approval;
   keep `LITELLM_BASE_URL` and `LITELLM_API_KEY` out of offline runs and child environments.
 - `pnpm benchmark memory` runs the same-build memory contrast over isolated fixtures. Offline
-  `hindsight-contract` is loopback contract/fault evidence only, never an intelligent result; the
+  arms run without real credentials, a real service or model inference: `off`, `text` (local plain
+  text provider), `hindsight-contract` (loopback Hindsight contract fixture), `hindsight-fault`
+  (loopback 503 proving explicit failure without a local fallback) and `hindsight-durable` (closed
+  loopback endpoint with the host queue proving a pending durable receipt without a local copy).
+  `hindsight-contract` is loopback contract evidence only, never an intelligent result; the
   `hindsight-real` arm requires explicit loopback `--hindsight`/`--bank` and readiness/retrieval
   polling, and sets `memory.provider: 'hindsight'` with `memory.options.singleTagGuard: true`
   only when the operator explicitly selects the dedicated guarded lab with `--single-tag-guard`
-  (never assumed for other banks).
+  (never assumed for other banks). No arm configures the removed `memory.fallback` field; external
+  arms only read the remote provider and return explicit failures without a local copy.
   Live memory runs surface independent dsh tasks (scripted seed/probe/readback sessions are
   excluded) and enforce a per-invocation `--task-limit` guard (default 10). This guard is not
   authorization. Account separately for retries and any shared E2E and benchmark allowance.
