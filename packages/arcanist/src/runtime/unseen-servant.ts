@@ -104,6 +104,8 @@ function finish(
   job.lines = execution?.facts?.total_lines ?? (body ? body.split('\n').length : 0)
   let note = body
   if (execution?.stored || execution?.storageError) {
+    // Notices are injected user messages without `meta.history`; preserve the
+    // trusted stored result receipt in their text, or say registration failed.
     const summary = job.kind === 'transfer' ? JSON.stringify(output.value) + '\n' : ''
     note = summary + storedHint(execution) + (output.trustedSuffix ?? '')
   }

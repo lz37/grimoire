@@ -17,6 +17,7 @@ import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { readGlobalEntries } from '#arcanist/selection/core'
 import { readLines } from '#arcanist/selection/lines'
 import { programVersion } from '#arcanist/sources/program-version'
+import { fileReadHistory, globalFileResource, readSelectorKey } from '#arcanist/tools/history'
 import { programOf, withProgram } from '#arcanist/tools/produced'
 
 import type { FsListEntry } from 'sigil'
@@ -226,13 +227,20 @@ export function globalSource(
         ...(page.nextSelector === undefined ? {} : { next_selector: [...page.nextSelector] }),
       }
       const result = program === undefined ? display : { ...display, program }
-      return withProgram(result, (shown, attached) => {
+      const history = fileReadHistory({
+        resource: globalFileResource(file),
+        version: globalVersion(row.updatedAt),
+        selector: readSelectorKey(selector),
+        complete: !page.truncated && page.nextSelector === undefined,
+      })
+      const produced = withProgram(result, (shown, attached) => {
         // Only a successful, complete program read establishes the observation.
         if (call?.program === undefined || attached?.status === 'complete') {
           observations.record(GLOBAL_SCOPE, file, globalVersion(row.updatedAt))
         }
         return textProduced(shown as unknown as Json, notes)
       })
+      return history === undefined ? produced : { ...produced, history }
     },
     async write(file, body) {
       const expected = programVersion(observations, GLOBAL_SCOPE, file, call)

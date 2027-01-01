@@ -146,6 +146,10 @@ export function toDshTool(
     output: {
       schema: { type: 'json' },
       render: (_args, value) => renderOutcome(value as unknown as CanonicalOutcome),
+      presentationMeta: (_args, value) => {
+        const history = (value as unknown as Partial<CanonicalOutcome>).history
+        return (history === undefined ? {} : { history }) as unknown as JsonValue
+      },
     },
     async execute(args, exec) {
       const captured = captureHostToolContext(exec)

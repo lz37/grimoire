@@ -1,4 +1,5 @@
-import { programOutputReceipt, storedHint } from '#arcanist/sources/result'
+import { completeStoredBody, programOutputReceipt, storedHint } from '#arcanist/sources/result'
+import { receiptHistory } from '#arcanist/tools/history'
 
 import type { PreparedTransfer } from '#arcanist/runtime/arcanegate'
 import type { RuntimePorts } from '#arcanist/runtime/types'
@@ -27,15 +28,36 @@ export async function runTransfer(
       value: receipt,
       ...(failed ? { isError: true, cancelled: receipt.failed?.code === 'cancelled' } : {}),
     }
-    if (!details) return { ...result, text }
+    const inlineHistory = receiptHistory(undefined, true, failed)
+    if (!details)
+      return {
+        ...result,
+        text,
+        ...(inlineHistory === undefined ? {} : { history: inlineHistory }),
+      }
     const report = text + '\n' + details
     const bytes = Buffer.byteLength(report)
-    if (bytes <= 46_000) return { ...result, text: report }
+    if (bytes <= 46_000)
+      return {
+        ...result,
+        text: report,
+        ...(inlineHistory === undefined ? {} : { history: inlineHistory }),
+      }
     const stored = {
       ...programOutputReceipt(bytes, publish?.(call, report)),
       target: 'transfer',
     }
-    return { ...result, text: `${text}\n${storedHint(stored)}`, execution: stored }
+    const history = receiptHistory(
+      stored,
+      stored.facts !== undefined && completeStoredBody(stored.facts),
+      failed,
+    )
+    return {
+      ...result,
+      text: `${text}\n${storedHint(stored)}`,
+      execution: stored,
+      ...(history === undefined ? {} : { history }),
+    }
   } finally {
     clearTimeout(timer)
   }

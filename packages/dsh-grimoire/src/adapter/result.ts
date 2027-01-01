@@ -1,11 +1,13 @@
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import type { ContentPart, Json, ToolOutcome } from 'arcanist'
+import type { ContentPart, Json, ToolHistory, ToolOutcome } from 'arcanist'
 
 /**
  * The canonical value one adapter tool returns.
  */
 export interface CanonicalOutcome {
   readonly execution?: ToolOutcome['execution']
+  /** Trusted history metadata for `tool/result.meta.history`, never model content. */
+  readonly history?: ToolHistory
   readonly value: Json
   readonly content: readonly ContentPart[]
   readonly advisories: readonly { readonly kind: string; readonly fields: Json }[]
@@ -44,6 +46,7 @@ export function toCanonical(outcome: ToolOutcome): CanonicalOutcome {
   return {
     value: outcome.value,
     ...(outcome.execution === undefined ? {} : { execution: outcome.execution }),
+    ...(outcome.history === undefined ? {} : { history: outcome.history }),
     content,
     advisories: ordered.map((advisory) => ({ kind: advisory.kind, fields: advisory.fields() })),
     isError: outcome.isError ?? false,

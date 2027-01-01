@@ -23,6 +23,7 @@ import {
   storedHint,
   storedReceipt,
 } from '#arcanist/sources/result'
+import { receiptHistory } from '#arcanist/tools/history'
 import { withProgram } from '#arcanist/tools/produced'
 
 import type {
@@ -229,15 +230,18 @@ function bounded(
     source_complete,
     ...(incomplete_reason === undefined ? {} : { incomplete_reason }),
   }
+  const failed = recordOf(result.value)?.isError === true
   if (result.id === undefined) {
     const rendered = renderContent(result.value)
-    const text = boundedMcpText(rendered, [], recordOf(result.value)?.isError === true)
-    return callAnswer(result.value as Json, text, {
+    const text = boundedMcpText(rendered, [], failed)
+    const answer = callAnswer(result.value as Json, text, {
       target,
       server,
       tool,
       facts,
     })
+    const history = receiptHistory(undefined, completeStoredBody(facts), failed)
+    return history === undefined ? answer : { ...answer, history }
   }
   const receipt = storedReceipt(register, place, result.id, {
     bytes: bytes_kept,
@@ -261,11 +265,14 @@ function bounded(
     facts,
     ...receipt,
   })
+  const complete = receipt.stored !== undefined && summary.complete && completeStoredBody(facts)
+  const history = receiptHistory(receipt, complete, failed)
+  const delivered = history === undefined ? answer : { ...answer, history }
   const body =
     receipt.stored !== undefined && completeStoredBody(facts)
       ? singleStoredText(program, summary.parts)
       : undefined
-  return body === undefined ? answer : { ...answer, programReceipt: { body } }
+  return body === undefined ? delivered : { ...delivered, programReceipt: { body } }
 }
 
 /**

@@ -1,10 +1,16 @@
 import { MAX_PROGRAM_BYTES } from 'sigil'
 
-import { programOutputReceipt, storedHint, storedPreview } from '#arcanist/sources/result'
+import {
+  completeStoredBody,
+  programOutputReceipt,
+  storedHint,
+  storedPreview,
+} from '#arcanist/sources/result'
+import { receiptHistory } from '#arcanist/tools/history'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { ProgramResultPublication } from '#arcanist/sources/result'
-import type { Execution } from '#arcanist/tools/outcome'
+import type { Execution, ToolHistory } from '#arcanist/tools/outcome'
 import type { Produced } from '#arcanist/tools/produced'
 
 const MAX_RECEIPTS = 16
@@ -38,14 +44,17 @@ export class ProgramRunReceipts {
   #failed = 0
   #candidateBytes = 0
   // A null entry is ambiguous; a null map means completeness of the evidence was lost.
-  #candidates?: Map<string, Execution | null> | null
+  #candidates?: Map<
+    string,
+    { readonly execution: Execution; readonly history?: ToolHistory } | null
+  > | null
 
   constructor(inlineBytes: number, canReuse: (path: string) => boolean) {
     this.#inlineBytes = inlineBytes
     this.#canReuse = canReuse
   }
 
-  #remember(body: string, execution: Execution): void {
+  #remember(body: string, execution: Execution, history?: ToolHistory): void {
     const candidates = this.#candidates
     if (candidates === null) return
     if (candidates?.has(body)) {
@@ -61,7 +70,7 @@ export class ProgramRunReceipts {
     }
     this.#candidateBytes += bytes
     const active = (this.#candidates ??= new Map())
-    active.set(body, execution)
+    active.set(body, { execution, ...(history === undefined ? {} : { history }) })
   }
 
   rejected(): void {
@@ -80,7 +89,7 @@ export class ProgramRunReceipts {
     // producer's receipt. That receipt is still readable, but not reusable here.
     const body = programReceipt?.body
     if (body !== undefined && program?.status === 'complete' && execution?.stored !== undefined)
-      this.#remember(body, execution)
+      this.#remember(body, execution, output.history)
 
     const job = programReceipt?.job
     const result = execution?.stored || execution?.storageError ? execution : undefined
@@ -157,7 +166,7 @@ export class ProgramRunReceipts {
         ? this.#candidates?.get(value)
         : undefined
     this.#candidates = null
-    const path = candidate?.stored?.path
+    const path = candidate?.execution.stored?.path
     const reuse = candidate && path !== undefined && this.#canReuse(path) ? candidate : undefined
     const stale = reuse === undefined ? path : undefined
     for (const { label, result, notes } of this.#receipts) {
@@ -172,13 +181,34 @@ export class ProgramRunReceipts {
       lines.push(`${label}: ${hint}${hint && notes ? '; ' : ''}${notes}`)
     }
     const suffix = lines.length ? `\n${lines.join('\n')}` : ''
-    let execution = reuse
+    const errored = error !== undefined
+    // The main receipt covers only the body, not the nested receipts or drain state.
+    const protect = lines.length > 0 || !complete
+    const historyFor = (owner: Pick<Execution, 'stored'> | undefined, whole: boolean) => {
+      const history = receiptHistory(owner, whole, errored)
+      return protect ? { ...history, protect: true } : history
+    }
+    let execution = reuse?.execution
     if (execution === undefined) {
       const bytes = stream?.bytes ?? Buffer.byteLength(body)
-      if (stream === undefined && bytes <= this.#inlineBytes)
-        return { value, text: body + suffix, ...(error && { isError: true }) }
+      if (stream === undefined && bytes <= this.#inlineBytes) {
+        const history = historyFor(undefined, complete && !pending && !withdrawn)
+        return {
+          value,
+          text: body + suffix,
+          ...(history === undefined ? {} : { history }),
+          ...(error && { isError: true }),
+        }
+      }
       execution = programOutputReceipt(bytes, publish(body, complete))
     }
+    const bodyComplete =
+      reuse !== undefined
+        ? (reuse.history?.complete ??
+          (execution.facts !== undefined && completeStoredBody(execution.facts)))
+        : execution.facts !== undefined && completeStoredBody(execution.facts)
+    const whole = complete && bodyComplete && !pending && !withdrawn
+    const history = historyFor(execution, whole)
     const note =
       (execution.facts?.head_dropped ? 'head dropped; ' : '') +
       (execution.facts?.incomplete_reason
@@ -199,6 +229,7 @@ export class ProgramRunReceipts {
       text: preview + hint + suffix,
       trustedSuffix: suffix,
       execution,
+      ...(history === undefined ? {} : { history }),
       ...(error && { isError: true }),
     }
   }

@@ -45,7 +45,7 @@ export { CONTRACTS } from '#arcanist/contracts/catalog'
 export { ANONYMOUS_AGENT_ID } from '#arcanist/tools/spec'
 export type { CallContext, ToolContext, ToolSpec } from '#arcanist/tools/spec'
 export { adviceFor, LspConfig, LspDiagnostics } from '#arcanist/tools/advisory'
-export type { ContentPart, Execution, ToolOutcome } from '#arcanist/tools/outcome'
+export type { ContentPart, Execution, ToolHistory, ToolOutcome } from '#arcanist/tools/outcome'
 export type {
   Advisory,
   FailureFacts,

@@ -21,6 +21,7 @@ import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 import { imageTransform } from '#arcanist/selection/core'
 import { assertSelector } from '#arcanist/selection/schema'
 import { programVersion } from '#arcanist/sources/program-version'
+import { fileReadHistory, fileResource, readSelectorKey } from '#arcanist/tools/history'
 import { programOf, withProgram } from '#arcanist/tools/produced'
 
 import type { PatchReport, FsDeleteResult, FsWriteParams, FsWriteResult } from 'sigil'
@@ -29,6 +30,7 @@ import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
 import type { Window } from '#arcanist/domain/window'
 import type { ImagePort, ObservationStore, Precondition, RpcPort } from '#arcanist/ports/types'
+import type { Origin } from '#arcanist/runtime/result-index'
 import type { EditOp, FsSource } from '#arcanist/sources/types'
 import type { ProgramData, Produced } from '#arcanist/tools/produced'
 import type { CallContext } from '#arcanist/tools/spec'
@@ -216,6 +218,17 @@ function mutationPrecondition(
   return version === null ? { kind: 'explicit_absent' } : { kind: 'explicit_version', version }
 }
 
+/** Options one fs source needs beyond the transport and call context. */
+export interface FsSourceOptions {
+  /**
+   * The physical target resolved for this call, read before delivery.
+   *
+   * File-read coverage uses this authenticated identity instead of an alias or
+   * the caller's current default target; absent means no coverage metadata.
+   */
+  readonly origin?: () => Pick<Origin, 'target' | 'nodeId' | 'root' | 'registration'> | undefined
+}
+
 /**
  * Files on a node, over the field-based RPC.
  *
@@ -235,11 +248,13 @@ export function fsSource(
   image?: ImagePort,
   observations: ObservationStore = new MemoryObservationStore(),
   call?: CallContext,
+  options: FsSourceOptions = {},
 ): FsSource {
   const sdk = programFs(call)
   const resourceFiles = call?.bridge?.files
   return {
     async read(scope, path, window: Window): Promise<Produced> {
+      const origin = options.origin?.()
       if (window.mode === 'img') {
         if (image === undefined) {
           throw new CoreError(
@@ -308,7 +323,23 @@ export function fsSource(
           target: targetOf(scope),
           path: display.path,
         })
-        return textProduced(display as unknown as Json, pageText(display, next))
+        const history = fileReadHistory({
+          resource:
+            origin === undefined
+              ? undefined
+              : fileResource({
+                  kind: origin.target.startsWith('ws:') ? 'workspace' : 'node',
+                  nodeId: origin.nodeId,
+                  root: origin.root,
+                  registration: origin.registration,
+                  path: display.path,
+                }),
+          version: display.version,
+          selector: readSelectorKey(window.selector),
+          complete: !display.truncated && display.next_selector === undefined,
+        })
+        const produced = textProduced(display as unknown as Json, pageText(display, next))
+        return history === undefined ? produced : { ...produced, history }
       })
     },
 

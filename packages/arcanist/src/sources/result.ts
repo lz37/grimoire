@@ -3,6 +3,7 @@ import { isSigilError, METHOD_RESULT_READ } from 'sigil'
 import { textProduced } from '#arcanist/render/text'
 import { providerMiss, resultUnavailable } from '#arcanist/runtime/result-index'
 import { readResultPage } from '#arcanist/selection/core'
+import { resultReadContinuation } from '#arcanist/tools/history'
 import { programOf } from '#arcanist/tools/produced'
 
 import type { ResultReadResult } from 'sigil'
@@ -23,9 +24,7 @@ export function placeTarget(place: ResultPlace): string {
   return place.workspace === undefined ? `node:${place.node}` : `ws:${place.workspace}`
 }
 
-export function resultReadContinuation(path: string, selector: readonly string[]): string {
-  return `read { target: "result", path: ${JSON.stringify(path)}, selector: ${JSON.stringify(selector)} }`
-}
+export { resultReadContinuation } from '#arcanist/tools/history'
 
 /** Only emit a read address after durable registration. Keep execution and storage failure separate. */
 export function storedReceipt(

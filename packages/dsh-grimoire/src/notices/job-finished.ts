@@ -115,7 +115,14 @@ function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
-/** Keep the completion even when there is no confirmed stored-result link. */
+/**
+ * Keep the completion even when there is no confirmed stored-result link.
+ *
+ * A notice is an injected user message, not a `tool/result` event, so it has no
+ * `meta.history`. The text preserves the trusted result receipt, or names the
+ * durable recovery path (`read { target: "result", path: "." }`) when no
+ * confirmed address exists.
+ */
 export function jobFinishedText(path: string | undefined, job: JobFinished): string {
   const settled = job.exitCode === undefined ? job.status : `${job.status}, exit ${job.exitCode}`
   const summary = `${JOB_FINISHED_LABEL} job ${job.id} finished (${settled}, ${job.lines} lines)`

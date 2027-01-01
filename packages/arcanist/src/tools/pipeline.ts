@@ -4,6 +4,7 @@ import { CoreError } from '#arcanist/domain/errors'
 import { isJson, isRecord } from '#arcanist/domain/json'
 import { formatTarget } from '#arcanist/domain/target'
 import { adviceFor } from '#arcanist/tools/advisory'
+import { resultHistory } from '#arcanist/tools/history'
 
 import type { ContractParameters, ContractSchema, ToolContract } from '#arcanist/contracts/types'
 import type { Json } from '#arcanist/domain/errors'
@@ -265,11 +266,13 @@ function projectOutcome(contract: ToolContract, produced: Produced): Produced {
   const given = produced.advisories ?? []
   const advisories: readonly Advisory[] =
     produced.isError === true ? given : given.filter((advisory) => declared.has(advisory.kind))
+  const history = resultHistory(produced)
   return {
     value: produced.value,
     ...(produced.program === undefined ? {} : { program: produced.program }),
     ...(produced.programReceipt === undefined ? {} : { programReceipt: produced.programReceipt }),
     ...(produced.execution === undefined ? {} : { execution: produced.execution }),
+    ...(history === undefined ? {} : { history }),
     ...(produced.text === undefined ? {} : { text: produced.text }),
     ...(produced.parts === undefined ? {} : { parts: produced.parts }),
     ...(produced.isError === undefined ? {} : { isError: produced.isError }),

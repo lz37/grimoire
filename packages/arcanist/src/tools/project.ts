@@ -1,3 +1,5 @@
+import { resultHistory } from '#arcanist/tools/history'
+
 import type { Advisory } from '#arcanist/tools/advisory'
 import type { ContentPart, ToolOutcome } from '#arcanist/tools/outcome'
 import type { Produced } from '#arcanist/tools/produced'
@@ -24,9 +26,11 @@ export function project(produced: Produced): ToolOutcome {
   if (produced.parts !== undefined) content.push(...produced.parts)
 
   const advisories: Advisory[] = produced.advisories === undefined ? [] : [...produced.advisories]
+  const history = resultHistory(produced)
   return {
     value: produced.value,
     ...(produced.execution === undefined ? {} : { execution: produced.execution }),
+    ...(history === undefined ? {} : { history }),
     content,
     advisories,
     ...(produced.isError === undefined ? {} : { isError: produced.isError }),

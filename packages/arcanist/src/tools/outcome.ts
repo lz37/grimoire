@@ -45,9 +45,28 @@ export interface Execution {
   >
 }
 
+/**
+ * Trusted, bounded summary of one tool result for context maintenance.
+ *
+ * The shape is the consumer's Evidence contract: a copyable result receipt and
+ * opaque file coverage identity never live in model-facing text or business
+ * data. Only producers attach it; the host persists it as `tool/result.meta.history`.
+ */
+export interface ToolHistory {
+  readonly receipt?: string
+  /** The model-visible result carries trusted state or references not covered by its main receipt. */
+  readonly protect?: boolean
+  readonly failed?: boolean
+  readonly resource?: string
+  readonly version?: string
+  readonly selector?: string
+  readonly complete?: boolean
+}
+
 /** What the projector hands to the host: a system value plus its model-visible projection. */
 export interface ToolOutcome {
   readonly execution?: Execution
+  readonly history?: ToolHistory
   readonly value: Json
   readonly content: readonly ContentPart[]
   readonly advisories: readonly Advisory[]

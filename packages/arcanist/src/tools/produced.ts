@@ -2,7 +2,7 @@ import { MAX_PROGRAM_BYTES } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Advisory } from '#arcanist/tools/advisory'
-import type { ContentPart, Execution } from '#arcanist/tools/outcome'
+import type { ContentPart, Execution, ToolHistory } from '#arcanist/tools/outcome'
 
 /** Opted-in consumer data. `project` deliberately never forwards this field. */
 export interface ProgramData {
@@ -61,6 +61,8 @@ export interface Produced {
     readonly facts?: Execution['facts']
   }
   readonly execution?: Execution
+  /** Trusted context-maintenance facts, never derived from text or guest values. */
+  readonly history?: ToolHistory
   readonly value: Json
   readonly text?: string
   readonly parts?: readonly ContentPart[]

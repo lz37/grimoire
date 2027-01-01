@@ -9,6 +9,7 @@ import {
   storedPreview,
   storedReceipt,
 } from '#arcanist/sources/result'
+import { receiptHistory } from '#arcanist/tools/history'
 import { programOf, withProgram } from '#arcanist/tools/produced'
 
 import type { Facts, ShellRunResult, ShellStartResult, ShellState, SigilError } from 'sigil'
@@ -193,9 +194,11 @@ function failedRun(
     ...receipt,
     ...(receipt?.stored === undefined ? {} : { recovery: 'read_only' }),
   }
+  const history = receiptHistory(receipt, false, true)
   return {
     value: { code: error.code, message: error.message, data: output.data },
     execution,
+    ...(history === undefined ? {} : { history }),
     programReceipt: { facts: output.facts },
     isError: true,
     text: renderFailure(error, output, execution, reset),
@@ -245,9 +248,11 @@ export function shellSource(
           { bytes: 0, lines: 0, closed: false },
           ['-200'],
         )
+        const history = receiptHistory(receipt, false)
         return {
           value: { ...started, target },
           execution: { target, ...receipt },
+          ...(history === undefined ? {} : { history }),
           programReceipt: { job: started.id },
           text: `started ${started.id} (${started.resolved_as})\njob: ${JSON.stringify({ target, id: started.id })}\n${storedHint(receipt)}`,
         }
@@ -319,10 +324,15 @@ export function shellSource(
             ? program.value
             : undefined
         const body = raw?.stderr === '' && typeof raw.stdout === 'string' ? raw.stdout : undefined
+        const history = receiptHistory(
+          execution,
+          completeStoredBody(value.facts) && execution.storageError === undefined,
+        )
         return {
           value: value as Json,
           text: render(display, execution, input.fresh === true, reset),
           execution,
+          ...(history === undefined ? {} : { history }),
           programReceipt: { facts: value.facts, ...(body === undefined ? {} : { body }) },
         }
       })

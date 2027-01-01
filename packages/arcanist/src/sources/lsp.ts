@@ -20,6 +20,7 @@ import { CoreError } from '#arcanist/domain/errors'
 import { withPendingConfig } from '#arcanist/render/config-changes'
 import { pageText, textProduced } from '#arcanist/render/text'
 import { placeTarget, storedHint, storedPreview, storedReceipt } from '#arcanist/sources/result'
+import { receiptHistory } from '#arcanist/tools/history'
 import { withProgram } from '#arcanist/tools/produced'
 
 import type { LspRequestResult, WorkspaceStatusResult } from 'sigil'
@@ -375,8 +376,16 @@ export function lspSource(rpc: RpcPort, register?: RegisterResult): LspSource {
         const { page, server, method: requested } = payload
         const target = placeTarget(scope)
         const value = payload as Json
-        if (id === undefined)
-          return { value, text: page.text, execution: { target, server, method: requested } }
+        const pageComplete = page.next_selector === undefined && !page.truncated
+        if (id === undefined) {
+          const history = receiptHistory(undefined, pageComplete)
+          return {
+            value,
+            text: page.text,
+            execution: { target, server, method: requested },
+            ...(history === undefined ? {} : { history }),
+          }
+        }
         const label = page.next_selector === undefined ? 'stored' : 'next'
         const receipt = storedReceipt(
           register,
@@ -391,6 +400,7 @@ export function lspSource(rpc: RpcPort, register?: RegisterResult): LspSource {
           },
           page.next_selector ?? [],
         )
+        const history = receiptHistory(receipt, receipt.stored !== undefined && pageComplete)
         return {
           value,
           text: pageText(
@@ -398,6 +408,7 @@ export function lspSource(rpc: RpcPort, register?: RegisterResult): LspSource {
             storedHint(receipt, `${label}: `),
           ),
           execution: { target, server, method: requested, ...receipt },
+          ...(history === undefined ? {} : { history }),
         }
       }
 
