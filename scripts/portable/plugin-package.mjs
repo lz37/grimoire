@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import products from '../ci/products.json' with { type: 'json' }
 
 export const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'))
+export const publishedPackages = [...products.plugins, products.extension]
 
 const registries = new Map([
   [

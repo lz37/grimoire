@@ -1,17 +1,10 @@
-import {
-  copyFileSync,
-  cpSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { copyFileSync, cpSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
 import { candidate } from '../ci/candidate.mjs'
 
 import { pruneRuntime } from './prune-runtime.mjs'
+import { stageWorkspacePackages } from './stage-workspace.mjs'
 import { plugins, root, runtimePackages } from './workspace.mjs'
 
 const [directory] = process.argv.slice(2)
@@ -28,25 +21,7 @@ if (prepared.name !== 'grimoire-controller' || host.version !== prepared.depende
 }
 
 const { version: pluginVersion } = candidate()
-for (const name of plugins) runtimePackages.get(name).version = pluginVersion
-for (const [name, manifest] of runtimePackages) {
-  const from = join(root, 'packages', name)
-  const to = join(modules, name)
-  mkdirSync(to)
-  for (const item of manifest.files) {
-    cpSync(join(from, item), join(to, item), {
-      recursive: true,
-      filter: (source) => !source.endsWith('.map'),
-    })
-  }
-  delete manifest.devDependencies
-  delete manifest.scripts
-  for (const [key, version] of Object.entries(manifest.dependencies ?? {})) {
-    if (version.startsWith('workspace:'))
-      manifest.dependencies[key] = runtimePackages.get(key).version
-  }
-  writeFileSync(join(to, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')
-}
+stageWorkspacePackages(runtimePackages, plugins, modules, pluginVersion)
 
 // Never write through a package manager's hardlink to its content store.
 function replace(file, content) {
@@ -54,10 +29,10 @@ function replace(file, content) {
   writeFileSync(file, content)
 }
 
-// The managed profiles load the installation's plugins, not a second copy
-// installed in the user's state. As in the Nix controller, boot must fail
-// before inference if a selected plugin fails to activate.
-for (const name of plugins) host.dependencies[name] = runtimePackages.get(name).version
+// Register the installed packages with the resolver without selecting any
+// extra profile bundle. The Grimoire preset and trusted overlays can then
+// opt into ModifyMemory and its /native export without changing Standard.
+for (const name of plugins) host.dependencies[name] = pluginVersion
 replace(hostPath, JSON.stringify(host, null, 2) + '\n')
 const boot = join(modules, '@deepseek-ai', 'dsh-app-boot', 'lib', 'index.js')
 const marker = '\n\tconst failures = await inactiveEntries(ctx);'

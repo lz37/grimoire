@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { createReadStream, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
-import { pluginTarget } from '../portable/plugin-package.mjs'
+import { pluginTarget, publishedPackages } from '../portable/plugin-package.mjs'
 
 import { checkout, writeJson } from './candidate.mjs'
 import products from './products.json' with { type: 'json' }
@@ -19,8 +19,8 @@ const assets = platforms.flatMap((platform) =>
   })),
 )
 const catalogs = [
-  { field: 'packages', entries: products.plugins.map((id) => pluginTarget(id, 'github')) },
-  { field: 'npmjs', entries: products.plugins.map((id) => pluginTarget(id, 'npmjs')) },
+  { field: 'packages', entries: publishedPackages.map((id) => pluginTarget(id, 'github')) },
+  { field: 'npmjs', entries: publishedPackages.map((id) => pluginTarget(id, 'npmjs')) },
 ]
 const pluginFiles = catalogs.flatMap(({ entries }) => entries)
 const images = Object.keys(products.images).map((name) => ({

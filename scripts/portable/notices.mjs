@@ -553,6 +553,8 @@ async function main(args) {
     '',
     '- [Node.js license and attribution](LICENSE.node)',
     '- dsh and its dependencies retain their original license files in `node_modules/`.',
+    '- ModifyMemory includes the Snap font; see',
+    '  [its upstream notices](node_modules/dsh-modify-memory/THIRD_PARTY_NOTICES.md).',
     ...(await dependencyNotices(controller)),
     '',
   ]

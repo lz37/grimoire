@@ -15,12 +15,14 @@ const dsh = runtimePackages.get(plugins[0]).engines.dsh
 const dependencies = { '@deepseek-ai/dsh': dsh }
 for (const { name, engines, dependencies: deps, peerDependencies } of runtimePackages.values()) {
   if (engines?.dsh && engines.dsh !== dsh) throw new Error(`dsh pin mismatch in ${name}`)
-  for (const [key, version] of Object.entries({ ...peerDependencies, ...deps })) {
-    if (version.startsWith('workspace:')) continue
-    if (dependencies[key] && dependencies[key] !== version) {
-      throw new Error(`Conflicting portable dependency: ${key}`)
+  for (const declarations of [peerDependencies, deps]) {
+    for (const [key, version] of Object.entries(declarations ?? {})) {
+      if (version.startsWith('workspace:')) continue
+      if (Object.hasOwn(dependencies, key) && dependencies[key] !== version) {
+        throw new Error(`Conflicting portable dependency: ${key}`)
+      }
+      dependencies[key] = version
     }
-    dependencies[key] = version
   }
 }
 const { devEngines, engines } = JSON.parse(
@@ -29,14 +31,18 @@ const { devEngines, engines } = JSON.parse(
 const manifest = { name: 'grimoire-controller', private: true, engines, devEngines, dependencies }
 mkdirSync(destination)
 writeFileSync(join(destination, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')
-// Use the same pinned transitive versions as the workspace. Otherwise the
-// hoisted install carries a private Zod copy for nearly every dsh plugin.
-const overrides = JSON.parse(execSync('pnpm config get --json overrides', { cwd: root }))
-writeFileSync(
-  join(destination, 'pnpm-workspace.yaml'),
-  JSON.stringify({ packages: ['.'], nodeLinker: 'hoisted', autoInstallPeers: true, overrides }) +
-    '\n',
-)
+// Preserve workspace overrides and release-age exceptions when resolving a
+// new portable lock, without copying unrelated package-manager settings.
+const workspaceSetting = (key) =>
+  JSON.parse(execSync(`pnpm config get --json ${key}`, { cwd: root }))
+const workspace = {
+  packages: ['.'],
+  nodeLinker: 'hoisted',
+  autoInstallPeers: true,
+  overrides: workspaceSetting('overrides'),
+  minimumReleaseAgeExclude: workspaceSetting('minimumReleaseAgeExclude'),
+}
+writeFileSync(join(destination, 'pnpm-workspace.yaml'), JSON.stringify(workspace) + '\n')
 if (!option) {
   copyFileSync(new URL('pnpm-lock.yaml', import.meta.url), join(destination, 'pnpm-lock.yaml'))
 }

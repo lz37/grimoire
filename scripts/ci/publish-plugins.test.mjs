@@ -6,13 +6,15 @@ import { delimiter, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { pluginTarget } from '../portable/plugin-package.mjs'
-
-import products from './products.json' with { type: 'json' }
+import { pluginTarget, publishedPackages } from '../portable/plugin-package.mjs'
 
 const version = '0.0.0-nightly.1793202123.g0123456789ab'
 const integrity = `sha512-${'a'.repeat(86)}==`
-const entries = products.plugins.map((id) => ({ ...pluginTarget(id, 'npmjs'), version, integrity }))
+const entries = publishedPackages.map((id) => ({
+  ...pluginTarget(id, 'npmjs'),
+  version,
+  integrity,
+}))
 const spec = (entry) => `${entry.name}@${version}`
 const exact = (entry) => ({
   name: entry.name,
@@ -26,7 +28,7 @@ function publish(t, attempt, responses, target = 'npmjs') {
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const log = join(directory, 'npm-calls')
   writeFileSync(log, '')
-  const packages = products.plugins.map((id) => ({
+  const packages = publishedPackages.map((id) => ({
     ...pluginTarget(id, 'github'),
     version,
     integrity,
@@ -72,7 +74,7 @@ if (command === 'view') {
 
 const latest = entries.map((entry) => `dist-tag add ${spec(entry)} latest`)
 
-test('public npm promotes both exact nightlies to latest without polling', (t) => {
+void test('public npm promotes exact nightlies to latest without polling', (t) => {
   const result = publish(t, '1', {})
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(result.calls, [
@@ -81,7 +83,7 @@ test('public npm promotes both exact nightlies to latest without polling', (t) =
   ])
 })
 
-test('GitHub Packages publishes nightly without moving latest', (t) => {
+void test('GitHub Packages publishes nightly without moving latest', (t) => {
   const result = publish(t, '1', {}, 'github')
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(
@@ -90,7 +92,7 @@ test('GitHub Packages publishes nightly without moving latest', (t) => {
   )
 })
 
-test('a failed latest update is reported and a rerun can finish without republishing', (t) => {
+void test('a failed latest update is reported and a rerun can finish without republishing', (t) => {
   const result = publish(t, '1', { failTag: spec(entries[1]) })
   assert.equal(result.status, 1)
   assert.ok(result.stderr.includes(`Failed to tag ${spec(entries[1])} as latest`))
@@ -100,14 +102,13 @@ test('a failed latest update is reported and a rerun can finish without republis
   assert.deepEqual(retry.calls, [...entries.map((entry) => `view ${spec(entry)}`), ...latest])
 })
 
-test('a rerun skips exact published versions and publishes missing tarballs', (t) => {
-  const [first, second] = entries
+void test('a rerun skips exact published versions and publishes missing tarballs', (t) => {
+  const [first, ...missing] = entries
   const result = publish(t, '2', { [spec(first)]: [exact(first)] })
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(result.calls, [
-    `view ${spec(first)}`,
-    `view ${spec(second)}`,
-    `publish ${join(result.directory, second.file)} --tag nightly`,
+    ...entries.map((entry) => `view ${spec(entry)}`),
+    ...missing.map((entry) => `publish ${join(result.directory, entry.file)} --tag nightly`),
     ...latest,
   ])
 })
@@ -116,7 +117,7 @@ for (const [field, value, failure] of [
   ['dist.integrity', undefined, /integrity .* missing/],
   ['dist-tags.nightly', '0.0.0-nightly.1793202124.g0123456789ac', /nightly tag does not point/],
 ]) {
-  test(`a rerun refuses conflicting ${field} before publishing any missing tarball`, (t) => {
+  void test(`a rerun refuses conflicting ${field} before publishing any missing tarball`, (t) => {
     const [first, second] = entries
     const result = publish(t, '2', { [spec(second)]: { ...exact(second), [field]: value } })
     assert.equal(result.status, 1, result.stderr)

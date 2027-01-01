@@ -32,7 +32,7 @@ try {
         $env:CARGO_ENCODED_RUSTFLAGS = $portableFlags
     }
     $env:GRIMOIRE_BUILD_KERNEL = Join-Path $release 'familiar-kernel.exe'
-    pnpm.cmd --filter 'dsh-grimoire...' --filter dsh-scribe run build
+    pnpm.cmd --filter 'dsh-grimoire...' --filter 'dsh-scribe...' --filter 'dsh-modify-memory...' run build
 
     $node = Join-Path $stage 'weaved'
     $controller = Join-Path $stage 'grimoire'

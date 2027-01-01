@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { pluginTarget } from '../portable/plugin-package.mjs'
+import { pluginTarget, publishedPackages } from '../portable/plugin-package.mjs'
 
 import { identity, writeJson } from './candidate.mjs'
 import { seal } from './manifest.mjs'
@@ -61,7 +61,7 @@ function fixture(t, corruption) {
     tool('zip', '-q', join(dir, `${part}-windows-x64.zip`), 'build.json', windows)
   }
   mkdirSync(join(root, 'package'))
-  for (const id of products.plugins) {
+  for (const id of publishedPackages) {
     for (const registry of ['github', 'npmjs']) packPlugin(dir, id, registry)
   }
   mkdirSync(join(root, 'blobs/sha256'), { recursive: true })
@@ -119,11 +119,11 @@ for (const [kind, failure] of [
   ['unlicensed', /missing OCI notice/u],
   ['speech', /unexpected speech runtime/u],
 ]) {
-  test(`refuse a correctly hashed ${kind} image before promotion`, async (t) => {
+  void test(`refuse a correctly hashed ${kind} image before promotion`, async (t) => {
     await assert.rejects(seal(fixture(t, kind), source, run, false), failure)
   })
 }
-test('a workflow retry reuses one npm version, but a different run cannot substitute a receipt', async (t) => {
+void test('a workflow retry reuses one npm version, but a different run cannot substitute a receipt', async (t) => {
   const dir = fixture(t)
   const result = await seal(dir, source, run, false)
   assert.deepEqual(
@@ -131,6 +131,8 @@ test('a workflow retry reuses one npm version, but a different run cannot substi
     [
       { file: 'dsh-grimoire.tgz', name: '@lz37/dsh-grimoire' },
       { file: 'dsh-scribe.tgz', name: '@lz37/dsh-scribe' },
+      { file: 'dsh-modify-memory.tgz', name: '@lz37/dsh-modify-memory' },
+      { file: 'omp-legendlore.tgz', name: '@lz37/omp-legendlore' },
     ],
   )
   assert.deepEqual(
@@ -138,6 +140,8 @@ test('a workflow retry reuses one npm version, but a different run cannot substi
     [
       { file: 'dsh-grimoire.npmjs.tgz', name: '@grimoire-lab/dsh-grimoire' },
       { file: 'dsh-scribe.npmjs.tgz', name: '@grimoire-lab/dsh-scribe' },
+      { file: 'dsh-modify-memory.npmjs.tgz', name: '@grimoire-lab/dsh-modify-memory' },
+      { file: 'omp-legendlore.npmjs.tgz', name: '@grimoire-lab/omp-legendlore' },
     ],
   )
   for (const pkg of [...result.packages, ...result.npmjs]) {
@@ -172,7 +176,7 @@ test('a workflow retry reuses one npm version, but a different run cannot substi
   await assert.rejects(seal(dir, source, run, true), /integrity/u)
 })
 
-test('verification rejects tampered npmjs tarball bytes', async (t) => {
+void test('verification rejects tampered npmjs tarball bytes', async (t) => {
   const dir = fixture(t)
   await seal(dir, source, run, false)
   await seal(dir, source, run, true)
@@ -185,7 +189,7 @@ for (const [from, to] of [
   ['dsh-grimoire.npmjs.tgz', 'dsh-grimoire.tgz'],
   ['dsh-scribe.tgz', 'dsh-scribe.npmjs.tgz'],
 ]) {
-  test(`reject cross-scope substitution ${from} for ${to} before sealing`, async (t) => {
+  void test(`reject cross-scope substitution ${from} for ${to} before sealing`, async (t) => {
     const dir = fixture(t)
     copyFileSync(join(dir, from), join(dir, to))
     await assert.rejects(seal(dir, source, run, false), /Wrong package identity \(name\)/u)
@@ -232,7 +236,7 @@ for (const { field, mutate, failure } of [
     failure: /\(repository\.url\)/u,
   },
 ]) {
-  test(`reject a package with mismatched ${field} before sealing`, async (t) => {
+  void test(`reject a package with mismatched ${field} before sealing`, async (t) => {
     const dir = fixture(t)
     for (const registry of ['github', 'npmjs']) {
       packPlugin(dir, products.plugins[0], registry, mutate)
@@ -244,7 +248,7 @@ for (const { field, mutate, failure } of [
 }
 
 for (const corruption of ['missing', 'tampered', 'truncated']) {
-  test(`reject an image with a ${corruption} layer despite intact manifest and config`, async (t) => {
+  void test(`reject an image with a ${corruption} layer despite intact manifest and config`, async (t) => {
     const dir = fixture(t, corruption)
     await assert.rejects(seal(dir, source, run, false), /OCI layer/u)
   })
@@ -255,14 +259,14 @@ for (const [from, to, failure] of [
   ['weaved-linux-x64.tar.gz', 'grimoire-linux-x64.tar.gz', /grimoire-controller/u],
   ['grimoire.oci.tar', 'grimoire-docker.oci.tar', /invalid OCI image config/u],
 ]) {
-  test(`reject ${from} substituted for ${to} before sealing`, async (t) => {
+  void test(`reject ${from} substituted for ${to} before sealing`, async (t) => {
     const dir = fixture(t)
     copyFileSync(join(dir, from), join(dir, to))
     await assert.rejects(seal(dir, source, run, false), failure)
     assert.throws(() => readFileSync(join(dir, 'manifest.json')), { code: 'ENOENT' })
   })
 }
-test('a missing image or mixed commit blocks sealing before any publishable manifest exists', async (t) => {
+void test('a missing image or mixed commit blocks sealing before any publishable manifest exists', async (t) => {
   const dir = fixture(t)
   const wrong = identity('f'.repeat(40), source.epoch)
   await assert.rejects(seal(dir, wrong, run, false), /Wrong source/u)

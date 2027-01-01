@@ -36,6 +36,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
+      extension: ${{ steps.upload-extension.outputs.artifact-id }}
     steps:
       - *checkout
       - *nix
@@ -44,7 +45,7 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
-      - name: Package Linux binaries
+      - name: Package Linux binaries and stage the OMP extension
         env:
           GRIMOIRE_CANDIDATE: ${{ runner.temp }}/identity.json
         run: |
@@ -54,7 +55,17 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/linux/*.tar.gz
+          path: |
+            ${{ runner.temp }}/linux/grimoire-linux-x64.tar.gz
+            ${{ runner.temp }}/linux/weaved-linux-x64.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+      - id: upload-extension
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: omp-legendlore-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/linux/omp-legendlore-build-linux-x64.tar.gz
           compression-level: 0
           if-no-files-found: error
           retention-days: 2
@@ -137,12 +148,20 @@ jobs:
           merge-multiple: true
           digest-mismatch: error
           path: ${{ runner.temp }}/nightly
-      - name: Pack plugins and generate the download manifest
+      - name: Download this run's OMP build payload
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.linux.outputs.extension }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/omp-build
+      - name: Pack plugins and the extension and generate the download manifest
         env:
           GRIMOIRE_CANDIDATE: ${{ runner.temp }}/identity.json
         run: |
           node scripts/ci/candidate.mjs identity "$GRIMOIRE_CANDIDATE"
-          bash scripts/ci/with-devshell.sh --plugins node scripts/portable/pack.mjs "$RUNNER_TEMP/nightly"
+          bash scripts/ci/with-devshell.sh --plugins node scripts/portable/pack.mjs "$RUNNER_TEMP/nightly" \
+            "$RUNNER_TEMP/omp-build/omp-legendlore-build-linux-x64.tar.gz"
           node scripts/ci/manifest.mjs create "$RUNNER_TEMP/nightly"
       - name: Publish to GitHub Packages
         env:
@@ -172,7 +191,8 @@ jobs:
         run: |
           export GH_REPO="$GITHUB_REPOSITORY"
           cd "$RUNNER_TEMP/nightly"
-          assets=(*.tar.gz *.zip dsh-grimoire.tgz dsh-scribe.tgz manifest.json SHA256SUMS)
+          assets=(*.tar.gz *.zip dsh-grimoire.tgz dsh-scribe.tgz dsh-modify-memory.tgz omp-legendlore.tgz
+            manifest.json SHA256SUMS)
           notes="Nightly build of $GITHUB_SHA"
           if gh release view nightly >/dev/null; then
             gh release upload nightly --clobber "${assets[@]}"

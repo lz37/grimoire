@@ -22,10 +22,10 @@ metadata=$(node --input-type=module --eval '
   import products from "./scripts/ci/products.json" with { type: "json" }
   import { candidate } from "./scripts/ci/candidate.mjs"
   const { node, epoch } = candidate()
-  console.log(node, epoch, products.platforms["linux-x64"], ...products.archives)
+  console.log(node, epoch, products.platforms["linux-x64"], `${products.extension}-build`, ...products.archives)
 ')
-read -r node_version epoch extension archive_names <<< "$metadata"
-read -ra products <<< "$archive_names"
+read -r node_version epoch extension extension_stage_name archive_names <<< "$metadata"
+read -ra products <<< "$archive_names $extension_stage_name"
 
 artifact() {
   printf '%s-%s.%s' "$1" "$platform" "$extension"
@@ -41,6 +41,7 @@ stage=$(mktemp -d -- "$out/.grimoire-linux.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 controller="$stage/grimoire"
 node_stage="$stage/weaved"
+extension_stage="$stage/$extension_stage_name"
 
 # Use the published Node build, not the devshell's Nix-linked executable.
 node_dist="node-v${node_version}-linux-x64"
@@ -84,7 +85,9 @@ release="$root/target/$target/release"
 
 pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
 GRIMOIRE_BUILD_KERNEL="$release/familiar-kernel" GRIMOIRE_BUILD_KERNEL_PORTABLE=1 \
-  pnpm --filter 'dsh-grimoire...' --filter dsh-scribe run build
+  pnpm --filter 'dsh-grimoire...' --filter 'dsh-scribe...' --filter 'dsh-modify-memory...' \
+    --filter 'omp-legendlore...' run build
+node scripts/portable/stage-workspace.mjs "$extension_stage"
 
 mkdir -- "$node_stage"
 install -m 0755 -- "$release/weaved" "$node_stage/weaved"
@@ -100,8 +103,8 @@ node scripts/portable/linux-elf.mjs "$node_stage" "$controller" "$glibc"
 zig=$(realpath -e -- "$(command -v zig)")
 GRIMOIRE_BUILD_ZIG_LIB_DIR="${zig%/bin/zig}/lib/zig" \
   node scripts/portable/notices.mjs "$node_stage" "$controller"
-node scripts/ci/candidate.mjs stamp "$node_stage" "$controller"
-find "$node_stage" "$controller" -type d ! -perm -u=w -exec chmod u+w -- {} +
+node scripts/ci/candidate.mjs stamp "$node_stage" "$controller" "$extension_stage"
+find "$node_stage" "$controller" "$extension_stage" -type d ! -perm -u=w -exec chmod u+w -- {} +
 
 for product in "${products[@]}"; do
   tar -C "$stage/$product" --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \

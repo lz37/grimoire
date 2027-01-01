@@ -3,9 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-import { pluginTarget, readJson } from '../portable/plugin-package.mjs'
-
-import products from './products.json' with { type: 'json' }
+import { pluginTarget, publishedPackages, readJson } from '../portable/plugin-package.mjs'
 
 // npm uses these ambient values for trusted publishing and automatic provenance.
 const actionsEnvironment = [
@@ -65,10 +63,10 @@ const github = target === 'github'
 const field = github ? 'packages' : 'npmjs'
 const manifest = readJson(join(directory, 'manifest.json'))
 const entries = manifest?.[field]
-if (!Array.isArray(entries) || entries.length !== products.plugins.length) {
+if (!Array.isArray(entries) || entries.length !== publishedPackages.length) {
   throw new Error(`Incomplete manifest.json ${field} entries`)
 }
-const packages = products.plugins.map((id) => {
+const packages = publishedPackages.map((id) => {
   const plugin = pluginTarget(id, target)
   const entry = entries.find((item) => item?.file === plugin.file)
   if (

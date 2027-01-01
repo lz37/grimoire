@@ -1,7 +1,8 @@
 {
   "repository": "lz37/grimoire",
   "npmjsScope": "grimoire-lab",
-  "plugins": ["dsh-grimoire", "dsh-scribe"],
+  "plugins": ["dsh-grimoire", "dsh-scribe", "dsh-modify-memory"],
+  "extension": "omp-legendlore",
   "archives": ["grimoire", "weaved"],
   "platforms": { "linux-x64": "tar.gz", "windows-x64": "zip" },
   "images": {

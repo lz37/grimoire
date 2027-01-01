@@ -19,14 +19,14 @@ Four jobs run in parallel:
   controller, and four images to Cachix, not the runner's entire store.
 
 The publish job runs in the `nightly` environment after all four jobs succeed. It downloads the
-three artifact sets from the same run once into one directory, packs the plugins in the
+portable archives and images from the same run, plus a private Linux OMP build input, packs the packages in the
 `plugins` shell, and creates `manifest.json` and `SHA256SUMS` using the current workflow run ID
-and attempt. It publishes the two `@lz37` GitHub Packages and, [when enabled](#enable-public-npm),
-the two `@grimoire-lab` packages to npmjs. Both registries receive the commit-derived package
+and attempt. It publishes the four `@lz37` GitHub Packages and, [when enabled](#enable-public-npm),
+the four `@grimoire-lab` packages to npmjs. Both registries receive the commit-derived package
 version with `npm publish --tag nightly`. On npmjs only, `latest` follows `nightly` while the
 plugin's source `package.json` version is `0.0.0`. Bump that version before publishing the first
 stable release so Nightly stops moving `latest`. Only GHCR images get a `sha-<commit12>` tag.
-The job replaces the eight fixed-name assets of the rolling GitHub prerelease and moves only the
+The job replaces the ten fixed-name assets of the rolling GitHub prerelease and moves only the
 `nightly` Git tag.
 
 Nightly does not install the packaged plugins or read back public artifacts after publication.

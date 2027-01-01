@@ -9,6 +9,7 @@ runtime.
 | -------------------------------- | ------------------------------------------------------------------------ |
 | `grimoire-controller`            | Native controller with `bubblewrap`, namespace default; no container CLI |
 | `dsh-scribe`                     | Optional Scribe dsh bundle (PostgreSQL KV and/or sessions)               |
+| `dsh-modify-memory`              | Standalone dsh history bundle; the controller selects it only by preset  |
 | `grimoire-image`                 | OCI image of the controller with an explicit stdio Code Mode default     |
 | `grimoire-controller-docker`     | Native controller with the Docker CLI in its PATH                        |
 | `grimoire-image-docker`          | OCI image of the Docker-CLI controller, stdio Code Mode default          |
@@ -84,32 +85,34 @@ The Nightly Windows job also runs the [native code gates](ci.md#native-windows) 
 
 ### Plugin tarballs
 
-`scripts/portable/pack.mjs <artifact-directory>` packs both plugins for two registries from the
-same `grimoire-linux-x64.tar.gz` and `grimoire-windows-x64.zip`. It checks `build.json`, bundles
+`scripts/portable/pack.mjs <artifact-directory> <omp-input>` packs three dsh plugins for two registries from the
+same `grimoire-linux-x64.tar.gz` and `grimoire-windows-x64.zip`. Linux also supplies
+`omp-legendlore-build-linux-x64.tar.gz` as a private input outside the release directory. This
+extension includes its Node bridge and examples but is not part of either controller. Packing checks `build.json`, bundles
 private workspace dependencies, and records the same version, `gitHead`, repository and `nightly`
 tag in both variants. Grimoire contains the Linux and Windows kernels and notices. Scribe is
 independent and does not have to be installed with Grimoire.
 
-| Destination                 | Scope           | Files                                            |
-| --------------------------- | --------------- | ------------------------------------------------ |
-| GitHub Packages and Release | `@lz37`         | `dsh-grimoire.tgz`, `dsh-scribe.tgz`             |
-| Public npm                  | `@grimoire-lab` | `dsh-grimoire.npmjs.tgz`, `dsh-scribe.npmjs.tgz` |
+| Destination                 | Scope           | Files                                                                                                       |
+| --------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------- |
+| GitHub Packages and Release | `@lz37`         | `dsh-grimoire.tgz`, `dsh-scribe.tgz`, `dsh-modify-memory.tgz`, `omp-legendlore.tgz`                         |
+| Public npm                  | `@grimoire-lab` | `dsh-grimoire.npmjs.tgz`, `dsh-scribe.npmjs.tgz`, `dsh-modify-memory.npmjs.tgz`, `omp-legendlore.npmjs.tgz` |
 
 Each variant binds its own scoped bundle names, Web client and `publishConfig.registry`. Do not
 retarget a tarball with a registry flag. The GitHub Packages files are also the Release attachments.
 Both scopes include `package/README.md`, sourced from the repository `README.md` for Grimoire and
-`packages/dsh-scribe/README.md` for Scribe, with relative links rewritten to work on npm pages.
+the package README for each other product, with relative links rewritten to work on npm pages.
 Changing a README changes package bytes, so it requires a new version of an already published
 package.
 
 ```sh
 GRIMOIRE_CANDIDATE=/absolute/candidate-identity.json \
-  bash scripts/ci/with-devshell.sh --plugins node scripts/portable/pack.mjs /absolute/artifact-directory
+  bash scripts/ci/with-devshell.sh --plugins node scripts/portable/pack.mjs /absolute/artifact-directory /absolute/omp-legendlore-build-linux-x64.tar.gz
 ```
 
 For local verification, `scripts/ci/check-plugins.sh <artifact-directory>` runs as a non-root Linux
 user with the archive's official Node and `bubblewrap` available. It installs a
-clean stock dsh 0.4.0-rc.1 host and verifies all four local packages separately, including
+clean stock dsh 0.4.0-rc.1 host and verifies the Grimoire and Scribe packages separately, including
 profile bundle discovery, Web assets, node listing, Code Mode, Scribe refusal without configuration,
 and PostgreSQL write/restart readback. Set `GRIMOIRE_PLUGIN_REGISTRY=github` or `npmjs` to select
 one pair. Add `GRIMOIRE_REGISTRY_CHECK=exact` or `nightly` to install published versions instead
@@ -147,12 +150,12 @@ capability notes. The public contract is:
 
 - GitHub Release tag `nightly`, marked prerelease, with fixed assets
   `grimoire-linux-x64.tar.gz`, `grimoire-windows-x64.zip`, `weaved-linux-x64.tar.gz`,
-  `weaved-windows-x64.zip`, `dsh-grimoire.tgz`, `dsh-scribe.tgz`, `manifest.json`,
+  `weaved-windows-x64.zip`, `dsh-grimoire.tgz`, `dsh-scribe.tgz`, `dsh-modify-memory.tgz`, `omp-legendlore.tgz`, `manifest.json`,
   and `SHA256SUMS`.
-- GitHub Packages `@lz37/dsh-grimoire` and `@lz37/dsh-scribe` at `npm.pkg.github.com`, with the
+- All four packages under `@lz37` at `npm.pkg.github.com`, with the
   commit-derived version and the `nightly` dist-tag.
-- [When enabled](ci.md#enable-public-npm), public npm `@grimoire-lab/dsh-grimoire` and
-  `@grimoire-lab/dsh-scribe` at `registry.npmjs.org`, with the same version and `nightly` dist-tag.
+- [When enabled](ci.md#enable-public-npm), the same four under `@grimoire-lab` at
+  `registry.npmjs.org`, with the same version and `nightly` dist-tag.
   Until each plugin's first stable release, its `latest` tag points to that nightly too.
 - GHCR `ghcr.io/lz37/grimoire`, `ghcr.io/lz37/grimoire-docker`,
   `ghcr.io/lz37/grimoire-kubernetes`, and `ghcr.io/lz37/grimoire-kernel`, each
@@ -492,7 +495,7 @@ For read-only deployment diagnostics and size accounting:
 
 ## Fixed-output derivation updates
 
-Both `dsh-grimoire` and `dsh-scribe` bundles use the workspace pnpm store from
+The `dsh-grimoire`, `dsh-modify-memory` and `dsh-scribe` bundles use the workspace pnpm store from
 `nix/pnpm-deps.nix`; its hash is pinned in `nix/pnpm-deps.sha256`, whose source
 fileset covers workspace manifests and `pnpm-lock.yaml`. After changing a
 workspace `package.json` or the lockfile, the old hash is expected to mismatch:
