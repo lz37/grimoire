@@ -303,15 +303,14 @@ function guard<T>(call: () => T): T {
   }
 }
 
-function decode<T>(text: string): T {
-  return JSON.parse(text) as T
-}
+// oxlint-disable-next-line no-unnecessary-type-parameters, no-unsafe-type-assertion -- Each bundled Rust export serializes its own fixed response type as text in the generated ABI.
+const decode = <T>(text: string): T => JSON.parse(text) as T
 
-/** Split one frame into its header and its body. */
-function split<T>(bytes: Uint8Array): { header: T; body: Uint8Array } {
+/** Split one frame into its JSON header text and its body. */
+function split(bytes: Uint8Array): { header: string; body: Uint8Array } {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   const length = view.getUint32(0, true)
-  const header = decode<T>(UTF8.decode(bytes.subarray(4, 4 + length)))
+  const header = UTF8.decode(bytes.subarray(4, 4 + length))
   const body = bytes.subarray(4 + length)
   return { header, body }
 }
@@ -321,8 +320,8 @@ type PageHeader = Omit<ResultPage, 'text'>
 
 /** One page: the header plus its text body. */
 function pageOf(bytes: Uint8Array): ResultPage {
-  const { header, body } = split<PageHeader>(bytes)
-  return { ...header, text: UTF8.decode(body) }
+  const { header, body } = split(bytes)
+  return { ...decode<PageHeader>(header), text: UTF8.decode(body) }
 }
 
 /** One channel's range inside a tail body. */
@@ -340,9 +339,10 @@ interface TailHeader {
 
 /** One tail: the three channel ranges decoded out of one body. */
 function tailOf(bytes: Uint8Array): ResultTail {
-  const { header, body } = split<TailHeader>(bytes)
+  const { header, body } = split(bytes)
+  const ranges = decode<TailHeader>(header)
   const channel = (name: keyof TailHeader): string => {
-    const { offset, bytes: length } = header[name]
+    const { offset, bytes: length } = ranges[name]
     return UTF8.decode(body.subarray(offset, offset + length))
   }
   return {
@@ -411,7 +411,7 @@ export function storePage(
   id: string,
   selector: readonly string[],
 ): ResultPage {
-  // The generated binding reads the tokens without mutating the array.
+  // oxlint-disable-next-line no-unsafe-type-assertion -- The generated WASM binding reads the tokens without mutating the input array.
   const tokens = (selector ?? []) as string[]
   return pageOf(guard(() => core.store_page(store, agent ?? undefined, id, tokens)))
 }
@@ -488,7 +488,9 @@ export function streamState(stream: number): ResultStreamState {
 
 /** One page of one live stream. */
 export function streamPage(stream: number, selector: readonly string[]): ResultPage {
-  return pageOf(guard(() => core.stream_page(stream, (selector ?? []) as string[])))
+  // oxlint-disable-next-line no-unsafe-type-assertion -- The generated WASM binding reads the tokens without mutating the input array.
+  const tokens = (selector ?? []) as string[]
+  return pageOf(guard(() => core.stream_page(stream, tokens)))
 }
 
 /** Drop one stream handle. */

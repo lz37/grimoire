@@ -47,8 +47,10 @@ export async function collectCatalog(
   const limit = Math.min(maxBytes, MAX_PROGRAM_BYTES)
   let header: Omit<McpListResult, 'servers' | 'page'> = {}
   do {
+    // oxlint-disable-next-line no-await-in-loop -- Only this page can supply the next selector and line boundary.
     const outcome = await read(selector)
-    const { page, servers: entries, ...info } = programValue(outcome) as unknown as McpListResult
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The pinned mcp.list producer supplies this exact wire result through the generic tool envelope.
+    const { page, servers: entries, ...info } = programValue(outcome) as McpListResult
     if (selector === undefined) header = info
     else if (entries.length !== servers.size) throw changedCatalog()
     for (const entry of entries) {

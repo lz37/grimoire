@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { MemoryAgentAccessStore } from '#arcanist/domain/access'
 import { createArcanist } from '#arcanist/runtime/compose'
 
+import { rpcFixture } from '../support/rpc.js'
 import { unusedWait } from '../support/wait.js'
 
 import type {
@@ -11,7 +12,6 @@ import type {
   ImagePort,
   Metrics,
   NodeRegistryPort,
-  RpcPort,
 } from '#arcanist/ports/types'
 import type { AdviceProvider } from '#arcanist/runtime/advice'
 import type { RuntimePorts } from '#arcanist/runtime/types'
@@ -64,13 +64,11 @@ function arcanistAnswering(
 ): {
   context: (call?: Partial<CallContext>) => ToolContext
 } {
-  const rpc: RpcPort = {
-    async request<T>(_node: string, method: string): Promise<T> {
-      const answer = answers[method]
-      if (answer === undefined) throw new Error(`unexpected method ${method}`)
-      return answer as T
-    },
-  }
+  const rpc = rpcFixture((_node, method) => {
+    const answer = answers[method]
+    if (answer === undefined) throw new Error(`unexpected method ${method}`)
+    return answer
+  })
   // The provider is mounted only so the seam exists: this test reads the facts
   // the core recorded, which is what the adapter hands the provider later.
   const advice: AdviceProvider = { collect: async () => [] }
@@ -312,10 +310,11 @@ describe('mutation advice offers', () => {
   })
 
   it('records nothing at all when the deployment mounted no provider', async () => {
-    const rpc: RpcPort = {
-      request: async () =>
-        ({ path: `${ROOT}/${FILE}`, version: 'v6', lsp: [{ server: 'ts', version: 1 }] }) as never,
-    }
+    const rpc = rpcFixture(() => ({
+      path: `${ROOT}/${FILE}`,
+      version: 'v6',
+      lsp: [{ server: 'ts', version: 1 }],
+    }))
     const ports: RuntimePorts = {
       access: rootAccess(),
       rpc,

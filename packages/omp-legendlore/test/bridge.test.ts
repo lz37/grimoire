@@ -14,15 +14,22 @@ import { join } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
+import { isBridgeResponse } from '#omp-legendlore/protocol'
+
 import { hindsightFixture } from './hindsight-fixture.js'
 import { repoRoot, writeClientConfig } from './omp-runtime.js'
 
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 
+import type { BridgeErrorPayload, BridgeResponse, BridgeResult } from '#omp-legendlore/protocol'
+
 const cleanups: Array<() => Promise<void> | void> = []
 
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) {
+  const pending = cleanups.splice(0)
+  pending.reverse()
+  for (const cleanup of pending) {
+    // oxlint-disable-next-line no-await-in-loop -- Stop the bridge process before removing its home and state directories.
     await cleanup()
   }
 })
@@ -109,27 +116,14 @@ function writeMigrationCatalog(
   writeFileSync(path, `${JSON.stringify({ payload, signature })}\n`, { mode: 0o600 })
 }
 
-interface BridgeResponse {
-  readonly id: number | null
-  readonly ok: boolean
-  readonly result?: {
-    readonly space: string
-    readonly result: {
-      readonly source: string
-      readonly id?: string
-      readonly revision?: string
-      readonly status?: string
-      readonly note?: string
-      readonly items?: Array<{ id: string; revision: string; text: string }>
-    }
-    readonly skipped?: boolean
-  }
-  readonly error?: { readonly code: string; readonly message: string }
+type BridgeReply = BridgeResponse & {
+  readonly result?: BridgeResult
+  readonly error?: BridgeErrorPayload
 }
 
 class BridgeProcess {
   readonly #child: ChildProcessWithoutNullStreams
-  readonly #pending = new Map<number, (response: BridgeResponse) => void>()
+  readonly #pending = new Map<number, (response: BridgeReply) => void>()
   readonly #exited: Promise<number | null>
   #buffer = ''
   #nextId = 1
@@ -163,20 +157,18 @@ class BridgeProcess {
         } catch {
           continue
         }
-        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) continue
-        const response = parsed as BridgeResponse
-        if (response.id === null || response.id === undefined) continue
-        const resolve = this.#pending.get(response.id)
+        if (!isBridgeResponse(parsed) || parsed.id === null) continue
+        const resolve = this.#pending.get(parsed.id)
         if (resolve === undefined) continue
-        this.#pending.delete(response.id)
-        resolve(response)
+        this.#pending.delete(parsed.id)
+        resolve(parsed)
       }
     })
   }
 
-  call(payload: Record<string, unknown>, timeoutMs = 20_000): Promise<BridgeResponse> {
+  call(payload: Record<string, unknown>, timeoutMs = 20_000): Promise<BridgeReply> {
     const id = this.#nextId++
-    const response = Promise.withResolvers<BridgeResponse>()
+    const response = Promise.withResolvers<BridgeReply>()
     const timer = setTimeout(() => {
       this.#pending.delete(id)
       response.reject(new Error('bridge call timed out'))

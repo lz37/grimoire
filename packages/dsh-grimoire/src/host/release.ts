@@ -149,6 +149,48 @@ interface PendingRelease {
   commit: Promise<boolean> | undefined
 }
 
+/** Create one active entry with an unresolved settlement promise. */
+function makeEntry(
+  agent: string,
+  nodeId: string,
+  node: string,
+  journal: JournalState,
+): PendingRelease {
+  const done = Promise.withResolvers<void>()
+  return {
+    agent,
+    nodeId,
+    node,
+    attempts: 0,
+    timer: undefined,
+    wire: undefined,
+    done: done.promise,
+    resolveDone: () => done.resolve(),
+    finished: false,
+    journal,
+    commit: undefined,
+  }
+}
+
+/**
+ * Only refusals that say nothing about the lease's fate can be retried.
+ * A missing identity, a missing workspace, an authorization failure, or a bad
+ * frame is final; repeating the same request would not change its answer.
+ */
+function transient(error: unknown): boolean {
+  if (!isSigilError(error)) return true
+  switch (error.code) {
+    case 'node_offline':
+    case 'node_degraded':
+    case 'timeout':
+    case 'overloaded':
+    case 'gone':
+      return true
+    default:
+      return false
+  }
+}
+
 /** One persisted release parked until the Agent is disposed again. */
 interface PausedRelease {
   readonly agent: string
@@ -217,29 +259,6 @@ export function createAgentWorkspaceReleaser(options: {
   let restoring: { readonly promise: Promise<void>; readonly resolve: () => void } | undefined
   /** The restore currently attaching, so detach can wait for its writes. */
   let attaching: Promise<void> | undefined
-
-  /** Create one active entry with an unresolved settlement promise. */
-  const makeEntry = (
-    agent: string,
-    nodeId: string,
-    node: string,
-    journal: JournalState,
-  ): PendingRelease => {
-    const done = Promise.withResolvers<void>()
-    return {
-      agent,
-      nodeId,
-      node,
-      attempts: 0,
-      timer: undefined,
-      wire: undefined,
-      done: done.promise,
-      resolveDone: () => done.resolve(),
-      finished: false,
-      journal,
-      commit: undefined,
-    }
-  }
 
   /** Drop one entry and release whoever is waiting on it. Idempotent. */
   const finish = (entry: PendingRelease): void => {
@@ -369,29 +388,6 @@ export function createAgentWorkspaceReleaser(options: {
   }
 
   /**
-   * Whether a refusal may be retried.
-   *
-   * Only the failures that say nothing about the lease's fate are retried: an
-   * unreachable link, a busy or degraded node, a link-level expiry, and an
-   * error shape this host cannot classify. `node_unknown` (the registry no
-   * longer holds the identity), `ws_unknown`, `unauthorized`, and a bad frame
-   * are final — asking again would repeat the same answer forever.
-   */
-  const transient = (error: unknown): boolean => {
-    if (!isSigilError(error)) return true
-    switch (error.code) {
-      case 'node_offline':
-      case 'node_degraded':
-      case 'timeout':
-      case 'overloaded':
-      case 'gone':
-        return true
-      default:
-        return false
-    }
-  }
-
-  /**
    * Report what one answered release did, keeping each failure visible.
    * @returns whether the answer named this Agent and carried well-formed rows,
    *   i.e. whether the node confirmed it processed the release.
@@ -436,10 +432,10 @@ export function createAgentWorkspaceReleaser(options: {
         )
         return false
       }
-      const name = Reflect.get(raw, 'name')
-      const outcome = Reflect.get(raw, 'outcome')
-      const registration = Reflect.get(raw, 'registration')
-      const reason = Reflect.get(raw, 'reason')
+      const name: unknown = Reflect.get(raw, 'name')
+      const outcome: unknown = Reflect.get(raw, 'outcome')
+      const registration: unknown = Reflect.get(raw, 'registration')
+      const reason: unknown = Reflect.get(raw, 'reason')
       if (
         typeof name !== 'string' ||
         (outcome !== 'closed' &&
@@ -723,7 +719,10 @@ export function createAgentWorkspaceReleaser(options: {
   const runRelease = async (agentId: string): Promise<void> => {
     // A restore must merge stored intents before this disposal can decide what
     // is new and what is already persisted.
-    while (restoring !== undefined) await restoring.promise
+    for (let gate = restoring; gate !== undefined; gate = restoring) {
+      // oxlint-disable-next-line no-await-in-loop -- The active restore gate can be replaced while we wait for the previous one.
+      await gate.promise
+    }
     if (closed) return
     if (storageBroken) {
       options.log(
@@ -799,7 +798,7 @@ export function createAgentWorkspaceReleaser(options: {
     for (const { entry, commit } of commits) {
       waits.push(
         commit.then(() => {
-          if (entry.journal !== 'committed' || entry.finished) return
+          if (entry.journal !== 'committed' || entry.finished) return undefined
           // The commit already started this entry once; only join its wire so
           // a refusal's backoff timer is not bypassed by a second start.
           return entry.wire ?? Promise.resolve()
@@ -837,7 +836,7 @@ export function createAgentWorkspaceReleaser(options: {
     signal?: AbortSignal,
     budget = WORKSPACE_RELEASE_DEADLINE_MS,
   ): Promise<void> | undefined => {
-    if (closed) return
+    if (closed) return undefined
     // Recheck the alias and restore after every wait, on one absolute deadline.
     function hold(done: Promise<void>, what: string): Promise<void> {
       const deadline = Date.now() + Math.min(budget, WORKSPACE_RELEASE_DEADLINE_MS)
@@ -852,7 +851,7 @@ export function createAgentWorkspaceReleaser(options: {
       )
     }
     const meta = options.hub.registry.findByName(node)
-    if (meta === undefined) return
+    if (meta === undefined) return undefined
     const entry = pending.get(agentId)?.get(meta.node_id)
     if (entry === undefined || entry.finished) {
       // An older journal row must pause, not replay over a pre-mount open.
@@ -861,7 +860,7 @@ export function createAgentWorkspaceReleaser(options: {
       }
       // A replacement Agent's later disposal must start a new round.
       rounds.delete(agentId)
-      return
+      return undefined
     }
     if (meta.status !== 'online') {
       return Promise.reject(new SigilError('node_offline', `node ${node} is offline`))
@@ -1049,6 +1048,7 @@ export function createAgentWorkspaceReleaser(options: {
     for (;;) {
       const writes = [...storageWrites]
       if (writes.length === 0) break
+      // oxlint-disable-next-line no-await-in-loop -- A settling write can enqueue more work; drain it before detaching the store.
       await Promise.allSettled(writes)
     }
     current?.detach()
@@ -1060,6 +1060,7 @@ export function createAgentWorkspaceReleaser(options: {
     for (;;) {
       const current = [...wires, ...storageWrites]
       if (current.length === 0) return
+      // oxlint-disable-next-line no-await-in-loop -- Recheck for new attempts and writes once this snapshot settles.
       await Promise.allSettled(current)
     }
   }

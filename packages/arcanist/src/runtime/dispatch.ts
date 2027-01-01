@@ -232,9 +232,8 @@ export class Dispatch {
   /** Reserve recovery for this foreground send, not for commands still in the queue. */
   submitShell(deadlineMs: number) {
     const ownerSignal = this.shell?.ownerSignal
-    if (this.origin !== undefined && ownerSignal !== undefined) {
-      return this.#results?.submitShell(this.#call, this.origin, ownerSignal, deadlineMs)
-    }
+    if (this.origin === undefined || ownerSignal === undefined) return undefined
+    return this.#results?.submitShell(this.#call, this.origin, ownerSignal, deadlineMs)
   }
 
   /** Local validation may fail after admission; count only the actual send. */
@@ -264,8 +263,8 @@ export class Dispatch {
     let lease: BudgetLease | undefined
     try {
       if (budget !== undefined) {
-        const enter = (signal: AbortSignal) =>
-          budget.acquire({ agent: agentId, node, service, signal })
+        const enter = (slotSignal: AbortSignal) =>
+          budget.acquire({ agent: agentId, node, service, signal: slotSignal })
         lease = await (this.shell === undefined ? enter(signal) : this.shell.prepare(enter))
       }
       if (signal.aborted) throw beforeSendCancelled()

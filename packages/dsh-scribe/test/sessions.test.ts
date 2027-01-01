@@ -416,9 +416,15 @@ test.runIf(postgresUrl !== undefined)(
     const invalidId = buildSessionHeader(SessionId('invalid-id'))
     const original = events(0, 2)
     for (const header of [healthy, corrupt, future, invalidId]) {
+      // oxlint-disable-next-line no-await-in-loop -- Each stored header fixture is materialized and disposed before the next.
       await using writer = await persistence.create(header)
-      if (header === healthy) await writer.append(original)
-      else await writer.flush()
+      if (header === healthy) {
+        // oxlint-disable-next-line no-await-in-loop -- The healthy fixture records events before the remaining headers are flushed.
+        await writer.append(original)
+      } else {
+        // oxlint-disable-next-line no-await-in-loop -- Flush materializes an empty stored session before the next fixture is created.
+        await writer.flush()
+      }
     }
     const replaceHeader =
       'UPDATE dsh_scribe.sessions SET header = $3::json WHERE deployment = $1 AND session_id = $2'

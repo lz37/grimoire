@@ -25,7 +25,7 @@ import type { CommandId } from '@deepseek-ai/dsh-commands/types'
 import type { CompactionResult, ManualCompactAgentContext } from '@deepseek-ai/dsh-compaction'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import type {} from '@deepseek-ai/dsh-tools'
+import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 
 import type { Binding, Output } from '#modify-memory/native/adapter'
 import type { NativeModel } from '#modify-memory/native/config'
@@ -81,6 +81,7 @@ async function assertPressureBoundary(session: Session, turn: number): Promise<v
   let end = session.seq
   while (end > 0) {
     const start = SessionLogOffset(Math.max(0, end - 32))
+    // oxlint-disable-next-line no-await-in-loop -- Read an earlier page only if the newer one contains no boundary.
     const events = await session.readEvents(start, end)
     const boundary = events.findLast(
       (event) =>
@@ -222,7 +223,7 @@ export function apply(ctx: Context, config: Config): void {
     },
     { prepend: true },
   )
-  ctx.on('tools/execute', async (exec, next) => {
+  ctx.on('tools/execute', async (exec: ToolExecution, next) => {
     if (exec.agent !== undefined && exec.parent === undefined)
       await publishStaged(exec.agent.session)
     return next()

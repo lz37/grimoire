@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from '../../harness/arguments.ts'
 import { NODES, ROOT_A } from '../config.ts'
 import { EDGE_LINES, LONG_LINE, MANY_LINES } from '../fixtures.ts'
 
@@ -111,14 +112,12 @@ export const s3ReadShapes: Scenario = {
       .readdirSync(logDir)
       .filter((name) => name.startsWith(`${id}-request-`) && name.endsWith('.json'))
       .flatMap((name) => {
-        const request = JSON.parse(fs.readFileSync(path.join(logDir, name), 'utf8')) as {
-          messages?: { content?: unknown }[]
-        }
-        return (request.messages ?? []).map((message) =>
-          typeof message.content === 'string'
-            ? message.content
-            : JSON.stringify(message.content ?? ''),
-        )
+        const request: unknown = JSON.parse(fs.readFileSync(path.join(logDir, name), 'utf8'))
+        const messages = object(request) ? request['messages'] : undefined
+        return (Array.isArray(messages) ? messages : []).map((message: unknown) => {
+          const content = object(message) ? message['content'] : undefined
+          return typeof content === 'string' ? content : JSON.stringify(content ?? '')
+        })
       })
       .find(
         (text) =>

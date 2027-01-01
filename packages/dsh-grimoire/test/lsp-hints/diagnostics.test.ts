@@ -1,10 +1,11 @@
+import { Context } from '@deepseek-ai/cordis'
+import { hasPlainPrototype } from '@deepseek-ai/dsh-util-values'
 import { METHOD_LSP_DIAGNOSTICS, METHOD_WORKSPACE_STATUS } from 'sigil'
 import { describe, expect, it, vi } from 'vitest'
 
 import { createLspAdvice } from '#dsh-grimoire/lsp-hints/runtime'
 
-import type { Logger } from '@deepseek-ai/cordis'
-import type { AdviceInput, Advisory } from 'arcanist'
+import type { AdviceInput } from 'arcanist'
 import type { LinkRequestOptions } from 'sigil'
 
 import type { RemoteLink } from '#dsh-grimoire/tools/link'
@@ -21,9 +22,7 @@ interface SeenRequest {
 
 /** A record view of a wire value, for the fields a test script reads. */
 function recordOf(value: unknown): Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? { ...(value as Record<string, unknown>) }
-    : {}
+  return hasPlainPrototype(value) && !Array.isArray(value) ? { ...value } : {}
 }
 
 /** A node that answers exactly what a test scripted, and records every request. */
@@ -44,18 +43,14 @@ class ScriptedLink implements RemoteLink {
   ): Promise<Result> {
     const fields = recordOf(params)
     this.seen.push({ method, params: fields, options })
-    const answer = this.#answers[method]
-    if (answer === undefined) throw new Error(`no ${method} on this node`)
-    return (await answer(fields)) as Result
+    const respond = this.#answers[method]
+    if (respond === undefined) throw new Error(`no ${method} on this node`)
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the production link caller chooses the type for this scripted wire response
+    return (await respond(fields)) as Result
   }
 }
 
-const log = {
-  debug: () => undefined,
-  info: () => undefined,
-  warn: () => undefined,
-  error: () => undefined,
-} as unknown as Logger
+const log = new Context().logger('lsp-diagnostics-test')
 
 /** One diagnostic as a language server publishes it. */
 function diagnostic(
@@ -106,21 +101,18 @@ function offer(overrides: Partial<AdviceInput> = {}): AdviceInput {
   }
 }
 
-describe('diagnostics beside the configuration advice', () => {
-  /** The registration pair `createLspAdvice` expects from its owner. */
-  function compose(link: RemoteLink): {
-    collect: (input: AdviceInput) => Promise<readonly Advisory[]>
-  } {
-    const advice = createLspAdvice({
-      enabled: true,
-      log,
-      link: () => link,
-      onAgentDisposed: () => undefined,
-      onAgentCompacted: () => undefined,
-    })
-    return { collect: (input) => advice.provider.collect(input) }
-  }
+/** The registration pair `createLspAdvice` expects from its owner. */
+function compose(link: RemoteLink) {
+  return createLspAdvice({
+    enabled: true,
+    log,
+    link: () => link,
+    onAgentDisposed: () => undefined,
+    onAgentCompacted: () => undefined,
+  }).provider
+}
 
+describe('diagnostics beside the configuration advice', () => {
   it('keeps diagnostics when the configuration probe finds nothing', async () => {
     const link = new ScriptedLink({
       [METHOD_LSP_DIAGNOSTICS]: () => answer(7, 'ts', [diagnostic(1, 'still reported')]),

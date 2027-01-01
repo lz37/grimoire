@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from '../../harness/arguments.ts'
 import { readNdjson } from '../../harness/events.ts'
 import { isResultPath, parseResultReadHint } from '../../harness/result-hints.ts'
 import { providerToolText } from '../../harness/surface.ts'
@@ -205,9 +206,7 @@ export const s6Lsp: Scenario = {
     ])
     const inputOf = (row: (typeof rows)[number]): Record<string, unknown> => {
       const input = row.input
-      return typeof input === 'object' && input !== null && !Array.isArray(input)
-        ? (input as Record<string, unknown>)
-        : {}
+      return object(input) ? input : {}
     }
     const selectorOf = (row: (typeof rows)[number]): readonly unknown[] => {
       const selector = inputOf(row)['selector']
@@ -297,10 +296,8 @@ export const s6Lsp: Scenario = {
 
     const traceFile = path.join(traceDir, 'lsp-trace.ndjson')
     const trace = fs.existsSync(traceFile) ? fs.readFileSync(traceFile, 'utf8') : ''
-    const requests = trace
-      .split('\n')
-      .filter((line) => line.includes('textDocument/definition'))
-      .map((line) => JSON.parse(line) as TraceEntry)
+    const wire = readNdjson<TraceEntry>(traceFile)
+    const requests = wire.filter((entry) => entry.message?.method === 'textDocument/definition')
     const position = requests.at(0)?.message?.params?.position
     checks.push([
       position?.line === 0 && position?.character === 5,
@@ -311,7 +308,6 @@ export const s6Lsp: Scenario = {
       open1 !== undefined && open1.includes('😀漢'),
       'node-side: the server received the document text',
     ])
-    const wire = readNdjson<TraceEntry>(traceFile)
     const largeCalls = wire.filter((entry) => entry.message?.method === 'e2e/large')
     checks.push([
       wire.filter((entry) => entry.message?.method === 'initialize').length === 2,

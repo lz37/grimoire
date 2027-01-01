@@ -76,7 +76,7 @@ function propertyMap(
     const spec = valueSpec(node)
     entries.push([name, marked.has(name) ? { ...spec, required: true } : spec])
   }
-  return Object.fromEntries(entries) as ParameterSchemaSpec
+  return Object.fromEntries(entries)
 }
 
 /**

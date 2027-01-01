@@ -26,6 +26,14 @@ function rootOf(ctx: ExtensionContext): boolean {
   return ctx.agent?.kind === 'main'
 }
 
+function requireRoot(ctx: ExtensionContext): void {
+  if (!rootOf(ctx)) {
+    throw new ToolInputError(
+      'Only the main agent can change shared memory; subagents are read-only.',
+    )
+  }
+}
+
 async function invoke(work: () => Promise<ToolResult>): Promise<ToolResult> {
   try {
     return await work()
@@ -175,14 +183,6 @@ export default function ompLegendLore(pi: ExtensionAPI): void {
   }
   const client = new BridgeClient(configPath, (message) => pi.logger.warn(message))
   const autoRecall = createAutomaticRecall(client, configPath)
-
-  const requireRoot = (ctx: ExtensionContext): void => {
-    if (!rootOf(ctx)) {
-      throw new ToolInputError(
-        'Only the main agent can change shared memory; subagents are read-only.',
-      )
-    }
-  }
 
   const call = async (request: BridgeCallRequest, signal?: AbortSignal): Promise<BridgeResult> =>
     client.call(request, undefined, signal)

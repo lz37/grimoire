@@ -172,15 +172,15 @@ await test('paired direct transforms derive locations from the direct LSP reply 
     }),
   )
   assert.equal(write.tool, 'write')
-  if (!('args' in write)) return assert.fail('write transform returned no arguments')
+  if (!('args' in write)) assert.fail('write transform returned no arguments')
   const args = write.args
   if (typeof args !== 'object' || args === null)
-    return assert.fail('write transform returned no arguments')
+    assert.fail('write transform returned no arguments')
   if (!('content' in args) || typeof args.content !== 'string')
-    return assert.fail('write transform returned no content')
+    assert.fail('write transform returned no content')
   const answer: unknown = JSON.parse(args.content)
   if (typeof answer !== 'object' || answer === null || !('references' in answer))
-    return assert.fail('write transform returned invalid JSON')
+    assert.fail('write transform returned invalid JSON')
   assert.deepEqual(answer.references, [
     {
       path: 'src/consumer.mjs',

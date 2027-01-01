@@ -22,20 +22,20 @@ export interface Handling {
   readonly recovery?: string
 }
 
-const method = z.enum(['auto', 'native', 'shake', 'snap', 'summary'])
+const methodSchema = z.enum(['auto', 'native', 'shake', 'snap', 'summary'])
 const ratio = z.number().gt(0).lt(1)
 const positive = z.number().int().positive()
 const route = z.strictObject({
   provider: z.string().min(1),
   model: z.string().min(1),
-  method,
+  method: methodSchema,
   allowSummary: z.boolean().optional(),
 })
 const schema = z.strictObject({
   auto: z.boolean().default(true),
   archive: z.boolean().default(true),
   mode: z.enum(['auto', 'strict']).default('auto'),
-  method: method.default('auto'),
+  method: methodSchema.default('auto'),
   routes: z.array(route).default([]),
   allowSummary: z.boolean().default(false),
   summaryTokens: positive.default(4096),

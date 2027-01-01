@@ -214,8 +214,10 @@ test.runIf(postgresUrl !== undefined)(
       for (const failure of failures) {
         const ctx = new Context()
         try {
+          // oxlint-disable-next-line no-await-in-loop -- Each failure case uses a fresh context disposed before the next.
           await ctx.plugin(Storage).await()
           ctx.reflect.provide('credentials', { resolve: failure.resolve })
+          // oxlint-disable-next-line no-await-in-loop -- The rejected plugin startup settles before readiness is checked and this context is disposed.
           await expect(
             ctx
               .plugin(scribe, {
@@ -227,6 +229,7 @@ test.runIf(postgresUrl !== undefined)(
           ).rejects.toThrow(failure.message)
           expect(ctx.get('scribeReady')).toBeUndefined()
         } finally {
+          // oxlint-disable-next-line no-await-in-loop -- Dispose this failure case's context before starting the next one.
           await ctx.fiber.dispose()
         }
       }
@@ -252,15 +255,15 @@ test.runIf(postgresUrl !== undefined)(
       await control.query('SELECT pg_terminate_backend($1, 2000)', [pid])
       const rejection = await until(async () => {
         try {
-          const pool = await postgres.openPool()
-          await pool.end()
+          const probePool = await postgres.openPool()
+          await probePool.end()
           return undefined
         } catch (error) {
-          return error as { code?: string; message?: string }
+          return error instanceof Error ? error : new Error(String(error))
         }
       }, 'capability revocation after writer loss')
       expect(rejection).toMatchObject({ code: 'SCRIBE_WRITER_LOST' })
-      expect(String(rejection.message)).not.toMatch(/postgresql:|secret/iu)
+      expect(rejection.message).not.toMatch(/postgresql:|secret/iu)
       await expect(postgres.openPool()).rejects.toMatchObject({ code: 'SCRIBE_WRITER_LOST' })
       expect(postgres.signal.aborted).toBe(true)
       await expect(pool.query('SELECT 1')).rejects.toThrow(

@@ -135,6 +135,7 @@ it('keeps narrowed and broadened forks out of startup, but accepts equivalent ru
   records.set('parent', { permissions: { allow: [{ kind: 'node', node: 'alpha' }] } })
   const fork = { ...CALL, kind: 'fork' as const }
   for (const permissions of [{ allow: [] }, {}]) {
+    // oxlint-disable-next-line no-await-in-loop -- each fork rejection is observed before the next request
     await expect(startDelegation({ ...fork, permissions }, host)).rejects.toMatchObject({
       code: 'target_denied',
       data: { reason: 'fork_requires_equal_permissions' },

@@ -183,8 +183,8 @@ export function createSubagentTools(options: SubagentToolOptions): SubagentTools
       },
       isConcurrencySafe: () => true,
       async execute(input, exec): Promise<SubagentReceipt> {
-        // The dsh validator checks the catalog's dynamic parameter schema.
-        const args = input as unknown as SubagentArgs
+        // oxlint-disable-next-line no-unsafe-type-assertion -- dsh validated the dynamic catalog schema before invoking execute.
+        const args = input as typeof input & SubagentArgs
         const parent = exec.agent
         const claim = parent === undefined ? undefined : claims.get(parent)
         if (parent === undefined || claim === undefined) {

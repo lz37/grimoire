@@ -1,18 +1,18 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from 'e2e/harness/arguments'
+
 import type { PairedArm } from '../runtime/config.ts'
 
-interface Dispatch {
-  readonly entry: PairedArm
+// The host records raw tool arguments, including unsuccessful calls.
+interface Dispatch extends Record<string, unknown> {
   readonly method: string
-  readonly target?: string
-  readonly path?: string
-  readonly server?: string
-  readonly tool?: string
-  readonly bytes?: number
   readonly ok: boolean
-  readonly partial?: boolean
+}
+
+function isDispatch(event: unknown): event is Dispatch {
+  return object(event) && typeof event.method === 'string' && typeof event.ok === 'boolean'
 }
 
 function dispatches(dir: string): Dispatch[] {
@@ -23,7 +23,11 @@ function dispatches(dir: string): Dispatch[] {
     .trimEnd()
     .split('\n')
     .filter(Boolean)
-    .map((line) => JSON.parse(line) as Dispatch)
+    .map((line) => {
+      const event: unknown = JSON.parse(line)
+      if (!isDispatch(event)) throw new Error('Invalid dispatch receipt')
+      return event
+    })
 }
 
 // Discovery and read-only inspection cannot substitute for the task's required calls.
@@ -42,7 +46,7 @@ const inspection = new Set([
 ])
 
 function fileOf(event: Dispatch) {
-  return event.path === undefined ? undefined : path.posix.normalize(event.path)
+  return typeof event.path === 'string' ? path.posix.normalize(event.path) : undefined
 }
 
 export function driftDispatchProof(dir: string, a: number, b: number): boolean {
@@ -90,7 +94,8 @@ export function semanticDispatchProof(
         referenced ||= event.ok
         break
       case 'fs.readFile':
-        if (unread && event.ok && event.path) unread.delete(path.posix.normalize(event.path))
+        if (unread && event.ok && typeof event.path === 'string')
+          unread.delete(path.posix.normalize(event.path))
         break
       case 'mcp_tool_call':
         if (!event.ok || event.server !== 'owner' || event.tool !== 'owner') return false
@@ -116,7 +121,7 @@ export function dispatchStats(dir: string, entry: PairedArm | undefined) {
   if (!all.length) return null
   const calls = all.filter((r) => r.entry === entry)
   const writes = all.filter((r) => r.ok && (r.method === 'fs.writeFile' || r.method === 'write'))
-  const files = new Set(writes.map((r) => `${r.target}:${r.path}`))
+  const files = new Set(writes.map((r) => `${String(r.target)}:${String(r.path)}`))
   return {
     innerCalls: entry === 'direct' ? 0 : calls.length,
     ownerCalls: calls.filter(

@@ -27,7 +27,9 @@ async function fileBytes(path: string): Promise<number> {
   let bytes = 0
   for (const entry of await readdir(path, { withFileTypes: true })) {
     const child = join(path, entry.name)
+    // oxlint-disable-next-line no-await-in-loop -- Directory accounting walks sequentially to avoid parallel filesystem pressure.
     if (entry.isDirectory() && entry.name !== 'node_modules') bytes += await fileBytes(child)
+    // oxlint-disable-next-line no-await-in-loop -- Each file size is summed in traversal order for one deterministic byte count.
     if (entry.isFile()) bytes += (await stat(child)).size
   }
   return bytes
@@ -36,6 +38,7 @@ async function fileBytes(path: string): Promise<number> {
 async function packageBytes(entry: string, pkg: string): Promise<number> {
   let directory = dirname(entry)
   for (;;) {
+    // oxlint-disable-next-line no-await-in-loop -- Each parent directory is checked only after its child lacks the named package manifest.
     const manifest = await readFile(join(directory, 'package.json'), 'utf8').catch(
       (err: NodeJS.ErrnoException) => {
         if (err.code !== 'ENOENT') throw err
@@ -196,13 +199,17 @@ async function runQueue(root: string, deployment: string, recover: boolean) {
       const samples = []
       for (let i = 0; i < 3; i++) {
         const id = randomUUID()
+        // oxlint-disable-next-line no-await-in-loop -- Samples are measured one at a time on the single queue for comparable timings.
         const admitted = await measure(() => queue.enqueue({ id, partition, text: payload }))
         assert(admitted.value)
+        // oxlint-disable-next-line no-await-in-loop -- Inspect must follow the enqueue whose state it observes.
         const inspect = await measure(() => queue.inspect(partition, id))
         assert.equal(inspect.value, 'pending')
+        // oxlint-disable-next-line no-await-in-loop -- Claim follows the inspected pending job for this sample.
         const claim = await measure(() => queue.take(partition))
         const lease = claim.value
         assert(lease?.job.text === payload && lease.job.id === id)
+        // oxlint-disable-next-line no-await-in-loop -- Ack closes the lease claimed for this sample before the next sample enqueues.
         const ack = await measure(() => lease.ack())
         assert(ack.value)
         samples.push({
@@ -235,7 +242,9 @@ async function runQueue(root: string, deployment: string, recover: boolean) {
       const start = performance.now()
       let lease = await queue.take(partition)
       while (!lease && performance.now() - start < 2_500) {
+        // oxlint-disable-next-line no-await-in-loop -- Retry polling waits between attempts for the queue recovery window.
         await delay(30)
+        // oxlint-disable-next-line no-await-in-loop -- Each retry claim is issued after its delay has elapsed.
         lease = await queue.take(partition)
       }
       assert(
@@ -294,7 +303,7 @@ async function launch(
       killSignal: 'SIGKILL',
     },
   )
-  const [code] = await once(child, 'close')
+  const code: unknown = (await once(child, 'close'))[0]
   assert.equal(code, phase === 'interrupt' ? cut : 0, `Queue worker failed: ${phase}`)
   return JSON.parse(await readFile(receiptPath, 'utf8')) as unknown
 }

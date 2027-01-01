@@ -6,19 +6,12 @@ import {
   SigilToolErrorBoundary,
 } from '#dsh-grimoire/tools/harness'
 
+import { toolExecution } from '../support/plugin.js'
+
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import type {
-  ToolDefinition,
-  ToolExecutionFailure,
-  ToolExecutionToken,
-  ToolRunContext,
-} from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolExecutionFailure } from '@deepseek-ai/dsh-tools'
 
 import type { SigilFailureDetails } from '#dsh-grimoire/tools/harness'
-
-function execFor(token: ToolExecutionToken): ToolRunContext {
-  return { token, signal: new AbortController().signal } as unknown as ToolRunContext
-}
 
 function failureResult(error: SigilError): ToolExecutionFailure {
   return {
@@ -43,11 +36,11 @@ function failingTool(error: SigilError, name = 'fixture'): ToolDefinition {
     name,
     description: 'Failure projection fixture',
     parameters: {},
-    output: { schema: { type: 'json' }, render: () => [] },
+    output: { schema: {}, render: () => [] },
     async execute() {
       throw error
     },
-  } as unknown as ToolDefinition
+  }
 }
 
 describe('SigilToolErrorBoundary', () => {
@@ -57,7 +50,7 @@ describe('SigilToolErrorBoundary', () => {
       data: { known: ['docs', 'scratch'] },
     })
     const tool = boundary.adapt(failingTool(error))
-    const exec = execFor(Symbol('call') as ToolExecutionToken)
+    const exec = toolExecution()
     const result = failureResult(error)
 
     await expect(tool.execute({}, exec)).rejects.toMatchObject({ code: 'ws_unknown' })
@@ -77,7 +70,7 @@ describe('SigilToolErrorBoundary', () => {
       data: { attempt: 1 },
     })
     const tool = boundary.adapt(failingTool(error))
-    const exec = execFor(Symbol('call') as ToolExecutionToken)
+    const exec = toolExecution()
     const result = failureResult(error)
 
     await expect(tool.execute({}, exec)).rejects.toMatchObject({ code: 'ws_unknown' })
@@ -95,7 +88,7 @@ describe('SigilToolErrorBoundary', () => {
       data: { attempt: 1 },
     })
     const tool = boundary.adapt(failingTool(error))
-    const exec = execFor(Symbol('call') as ToolExecutionToken)
+    const exec = toolExecution()
     const result = failureResult(error)
 
     await expect(tool.execute({}, exec)).rejects.toMatchObject({ code: 'ws_unknown' })
@@ -114,8 +107,8 @@ describe('SigilToolErrorBoundary', () => {
     })
     const firstTool = boundary.adapt(failingTool(firstError, 'first'))
     const secondTool = boundary.adapt(failingTool(secondError, 'second'))
-    const firstExec = execFor(Symbol('first') as ToolExecutionToken)
-    const secondExec = execFor(Symbol('second') as ToolExecutionToken)
+    const firstExec = toolExecution()
+    const secondExec = toolExecution()
 
     await Promise.all([
       expect(firstTool.execute({}, firstExec)).rejects.toMatchObject({ code: 'ws_unknown' }),
@@ -137,8 +130,8 @@ describe('SigilToolErrorBoundary', () => {
     })
     const firstTool = boundary.adapt(failingTool(firstError, 'first'))
     const secondTool = boundary.adapt(failingTool(secondError, 'second'))
-    const firstExec = execFor(Symbol('first') as ToolExecutionToken)
-    const secondExec = execFor(Symbol('second') as ToolExecutionToken)
+    const firstExec = toolExecution()
+    const secondExec = toolExecution()
 
     await Promise.all([
       expect(firstTool.execute({}, firstExec)).rejects.toMatchObject({ code: 'ws_unknown' }),
@@ -163,7 +156,7 @@ describe('SigilToolErrorBoundary', () => {
     })
     const tool = boundary.adapt(failingTool(error))
 
-    const replacedExec = execFor(Symbol('replaced') as ToolExecutionToken)
+    const replacedExec = toolExecution()
     await expect(tool.execute({}, replacedExec)).rejects.toMatchObject({ code: 'ws_unknown' })
 
     const replaced = new SigilError('node_offline', 'node went away', { data: { host: 'a' } })
@@ -171,7 +164,7 @@ describe('SigilToolErrorBoundary', () => {
     // The mismatched finalization still consumed the capture.
     expect(tool.finalizeContent?.(replacedExec, failureResult(error))).toBeUndefined()
 
-    const rewordedExec = execFor(Symbol('reworded') as ToolExecutionToken)
+    const rewordedExec = toolExecution()
     await expect(tool.execute({}, rewordedExec)).rejects.toMatchObject({ code: 'ws_unknown' })
 
     const reworded = new SigilError('ws_unknown', 'the proj workspace is unknown')
@@ -188,7 +181,7 @@ describe('SigilToolErrorBoundary', () => {
       data: { known: ['docs'] },
     })
     const tool = boundary.adapt(failingTool(error))
-    const exec = execFor(Symbol('call') as ToolExecutionToken)
+    const exec = toolExecution()
     const result = failureResult(error)
 
     await expect(tool.execute({}, exec)).rejects.toMatchObject({ code: 'ws_unknown' })
@@ -207,7 +200,7 @@ describe('SigilToolErrorBoundary', () => {
     const data = { blob: 'x'.repeat(SIGIL_FAILURE_DETAILS_MAX_CHARS) }
     const error = new SigilError('overloaded', 'node sent a large body', { data })
     const tool = boundary.adapt(failingTool(error))
-    const exec = execFor(Symbol('call') as ToolExecutionToken)
+    const exec = toolExecution()
     const result = failureResult(error)
 
     expect(JSON.stringify(data).length).toBeGreaterThan(SIGIL_FAILURE_DETAILS_MAX_CHARS)
@@ -225,7 +218,7 @@ describe('SigilToolErrorBoundary', () => {
     data.self = data
     const error = new SigilError('bad_frame', 'node sent a cycle', { data })
     const tool = boundary.adapt(failingTool(error))
-    const exec = execFor(Symbol('call') as ToolExecutionToken)
+    const exec = toolExecution()
     const result = failureResult(error)
 
     await expect(tool.execute({}, exec)).rejects.toMatchObject({ code: 'bad_frame' })

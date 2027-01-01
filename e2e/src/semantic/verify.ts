@@ -1,3 +1,5 @@
+import { object } from '../harness/arguments.ts'
+
 import { INVISIBLE_SECRET, OWNERS_ALPHA, OWNERS_BETA, expectedReferences } from './fixtures.ts'
 
 import type { Check } from '../mode/scenario.ts'
@@ -5,9 +7,7 @@ import type { Check } from '../mode/scenario.ts'
 import type { SemanticEvidence } from './harness.ts'
 
 function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+  return object(value) ? value : undefined
 }
 
 function arrayOf(value: unknown): readonly unknown[] {

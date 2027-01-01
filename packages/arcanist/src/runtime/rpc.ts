@@ -24,10 +24,11 @@ import {
   METHOD_WORKSPACE_STATUS,
 } from 'sigil'
 
+import { isRecord } from '#arcanist/domain/json'
 import { deadlineFor } from '#arcanist/runtime/deadlines'
 import { ANONYMOUS_AGENT_ID } from '#arcanist/tools/spec'
 
-import type { WorkspaceInfo, RequestBinding } from 'sigil'
+import type { RequestBinding, RequestEvent, WorkspaceInfo } from 'sigil'
 
 import type { RpcPort } from '#arcanist/ports/types'
 import type { WorkspaceCatalog } from '#arcanist/runtime/bindings'
@@ -53,9 +54,7 @@ const PROGRAM_METHODS = new Set<string>([
 
 /** A record view of a JSON value, for the fields a projection reads. */
 function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+  return isRecord(value) ? value : undefined
 }
 
 /** Whether a value has the two fields a workspace alias is addressed by. */
@@ -204,7 +203,7 @@ export class MirroringRpc implements RpcPort {
         const linkOptions = auto
           ? {
               ...requestOptions,
-              onEvent: (event: import('sigil').RequestEvent) => {
+              onEvent: (event: RequestEvent) => {
                 if (event.stream === 'shell_started') shell.started(event.id)
                 else options.onEvent?.(event)
               },

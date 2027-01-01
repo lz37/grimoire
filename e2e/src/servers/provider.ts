@@ -78,6 +78,16 @@ function record(entry: Record<string, unknown>): void {
   fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`)
 }
 
+// Route by the delegated task, not by later notices describing another Agent.
+// A fork inherits earlier assistant turns, so its task arrives after the first
+// assistant as an exact agent relay: `Agent <name> sent a message: <task>`.
+function relayedTask(message: RawMessage): string | undefined {
+  if (message.role !== 'user') return undefined
+  const text = messageText(message)
+  const prefix = /^Agent [^ ]+ sent a message:\s*/u.exec(text)
+  return prefix === null ? undefined : text.slice(prefix[0].length).trim()
+}
+
 function readBody(req: http.IncomingMessage): Promise<{ text: string; bytes: number }> {
   const { promise, resolve } = Promise.withResolvers<{ text: string; bytes: number }>()
   const chunks: Buffer[] = []
@@ -378,17 +388,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   await waitForGate()
-  // Route by the delegated task, not by later notices describing another Agent.
-  // A fork inherits earlier assistant turns, so its task arrives after the first
-  // assistant as an exact agent relay: `Agent <name> sent a message: <task>`.
   const firstAssistant = messages.findIndex((message) => message.role === 'assistant')
   const opening = firstAssistant === -1 ? messages : messages.slice(0, firstAssistant)
-  const relayedTask = (message: RawMessage): string | undefined => {
-    if (message.role !== 'user') return undefined
-    const text = messageText(message)
-    const prefix = /^Agent [^ ]+ sent a message:\s*/u.exec(text)
-    return prefix === null ? undefined : text.slice(prefix[0].length).trim()
-  }
   const child = children.findIndex(
     ({ task: marker }) =>
       opening.some((message) => message.role === 'user' && messageText(message).includes(marker)) ||

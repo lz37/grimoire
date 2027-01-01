@@ -20,6 +20,7 @@ import type { AdviceProvider } from '#arcanist/runtime/advice'
 import type { TransferLink } from '#arcanist/runtime/arcanegate'
 import type { FanoutOptions } from '#arcanist/runtime/fanout'
 import type { HostTools } from '#arcanist/runtime/host-tools'
+import type { Presentations } from '#arcanist/runtime/present'
 import type { ResultFacts, ResultIndexStore } from '#arcanist/runtime/result-index'
 import type { JobNotification } from '#arcanist/runtime/unseen-servant'
 import type { ProgramResultPublication } from '#arcanist/sources/result'
@@ -123,7 +124,7 @@ export type ContextFor = (call: CallContext) => ToolContext
 
 /** The process-wide core: access, observations, and the per-call factory. */
 export interface Arcanist {
-  readonly presentations: import('#arcanist/runtime/present').Presentations
+  readonly presentations: Presentations
   readonly access: AgentAccessStore
   readonly targetStages: ContractStages
   readonly observations: ObservationStore

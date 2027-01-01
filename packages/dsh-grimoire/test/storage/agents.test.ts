@@ -190,8 +190,24 @@ function attached(table: TestTable): DurableAgentAccessStore {
 }
 
 /** The stored record for one Agent, as the medium holds it. */
-function recordOf(table: TestTable, agentId: string): AgentAccessRecord {
-  return table.get(agentId) as AgentAccessRecord
+function recordOf(table: TestTable, agentId: string): unknown {
+  return table.get(agentId)
+}
+
+async function defaultTargetThroughContract(store: DurableAgentAccessStore) {
+  const contract = CONTRACTS.find((entry) => entry.name === 'get_default_target')
+  const operation = OPERATIONS['default_target.get']
+  if (contract === undefined || operation === undefined) {
+    throw new Error('missing get_default_target')
+  }
+  return await executeContract(
+    contract,
+    operation,
+    {},
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- get_default_target reads only agentId and the access record
+    { agentId: 'child', access: store.get('child') } as ToolContext,
+    { resolveTarget: () => undefined, authorizeTarget: () => undefined },
+  )
 }
 
 /** Run one promise that must reject and return its failure. */
@@ -286,27 +302,13 @@ describe('durable agent access store', () => {
     const table = new TestTable()
     await attached(table).registerManaged('child', CHILD)
     await attached(table).setDefaultTarget('child', { kind: 'workspace', workspace: 'repo' })
-    const getter = (store: DurableAgentAccessStore) => {
-      const contract = CONTRACTS.find((entry) => entry.name === 'get_default_target')
-      const operation = OPERATIONS['default_target.get']
-      if (contract === undefined || operation === undefined) {
-        throw new Error('missing get_default_target')
-      }
-      return executeContract(
-        contract,
-        operation,
-        {},
-        { agentId: 'child', access: store.get('child') } as ToolContext,
-        { resolveTarget: () => undefined, authorizeTarget: () => undefined },
-      )
-    }
 
-    expect(await getter(attached(table))).toMatchObject({
+    expect(await defaultTargetThroughContract(attached(table))).toMatchObject({
       value: { target: 'ws:repo' },
       text: 'default target: ws:repo',
     })
     await attached(table).setDefaultTarget('child', undefined)
-    expect(await getter(attached(table))).toMatchObject({
+    expect(await defaultTargetThroughContract(attached(table))).toMatchObject({
       value: { target: null },
       text: 'default target not set',
     })
@@ -530,7 +532,10 @@ describe('durable agent access store', () => {
 
     const register = await rejection(store.registerManaged('child', CHILD))
     expect(register).toMatchObject({ code: 'upstream_error' })
-    expect((register as Error).message).toContain(AGENT_ACCESS_REASON_STORAGE_UNAVAILABLE)
+    expect(register).toHaveProperty(
+      'message',
+      expect.stringContaining(AGENT_ACCESS_REASON_STORAGE_UNAVAILABLE),
+    )
     expect(store.get('child')).toBeUndefined()
 
     expect(await rejection(store.remove('child'))).toMatchObject({ code: 'upstream_error' })
@@ -602,7 +607,7 @@ describe('agent access storage seam', () => {
       (error: unknown) => error,
     )
     expect(failure).toMatchObject({ code: 'upstream_error' })
-    expect((failure as Error).message).toMatch(/did not open/)
+    expect(failure).toHaveProperty('message', expect.stringMatching(/did not open/))
     // Never adopted, so nothing was opened and nothing is closed.
     expect(facility.events).toEqual([])
     expect(store.attached).toBe(false)

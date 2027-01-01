@@ -42,8 +42,15 @@ async function endpoint() {
           input += chunk
         })
         .on('end', () => {
-          const { operation_id } = JSON.parse(input) as { operation_id: string }
-          writes.add(operation_id)
+          const payload: unknown = JSON.parse(input)
+          assert(
+            typeof payload === 'object' &&
+              payload !== null &&
+              'operation_id' in payload &&
+              typeof payload.operation_id === 'string',
+          )
+          const operationId = payload.operation_id
+          writes.add(operationId)
           control.submitted++
           if (control.drop) {
             res.destroy()
@@ -54,7 +61,7 @@ async function endpoint() {
             bank_id: 'continuity',
             async: true,
             items_count: 1,
-            operation_id,
+            operation_id: operationId,
           })
         })
       return
@@ -143,6 +150,7 @@ for (const backend of ['pglite', 'postgres']) {
       assert.equal((await store.status(identity, receipt(lost).id)).status, 'processing')
       remote.control.status = 'failed'
       for (const { id } of receipts())
+        // oxlint-disable-next-line no-await-in-loop -- Each receipt status reconciles in order against the shared provider state.
         assert.equal((await store.status(identity, id)).status, 'failed')
       assert.equal(remote.control.submitted, 2)
       assert(drained())
@@ -208,12 +216,14 @@ for (const backend of ['pglite', 'postgres']) {
             stdio: ['ignore', 'ignore', 'inherit'],
           },
         )
-        const [code] = await once(exiting, 'close')
+        // oxlint-disable-next-line no-await-in-loop -- The interrupted client must exit before the next stage reopens the queue.
+        const code: unknown = (await once(exiting, 'close'))[0]
         assert.equal(code, 77, stage)
-        const pending = receipts()
-        assert.equal(pending.length, 1)
-        const entry = pending[0]
+        const queued = receipts()
+        assert.equal(queued.length, 1)
+        const entry = queued[0]
         assert(entry)
+        // oxlint-disable-next-line no-await-in-loop -- Reopen the queue only after the interrupted client process has exited.
         const next = await open(root, deployment, connectionString)
         const resumed = createMemoryService(root, config, next)
         try {
@@ -227,12 +237,15 @@ for (const backend of ['pglite', 'postgres']) {
               next,
             )
             try {
+              // oxlint-disable-next-line no-await-in-loop -- The untrusted authorization check must settle before resuming the valid receipt.
               await assert.rejects(untrusted.status(identity, entry.id), { code: 'gone' })
             } finally {
               untrusted.close()
             }
+            // oxlint-disable-next-line no-await-in-loop -- Each resumed status check advances the same pending receipt before the next check.
             assert.equal((await resumed.status(child, entry.id)).status, 'pending_sync')
             assert.equal(
+              // oxlint-disable-next-line no-await-in-loop -- The replacement binding check follows the same receipt transition.
               (await resumed.status({ ...identity, binding: 'replacement' }, entry.id)).status,
               'pending_sync',
             )
@@ -240,6 +253,7 @@ for (const backend of ['pglite', 'postgres']) {
             if (stage === 'claim') {
               const concurrent = createMemoryService(root, config, concurrentRecovery(next))
               try {
+                // oxlint-disable-next-line no-await-in-loop -- Both concurrent recovery probes settle before advancing this stage.
                 const replies = await Promise.all([
                   concurrent.status(identity, entry.id),
                   concurrent.status(identity, entry.id),
@@ -248,21 +262,27 @@ for (const backend of ['pglite', 'postgres']) {
               } finally {
                 concurrent.close()
               }
+              // oxlint-disable-next-line no-await-in-loop -- Wait out the retry delay before checking that the recovered claim advanced.
               await delay(1100)
             }
+            // oxlint-disable-next-line no-await-in-loop -- The accepted status follows the retry delay and concurrent probe assertions.
             assert.equal((await resumed.status(identity, entry.id)).status, 'accepted')
           }
+          // oxlint-disable-next-line no-await-in-loop -- The final failed status follows the claimed and accepted transitions for this stage.
           assert.equal((await resumed.status(identity, entry.id)).status, 'failed')
           assert.equal(remote.control.submitted, before + 1)
           assert.equal(remote.writes.size, remote.control.submitted)
           assert(drained())
           if (admin) {
+            // oxlint-disable-next-line no-await-in-loop -- The admin cleanup query runs after the resumed receipt reaches its terminal status.
             const result = await admin.query('SELECT data, output FROM "gq' + deployment + '".job')
             assert.deepEqual(result.rows, [])
           }
+          // oxlint-disable-next-line no-await-in-loop -- The drained switch check runs after the queue has no receipt rows for this stage.
           await next.prepareSwitch(drained)
         } finally {
           resumed.close()
+          // oxlint-disable-next-line no-await-in-loop -- Stop the reopened queue before the next interrupted stage starts.
           await next.stop()
         }
       }
@@ -313,6 +333,7 @@ for (const backend of ['pglite', 'postgres']) {
       for (let index = 0; index < 3; index++) {
         const cancelled = new AbortController()
         let verified = 0
+        // oxlint-disable-next-line no-await-in-loop -- Each cancelled preflight iteration settles before resetting its abort controller.
         await assert.rejects(
           store.status(
             {
@@ -327,6 +348,7 @@ for (const backend of ['pglite', 'postgres']) {
           ),
           { code: 'cancelled' },
         )
+        // oxlint-disable-next-line no-await-in-loop -- The unauthorized status check follows the cancelled preflight and observes the same pending receipt.
         assert.equal((await store.status(child, id)).status, 'pending_sync')
         assert.equal(remote.control.submitted, 0)
       }

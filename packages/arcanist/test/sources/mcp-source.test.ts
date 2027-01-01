@@ -2,6 +2,7 @@ import { SigilError } from 'sigil'
 import { describe, expect, it, vi } from 'vitest'
 
 import { CoreError } from '#arcanist/domain/errors'
+import { isRecord } from '#arcanist/domain/json'
 import { parseTarget } from '#arcanist/domain/target'
 import { mcpSource } from '#arcanist/sources/mcp'
 
@@ -15,6 +16,20 @@ import {
   storedPath,
   storedReadHint,
 } from './protocol-fixtures.js'
+
+interface ParsedRejection {
+  readonly isError: unknown
+  readonly content: string
+}
+
+function parseRejection(text: string | undefined): ParsedRejection {
+  if (text === undefined) throw new Error('expected rejection text')
+  const parsed: unknown = JSON.parse(text)
+  if (!isRecord(parsed)) throw new Error('expected rejection object')
+  const content = parsed['content']
+  if (typeof content !== 'string') throw new Error('expected rejection content')
+  return { isError: parsed['isError'], content }
+}
 
 describe('mcp source', () => {
   it('keeps pending configuration out of the catalog and its pagination', async () => {
@@ -47,13 +62,14 @@ describe('mcp source', () => {
     const { port } = makeRpc(() => {
       throw new SigilError('mcp_unavailable', 'stopped', { data })
     })
-    await expect(mcpSource(port).list({ node: 'dev' }, 'docs')).rejects.toMatchObject({
-      code: 'mcp_unavailable',
-      data,
-      message: expect.stringContaining(
-        'reload {"target":"node:dev","component":"mcp","server":"docs","timeout_ms":60000}',
-      ),
-    })
+    const failure: unknown = await mcpSource(port)
+      .list({ node: 'dev' }, 'docs')
+      .catch((error: unknown) => error)
+    expect(failure).toMatchObject({ code: 'mcp_unavailable', data })
+    if (!(failure instanceof Error)) throw new Error('expected a failure')
+    expect(failure.message).toContain(
+      'reload {"target":"node:dev","component":"mcp","server":"docs","timeout_ms":60000}',
+    )
   })
 
   it('forwards the native catalog, resource listing and call with a workspace', async () => {
@@ -426,16 +442,19 @@ describe('mcp source', () => {
           throw thrown
         }).port,
       )
+      // oxlint-disable-next-line no-await-in-loop -- each thrown failure is observed before the next
       const failure: unknown = await source
         .reload({ node: 'dev' }, 'files', 25)
         .catch((error: unknown) => error)
 
-      expect(failure).toBeInstanceOf(CoreError)
+      if (!(failure instanceof CoreError)) throw new Error('expected a CoreError')
       expect(failure).toMatchObject({ code: 'timeout', message })
       expect(failure).toMatchObject({ data: { ...wire, target: 'node:dev' } })
       // The rewritten field is exactly what the shared target parser accepts.
-      const data = (failure as CoreError).data as { readonly target: string }
-      expect(parseTarget(data.target)).toEqual({ kind: 'node', node: 'dev' })
+      if (!isRecord(failure.data)) throw new Error('expected timeout data')
+      const { target } = failure.data
+      if (typeof target !== 'string') throw new Error('expected timeout target')
+      expect(parseTarget(target)).toEqual({ kind: 'node', node: 'dev' })
     }
   })
 
@@ -477,6 +496,7 @@ describe('mcp source', () => {
         }).port,
       )
       // Identity, not just shape: an untouched failure is the very object thrown.
+      // oxlint-disable-next-line no-await-in-loop -- each untouched failure is observed before the next
       await expect(source.reload(target, 'files', 25)).rejects.toBe(thrown)
     }
   })
@@ -517,7 +537,7 @@ describe('mcp source', () => {
       facts: mcpFacts,
       stored: { target: 'result', path: storedPath, selector: ['1-1'] },
     })
-    const parsed = JSON.parse(call.text!) as { readonly isError: boolean; readonly content: string }
+    const parsed = parseRejection(call.text)
     expect(parsed.isError).toBe(true)
     expect(parsed.content).toContain('invalid input')
     expect(parsed.content).toContain(`read with ${storedReadHint(['1-1'])}`)
@@ -536,7 +556,7 @@ describe('mcp source', () => {
     expect(call.value).toBe(summary)
     expect(request).toHaveBeenCalledTimes(1)
     expect(Buffer.byteLength(call.text!)).toBeLessThan(50_000)
-    const rejection = JSON.parse(call.text!) as { isError: boolean; content: string }
+    const rejection = parseRejection(call.text)
     expect(rejection.isError).toBe(true)
     expect(rejection.content).toContain('retained-end')
     expect(rejection.content).toContain(storedReadHint(['1-1']))
@@ -602,7 +622,7 @@ describe('mcp source', () => {
     )
 
     expect(Buffer.byteLength(call.text!)).toBeLessThan(50_000)
-    const rejection = JSON.parse(call.text!) as { isError: boolean; content: string }
+    const rejection = parseRejection(call.text)
     expect(rejection.isError).toBe(true)
     expect(rejection.content).toContain('retained-end')
     expect(rejection.content).toContain('1200 block(s) not stored')

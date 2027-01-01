@@ -92,6 +92,38 @@ function recorder(response: Partial<CommandInvokeResult> = {}): {
   return { calls, invoke }
 }
 
+function readListings(stdout: string): readonly { readonly name: unknown }[] {
+  const rows: unknown = JSON.parse(stdout)
+  if (
+    !Array.isArray(rows) ||
+    !rows.every((row: unknown) => typeof row === 'object' && row !== null && 'name' in row)
+  ) {
+    throw new Error('expected command listing rows')
+  }
+  return rows
+}
+
+function readHelp(stdout: string) {
+  const help: unknown = JSON.parse(stdout)
+  if (typeof help !== 'object' || help === null || !('arguments' in help) || !('schema' in help)) {
+    throw new Error('expected a command help document')
+  }
+  const { arguments: args, schema: helpSchema } = help
+  const properties =
+    typeof helpSchema === 'object' && helpSchema !== null && 'properties' in helpSchema
+      ? helpSchema.properties
+      : undefined
+  if (
+    typeof args !== 'object' ||
+    args === null ||
+    typeof properties !== 'object' ||
+    properties === null
+  ) {
+    throw new Error('expected command help with arguments and schema properties')
+  }
+  return { help, args, properties }
+}
+
 describe('MageHand discovery and aliases', () => {
   it('exposes sorted unique aliases excluding targetcall', () => {
     const catalog = new MageHand([globalGithub, nodeGithub, wsGithub, lspHover])
@@ -144,7 +176,8 @@ describe('MageHand discovery and aliases', () => {
             server: 's',
             name: 't',
             description: 'd',
-            schema: [] as unknown as Record<string, unknown>,
+            // @ts-expect-error -- JavaScript callers can supply an array instead of a schema object.
+            schema: [],
           },
         ]),
     ).toThrow(/schema/)
@@ -234,14 +267,13 @@ describe('MageHand discovery and aliases', () => {
     const run = recorder()
     const alias = 'mcp__github_search_code'
     const args = ['--query', 'new']
-    for (const [command, flags] of [
-      [alias, args],
-      ['targetcall', ['--json', alias, ...args]],
-    ] as const) {
+    const expectChanged = async (command: string, flags: readonly string[]) => {
       const result = await updated.execute(command, flags, run.invoke)
       expect(result.exit_code).toBe(2)
       expect(result.stderr).toContain('Alias changed')
     }
+    await expectChanged(alias, args)
+    await expectChanged('targetcall', ['--json', alias, ...args])
     expect(run.calls).toEqual([])
     expect(
       (
@@ -382,14 +414,16 @@ describe('MageHand discovery and aliases', () => {
       schema: schema({}),
     }
     const catalog = new MageHand([wsA, wsB])
-    for (const command of ['mcp__fs_read', 'mcp__ws__fs_read']) {
+    const expectAmbiguousAlias = async (command: string) => {
       const run = recorder()
-      const out = await catalog.execute(command, [], run.invoke)
-      expect(out.exit_code).toBe(2)
-      expect(out.stdout).toBe('')
-      expect(out.stderr).toContain('ambiguous')
+      const result = await catalog.execute(command, [], run.invoke)
+      expect(result.exit_code).toBe(2)
+      expect(result.stdout).toBe('')
+      expect(result.stderr).toContain('ambiguous')
       expect(run.calls).toHaveLength(0)
     }
+    await expectAmbiguousAlias('mcp__fs_read')
+    await expectAmbiguousAlias('mcp__ws__fs_read')
     const original = recorder()
     const out = await catalog.execute('targetcall', ['mcp', 'ws', 'fs', 'read'], original.invoke)
     expect(out.exit_code).toBe(2)
@@ -480,7 +514,7 @@ describe('MageHand discovery output', () => {
     expect(lines).toContain('lsp_hover  Hover documentation for a symbol')
 
     const json = await catalog.execute('targetcall', ['ls', '--json'], recorder().invoke)
-    const rows = JSON.parse(json.stdout) as Array<Record<string, unknown>>
+    const rows = readListings(json.stdout)
     expect(rows).toHaveLength(5)
     expect(rows.find((row) => row.name === 'mcp__github_search_code')).toMatchObject({
       kind: 'mcp',
@@ -539,7 +573,7 @@ describe('MageHand discovery output', () => {
     expect(text.stdout).toContain('mcp__github_status  Show status')
 
     const json = await catalog.execute('targetcall', ['ls', '--json'], recorder().invoke)
-    const rows = JSON.parse(json.stdout) as Array<Record<string, unknown>>
+    const rows = readListings(json.stdout)
     expect(rows.find((row) => row.name === 'mcp__github_create_issue')).toMatchObject({
       required: ['repository', 'title'],
     })
@@ -557,7 +591,7 @@ describe('MageHand discovery output', () => {
       { target: 'ws:b', server: 'fs', name: 'read', description: 'Read B', schema: {} },
     ])
     const out = await catalog.execute('targetcall', ['ls', '--json'], recorder().invoke)
-    const rows = JSON.parse(out.stdout) as Array<Record<string, unknown>>
+    const rows = readListings(out.stdout)
     expect(rows.find((row) => row.name === 'mcp__fs_read')).toMatchObject({ ambiguous: true })
     expect(rows.find((row) => row.name === 'mcp__ws__fs_read')).toMatchObject({
       ambiguous: true,
@@ -582,7 +616,7 @@ describe('MageHand discovery output', () => {
       mainJson.stdout,
     )
 
-    for (const topic of ['ls', 'help', 'mcp', 'lsp']) {
+    const expectHelpTopic = async (topic: string) => {
       const text = await catalog.execute('targetcall', ['help', topic], invoke)
       expect(text.exit_code).toBe(0)
       expect(text.stdout).toContain('Usage:')
@@ -592,6 +626,10 @@ describe('MageHand discovery output', () => {
         'Usage:',
       )
     }
+    await expectHelpTopic('ls')
+    await expectHelpTopic('help')
+    await expectHelpTopic('mcp')
+    await expectHelpTopic('lsp')
 
     const unknown = await catalog.execute('targetcall', ['help', 'nope'], invoke)
     expect(unknown.exit_code).toBe(2)
@@ -618,8 +656,7 @@ describe('MageHand discovery output', () => {
     expect(byHelp.stdout).toContain('maximum: 100')
 
     const byAlias = await catalog.execute('mcp__github_search_code', ['--help', '--json'], invoke)
-    const helpJson = JSON.parse(byAlias.stdout) as Record<string, unknown>
-    expect(helpJson).toMatchObject({
+    expect(JSON.parse(byAlias.stdout)).toMatchObject({
       name: 'mcp__github_search_code',
       kind: 'mcp',
       layer: 'global',
@@ -627,16 +664,16 @@ describe('MageHand discovery output', () => {
       server: 'github',
       tool: 'search_code',
       aliases: ['mcp__global__github_search_code', 'mcp__github_search_code'],
-    })
-    expect(helpJson.arguments).toMatchObject({
-      query: { flag: '--query', type: 'string', required: true },
-      per_page: {
-        flag: '--per_page',
-        type: 'integer',
-        required: false,
-        default: 30,
-        minimum: 1,
-        maximum: 100,
+      arguments: {
+        query: { flag: '--query', type: 'string', required: true },
+        per_page: {
+          flag: '--per_page',
+          type: 'integer',
+          required: false,
+          default: 30,
+          minimum: 1,
+          maximum: 100,
+        },
       },
     })
 
@@ -664,19 +701,11 @@ describe('MageHand discovery output', () => {
     expect(lsp.stdout).toContain('The target is fixed by the command route.')
 
     const lspJson = await catalog.execute('lsp_hover', ['--help', '--json'], invoke)
-    const parsed = JSON.parse(lspJson.stdout) as {
-      name: string
-      method: string
-      target: string
-      arguments: Record<string, unknown>
-      schema: { properties: Record<string, unknown> }
-    }
-    expect(parsed.name).toBe('lsp_hover')
-    expect(parsed.method).toBe('hover')
-    expect(parsed.target).toBe('ws:repo')
-    expect(parsed.arguments.path).toMatchObject({ required: true })
-    expect(parsed.arguments.target).toBeUndefined()
-    expect(parsed.schema.properties.target).toBeUndefined()
+    const { help: parsed, args, properties } = readHelp(lspJson.stdout)
+    expect(parsed).toMatchObject({ name: 'lsp_hover', method: 'hover', target: 'ws:repo' })
+    expect(args).toMatchObject({ path: { required: true } })
+    expect(args).not.toHaveProperty('target')
+    expect(properties).not.toHaveProperty('target')
   })
 
   it('uses the optional schema resolver only for a selected entry', async () => {
@@ -732,7 +761,8 @@ describe('MageHand discovery output', () => {
 
     const badResolver = new MageHand(
       [entry],
-      async () => null as unknown as Record<string, unknown>,
+      // @ts-expect-error -- Exercise runtime validation of a JavaScript resolver returning null.
+      async () => null,
     )
     const bad = await badResolver.execute(
       'mcp__github_search_code',
@@ -744,10 +774,9 @@ describe('MageHand discovery output', () => {
     expect(bad.stderr).toContain('schema resolver returned no schema object')
 
     const catalog = new MageHand([globalGithub])
-    const failing: CommandInvoke = async () => {
+    const failed = await catalog.execute('mcp__github_search_code', ['--query', 'x'], async () => {
       throw new Error('permission revoked')
-    }
-    const failed = await catalog.execute('mcp__github_search_code', ['--query', 'x'], failing)
+    })
     expect(failed).toEqual({
       stdout: '',
       stderr: 'mcp__github_search_code: permission revoked\n',
@@ -811,7 +840,8 @@ describe('MageHand discovery output', () => {
     const bad = await catalog.execute(
       'mcp__github_search_code',
       ['--query', 'x'],
-      async () => null as unknown as CommandInvokeResult,
+      // @ts-expect-error -- Exercise runtime validation of a JavaScript callback returning null.
+      async () => null,
     )
     expect(bad.exit_code).toBe(1)
     expect(bad.stdout).toBe('')
@@ -857,12 +887,7 @@ describe('MageHand targetcall entry names and builtin families', () => {
 
   it('treats targetcall, __targetcall and tgtcl as one identical entry', async () => {
     const catalog = new MageHand([globalGithub])
-    const results: Array<{
-      readonly stdout: string
-      readonly stderr: string
-      readonly exit_code: number
-    }> = []
-    for (const command of ['targetcall', '__targetcall', 'tgtcl', '/tmp/bin/tgtcl']) {
+    const call = async (command: string) => {
       const run = recorder()
       const result = await catalog.execute(
         command,
@@ -870,8 +895,14 @@ describe('MageHand targetcall entry names and builtin families', () => {
         run.invoke,
       )
       expect(run.calls).toEqual([{ entry: globalGithub, input: { query: 'x' } }])
-      results.push(result)
+      return result
     }
+    const results = [
+      await call('targetcall'),
+      await call('__targetcall'),
+      await call('tgtcl'),
+      await call('/tmp/bin/tgtcl'),
+    ]
     expect(new Set(results.map((result) => JSON.stringify(result))).size).toBe(1)
     expect(results[0]).toEqual({ stdout: 'result:search_code\n', stderr: '', exit_code: 0 })
 
@@ -1073,34 +1104,34 @@ describe('MageHand targetcall entry names and builtin families', () => {
     expect(JSON.parse(familyJson.stdout)).toMatchObject({ name: 'memory' })
   })
 
-  it('rejects target and layer business overrides for builtins', async () => {
-    const catalog = new MageHand([wsMemory])
-    for (const [args, message] of [
-      [
-        ['memory', 'recall', '--layer', 'ws:proj', '--query', 'x', '--target', 'global'],
-        "argument 'target' is fixed by the command route",
-      ],
-      [
-        ['memory', 'recall', '--layer', 'ws:proj', '--query', 'x', '--layer', 'global'],
-        "argument 'layer' is reserved by the command route",
-      ],
-      [
-        ['memory', 'recall', '--layer', 'ws:proj', '-j', '{"query":"x","target":"global"}'],
-        "argument 'target' is fixed by the command route",
-      ],
-      [
-        ['memory', 'recall', '--layer', 'ws:proj', '-j', '{"query":"x","layer":"global"}'],
-        "argument 'layer' is reserved by the command route",
-      ],
-    ] as const) {
+  for (const [args, message] of [
+    [
+      ['memory', 'recall', '--layer', 'ws:proj', '--query', 'x', '--target', 'global'],
+      "argument 'target' is fixed by the command route",
+    ],
+    [
+      ['memory', 'recall', '--layer', 'ws:proj', '--query', 'x', '--layer', 'global'],
+      "argument 'layer' is reserved by the command route",
+    ],
+    [
+      ['memory', 'recall', '--layer', 'ws:proj', '-j', '{"query":"x","target":"global"}'],
+      "argument 'target' is fixed by the command route",
+    ],
+    [
+      ['memory', 'recall', '--layer', 'ws:proj', '-j', '{"query":"x","layer":"global"}'],
+      "argument 'layer' is reserved by the command route",
+    ],
+  ] as const) {
+    it(`rejects builtin business overrides: ${args.join(' ')}`, async () => {
+      const catalog = new MageHand([wsMemory])
       const run = recorder()
       const out = await catalog.execute('targetcall', args, run.invoke)
       expect(out.exit_code).toBe(2)
       expect(out.stdout).toBe('')
       expect(out.stderr).toContain(message)
       expect(run.calls).toHaveLength(0)
-    }
-  })
+    })
+  }
 })
 
 describe('MageHand unified reload command', () => {
@@ -1220,41 +1251,32 @@ describe('MageHand unified reload command', () => {
     expect(ambiguous.stderr).toContain('ws:b')
   })
 
-  it('rejects malformed reload invocations and fixed target or layer overrides', async () => {
-    const catalog = new MageHand([reloadEntry('ws:proj')])
-    for (const [args, message] of [
-      [['reload'], 'reload expects <layer>'],
-      [
-        ['reload', '--component', 'lsp'],
-        "reload expects <layer> before options; got '--component'",
-      ],
-      [['reload', 'ws', 'extra'], "unexpected argument 'extra'"],
-      [
-        ['reload', 'ws', '--layer', 'node:dev'],
-        "argument 'layer' is reserved by the command route",
-      ],
-      [['reload', 'ws', '--target', 'global'], "argument 'target' is fixed by the command route"],
-      [['reload', 'ws', '--component', 'env'], '--component must be one of'],
-      [['reload', 'ws', '--timeout_ms', '0'], "argument 'timeout_ms' must be at least 1"],
-      [['reload', 'ws', '--timeout_ms', 'abc'], '--timeout_ms expects integer'],
-      [['reload', 'ws', '--server'], '--server expects a value'],
-      [
-        ['reload', 'ws', '-j', '{"target":"global"}'],
-        "argument 'target' is fixed by the command route",
-      ],
-      [
-        ['reload', 'ws', '-j', '{"layer":"ws"}'],
-        "argument 'layer' is reserved by the command route",
-      ],
-    ] as const) {
+  for (const [args, message] of [
+    [['reload'], 'reload expects <layer>'],
+    [['reload', '--component', 'lsp'], "reload expects <layer> before options; got '--component'"],
+    [['reload', 'ws', 'extra'], "unexpected argument 'extra'"],
+    [['reload', 'ws', '--layer', 'node:dev'], "argument 'layer' is reserved by the command route"],
+    [['reload', 'ws', '--target', 'global'], "argument 'target' is fixed by the command route"],
+    [['reload', 'ws', '--component', 'env'], '--component must be one of'],
+    [['reload', 'ws', '--timeout_ms', '0'], "argument 'timeout_ms' must be at least 1"],
+    [['reload', 'ws', '--timeout_ms', 'abc'], '--timeout_ms expects integer'],
+    [['reload', 'ws', '--server'], '--server expects a value'],
+    [
+      ['reload', 'ws', '-j', '{"target":"global"}'],
+      "argument 'target' is fixed by the command route",
+    ],
+    [['reload', 'ws', '-j', '{"layer":"ws"}'], "argument 'layer' is reserved by the command route"],
+  ] as const) {
+    it(`rejects malformed reload invocation: ${args.join(' ')}`, async () => {
+      const catalog = new MageHand([reloadEntry('ws:proj')])
       const run = recorder()
       const out = await catalog.execute('targetcall', args, run.invoke)
       expect(out.exit_code).toBe(2)
       expect(out.stdout).toBe('')
       expect(out.stderr).toContain(message)
       expect(run.calls).toHaveLength(0)
-    }
-  })
+    })
+  }
 
   it('renders reload command and topic help without invoking the tool', async () => {
     const catalog = new MageHand([reloadEntry('ws:proj')])
@@ -1271,10 +1293,7 @@ describe('MageHand unified reload command', () => {
     expect(text.stdout).toContain('Choose the layer explicitly as ws, node, or global')
 
     const json = await catalog.execute('targetcall', ['reload', 'ws', '--help', '--json'], invoke)
-    const help = JSON.parse(json.stdout) as {
-      arguments: Record<string, unknown>
-      schema: { properties: Record<string, unknown> }
-    }
+    const { help, args, properties } = readHelp(json.stdout)
     expect(help).toMatchObject({
       name: 'reload',
       kind: 'reload',
@@ -1282,9 +1301,9 @@ describe('MageHand unified reload command', () => {
       target: 'ws:proj',
       tool: 'reload',
     })
-    expect(Object.keys(help.arguments)).toEqual(['component', 'server', 'reason', 'timeout_ms'])
-    expect(help.schema.properties).not.toHaveProperty('target')
-    expect(help.schema.properties).not.toHaveProperty('layer')
+    expect(Object.keys(args)).toEqual(['component', 'server', 'reason', 'timeout_ms'])
+    expect(properties).not.toHaveProperty('target')
+    expect(properties).not.toHaveProperty('layer')
 
     const topic = await catalog.execute('targetcall', ['help', 'reload'], invoke)
     expect(topic.exit_code).toBe(0)
@@ -1302,12 +1321,15 @@ describe('MageHand unified reload command', () => {
   it('removes the old reload names and never exposes reload_reply', async () => {
     const catalog = new MageHand([globalGithub, lspHover])
     const invoke = recorder().invoke
-    for (const name of ['lsp_reload', 'mcp_reload', 'reload_reply']) {
+    const expectUnknownAlias = async (name: string) => {
       const out = await catalog.execute(name, [], invoke)
       expect(out.exit_code).toBe(2)
       expect(out.stdout).toBe('')
       expect(out.stderr).toContain(`unknown command '${name}'`)
     }
+    await expectUnknownAlias('lsp_reload')
+    await expectUnknownAlias('mcp_reload')
+    await expectUnknownAlias('reload_reply')
     const lspReload = await catalog.execute('targetcall', ['lsp', 'reload'], invoke)
     expect(lspReload.exit_code).toBe(2)
     expect(lspReload.stderr).toContain("no LSP tool 'reload' is available")

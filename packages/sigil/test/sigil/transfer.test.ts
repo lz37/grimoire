@@ -11,26 +11,52 @@ import {
 import { decodeNodeMessage } from '#sigil/sigil/frame'
 import { transferDestination, transferSource } from '#sigil/sigil/transfer'
 
-import type { TransferDestinationParams, TransferSourceParams } from '#sigil/protocol.gen'
 import type { LinkRequestOptions } from '#sigil/sigil/link'
 import type { TransferLink } from '#sigil/sigil/transfer'
 
-const vectors = JSON.parse(
+function requestParams(frame: unknown) {
+  if (typeof frame !== 'object' || frame === null || !('params' in frame)) {
+    throw new Error('expected a fixture transfer request')
+  }
+  const { params } = frame
+  if (
+    typeof params !== 'object' ||
+    params === null ||
+    !('transfer_id' in params) ||
+    typeof params.transfer_id !== 'string'
+  ) {
+    throw new Error('expected a fixture transfer ID')
+  }
+  return { transferId: params.transfer_id, action: 'action' in params ? params.action : undefined }
+}
+
+const vectors: unknown = JSON.parse(
   readFileSync(
     new URL('../../../../crates/sigil-protocol/fixtures/transfer/frames.json', import.meta.url),
     'utf8',
   ),
-) as {
-  readonly pull: { readonly method: string; readonly params: TransferSourceParams }
-  readonly push: { readonly method: string; readonly params: TransferDestinationParams }
-  readonly chunk: object
-  readonly ack: object
-  readonly ambiguous: object
-  readonly bad_chunk: object
+)
+if (
+  typeof vectors !== 'object' ||
+  vectors === null ||
+  !('pull' in vectors) ||
+  !('push' in vectors) ||
+  !('chunk' in vectors) ||
+  typeof vectors.chunk !== 'object' ||
+  vectors.chunk === null ||
+  !('ack' in vectors) ||
+  !('ambiguous' in vectors) ||
+  !('bad_chunk' in vectors)
+) {
+  throw new Error('expected transfer frame vectors')
 }
+const { pull, push, ack, ambiguous, bad_chunk: badChunk } = vectors
+const chunk = vectors.chunk
+const pullParams = requestParams(pull)
+const pushParams = requestParams(push)
 const options = { deadlineMs: 500, agent: 'reader' }
 
-function link(frame: object, expected: string): TransferLink {
+function link(frame: unknown, expected: string): TransferLink {
   return {
     generation: 1,
     lifetime: new AbortController().signal,
@@ -41,26 +67,56 @@ function link(frame: object, expected: string): TransferLink {
       if (!decoded.ok || decoded.frame.type !== 'response' || !decoded.frame.ok) {
         throw new Error('test expected a successful response frame')
       }
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Like the real link, the fixture returns the payload as sent; the transfer caller checks it.
       return decoded.frame.result as Result
     },
   }
 }
 
+function next(entry: object) {
+  return transferSource(
+    link({ ...chunk, result: { kind: 'entry', entry } }, METHOD_TRANSFER_SOURCE),
+    pullParams.transferId,
+    { op: 'next' },
+    options,
+  )
+}
+
+async function expectBadReply(reply: unknown) {
+  await expect(
+    transferSource(
+      link(reply, METHOD_TRANSFER_SOURCE),
+      pullParams.transferId,
+      { op: 'chunk', offset: 0 },
+      options,
+    ),
+  ).rejects.toMatchObject({ code: 'bad_frame', delivery: 'sent' })
+}
+
 describe('transfer wire vectors', () => {
   it('accepts the binary pull and matching receive position but rejects requests from a node', async () => {
-    const { pull, chunk, push, ack } = vectors
+    const { action } = pullParams
+    if (
+      typeof action !== 'object' ||
+      action === null ||
+      !('op' in action) ||
+      action.op !== 'chunk' ||
+      !('offset' in action) ||
+      typeof action.offset !== 'number'
+    ) {
+      throw new Error('expected a source chunk action')
+    }
     const read = await transferSource(
       link(chunk, METHOD_TRANSFER_SOURCE),
-      pull.params.transfer_id,
-      pull.params.action,
+      pullParams.transferId,
+      { op: action.op, offset: action.offset },
       options,
     )
     expect(read.kind).toBe('chunk')
-    if (read.kind !== 'chunk') throw new Error('expected a chunk')
     expect([...Buffer.from(read.chunk.base64, 'base64')]).toEqual([0, 1, 127, 128, 255])
     const written = await transferDestination(
       link(ack, METHOD_TRANSFER_DESTINATION),
-      push.params.transfer_id,
+      pushParams.transferId,
       { op: 'chunk', chunk: read.chunk },
       options,
     )
@@ -71,13 +127,6 @@ describe('transfer wire vectors', () => {
   })
 
   it('requires a version in file metadata before the caller can pull a chunk', async () => {
-    const next = (entry: object) =>
-      transferSource(
-        link({ ...vectors.chunk, result: { kind: 'entry', entry } }, METHOD_TRANSFER_SOURCE),
-        vectors.pull.params.transfer_id,
-        { op: 'next' },
-        options,
-      )
     await expect(next({ kind: 'file', path: [], bytes: 0 })).rejects.toMatchObject({
       code: 'bad_frame',
     })
@@ -94,28 +143,16 @@ describe('transfer wire vectors', () => {
   })
 
   it('refuses noncanonical, oversized and wrong-phase replies after send', async () => {
-    const bad = [
-      vectors.bad_chunk,
-      {
-        ...vectors.chunk,
-        result: {
-          kind: 'chunk',
-          chunk: { offset: 0, base64: Buffer.alloc(TRANSFER_CHUNK_BYTES + 1).toString('base64') },
-        },
+    await expectBadReply(badChunk)
+    await expectBadReply({
+      ...chunk,
+      result: {
+        kind: 'chunk',
+        chunk: { offset: 0, base64: Buffer.alloc(TRANSFER_CHUNK_BYTES + 1).toString('base64') },
       },
-      vectors.ack,
-    ]
-    for (const reply of bad) {
-      await expect(
-        transferSource(
-          link(reply, METHOD_TRANSFER_SOURCE),
-          vectors.pull.params.transfer_id,
-          { op: 'chunk', offset: 0 },
-          options,
-        ),
-      ).rejects.toMatchObject({ code: 'bad_frame', delivery: 'sent' })
-    }
-    const failure = decodeNodeMessage(JSON.stringify(vectors.ambiguous))
+    })
+    await expectBadReply(ack)
+    const failure = decodeNodeMessage(JSON.stringify(ambiguous))
     expect(failure).toMatchObject({
       ok: true,
       frame: { ok: false, error: { data: { reason: REASON_TRANSFER_PUBLICATION_UNKNOWN } } },

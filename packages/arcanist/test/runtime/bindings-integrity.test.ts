@@ -12,9 +12,11 @@ import { MirroringRpc } from '#arcanist/runtime/rpc'
 import { createTargetStages } from '#arcanist/runtime/target-stages'
 import { executeContract } from '#arcanist/tools/pipeline'
 
+import { rpcFixture } from '../support/rpc.js'
+
 import { catalogWithRepo, contextFor, contract, ok } from './target-stages-fixture.js'
 
-import type { NodeRegistryPort, RpcPort } from '#arcanist/ports/types'
+import type { NodeRegistryPort } from '#arcanist/ports/types'
 import type { Operation } from '#arcanist/tools/pipeline'
 import type { CallContext } from '#arcanist/tools/spec'
 
@@ -181,25 +183,23 @@ describe('Bindings.list late mirror suppression', () => {
     }
     const gate = Promise.withResolvers<void>()
     const started = Promise.withResolvers<void>()
-    const rpc: RpcPort = {
-      request: vi.fn(async () => {
-        started.resolve()
-        await gate.promise
-        return {
-          workspaces: [
-            {
-              name: 'repo',
-              path: '/srv/repo',
-              status: 'running',
-              lifecycle: 'open',
-              holder_count: 1,
-              lsp: [],
-              mcp: [],
-            },
-          ],
-        }
-      }) as unknown as RpcPort['request'],
-    }
+    const rpc = rpcFixture(async () => {
+      started.resolve()
+      await gate.promise
+      return {
+        workspaces: [
+          {
+            name: 'repo',
+            path: '/srv/repo',
+            status: 'running',
+            lifecycle: 'open',
+            holder_count: 1,
+            lsp: [],
+            mcp: [],
+          },
+        ],
+      }
+    })
     const bindings = new Bindings(registry, catalog, rpc, new NodeChains())
     const pending = bindings.list()
     await started.promise
@@ -218,22 +218,20 @@ describe('Bindings.list late mirror suppression', () => {
       info: async () => ({ name: 'dev', online: true, nodeId: 'node-1' }),
       nodeId: () => 'node-1',
     }
-    const rpc: RpcPort = {
-      request: vi.fn(async () => ({
-        workspaces: [
-          {
-            name: 'repo',
-            path: '/srv/repo',
-            status: 'running',
-            lifecycle: 'open',
-            holder_count: 1,
-            lsp: [],
-            mcp: [],
-            registration: 'boot-a:7',
-          },
-        ],
-      })) as unknown as RpcPort['request'],
-    }
+    const rpc = rpcFixture(() => ({
+      workspaces: [
+        {
+          name: 'repo',
+          path: '/srv/repo',
+          status: 'running',
+          lifecycle: 'open',
+          holder_count: 1,
+          lsp: [],
+          mcp: [],
+          registration: 'boot-a:7',
+        },
+      ],
+    }))
     const bindings = new Bindings(registry, catalog, rpc, new NodeChains())
 
     await bindings.list()
@@ -276,12 +274,10 @@ describe('MirroringRpc binding lifetime', () => {
     catalog.replace('dev', 'node-old', [repo('old:1')])
     let currentId = 'node-old'
     const gate = Promise.withResolvers<void>()
-    const inner: RpcPort = {
-      async request<T>(): Promise<T> {
-        await gate.promise
-        return workspaceResponse('old:1') as T
-      },
-    }
+    const inner = rpcFixture(async () => {
+      await gate.promise
+      return workspaceResponse('old:1')
+    })
     const rpc = new MirroringRpc(inner, catalog, callContext(), () => currentId)
     const pending = rpc.request('dev', METHOD_WORKSPACE_STATUS, { name: 'repo' })
 
@@ -299,38 +295,31 @@ describe('MirroringRpc binding lifetime', () => {
     // The node's current registration changes when the alias is reopened; a
     // request bound to the original token must be refused as stale by the node.
     let nodeRegistration = 'boot-a:1'
-    const inner: RpcPort = {
-      async request<T>(
-        _node: string,
-        method: string,
-        _params: unknown,
-        options?: { readonly binding?: { workspace?: string; registration?: string } },
-      ): Promise<T> {
-        if (method === METHOD_WORKSPACE_OPEN) {
-          nodeRegistration = 'boot-a:1'
-          return workspaceResponse('boot-a:1') as T
+    const inner = rpcFixture((_node, method, _params, options) => {
+      if (method === METHOD_WORKSPACE_OPEN) {
+        nodeRegistration = 'boot-a:1'
+        return workspaceResponse('boot-a:1')
+      }
+      if (method === METHOD_WORKSPACE_STATUS) {
+        statusBinding = options?.binding
+        if (statusBinding?.registration !== nodeRegistration) {
+          throw new SigilError('precondition_failed', 'stale status binding', {
+            data: { reason: 'stale_registration' },
+          })
         }
-        if (method === METHOD_WORKSPACE_STATUS) {
-          statusBinding = options?.binding
-          if (statusBinding?.registration !== nodeRegistration) {
-            throw new SigilError('precondition_failed', 'stale status binding', {
-              data: { reason: 'stale_registration' },
-            })
-          }
-          return workspaceResponse(nodeRegistration) as T
+        return workspaceResponse(nodeRegistration)
+      }
+      if (method === 'mcp.start') {
+        mcpBinding = options?.binding
+        if (mcpBinding?.registration !== nodeRegistration) {
+          throw new SigilError('precondition_failed', 'stale mcp binding', {
+            data: { reason: 'stale_registration' },
+          })
         }
-        if (method === 'mcp.start') {
-          mcpBinding = options?.binding
-          if (mcpBinding?.registration !== nodeRegistration) {
-            throw new SigilError('precondition_failed', 'stale mcp binding', {
-              data: { reason: 'stale_registration' },
-            })
-          }
-          return { servers: [] } as T
-        }
-        throw new Error(`unexpected ${method}`)
-      },
-    }
+        return { servers: [] }
+      }
+      throw new Error(`unexpected ${method}`)
+    })
     const rpc = new MirroringRpc(inner, catalog, callContext(), () => 'node-1')
     await rpc.request('dev', METHOD_WORKSPACE_OPEN, { path: '/srv/repo', name: 'repo' })
     expect(catalog.registrationOf('dev', 'repo')).toBe('boot-a:1')
@@ -377,12 +366,10 @@ describe('MirroringRpc binding lifetime', () => {
     catalog.replace('dev', 'node-1', [
       { name: 'repo', path: '/srv/repo', registration: 'boot-a:2' },
     ])
-    const inner: RpcPort = {
-      async request<T>(_node: string, method: string): Promise<T> {
-        expect(method).toBe(METHOD_WORKSPACE_CLOSE)
-        return workspaceResponse('boot-a:1', 'closing') as T
-      },
-    }
+    const inner = rpcFixture((_node, method) => {
+      expect(method).toBe(METHOD_WORKSPACE_CLOSE)
+      return workspaceResponse('boot-a:1', 'closing')
+    })
     const rpc = new MirroringRpc(inner, catalog, callContext(), () => 'node-1')
     await rpc.request('dev', METHOD_WORKSPACE_CLOSE, { name: 'repo', timeout_ms: 1_000 })
 
@@ -395,13 +382,11 @@ describe('MirroringRpc binding lifetime', () => {
       { name: 'repo', path: '/srv/repo', registration: 'boot-a:2' },
     ])
     const gate = Promise.withResolvers<void>()
-    const inner: RpcPort = {
-      async request<T>(_node: string, method: string): Promise<T> {
-        expect(method).toBe(METHOD_WORKSPACE_CLOSE)
-        await gate.promise
-        return workspaceResponse('boot-a:2', 'closing') as T
-      },
-    }
+    const inner = rpcFixture(async (_node, method) => {
+      expect(method).toBe(METHOD_WORKSPACE_CLOSE)
+      await gate.promise
+      return workspaceResponse('boot-a:2', 'closing')
+    })
     const rpc = new MirroringRpc(inner, catalog, callContext(), () => 'node-1')
     const pending = rpc.request('dev', METHOD_WORKSPACE_CLOSE, {
       name: 'repo',

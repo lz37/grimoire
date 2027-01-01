@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from '../harness/arguments.ts'
 import { PACKAGE_ROOT, REPO_ROOT } from '../harness/context.ts'
 import { writeProfile } from '../harness/profile.ts'
 
@@ -50,26 +51,29 @@ ${cache ? '    redisUrlEnv: SCRIBE_REDIS_URL\n' : ''}
 `
 }
 
+function readJsonObject(file: string): Record<string, unknown> {
+  const value: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
+  if (!object(value)) throw new Error(`expected JSON object: ${file}`)
+  return value
+}
+
 function requireScribeBundle(): void {
-  const manifest = JSON.parse(fs.readFileSync(path.join(SCRIBE_DIR, 'package.json'), 'utf8')) as {
-    name?: string
-    main?: string
-    dsh?: { bundle?: { patch?: string } }
-  }
-  const patch = manifest.dsh?.bundle?.patch
+  const manifest = readJsonObject(path.join(SCRIBE_DIR, 'package.json'))
+  const dsh = manifest['dsh']
+  const bundle = object(dsh) ? dsh['bundle'] : undefined
+  const patch = object(bundle) ? bundle['patch'] : undefined
+  const name = manifest['name']
+  const main = manifest['main']
   if (
-    manifest.name !== SCRIBE_PACKAGE ||
+    name !== SCRIBE_PACKAGE ||
     typeof patch !== 'string' ||
     patch.length === 0 ||
-    typeof manifest.main !== 'string' ||
-    manifest.main.length === 0
+    typeof main !== 'string' ||
+    main.length === 0
   ) {
     throw new Error('packages/dsh-scribe does not declare the expected dsh bundle')
   }
-  if (
-    !fs.existsSync(path.join(SCRIBE_DIR, patch)) ||
-    !fs.existsSync(path.join(SCRIBE_DIR, manifest.main))
-  ) {
+  if (!fs.existsSync(path.join(SCRIBE_DIR, patch)) || !fs.existsSync(path.join(SCRIBE_DIR, main))) {
     throw new Error('Build dsh-scribe before running recovery with --backend=scribe')
   }
 }
@@ -137,13 +141,14 @@ export function writeRecoveryProfile(options: RecoveryProfileOptions): void {
 
   const profileDir = path.join(options.dshHome, 'profiles', RECOVERY_PROFILE)
   const manifestPath = path.join(profileDir, 'package.json')
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
-    dependencies: Record<string, string>
-  }
+  const manifest = readJsonObject(manifestPath)
+  const dependencies = manifest['dependencies']
+  if (!object(dependencies))
+    throw new Error(`profile manifest has no dependencies: ${manifestPath}`)
   const links: [string, string][] = [[FIXTURE_PACKAGE, FIXTURE_DIR]]
   if (scribe !== undefined) links.push([SCRIBE_PACKAGE, SCRIBE_DIR])
   for (const [name, directory] of links) {
-    manifest.dependencies[name] = `link:${directory}`
+    dependencies[name] = `link:${directory}`
     fs.symlinkSync(directory, path.join(profileDir, 'node_modules', name), 'dir')
   }
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)

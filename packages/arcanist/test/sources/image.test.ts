@@ -1,4 +1,4 @@
-import { IMAGE_CHUNK_BYTES } from 'sigil'
+import { IMAGE_CHUNK_BYTES, SigilError } from 'sigil'
 import { describe, expect, it } from 'vitest'
 
 import { imagePort } from '#arcanist/sources/image'
@@ -56,6 +56,7 @@ function scriptedRpc(
       const id = `req-${calls.length + 1}`
       calls.push({ method, params, deadlineMs: options.deadlineMs ?? 0 })
       for (const event of stream(id)) options.onEvent?.(event)
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- scripted RPC answers each method with its fixed DTO
       return result as Result
     },
   }
@@ -107,6 +108,16 @@ function build(options: { rpc?: RpcPort; store?: ImageAttachmentStore | undefine
     rpc: options.rpc,
     ...(options.store === undefined ? {} : { store: options.store }),
   })
+}
+
+async function rejectionOf(call: () => Promise<unknown>): Promise<SigilError> {
+  try {
+    await call()
+  } catch (error) {
+    if (error instanceof SigilError) return error
+    throw error
+  }
+  throw new Error('expected the image read to reject')
 }
 
 /**
@@ -214,12 +225,11 @@ describe('image port', () => {
     )
     const { store, saved } = fakeStore()
 
-    await expect(
+    const error = await rejectionOf(() =>
       build({ rpc, store }).read(scope, 'pic.jpg', { transform: { kind: 'scale', scale: 0.5 } }),
-    ).rejects.toMatchObject({
-      code: 'upstream_error',
-      message: expect.stringContaining('always image/png'),
-    })
+    )
+    expect(error).toMatchObject({ code: 'upstream_error' })
+    expect(error.message).toContain('always image/png')
     expect(saved).toEqual([])
   })
 
@@ -230,13 +240,14 @@ describe('image port', () => {
     )
     const { store } = fakeStore({ mediaTypes: ['image/jpeg'] })
 
-    await expect(
+    const error = await rejectionOf(() =>
       build({ rpc, store }).read(scope, 'pic.jpg', { transform: { kind: 'scale', scale: 0.5 } }),
-    ).rejects.toMatchObject({
+    )
+    expect(error).toMatchObject({
       code: 'path_invalid',
-      message: expect.stringContaining('image/png'),
       data: { reason: 'image_type_not_accepted' },
     })
+    expect(error.message).toContain('image/png')
     expect(calls).toEqual([])
   })
 
@@ -258,12 +269,11 @@ describe('image port', () => {
     )
     const { store, saved } = fakeStore()
 
-    await expect(
+    const error = await rejectionOf(() =>
       build({ rpc, store }).read(scope, 'pic.png', { transform: { kind: 'scale', scale: 0.5 } }),
-    ).rejects.toMatchObject({
-      code: 'bad_frame',
-      message: expect.stringContaining('where 1 was expected'),
-    })
+    )
+    expect(error).toMatchObject({ code: 'bad_frame' })
+    expect(error.message).toContain('where 1 was expected')
     expect(saved).toEqual([])
   })
 
@@ -290,10 +300,9 @@ describe('image port', () => {
     const { rpc, calls } = scriptedRpc(() => [], metadata('/home/zero/x.txt', 1, 1))
     const { store, saved } = fakeStore()
 
-    await expect(build({ rpc, store }).read(scope, 'notes.txt')).rejects.toMatchObject({
-      code: 'path_invalid',
-      message: expect.stringContaining('.txt'),
-    })
+    const error = await rejectionOf(() => build({ rpc, store }).read(scope, 'notes.txt'))
+    expect(error).toMatchObject({ code: 'path_invalid' })
+    expect(error.message).toContain('.txt')
     expect(calls).toEqual([])
     expect(saved).toEqual([])
   })
@@ -332,10 +341,9 @@ describe('image port', () => {
     )
     const { store, saved } = fakeStore()
 
-    await expect(build({ rpc, store }).read(scope, 'pic.png')).rejects.toMatchObject({
-      code: 'bad_frame',
-      message: expect.stringContaining('where 1 was expected'),
-    })
+    const error = await rejectionOf(() => build({ rpc, store }).read(scope, 'pic.png'))
+    expect(error).toMatchObject({ code: 'bad_frame' })
+    expect(error.message).toContain('where 1 was expected')
     expect(saved).toEqual([])
   })
 
@@ -346,10 +354,9 @@ describe('image port', () => {
     )
     const { store } = fakeStore()
 
-    await expect(build({ rpc, store }).read(scope, 'pic.png')).rejects.toMatchObject({
-      code: 'bad_frame',
-      message: expect.stringContaining('padded standard base64'),
-    })
+    const error = await rejectionOf(() => build({ rpc, store }).read(scope, 'pic.png'))
+    expect(error).toMatchObject({ code: 'bad_frame' })
+    expect(error.message).toContain('padded standard base64')
   })
 
   it('rejects an answer whose media type contradicts the extension', async () => {
@@ -359,10 +366,9 @@ describe('image port', () => {
     )
     const { store } = fakeStore()
 
-    await expect(build({ rpc, store }).read(scope, 'pic.jpg')).rejects.toMatchObject({
-      code: 'upstream_error',
-      message: expect.stringContaining('image/png'),
-    })
+    const error = await rejectionOf(() => build({ rpc, store }).read(scope, 'pic.jpg'))
+    expect(error).toMatchObject({ code: 'upstream_error' })
+    expect(error.message).toContain('image/png')
   })
 
   it('refuses an image above the deployment limit before saving it', async () => {
@@ -381,9 +387,8 @@ describe('image port', () => {
     const { store, fail } = fakeStore()
     fail(Object.assign(new Error('bytes are not a PNG'), { code: 'IMAGE_TYPE_MISMATCH' }))
 
-    await expect(build({ rpc, store }).read(scope, 'pic.png')).rejects.toMatchObject({
-      code: 'path_invalid',
-      message: expect.stringContaining('different image format'),
-    })
+    const error = await rejectionOf(() => build({ rpc, store }).read(scope, 'pic.png'))
+    expect(error).toMatchObject({ code: 'path_invalid' })
+    expect(error.message).toContain('different image format')
   })
 })

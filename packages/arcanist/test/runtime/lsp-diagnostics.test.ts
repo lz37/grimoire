@@ -1,6 +1,7 @@
 import { METHOD_LSP_DIAGNOSTICS } from 'sigil'
 import { describe, expect, it, vi } from 'vitest'
 
+import { isRecord } from '#arcanist/domain/json'
 import {
   LSP_DIAGNOSTICS_MAX_SERVERS,
   LspDiagnosticsAdvice,
@@ -25,9 +26,7 @@ interface SeenRequest {
 
 /** A record view of a wire value, for the fields a test script reads. */
 function recordOf(value: unknown): Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? { ...(value as Record<string, unknown>) }
-    : {}
+  return isRecord(value) ? { ...value } : {}
 }
 
 /** A node that answers exactly what a test scripted, and records every request. */
@@ -48,9 +47,10 @@ class ScriptedLink implements LspDiagnosticsLink {
   ): Promise<Result> {
     const fields = recordOf(params)
     this.seen.push({ method, params: fields, options })
-    const answer = this.#answers[method]
-    if (answer === undefined) throw new Error(`no ${method} on this node`)
-    return (await answer(fields)) as Result
+    const responder = this.#answers[method]
+    if (responder === undefined) throw new Error(`no ${method} on this node`)
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- scripted link answers each method with its fixed DTO
+    return (await responder(fields)) as Result
   }
 }
 

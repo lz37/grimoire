@@ -1,10 +1,11 @@
+import { hasPlainPrototype } from '@deepseek-ai/dsh-util-values'
 import { connectFakeNode, keypair } from 'sigil/testing'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { Config } from '#dsh-grimoire/index'
 import { parseWorkspaceConfig } from '#dsh-grimoire/lsp-hints/config'
 
-import { startPlugin } from '../support/plugin.js'
+import { startPlugin, toolExecution } from '../support/plugin.js'
 
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { Request, WeavedToSigil } from 'sigil'
@@ -23,42 +24,50 @@ const CONFIG_PATH = `${ROOT}/.lsp.json`
 /** A visible configuration file the node does not read at all. */
 const VISIBLE_PATH = `${ROOT}/lsp.json`
 
-function execFor(agent: FakeAgent): ToolRunContext {
-  return {
-    signal: new AbortController().signal,
-    agent,
-  } as unknown as ToolRunContext
+interface ExampleBlock {
+  readonly groups: readonly unknown[]
+  readonly servers?: unknown
+  readonly text: string
 }
 
-/** What every adapter tool returns: the canonical outcome `toCanonical` builds. */
-interface Canonical {
-  readonly value: Record<string, unknown>
-  readonly content: readonly { readonly type: string }[]
-  readonly advisories: readonly {
-    readonly kind: string
-    readonly fields: {
-      readonly node: string
-      readonly workspace: string
-      readonly path: string
-      readonly mode: string
-      readonly missing: readonly string[]
-      readonly example: readonly {
-        readonly groups: readonly string[]
-        readonly servers: readonly string[]
-        readonly text: string
-      }[]
-    }
-  }[]
-  readonly isError: boolean
+interface ConfigAdvisory {
+  readonly kind?: unknown
+  readonly fields: {
+    readonly mode?: unknown
+    readonly missing?: unknown
+    readonly example: readonly ExampleBlock[]
+  }
+}
+
+function isExampleBlock(value: unknown): value is ExampleBlock {
+  return (
+    hasPlainPrototype(value) &&
+    !Array.isArray(value) &&
+    Array.isArray(value.groups) &&
+    typeof value.text === 'string'
+  )
+}
+
+function isConfigAdvisory(value: unknown): value is ConfigAdvisory {
+  if (!hasPlainPrototype(value) || Array.isArray(value)) return false
+  const { fields } = value
+  return (
+    hasPlainPrototype(fields) &&
+    !Array.isArray(fields) &&
+    Array.isArray(fields.example) &&
+    fields.example.every(isExampleBlock)
+  )
 }
 
 /** One tool call, as the model's result carries it. */
-async function callResult(
-  definition: ToolDefinition,
-  args: object,
-  exec: ToolRunContext,
-): Promise<Canonical> {
-  return (await definition.execute(args, exec)) as Canonical
+async function callResult(definition: ToolDefinition, args: object, exec: ToolRunContext) {
+  const result = await definition.execute(args, exec)
+  if (!hasPlainPrototype(result) || Array.isArray(result) || !Array.isArray(result.advisories)) {
+    throw new Error('expected a canonical result with advisories')
+  }
+  const advisories: readonly unknown[] = result.advisories
+  if (!advisories.every(isConfigAdvisory)) throw new Error('expected LSP configuration advice')
+  return { value: result.value, isError: result.isError, advisories }
 }
 
 /** One workspace descriptor as the node would report it. */
@@ -270,7 +279,7 @@ describe('LSP configuration advice', () => {
     const result = await callResult(
       write,
       { target: 'node:alpha', path: `${ROOT}/main.rs`, content: 'fn main() {}\n' },
-      execFor(agent),
+      toolExecution(agent),
     )
 
     // The node's answer is the value, byte for byte; the advice is beside it.
@@ -306,7 +315,7 @@ describe('LSP configuration advice', () => {
     })
     await node.welcome
 
-    const opened = await callResult(open, openArgs(), execFor(agent))
+    const opened = await callResult(open, openArgs(), toolExecution(agent))
     expect(opened.advisories).toHaveLength(1)
     expect(opened.advisories[0]?.fields.mode).toBe('create-file')
     // Nothing is injected into the conversation any more.
@@ -319,12 +328,12 @@ describe('LSP configuration advice', () => {
     }
     // The same group was already given by `open`, and the Agent never wrote a
     // configuration: later edits stay silent.
-    const written = await callResult(write, writeArgs, execFor(agent))
+    const written = await callResult(write, writeArgs, toolExecution(agent))
     expect(written.advisories).toEqual([])
 
     // Closing and reopening the same workspace does not repeat the delivered group.
-    await close.execute({ target: 'ws:proj', timeout_ms: 5_000 }, execFor(agent))
-    const reopened = await callResult(open, openArgs(), execFor(agent))
+    await close.execute({ target: 'ws:proj', timeout_ms: 5_000 }, toolExecution(agent))
+    const reopened = await callResult(open, openArgs(), toolExecution(agent))
     expect(reopened.advisories).toEqual([])
     expect(agent.injected).toHaveLength(0)
   })
@@ -339,15 +348,15 @@ describe('LSP configuration advice', () => {
     })
     await node.welcome
 
-    const first = await callResult(open, openArgs(), execFor(agent))
+    const first = await callResult(open, openArgs(), toolExecution(agent))
     expect(first.advisories).toHaveLength(1)
 
     agent.emit('compaction/prune')
-    const pruned = await callResult(open, openArgs(), execFor(agent))
+    const pruned = await callResult(open, openArgs(), toolExecution(agent))
     expect(pruned.advisories).toEqual([])
 
     agent.emit('compaction/end')
-    const renewed = await callResult(open, openArgs(), execFor(agent))
+    const renewed = await callResult(open, openArgs(), toolExecution(agent))
     expect(renewed.advisories).toHaveLength(1)
     expect(renewed.advisories[0]?.fields.missing).toEqual(['rust-analyzer'])
   })
@@ -369,11 +378,11 @@ describe('LSP configuration advice', () => {
     const written = await callResult(
       write,
       { target: 'node:alpha', path: `${ROOT}/main.rs`, content: 'fn main() {}\n' },
-      execFor(agent),
+      toolExecution(agent),
     )
     expect(written.advisories).toHaveLength(1)
 
-    const opened = await callResult(open, openArgs(), execFor(agent))
+    const opened = await callResult(open, openArgs(), toolExecution(agent))
     expect(opened.advisories).toEqual([])
   })
 
@@ -391,7 +400,7 @@ describe('LSP configuration advice', () => {
     })
     await node.welcome
 
-    const opened = await callResult(open, openArgs(), execFor(agent))
+    const opened = await callResult(open, openArgs(), toolExecution(agent))
     expect(opened.advisories).toHaveLength(1)
     const [advisory] = opened.advisories
     expect(advisory?.fields.example.map((block) => block.servers)).toEqual([
@@ -402,7 +411,7 @@ describe('LSP configuration advice', () => {
     const written = await callResult(
       write,
       { target: 'node:alpha', path: `${ROOT}/main.tsx`, content: 'export {}\n' },
-      execFor(agent),
+      toolExecution(agent),
     )
     expect(written.advisories).toEqual([])
   })
@@ -425,7 +434,7 @@ describe('LSP configuration advice', () => {
     await node.welcome
 
     // A custom `.rs` declaration counts as configured, so nothing is nagged.
-    const opened = await callResult(open, openArgs(), execFor(agent))
+    const opened = await callResult(open, openArgs(), toolExecution(agent))
     expect(opened.advisories).toEqual([])
 
     // Removing it leaves one future chance; the mutation advises once.
@@ -435,11 +444,11 @@ describe('LSP configuration advice', () => {
       path: `${ROOT}/main.rs`,
       content: 'fn main() {}\n',
     }
-    const written = await callResult(write, writeArgs, execFor(agent))
+    const written = await callResult(write, writeArgs, toolExecution(agent))
     expect(written.advisories).toHaveLength(1)
     expect(written.advisories[0]?.fields.missing).toEqual(['rust-analyzer'])
 
-    const again = await callResult(write, writeArgs, execFor(agent))
+    const again = await callResult(write, writeArgs, toolExecution(agent))
     expect(again.advisories).toEqual([])
   })
 
@@ -456,7 +465,7 @@ describe('LSP configuration advice', () => {
     })
     await node.welcome
 
-    const opened = await callResult(open, openArgs(), execFor(agent))
+    const opened = await callResult(open, openArgs(), toolExecution(agent))
     expect(opened.advisories).toHaveLength(1)
     const [advisory] = opened.advisories
     expect(advisory?.fields.mode).toBe('append-entries')
@@ -480,7 +489,7 @@ describe('LSP configuration advice', () => {
     })
     await node.welcome
 
-    const opened = await callResult(open, openArgs(), execFor(agent))
+    const opened = await callResult(open, openArgs(), toolExecution(agent))
     const [advisory] = opened.advisories
     expect(advisory?.fields.mode).toBe('add-servers')
     expect(JSON.parse(advisory.fields.example[0].text)).toMatchObject({
@@ -500,7 +509,7 @@ describe('LSP configuration advice', () => {
     })
     await node.welcome
 
-    const opened = await callResult(open, openArgs(), execFor(agent))
+    const opened = await callResult(open, openArgs(), toolExecution(agent))
     // The visible file declares Rust, but it is not configuration: `.lsp.json`
     // does not exist, so the advisory is the whole document to create.
     expect(opened.advisories[0]?.fields.mode).toBe('create-file')
@@ -524,7 +533,7 @@ describe('LSP configuration advice', () => {
     })
     await node.welcome
 
-    const opened = await callResult(open, openArgs(), execFor(agent))
+    const opened = await callResult(open, openArgs(), toolExecution(agent))
     expect(opened.advisories).toEqual([])
 
     markers = ['go.mod']
@@ -533,11 +542,11 @@ describe('LSP configuration advice', () => {
       path: `${ROOT}/main.go`,
       content: 'package main\n',
     }
-    const written = await callResult(write, writeArgs, execFor(agent))
+    const written = await callResult(write, writeArgs, toolExecution(agent))
     expect(written.advisories).toHaveLength(1)
     expect(written.advisories[0]?.fields.example[0]?.servers).toEqual(['gopls'])
 
-    const repeated = await callResult(write, writeArgs, execFor(agent))
+    const repeated = await callResult(write, writeArgs, toolExecution(agent))
     expect(repeated.advisories).toEqual([])
   })
 
@@ -559,7 +568,7 @@ describe('LSP configuration advice', () => {
 
     // The Rust group is advised at open; a later declaration change is about a
     // group that was never given.
-    const opened = await callResult(open, openArgs(), execFor(agent))
+    const opened = await callResult(open, openArgs(), toolExecution(agent))
     expect(opened.advisories).toHaveLength(1)
 
     markers = ['Cargo.toml', 'go.mod']
@@ -567,7 +576,7 @@ describe('LSP configuration advice', () => {
     const written = await callResult(
       write,
       { target: 'node:alpha', path: `${ROOT}/main.go`, content: 'package main\n' },
-      execFor(agent),
+      toolExecution(agent),
     )
     expect(written.advisories).toEqual([])
   })
@@ -591,7 +600,7 @@ describe('LSP configuration advice', () => {
     })
     await node.welcome
 
-    const opened = await callResult(open, openArgs(), execFor(agent))
+    const opened = await callResult(open, openArgs(), toolExecution(agent))
     expect(opened.advisories).toEqual([])
 
     const writeArgs = {
@@ -599,11 +608,11 @@ describe('LSP configuration advice', () => {
       path: `${ROOT}/notes.yaml`,
       content: 'name: value\n',
     }
-    const written = await callResult(write, writeArgs, execFor(agent))
+    const written = await callResult(write, writeArgs, toolExecution(agent))
     expect(written.advisories).toHaveLength(1)
     expect(written.advisories[0]?.fields.missing).toEqual(['yamlls'])
 
-    const repeated = await callResult(write, writeArgs, execFor(agent))
+    const repeated = await callResult(write, writeArgs, toolExecution(agent))
     expect(repeated.advisories).toEqual([])
   })
 
@@ -621,7 +630,7 @@ describe('LSP configuration advice', () => {
     })
     await node.welcome
 
-    const pending = callResult(open, openArgs(), execFor(agent))
+    const pending = callResult(open, openArgs(), toolExecution(agent))
     const request = await held.promise
     host.disposeAgent(agent.id)
     const renewed = host.createAgent(agent.id)
@@ -644,7 +653,7 @@ describe('LSP configuration advice', () => {
     })
     await node.welcome
 
-    const opened = await callResult(open, openArgs(), execFor(agent))
+    const opened = await callResult(open, openArgs(), toolExecution(agent))
     expect(opened.advisories).toEqual([])
   })
 
@@ -662,7 +671,7 @@ describe('LSP configuration advice', () => {
     })
     await node.welcome
 
-    const opened = await callResult(open, openArgs(), execFor(agent))
+    const opened = await callResult(open, openArgs(), toolExecution(agent))
     expect(opened.advisories).toEqual([])
     // `open` always pushes the workspace context and reads the post-start status
     // receipt; what must not appear is a second status read (the advice probe) or

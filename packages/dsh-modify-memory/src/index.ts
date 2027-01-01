@@ -219,8 +219,8 @@ export default class ModifyMemory extends BasicCompactionEngine {
     const events = await session.readEvents(undefined, revision)
     signal.throwIfAborted()
     if (revision !== session.seq) return null
-    const last = user && events.findLast((event) => event.type === 'assistant/message')
-    const cold = !!last && Date.now() - last.time >= policy.coldAfterMs
+    const lastAssistant = user && events.findLast((event) => event.type === 'assistant/message')
+    const cold = !!lastAssistant && Date.now() - lastAssistant.time >= policy.coldAfterMs
     const budget = cold ? pressure(policy, { ...price, cold }) : warm
     if (budget.blocked)
       throw new LlmError(

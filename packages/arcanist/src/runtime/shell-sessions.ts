@@ -483,7 +483,7 @@ export class ShellSessions {
     if (this.#closed || this.#linkFor === undefined || this.#owners.get(id)?.instance === instance)
       return
     this.release(id)
-    const routes = this.#lost.get(instance) ?? new Map()
+    const routes = this.#lost.get(instance) ?? new Map<string, Route>()
     this.#lost.delete(instance)
     this.#owners.set(id, {
       id,

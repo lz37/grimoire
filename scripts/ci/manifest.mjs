@@ -101,11 +101,14 @@ export async function collect(directory, source, workflow, verify) {
     if (!entry.isFile()) throw new Error(`Unexpected non-file: ${entry.name}`)
     return entry.name
   })
-  deepStrictEqual(present.sort(), expected.sort(), 'Incomplete or unexpected candidate files')
+  present.sort()
+  expected.sort()
+  deepStrictEqual(present, expected, 'Incomplete or unexpected candidate files')
   const result = { ...source, workflow, archives: [], packages: [], npmjs: [], images: [] }
   for (const entry of assets) {
     const path = join(directory, entry.file)
     verifyArchive(path, entry, source)
+    // oxlint-disable-next-line no-await-in-loop -- stream one release asset at a time
     result.archives.push({ ...entry, ...(await fingerprint(path)) })
   }
   for (const { field, entries } of catalogs) {
@@ -117,6 +120,7 @@ export async function collect(directory, source, workflow, verify) {
         file,
         name,
         version: source.version,
+        // oxlint-disable-next-line no-await-in-loop -- keep package streaming in catalog order
         ...(await fingerprint(path, true)),
       })
     }
@@ -126,6 +130,7 @@ export async function collect(directory, source, workflow, verify) {
     result.images.push({
       ...entry,
       digest: imageDigest(path, entry.file),
+      // oxlint-disable-next-line no-await-in-loop -- finish each OCI archive before opening the next
       ...(await fingerprint(path)),
     })
   }

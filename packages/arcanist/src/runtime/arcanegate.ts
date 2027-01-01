@@ -326,6 +326,7 @@ async function runTransfer(run: Execution): Promise<TransferReport> {
     while (true) {
       side = 'source'
       current = undefined
+      // oxlint-disable-next-line no-await-in-loop -- The source lane advances one accounted entry at a time.
       const next = await transferSource(from.link, id, { op: 'next' }, options(from))
       check()
       if (next.kind === 'done') {
@@ -348,6 +349,7 @@ async function runTransfer(run: Execution): Promise<TransferReport> {
       if (!destinationOpen) {
         const destinationBudget = check()
         destinationOpen = true
+        // oxlint-disable-next-line no-await-in-loop -- The destination lane must open before accepting its first entry.
         await transferDestination(
           to.link,
           id,
@@ -370,6 +372,7 @@ async function runTransfer(run: Execution): Promise<TransferReport> {
       }
       const prepare = options(to)
       publishing = entry.kind === 'directory'
+      // oxlint-disable-next-line no-await-in-loop -- The destination must acknowledge this entry before it can receive chunks or advance.
       const ready = await transferDestination(to.link, id, { op: 'entry', entry }, prepare)
       publishing = false
       if (entry.kind === 'directory') {
@@ -380,6 +383,7 @@ async function runTransfer(run: Execution): Promise<TransferReport> {
         let offset = 0
         while (offset < entry.bytes) {
           side = 'source'
+          // oxlint-disable-next-line no-await-in-loop -- The next read depends on the previous acknowledged offset.
           const pulled = await transferSource(from.link, id, { op: 'chunk', offset }, options(from))
           const chunk = pulled.chunk
           const nextOffset = offset + transferChunkLength(chunk.base64)
@@ -387,6 +391,7 @@ async function runTransfer(run: Execution): Promise<TransferReport> {
             throw malformed('source chunk does not match its requested file position')
           }
           side = 'destination'
+          // oxlint-disable-next-line no-await-in-loop -- Do not advance the source offset before this write is acknowledged.
           const written = await transferDestination(
             to.link,
             id,
@@ -397,12 +402,15 @@ async function runTransfer(run: Execution): Promise<TransferReport> {
             throw malformed('destination acknowledged a different position')
           offset = nextOffset
         }
+        // oxlint-disable-next-line no-await-in-loop -- Seal the staged destination bytes before releasing the source entry.
         await transferDestination(to.link, id, { op: 'seal' }, options(to))
         side = 'source'
+        // oxlint-disable-next-line no-await-in-loop -- The source must seal this entry before the destination can publish it.
         await transferSource(from.link, id, { op: 'seal' }, options(from))
         side = 'destination'
         const commit = options(to) // Both authorizations are current after all staging and sealing.
         publishing = true
+        // oxlint-disable-next-line no-await-in-loop -- Account for this publication before advancing the manifest.
         await transferDestination(to.link, id, { op: 'publish' }, commit)
         publishing = false
         files += 1
@@ -437,11 +445,11 @@ async function runTransfer(run: Execution): Promise<TransferReport> {
         failure.reason === 'transfer_overlap')
     detail.add({ status: unknown ? 'unknown' : conflict ? 'conflict' : 'failed', ...failure })
   } finally {
-    const cleanup = (peer: Endpoint, side: TransferSide) => {
+    const cleanup = (peer: Endpoint, peerSide: TransferSide) => {
       if (peer.link.lifetime.aborted) return undefined // The node ends its lanes at link loss.
       return abortTransfer(
         peer.link,
-        { transfer_id: id, side },
+        { transfer_id: id, side: peerSide },
         {
           ...audit,
           binding: peer.binding,

@@ -57,7 +57,9 @@ export interface ReloadReport {
 /** Do not forward internal Agent ids, registration ids or revision tokens. */
 export function reloadResult(input: ReloadInput, result: ReloadResult): ReloadReport {
   const target = formatTarget(input.target)
-  const status = result.outcomes.some((row) => row.status === 'failed') ? 'partial' : 'completed'
+  const overallStatus = result.outcomes.some((row) => row.status === 'failed')
+    ? 'partial'
+    : 'completed'
   const lines: string[] = []
   const outcomes = result.outcomes.map(({ component, server, status, error, action }): Json => {
     const row: Record<string, Json> = { component, status }
@@ -77,8 +79,8 @@ export function reloadResult(input: ReloadInput, result: ReloadResult): ReloadRe
     return row
   })
   return {
-    value: { target, status, outcomes },
-    text: [`reload ${target}: ${status}`, ...lines].join('\n'),
+    value: { target, status: overallStatus, outcomes },
+    text: [`reload ${target}: ${overallStatus}`, ...lines].join('\n'),
   }
 }
 
@@ -158,9 +160,9 @@ export function routeFor(
           .then((rows) => ({
             affected: [],
             notify_agents: [],
-            outcomes: rows.map(({ action, status, server, error }) => ({
+            outcomes: rows.map(({ action, status, server: name, error }) => ({
               component: 'mcp',
-              server,
+              server: name,
               action,
               error,
               status: status === 'running' ? 'restarted' : status === 'closed' ? 'stopped' : status,

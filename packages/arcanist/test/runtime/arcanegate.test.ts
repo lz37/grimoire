@@ -62,6 +62,7 @@ function relay(
     supports: (feature) => enabled && feature === CAPABILITY_TRANSFER,
     async request<Result>(method: string, params: unknown, options: LinkRequestOptions) {
       methods.push(method)
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- mock transfer link answers each method with its fixed DTO
       return (await handler(method, params, options)) as Result
     },
   }
@@ -173,6 +174,7 @@ function sourceOf(entries: readonly { readonly path: string; readonly body: Buff
       workspace: 'source',
       registration: 'read-generation',
     })
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- mock peer decodes the protocol params it asserts
     const { action } = params as TransferSourceParams
     switch (action.op) {
       case 'open':
@@ -209,6 +211,7 @@ function sourceOf(entries: readonly { readonly path: string; readonly body: Buff
       case 'seal':
         return { kind: 'sealed' }
     }
+    throw new Error('unexpected transfer source action')
   })
   return { ...peer, pulls }
 }
@@ -238,6 +241,7 @@ function destinationOf(hooks: Hooks = {}) {
       workspace: 'destination',
       registration: 'write-generation',
     })
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- mock peer decodes the protocol params it asserts
     const { action } = params as TransferDestinationParams
     switch (action.op) {
       case 'open':
@@ -265,6 +269,7 @@ function destinationOf(hooks: Hooks = {}) {
         hooks.afterPublish?.(path)
         return { kind: 'published' }
     }
+    throw new Error('unexpected transfer destination action')
   })
   return {
     ...peer,
@@ -339,6 +344,7 @@ describe('reciprocal transfer coordinator', () => {
     for (const workspace of ['source', 'destination']) {
       const source = sourceOf(small)
       const destination = destinationOf()
+      // oxlint-disable-next-line no-await-in-loop -- each workspace policy builds its own serial harness
       const env = await harness(source, destination, {
         permissions: { allow: [{ kind: 'workspace', workspace }], deny: [] },
       })
@@ -442,6 +448,7 @@ describe('reciprocal transfer coordinator', () => {
           ;(await update.promise)()
         },
       })
+      // oxlint-disable-next-line no-await-in-loop -- each change observes an independent sealed transfer
       const env = await harness(source, destination)
       update.resolve(
         change === 'revoke'
@@ -456,6 +463,7 @@ describe('reciprocal transfer coordinator', () => {
               })
             },
       )
+      // oxlint-disable-next-line no-await-in-loop -- only one endpoint mutation is exercised per iteration
       const report = await env.prepare().run(env.run.signal)
       expect(report.receipt).toMatchObject({
         status: 'failed',
@@ -484,7 +492,9 @@ describe('reciprocal transfer coordinator', () => {
             throw new SigilError('node_offline', 'lost acknowledgement', { delivery: 'sent' })
         },
       })
+      // oxlint-disable-next-line no-await-in-loop -- each publication outcome runs its own serial transfer
       const env = await harness(source, destination)
+      // oxlint-disable-next-line no-await-in-loop -- the transfer finishes before the next loss outcome is built
       const report = await env.prepare().run(env.run.signal)
       expect(report.receipt).toMatchObject({
         status: loss ? 'unknown' : 'partial',

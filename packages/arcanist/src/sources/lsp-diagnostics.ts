@@ -1,5 +1,7 @@
 import { METHOD_LSP_DIAGNOSTICS } from 'sigil'
 
+import { isRecord } from '#arcanist/domain/json'
+
 import type { LspDiagnostic, LspDiagnosticLevel } from '#arcanist/tools/advisory'
 
 /** The request options one pinned mutation-diagnostics query carries. */
@@ -45,9 +47,7 @@ export interface PinnedDiagnosticsAnswer {
 
 /** A record view of a wire value, for the fields an advisory reads. */
 function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+  return isRecord(value) ? value : undefined
 }
 
 /** One LSP position, as the server published it. */

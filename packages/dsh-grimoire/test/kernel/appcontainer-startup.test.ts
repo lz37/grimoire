@@ -200,11 +200,9 @@ it.each([
     )
     expect(reply).toMatchObject({
       fatal: true,
-      error: {
-        code: 'code_mode_unavailable',
-        message: expect.stringContaining('did not confirm required guest confinement'),
-      },
+      error: { code: 'code_mode_unavailable' },
     })
+    expect(reply.error?.message).toContain('did not confirm required guest confinement')
     expect(sent).not.toHaveBeenCalled()
   } finally {
     worker.close()

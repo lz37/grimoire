@@ -41,7 +41,7 @@ interface Phase {
   reason?: string
 }
 
-function isPhase(value: unknown): value is Phase {
+export function isPhase(value: unknown): value is Phase {
   return (
     object(value) &&
     (value.mode === 'live' || value.mode === 'smoke') &&
@@ -206,7 +206,9 @@ export function savedSolve(dir: string, file: string) {
 }
 
 export function rescoreRun(dir: string) {
-  const files = new Set(fs.readdirSync(dir).sort())
+  const names = fs.readdirSync(dir)
+  names.sort()
+  const files = new Set(names)
   const incomplete: string[] = []
   const results: (ReturnType<typeof scorePair> & { computerRegrade?: boolean })[] = []
   const modes = new Set<string>()

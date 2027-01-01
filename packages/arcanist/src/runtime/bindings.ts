@@ -78,13 +78,11 @@ export interface WorkspaceFence {
 function entriesOf(node: string, record: NodeWorkspaces): WorkspaceCatalogEntry[] {
   return [...record.workspaces.entries()]
     .toSorted(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-    .map(([name, entry]) => ({
-      node,
-      nodeId: record.nodeId,
-      name,
-      path: entry.path,
-      ...(entry.registration === undefined ? {} : { registration: entry.registration }),
-    }))
+    .map(([name, { path, registration }]) =>
+      registration === undefined
+        ? { node, nodeId: record.nodeId, name, path }
+        : { node, nodeId: record.nodeId, name, path, registration },
+    )
 }
 
 /**
@@ -428,10 +426,10 @@ export function summaryOf(
     node,
     name: info.name,
     path: info.path,
-    status: String(info.status),
+    status: info.status,
     // Older payloads predate the lease fields; the wire default is the honest
     // reading, not a missing identity.
-    lifecycle: String(info.lifecycle ?? 'open'),
+    lifecycle: info.lifecycle ?? 'open',
     holderCount: info.holder_count ?? 0,
     ...(leases === undefined
       ? {}
@@ -498,6 +496,7 @@ export class Bindings {
       // The node answers its whole registration list; the model-facing page is
       // laid out later from these neutral facts.
       const fence = this.#catalog.fence(meta.name)
+      // oxlint-disable-next-line no-await-in-loop -- Check visibility and reconcile each mirror entry before visiting the next node.
       const answer = await this.#rpc.request<WorkspaceListResult>(
         meta.name,
         METHOD_WORKSPACE_LIST,

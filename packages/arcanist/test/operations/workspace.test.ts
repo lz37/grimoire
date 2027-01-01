@@ -12,9 +12,9 @@ import { workspaceSource } from '#arcanist/sources/workspace'
 import { validateArguments } from '#arcanist/tools/pipeline'
 
 import { makeContext } from '../support/context.js'
+import { rpcFixture } from '../support/rpc.js'
 
 import type { ResolvedTarget } from '#arcanist/domain/target'
-import type { RpcPort } from '#arcanist/ports/types'
 import type { WorkspaceSource } from '#arcanist/sources/types'
 import type { OperationContext } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
@@ -22,7 +22,7 @@ import type { Produced } from '#arcanist/tools/produced'
 const ok: Produced = { value: { ok: true }, text: 'ok' }
 
 /** The receipt the node answers after the start pass: the open's own shape. */
-const observed: Produced = {
+const observedOpen: Produced = {
   value: {
     target: 'ws:proj',
     node: 'dev',
@@ -51,7 +51,7 @@ function context(target: ResolvedTarget, workspace: Partial<WorkspaceSource>): O
   })
   return {
     ...base,
-    workspace: { ...base.workspace, observe: vi.fn(async () => observed), ...workspace },
+    workspace: { ...base.workspace, observe: vi.fn(async () => observedOpen), ...workspace },
     target,
   }
 }
@@ -59,7 +59,7 @@ function context(target: ResolvedTarget, workspace: Partial<WorkspaceSource>): O
 describe('flat workspace operations', () => {
   it('opens, starts, then reads the status the open led to', async () => {
     const calls: string[] = []
-    const list = vi.fn(async () => ok)
+    const list = vi.fn<WorkspaceSource['list']>(async () => ok)
     const open = vi.fn(async () => {
       calls.push('open')
       return {
@@ -69,7 +69,7 @@ describe('flat workspace operations', () => {
     })
     const observe = vi.fn(async () => {
       calls.push('observe')
-      return observed
+      return observedOpen
     })
     const ctx = context({ kind: 'node', node: 'dev' }, { list, open, observe })
     const control = vi.spyOn(ctx.mcp, 'control').mockImplementation(async () => {
@@ -79,13 +79,15 @@ describe('flat workspace operations', () => {
 
     await expect(workspaceList({ selector: ['1-10'] }, ctx)).resolves.toBe(ok)
     await expect(workspaceOpen({ path: '/work/project', name: 'proj' }, ctx)).resolves.toEqual(
-      observed,
+      observedOpen,
     )
 
-    expect(list).toHaveBeenCalledWith('dev', ['1-10'], {
-      node: expect.any(Function),
-      workspace: expect.any(Function),
-    })
+    expect(list).toHaveBeenCalledTimes(1)
+    const [listNode, listSelector, filter] = list.mock.calls[0] ?? []
+    expect(listNode).toBe('dev')
+    expect(listSelector).toEqual(['1-10'])
+    expect(typeof filter?.node).toBe('function')
+    expect(typeof filter?.workspace).toBe('function')
     expect(open).toHaveBeenCalledWith('dev', '/work/project', 'proj', {
       enforceUniqueName: true,
       agent: 'agent',
@@ -163,7 +165,7 @@ describe('flat workspace operations', () => {
       },
       text: 'dev/proj',
     }))
-    const observe = vi.fn(async () => observed)
+    const observe = vi.fn(async () => observedOpen)
     const ctx = context({ kind: 'node', node: 'dev' }, { open, observe })
     vi.spyOn(ctx.mcp, 'control').mockRejectedValue(
       new SigilError('timeout', 'dev: mcp.start timed out'),
@@ -172,7 +174,7 @@ describe('flat workspace operations', () => {
     const result = await workspaceOpen({ path: '/work/project', name: 'proj' }, ctx)
 
     expect(result.value).toMatchObject({ name: 'proj', status: 'running' })
-    expect(result.text).toBe(observed.text)
+    expect(result.text).toBe(observedOpen.text)
     expect(observe).toHaveBeenCalledWith('dev', 'proj', true)
     expect(result.advisories).toHaveLength(1)
     expect(result.advisories?.[0]?.kind).toBe('mcp_startup')
@@ -232,14 +234,14 @@ describe('flat workspace operations', () => {
       value: { node: 'dev', name: 'proj', path: '/work/project', status: 'stopped' },
       text: 'dev/proj',
     }))
-    const observe = vi.fn(async () => observed)
+    const observe = vi.fn(async () => observedOpen)
     const ctx = context({ kind: 'node', node: 'dev' }, { open, observe })
     vi.spyOn(ctx.mcp, 'control').mockRejectedValue(
       new SigilError('node_offline', 'dev: link closed'),
     )
 
     await expect(workspaceOpen({ path: '/work/project', name: 'proj' }, ctx)).resolves.toEqual(
-      observed,
+      observedOpen,
     )
 
     expect(observe).toHaveBeenCalledWith('dev', 'proj', true)
@@ -262,7 +264,7 @@ describe('flat workspace operations', () => {
     const result = await workspaceOpen({ path: '/work/project', name: 'proj' }, ctx)
 
     expect(result.value).toMatchObject({ name: 'proj', status: 'running' })
-    expect(result.text).toBe(observed.text)
+    expect(result.text).toBe(observedOpen.text)
     expect(result.advisories?.[0]?.fields()).toMatchObject({
       mcp_server_statuses: [
         {
@@ -336,9 +338,12 @@ describe('flat workspace operations', () => {
       text: 'target=ws:secret node=dev workspace=secret path=/work/secret (stopped) lifecycle=open holders=1',
       parts: [{ type: 'text' as const, text: 'rules push' }],
     }))
-    const request = vi.fn(async () => ({ ...bound, status: 'running', lsp: [], mcp: [] }))
+    const requests: [string, string, unknown][] = []
     const source = workspaceSource(
-      { request: request as unknown as RpcPort['request'] },
+      rpcFixture((node, method, params) => {
+        requests.push([node, method, params])
+        return { ...bound, status: 'running', lsp: [], mcp: [] }
+      }),
       makeContext().bindings,
     )
     const denied = {
@@ -353,7 +358,7 @@ describe('flat workspace operations', () => {
       { ...observedBase, access: denied },
     )
 
-    expect(request).toHaveBeenCalledWith('dev', 'workspace.status', { name: 'secret' })
+    expect(requests).toEqual([['dev', 'workspace.status', { name: 'secret' }]])
     expect(observedResult.value).toMatchObject({
       target: null,
       node: 'dev',

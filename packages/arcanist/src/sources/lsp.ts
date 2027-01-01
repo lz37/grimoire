@@ -17,13 +17,14 @@ import {
 } from 'sigil'
 
 import { CoreError } from '#arcanist/domain/errors'
+import { isRecord } from '#arcanist/domain/json'
 import { withPendingConfig } from '#arcanist/render/config-changes'
 import { pageText, textProduced } from '#arcanist/render/text'
 import { placeTarget, storedHint, storedPreview, storedReceipt } from '#arcanist/sources/result'
 import { receiptHistory } from '#arcanist/tools/history'
 import { withProgram } from '#arcanist/tools/produced'
 
-import type { LspRequestResult, WorkspaceStatusResult } from 'sigil'
+import type { LspRequestResult, ProgramData, WorkspaceStatusResult } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
@@ -51,9 +52,7 @@ const METHOD_BY_LSP_OP: Readonly<Record<LspOp, string>> = {
 }
 
 function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+  return isRecord(value) ? value : undefined
 }
 
 function arrayOf(value: unknown): readonly unknown[] {
@@ -191,7 +190,7 @@ function renderResult(result: unknown, op: Exclude<LspOp, 'request'>): string {
       return renderRename(result)
     case 'rename_file':
       return renderRenameFile(result)
-    case 'reload':
+    default:
       return renderReload(result)
   }
 }
@@ -279,11 +278,7 @@ function paramsOf(op: LspOp, workspace: string, input: LspInput): Record<string,
         ...(input.server === undefined ? {} : { server: input.server }),
         ...(input.selector === undefined ? {} : { selector: input.selector }),
       }
-    case 'definition':
-    case 'implementation':
-    case 'type_definition':
-    case 'references':
-    case 'hover':
+    default:
       return {
         ...base,
         ...(input.facts === true ? { facts: true } : {}),
@@ -367,15 +362,14 @@ export function lspSource(rpc: RpcPort, register?: RegisterResult): LspSource {
           : op === 'reload'
             ? Math.min(input.deadlineMs + LSP_RELOAD_DEADLINE_HEADROOM_MS, MAX_TIMER_MILLISECONDS)
             : input.deadlineMs
-      const response =
+      const request = <Result>() =>
         deadlineMs === undefined
-          ? await rpc.request<object>(scope.node, method, params)
-          : await rpc.request<object>(scope.node, method, params, { deadlineMs })
+          ? rpc.request<Result>(scope.node, method, params)
+          : rpc.request<Result>(scope.node, method, params, { deadlineMs })
       if (op === 'request') {
-        const { result_id: id, ...payload } = response as LspRequestResult
-        const { page, server, method: requested } = payload
+        const { result_id: id, ...value } = await request<LspRequestResult & { result: Json }>()
+        const { page, server, method: requested } = value
         const target = placeTarget(scope)
-        const value = payload as Json
         const pageComplete = page.next_selector === undefined && !page.truncated
         if (id === undefined) {
           const history = receiptHistory(undefined, pageComplete)
@@ -392,11 +386,11 @@ export function lspSource(rpc: RpcPort, register?: RegisterResult): LspSource {
           scope,
           id,
           {
-            bytes: payload.result_bytes ?? 0,
-            lines: payload.result_lines ?? page.total_lines,
+            bytes: value.result_bytes ?? 0,
+            lines: value.result_lines ?? page.total_lines,
             closed: true,
             createdMs:
-              payload.result_created_s === undefined ? undefined : payload.result_created_s * 1000,
+              value.result_created_s === undefined ? undefined : value.result_created_s * 1000,
           },
           page.next_selector ?? [],
         )
@@ -412,12 +406,13 @@ export function lspSource(rpc: RpcPort, register?: RegisterResult): LspSource {
         }
       }
 
+      const response = await request<Record<string, Json> & { program?: ProgramData }>()
       return withProgram(response, (result) => {
         const body = renderResult(result, op)
         const text =
           op === 'status' ? withPendingConfig(body, `ws:${scope.workspace}`, result) : body
         const next = recordOf(recordOf(result)?.page)?.next_selector
-        if (!Array.isArray(next)) return textProduced(result as Json, text)
+        if (!Array.isArray(next)) return textProduced(result, text)
 
         const { workspace: _workspace, selector: _selector, facts: _facts, ...replay } = params
         if (op === 'code_actions') {
@@ -427,7 +422,7 @@ export function lspSource(rpc: RpcPort, register?: RegisterResult): LspSource {
         }
         const tool = op === 'status' ? 'lsp_stat' : `lsp_${op}`
         const note = nextNote(tool, next, workspace, input.deadlineMs, replay)
-        return textProduced(result as Json, `${text}${note}`)
+        return textProduced(result, `${text}${note}`)
       })
     },
   }

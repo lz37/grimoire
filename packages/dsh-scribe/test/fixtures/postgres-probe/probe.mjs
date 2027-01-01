@@ -67,6 +67,7 @@ async function check(ctx) {
     report('ready', receipt)
 
     const request = join(root, 'request')
+    // oxlint-disable-next-line no-await-in-loop -- the parent selects an action after readiness
     while (!existsSync(request)) await sleep(20)
     const action = JSON.parse(readFileSync(request, 'utf8'))
     if (action === 'revoked') {

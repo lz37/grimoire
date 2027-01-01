@@ -340,7 +340,10 @@ export class ResultIndex {
       if (target.kind === 'global') {
         page = await this.#ports.hostResults?.list(agent, selector)
       } else {
-        if (!origin.nodeId || !this.#identityValid(origin, target, generation)) return forget()
+        if (!origin.nodeId || !this.#identityValid(origin, target, generation)) {
+          forget()
+          return
+        }
         const binding = {
           node_id: origin.nodeId,
           ...(target.kind === 'workspace'
@@ -361,7 +364,10 @@ export class ResultIndex {
           { agent, binding, deadlineMs: 2000, signal: call.signal },
         )
       }
-      if (!this.#identityValid(origin, target, generation)) return forget()
+      if (!this.#identityValid(origin, target, generation)) {
+        forget()
+        return
+      }
       const matches = submissions === undefined ? undefined : page?.submissions
       if (page === undefined || (page.results.length === 0 && matches === undefined)) return
       const now = this.#ports.clock.now()

@@ -92,18 +92,19 @@ await test('rejects changed, missing, extra, linked, nonregular, and oversized s
   assert.equal(impactSubmission(file, linked.source, 1024), 'workspace is missing or unsafe')
 })
 
+const countDescriptors = () => fs.readdirSync('/proc/self/fd').length
+
 await test('closes descriptors on success and on failure inside an approved directory', (t) => {
   const ok = fixture(t)
   const bad = fixture(t)
   fs.writeFileSync(path.join(bad.work, 'src', 'extra.txt'), 'extra\n')
-  const count = () => fs.readdirSync('/proc/self/fd').length
-  const before = count()
+  const before = countDescriptors()
   try {
     for (let index = 0; index < 32; index += 1) {
       assert.ok(Buffer.isBuffer(impactSubmission(ok.work, ok.source, 1024)))
       assert.equal(impactSubmission(bad.work, bad.source, 1024), 'unexpected entry in workspace')
     }
   } finally {
-    assert.equal(count(), before)
+    assert.equal(countDescriptors(), before)
   }
 })

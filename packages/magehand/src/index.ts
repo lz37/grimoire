@@ -39,9 +39,12 @@ function targetLayer(target: string): CommandLayer {
 }
 
 function validateEntry(entry: CommandEntry): void {
-  if (entry.family !== undefined) {
-    if (!(BUILTIN_FAMILIES as readonly string[]).includes(entry.family)) {
-      throw new Error(`command entry has invalid family '${String(entry.family)}'`)
+  const family: unknown = entry.family
+  if (family !== undefined) {
+    const families: readonly unknown[] = BUILTIN_FAMILIES
+    if (!families.includes(family)) {
+      // oxlint-disable-next-line typescript/no-base-to-string -- Preserve JavaScript coercion in the diagnostic for invalid values, including symbols and objects.
+      throw new Error(`command entry has invalid family '${String(family)}'`)
     }
     if (entry.server !== undefined) {
       throw new Error(`builtin entry '${entry.name}' cannot have a server`)
@@ -204,9 +207,8 @@ export class MageHand {
               return this.#findLsp(route.method)
             case 'reload':
               return this.#findReload(route.layer)
-            case 'entry':
-              return this.#findBuiltin(route.family, route.verb, route.layer)
           }
+          return this.#findBuiltin(route.family, route.verb, route.layer)
         },
         this.#resolveSchema,
       )
@@ -431,13 +433,13 @@ export class MageHand {
     if (unlayered.length > 0) {
       throw new CommandUsageError(`ambiguous builtin '${family} ${verb}'; use --layer <target>`)
     }
-    for (const layer of LAYER_ORDER) {
-      const inLayer = candidates.filter((view) => view.layer === layer)
+    for (const candidateLayer of LAYER_ORDER) {
+      const inLayer = candidates.filter((view) => view.layer === candidateLayer)
       if (inLayer.length === 1) return inLayer[0]
       if (inLayer.length > 1) {
         const targets = inLayer.map((view) => view.entry.target).join(', ')
         throw new CommandUsageError(
-          `ambiguous builtin '${family} ${verb}' in the ${layer} layer: ${targets}; use --layer <target>`,
+          `ambiguous builtin '${family} ${verb}' in the ${candidateLayer} layer: ${targets}; use --layer <target>`,
         )
       }
     }

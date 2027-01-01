@@ -4,7 +4,7 @@ import { CoreError } from 'arcanist'
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDispatchExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
-import type {} from '@deepseek-ai/dsh-user-questions/types'
+import type { AskUserQuestionRequestEvent } from '@deepseek-ai/dsh-user-questions/types'
 import type { HostDispatch } from 'arcanist'
 
 function record(value: unknown): value is Readonly<Record<string, unknown>> {
@@ -58,7 +58,7 @@ export function installHostQuestions(ctx: Context) {
   const ownership = new AsyncLocalStorage<QuestionCall>()
   ctx.on(
     'user-questions/request',
-    async (event, next) => {
+    async (event: AskUserQuestionRequestEvent, next) => {
       const call = ownership.getStore()
       if (
         call === undefined ||

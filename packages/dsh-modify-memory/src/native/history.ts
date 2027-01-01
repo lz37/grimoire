@@ -85,7 +85,7 @@ function decode(value: unknown): StoredRecord {
       'The stored Native Responses record is missing its owning message or checkpoint.',
     )
   }
-  // The remaining refinements are brands of validated identifiers and RO views of dsh-frozen JSON.
+  // oxlint-disable-next-line no-unsafe-type-assertion -- The record was validated above; preserve the frozen record while refining its branded IDs.
   return value as StoredRecord
 }
 

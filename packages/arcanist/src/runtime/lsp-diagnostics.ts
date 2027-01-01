@@ -128,6 +128,7 @@ export class LspDiagnosticsAdvice implements AdviceProvider {
         // slow server cannot hold the result past it or spend the next one's time.
         const remaining = budget - (Date.now() - started)
         if (remaining <= 0) break
+        // oxlint-disable-next-line no-await-in-loop -- The next server gets only the budget left after this request.
         const published = await Promise.race([
           this.#ask(link, input, workspacePath, receipt, remaining),
           stop.promise,

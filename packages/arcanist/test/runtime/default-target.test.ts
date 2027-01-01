@@ -107,6 +107,7 @@ describe('production default target', () => {
     })
 
     for (const target of ['global', 'node:dev', 'ws:repo']) {
+      // oxlint-disable-next-line no-await-in-loop -- each target is stored before the next replaces it
       const set = await executeContract(
         setter,
         setDefaultTarget,
@@ -115,6 +116,7 @@ describe('production default target', () => {
         stages,
       )
       expect(set.isError).toBeUndefined()
+      // oxlint-disable-next-line no-await-in-loop -- reads back the target stored in this iteration
       expect(await read()).toMatchObject({
         value: { target },
         text: `default target: ${target}`,
@@ -317,6 +319,7 @@ describe('production default target', () => {
       { selector: ['1'] },
       { timeout_ms: 1000 },
     ]) {
+      // oxlint-disable-next-line no-await-in-loop -- each undeclared argument is rejected through the same contract
       const produced = await executeContract(
         contract('get_default_target'),
         getDefaultTarget,

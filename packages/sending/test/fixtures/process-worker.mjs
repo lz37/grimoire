@@ -24,7 +24,9 @@ try {
     backend: { kind: 'pglite' },
   })
   for (const job of jobs) {
+    // oxlint-disable-next-line no-await-in-loop -- submission order defines FIFO recovery
     if (!(await sending.enqueue(job))) throw new Error('Fixture did not durably enqueue')
+    // oxlint-disable-next-line no-await-in-loop -- lease this partition before queuing its successor
     if (abandon.includes(job.partition) && !(await sending.take(job.partition))) {
       throw new Error('Fixture did not acquire its lease')
     }

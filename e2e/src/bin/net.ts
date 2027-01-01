@@ -70,7 +70,10 @@ async function matrix(test: Case, target: string) {
       args: [path.join(PACKAGE_ROOT, 'src', 'servers', 'mcp.ts'), trace],
     }
   }
-  for (const name of transports) config[name] = (await serve(test, `${owner}_${name}`, name)).config
+  for (const name of transports) {
+    // oxlint-disable-next-line no-await-in-loop -- Bind each transport fixture in declaration order.
+    config[name] = (await serve(test, `${owner}_${name}`, name)).config
+  }
   if (target === workspace) {
     workspaceConfig(test, 'proj', config)
     plan.open('proj')
@@ -459,6 +462,7 @@ try {
     assert(Object.hasOwn(cases, id), `choose: ${Object.keys(cases).join(', ')}`)
     const test = scenario(id)
     try {
+      // oxlint-disable-next-line no-await-in-loop -- Cases share fixed loopback ports and fixture files; run one at a time.
       await cases[id](test)
       console.log(`${id}: passed`)
     } finally {

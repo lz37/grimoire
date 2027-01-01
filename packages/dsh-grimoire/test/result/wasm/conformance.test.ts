@@ -67,12 +67,18 @@ async function nativeObservations(): Promise<NativeObservations> {
       },
       timeout: cargoTimeoutMs,
     }).catch((error: unknown) => {
-      const failure = error as { readonly stdout?: unknown; readonly stderr?: unknown }
+      const stdout =
+        typeof error === 'object' && error !== null && 'stdout' in error ? error.stdout : undefined
+      const stderr =
+        typeof error === 'object' && error !== null && 'stderr' in error ? error.stderr : undefined
       throw new Error(
-        `cargo ${cargoArgs.join(' ')} failed:\n${String(failure.stdout)}\n${String(failure.stderr)}`,
-        { cause: error },
+        `cargo ${cargoArgs.join(' ')} failed:\n${String(stdout)}\n${String(stderr)}`,
+        {
+          cause: error,
+        },
       )
     })
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the native runner writes the declared observation shape
     return JSON.parse(readFileSync(out, 'utf8')) as NativeObservations
   } finally {
     rmSync(directory, { recursive: true, force: true })
@@ -83,6 +89,7 @@ it(
   'the native core and the WASM core answer the shared corpus identically',
   { timeout: cargoTimeoutMs + 5_000 },
   async () => {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- conformance/result-cases.json is the frozen shared corpus
     const corpus = JSON.parse(readFileSync(corpusPath, 'utf8')) as Corpus
     expect(corpus.cases.length, 'the corpus has cases').toBeGreaterThan(0)
     const native = await nativeObservations()

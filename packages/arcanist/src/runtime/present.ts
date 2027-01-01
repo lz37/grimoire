@@ -15,7 +15,7 @@ import { assertPathShape } from '#arcanist/domain/path'
 import { formatTarget } from '#arcanist/domain/target'
 import { Dispatch } from '#arcanist/runtime/dispatch'
 
-import type { FsStatResult, RequestBinding, TransferLink } from 'sigil'
+import type { FsStatResult, LinkRequestOptions, RequestBinding, TransferLink } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { ResolvedTarget } from '#arcanist/domain/target'
@@ -94,12 +94,7 @@ export class Presentations {
     return { binding, link, generation: link.generation }
   }
 
-  async #open(
-    link: TransferLink,
-    id: string,
-    path: string,
-    options: () => import('sigil').LinkRequestOptions,
-  ) {
+  async #open(link: TransferLink, id: string, path: string, options: () => LinkRequestOptions) {
     const opened = await transferSource(
       link,
       id,
@@ -142,6 +137,7 @@ export class Presentations {
         return { binding, agent: call.agentId, signal: call.signal, deadlineMs: 10_000 }
       }
       // Reject directories before opening a recursive source manifest.
+      // oxlint-disable-next-line no-await-in-loop -- Verify and close one source lane before visiting the next path.
       const stat = await link.request<FsStatResult>(
         METHOD_FS_STAT,
         { path, workspace: binding.workspace },
@@ -149,6 +145,7 @@ export class Presentations {
       )
       if (stat.kind !== 'file') throw new CoreError('path_invalid', `Not a regular file: ${path}`)
       const id = createUlid()
+      // oxlint-disable-next-line no-await-in-loop -- Close this source lane before opening the next one.
       const entry = await this.#open(link, id, path, current).finally(() =>
         this.#abort(link, binding, call.agentId, id),
       )

@@ -27,6 +27,14 @@ export class ScribeUnknownCommitError extends HarnessError {
   }
 }
 
+/** The stored schema version or its table must match this release. */
+function schemaVersionError(): HarnessError {
+  return new HarnessError(
+    `Scribe requires PostgreSQL schema version ${SCHEMA_VERSION}; use the matching release or restore its backup`,
+    'SCRIBE_SCHEMA_VERSION',
+  )
+}
+
 /** An ordinary server ERROR proves the statement did not complete. A local timeout does not. */
 function refused(error: unknown): error is DatabaseError {
   return (
@@ -124,19 +132,14 @@ export class ScribeDatabase implements ScribeSql {
       })
     }
 
-    const schemaError = () =>
-      new HarnessError(
-        `Scribe requires PostgreSQL schema version ${SCHEMA_VERSION}; use the matching release or restore its backup`,
-        'SCRIBE_SCHEMA_VERSION',
-      )
     const metadata = await this.query<{ version: number; store_id: string }>(
       'SELECT version, store_id FROM dsh_scribe.schema_version WHERE singleton',
     ).catch((error: unknown) => {
-      if (error instanceof DatabaseError && error.code === '42P01') throw schemaError()
+      if (error instanceof DatabaseError && error.code === '42P01') throw schemaVersionError()
       throw error
     })
     const schema = metadata.rows[0]
-    if (schema?.version !== SCHEMA_VERSION) throw schemaError()
+    if (schema?.version !== SCHEMA_VERSION) throw schemaVersionError()
     this.identity = schema.store_id
 
     const deployment = [this.deployment]

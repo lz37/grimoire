@@ -4,7 +4,7 @@ import { assertDelegationModelAllowed, CoreError, parseDelegationModel } from 'a
 import { sameCordisIdentity } from '#dsh-grimoire/host/subagent-service'
 
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
-import type {} from '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
+import type { SubagentModelSelectionConfig } from '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
 import type { ToolStep } from '@deepseek-ai/dsh-tools'
 import type { DelegationModelRequest } from 'arcanist'
 
@@ -24,7 +24,7 @@ export async function prepareChildRoute(
 ): Promise<ChildRoute> {
   const { ctx } = parent
   const requested = parseDelegationModel(args)
-  const settings = ctx.get('subagentModelSelection')
+  const settings: SubagentModelSelectionConfig | undefined = ctx.get('subagentModelSelection')
   const fallback = requested === undefined ? settings?.defaultRoute() : undefined
   const route = requested ?? fallback
 

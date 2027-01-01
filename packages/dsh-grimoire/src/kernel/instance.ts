@@ -56,6 +56,7 @@ export function supportsKernelInstanceLeases(): boolean {
 }
 
 /** A deployment can move; only a sweep of the original endpoint may prune its leases. */
+// oxlint-disable-next-line consistent-return -- Every resolved backend is named explicitly so new kinds must choose their own scope.
 export function schedulingScope(backend: ResolvedKernelBackend): string {
   switch (backend.kind) {
     case 'local':

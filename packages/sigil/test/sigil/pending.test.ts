@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { SigilError } from '#sigil/errors'
 import { PendingRequests } from '#sigil/sigil/pending'
 
+import type { ProtocolError } from '#sigil/protocol.gen'
 import type { RequestEvent } from '#sigil/sigil/frame'
 import type { CancelReason, PendingOptions } from '#sigil/sigil/pending'
 
@@ -64,7 +65,7 @@ describe('PendingRequests', () => {
 
   it('keeps the codes a node chose instead of collapsing them to upstream_error', async () => {
     const pending = new PendingRequests()
-    for (const code of ['path_invalid', 'shell_unavailable', 'scope_invalid'] as const) {
+    const expectCode = async (code: ProtocolError['code']) => {
       const outcome = pending.expect(request(`req-${code}`))
       pending.settle(`req-${code}`, {
         ok: false,
@@ -73,6 +74,9 @@ describe('PendingRequests', () => {
       await expect(outcome).rejects.toMatchObject({ code })
       await expect(outcome).rejects.toThrow(`${code}: ${code} happened`)
     }
+    await expectCode('path_invalid')
+    await expectCode('shell_unavailable')
+    await expectCode('scope_invalid')
     expect(pending.size).toBe(0)
   })
 

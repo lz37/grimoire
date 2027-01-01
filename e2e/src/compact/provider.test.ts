@@ -24,7 +24,11 @@ function dataFrames(text: string): JsonRecord[] {
     .filter((line): line is string => line !== undefined)
     .map((line) => line.slice(5).trim())
     .filter((data) => data !== '[DONE]')
-    .map((data) => JSON.parse(data) as JsonRecord)
+    .map((data) => {
+      const frame: unknown = JSON.parse(data)
+      assert(object(frame))
+      return frame
+    })
 }
 
 function terminalOutput(frames: JsonRecord[]): JsonRecord[] {
@@ -82,7 +86,11 @@ void test('direct provider streams ordered items and terminal output with the sa
     )
     const addedIds = frames
       .filter((frame) => frame.type === 'response.output_item.added')
-      .map((frame) => (frame.item as JsonRecord)['id'])
+      .map((frame) => {
+        const item = frame.item
+        assert(object(item))
+        return item['id']
+      })
     assert.deepEqual(addedIds, ['cmp_1', 'cu_1', 'rs_1', 'msg_a1', 'fc_1'])
     const providerRequest = provider.requests[0]
     assert.equal(providerRequest?.endpoint, 'responses')
@@ -114,10 +122,16 @@ void test('provider compact endpoint returns the complete ordered window', async
       input: [userMessage('msg_u1', 'old history')],
     })
     assert.equal(response.status, 200)
-    const body = (await response.json()) as JsonRecord
+    const body: unknown = await response.json()
+    assert(object(body))
     assert.equal(body['object'], 'response.compaction')
+    const output = body['output']
+    assert(Array.isArray(output))
     assert.deepEqual(
-      (body['output'] as JsonRecord[]).map((item) => item['id']),
+      output.map((item: unknown) => {
+        assert(object(item))
+        return item['id']
+      }),
       ['msg_keep', 'cmp_beta', 'msg_tail'],
     )
     assert.equal(provider.requests[0]?.endpoint, 'compact')
@@ -126,22 +140,26 @@ void test('provider compact endpoint returns the complete ordered window', async
   }
 })
 
-void test('Codex fixture enforces synthetic auth and consumes compaction_trigger', async () => {
-  const handler: ProviderHandler = (request) => {
-    assert.equal(request.endpoint, 'codex')
-    const input = request.body['input'] as JsonRecord[]
-    assert.equal(input.at(-1)?.type, 'compaction_trigger')
-    return {
-      kind: 'items',
-      responseId: 'resp_codex',
-      terminalEvent: 'response.done',
-      items: [compactionItem('cmp_codex')],
-    }
+const codexHandler: ProviderHandler = (request) => {
+  assert.equal(request.endpoint, 'codex')
+  const input = request.body['input']
+  assert(Array.isArray(input))
+  const last: unknown = input.at(-1)
+  assert(object(last))
+  assert.equal(last['type'], 'compaction_trigger')
+  return {
+    kind: 'items',
+    responseId: 'resp_codex',
+    terminalEvent: 'response.done',
+    items: [compactionItem('cmp_codex')],
   }
+}
+
+void test('Codex fixture enforces synthetic auth and consumes compaction_trigger', async () => {
   const provider = await startResponsesProvider({
     model: 'gpt-codex-fixture',
     codex: { enforceAuth: true, token: 'codex-token', accountId: 'account-a' },
-    handler,
+    handler: codexHandler,
   })
   try {
     const url = `${provider.origin}/backend-api/codex/responses`
@@ -325,9 +343,14 @@ void test('failed, aborted and missing-terminal replies are distinguishable by t
 void test('scripted handler can see previous requests for multi-turn logic', async () => {
   const provider = await startResponsesProvider({
     handler: (request, requests) => {
-      const toolResults = (request.body['input'] as JsonRecord[]).filter(
-        (item) => item['type'] === 'function_call_output',
-      )
+      const input = request.body['input']
+      assert(Array.isArray(input))
+      const toolResults = input
+        .filter((item: unknown) => object(item) && item['type'] === 'function_call_output')
+        .map((item: unknown) => {
+          assert(object(item))
+          return item
+        })
       if (toolResults.length === 0) {
         return {
           kind: 'items',

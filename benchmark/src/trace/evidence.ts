@@ -61,10 +61,13 @@ function shapeProjection() {
     privateKeys.set(key, id)
     return id
   }
-  return (shape: Shape): Shape => ({
-    ...shape,
-    fields: Object.fromEntries(Object.entries(shape.fields).map(([k, v]) => [safeKey(k), v])),
-  })
+  return <T extends Shape | Record<string, unknown>>(shape: T) => {
+    if (!object(shape.fields)) throw new Error('Invalid tool argument shape')
+    return {
+      ...shape,
+      fields: Object.fromEntries(Object.entries(shape.fields).map(([k, v]) => [safeKey(k), v])),
+    }
+  }
 }
 
 // Only the fixed harness's control-plane markers are needed to replay the
@@ -186,8 +189,8 @@ export function phaseEvidence(value: unknown, workspace = workspaceProjection())
       return {
         ...hop,
         ...(typeof hop.tool === 'string' ? { tool: toolLabel(hop.tool) } : {}),
-        ...(object(hop.input) ? { input: project(hop.input as unknown as Shape) } : {}),
-        ...(object(hop.arguments) ? { arguments: project(hop.arguments as unknown as Shape) } : {}),
+        ...(object(hop.input) ? { input: project(hop.input) } : {}),
+        ...(object(hop.arguments) ? { arguments: project(hop.arguments) } : {}),
       }
     })
   const evidence = pick(value, [

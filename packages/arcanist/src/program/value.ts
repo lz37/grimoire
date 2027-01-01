@@ -13,6 +13,7 @@ export function programValue(result: Produced): Json {
     if (isRecord(result.value)) {
       const { code, message, data: error } = result.value
       if (typeof code === 'string' && typeof message === 'string') {
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The pipeline projects a typed failure here; keep its original code without a second registry.
         throw new CoreError(code as FailureCode, message, error)
       }
     }

@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from 'e2e/harness/arguments'
+
 interface TraceEntry {
   readonly method?: unknown
   readonly tool?: unknown
@@ -62,9 +64,7 @@ export function impactServerProof(
     if (entry.method !== 'tools/call') continue
     if (entry.tool !== 'owner') return false
     const args = entry.arguments
-    if (typeof args !== 'object' || args === null || Array.isArray(args)) return false
-    const text = (args as Record<string, unknown>).text
-    if (typeof text !== 'string' || !remaining.delete(text)) return false
+    if (!object(args) || typeof args.text !== 'string' || !remaining.delete(args.text)) return false
   }
   return remaining.size === 0
 }

@@ -271,7 +271,7 @@ export function verifySemanticPrograms(evidence: ProgramEvidence | undefined): C
     betaContent === alphaFirstContent &&
       ownerValue(evidence.impact.betaOwner) === OWNERS_BETA[betaContent.trim()] &&
       ownerValue(evidence.impact.betaOwner) !== OWNERS_ALPHA[betaContent.trim()],
-    `the same-named MCP owner service on node B answers with its own value for the same observed line: beta=${String(ownerValue(evidence.impact.betaOwner))} expected=${String(OWNERS_BETA[betaContent.trim()])}`,
+    `the same-named MCP owner service on node B answers with its own value for the same observed line: beta=${ownerValue(evidence.impact.betaOwner)} expected=${OWNERS_BETA[betaContent.trim()]}`,
   ])
 
   // B2 MCP: structured complete raw JSON, business error distinct, spill keeps program complete.

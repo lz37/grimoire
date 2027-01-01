@@ -24,7 +24,18 @@ import { programVersion } from '#arcanist/sources/program-version'
 import { fileReadHistory, fileResource, readSelectorKey } from '#arcanist/tools/history'
 import { programOf, withProgram } from '#arcanist/tools/produced'
 
-import type { PatchReport, FsDeleteResult, FsWriteParams, FsWriteResult } from 'sigil'
+import type {
+  FsDeleteResult,
+  FsEditResult,
+  FsListResult,
+  FsReadResult,
+  FsStatResult,
+  FsWriteParams,
+  FsWriteResult,
+  PatchReport,
+  SearchGlobResult,
+  SearchGrepResult,
+} from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
@@ -32,102 +43,8 @@ import type { Window } from '#arcanist/domain/window'
 import type { ImagePort, ObservationStore, Precondition, RpcPort } from '#arcanist/ports/types'
 import type { Origin } from '#arcanist/runtime/result-index'
 import type { EditOp, FsSource } from '#arcanist/sources/types'
-import type { ProgramData, Produced } from '#arcanist/tools/produced'
+import type { Produced } from '#arcanist/tools/produced'
 import type { CallContext } from '#arcanist/tools/spec'
-
-/**
- * `fs.stat`'s kind, which is the node's `EntryKind`.
- *
- * It is deliberately not the listing's three-value kind: a stat describes what a
- * *target* is (`file`, `directory`, `other`), while a listing describes a *child*
- * (`file`, `dir`, `link`). Reading a directory is decided from this one.
- */
-interface StatResult {
-  readonly kind: 'file' | 'directory' | 'other'
-}
-
-/**
- * One page of an already-laid-out reading document.
- *
- * The node folded the lines, numbered them and cut the page; this side only
- * forwards the selector and reads the facts back. A directory, a glob and a
- * grep answer the same envelope: the rendered Markdown is the document.
- */
-interface ReadPage {
-  readonly text: string
-  readonly first_line: number
-  readonly last_line: number
-  readonly total_lines: number
-  readonly next_selector?: readonly string[]
-  readonly truncated: boolean
-}
-
-/** One page of a file, as the node rendered it. */
-interface ReadResult extends ReadPage {
-  readonly path: string
-  readonly version: string
-  readonly resolved_as: 'literal' | 'lines'
-  readonly workspace?: string
-  readonly program?: ProgramData
-}
-
-interface ListEntry {
-  readonly name: string
-  readonly kind: 'file' | 'dir' | 'link'
-  readonly size?: number
-}
-
-interface ListResult {
-  readonly path: string
-  readonly entries: readonly ListEntry[]
-  readonly total: number
-  readonly page: ReadPage
-  readonly program?: ProgramData
-}
-
-interface PathMatch {
-  readonly path: string
-  readonly kind: 'file' | 'directory' | 'other'
-}
-
-interface GlobResult {
-  readonly path: string
-  readonly matches: readonly PathMatch[]
-  readonly total: number
-  readonly page: ReadPage
-  readonly workspace?: string
-  readonly program?: ProgramData
-}
-
-interface LineMatch {
-  readonly path: string
-  readonly line: number
-  readonly text: string
-}
-
-interface FileCount {
-  readonly path: string
-  readonly count: number
-}
-
-/** The rows a grep answer carries, by mode: matching lines, or per-file counts. */
-type GrepRows =
-  | { readonly mode: 'content'; readonly matches: readonly LineMatch[] }
-  | { readonly mode: 'count'; readonly counts: readonly FileCount[] }
-
-interface GrepResult {
-  readonly path: string
-  readonly rows: GrepRows
-  readonly total: number
-  readonly page: ReadPage
-  readonly workspace?: string
-  readonly program?: ProgramData
-}
-
-interface WriteResult {
-  readonly path: string
-  readonly version: string
-}
 
 /**
  * Record one successful observation under the requested spelling and the
@@ -248,13 +165,13 @@ export function fsSource(
   image?: ImagePort,
   observations: ObservationStore = new MemoryObservationStore(),
   call?: CallContext,
-  options: FsSourceOptions = {},
+  sourceOptions: FsSourceOptions = {},
 ): FsSource {
   const sdk = programFs(call)
   const resourceFiles = call?.bridge?.files
   return {
     async read(scope, path, window: Window): Promise<Produced> {
-      const origin = options.origin?.()
+      const origin = sourceOptions.origin?.()
       if (window.mode === 'img') {
         if (image === undefined) {
           throw new CoreError(
@@ -285,12 +202,12 @@ export function fsSource(
 
       const kind =
         sdk?.read ??
-        (await rpc.request<StatResult>(scope.node, METHOD_FS_STAT, scopeParams(scope, path))).kind
+        (await rpc.request<FsStatResult>(scope.node, METHOD_FS_STAT, scopeParams(scope, path))).kind
       if (kind === 'directory') {
         if (resourceFiles !== undefined)
           throw new CoreError('path_invalid', `${path} is a directory, not a definition file`)
         assertSelector(READ_CAPABILITIES['read.directory'], window.selector)
-        const list = await rpc.request<ListResult>(scope.node, METHOD_FS_LIST, {
+        const list = await rpc.request<FsListResult>(scope.node, METHOD_FS_LIST, {
           ...scopeParams(scope, path),
           ...(window.selector === undefined ? {} : { selector: window.selector }),
         })
@@ -299,11 +216,11 @@ export function fsSource(
             target: targetOf(scope),
             path: display.path,
           })
-          return textProduced(display as unknown as Json, pageText(display.page, next))
+          return textProduced(display, pageText(display.page, next))
         })
       }
 
-      const page = await rpc.request<ReadResult>(scope.node, METHOD_FS_READ, {
+      const page = await rpc.request<FsReadResult>(scope.node, METHOD_FS_READ, {
         ...scopeParams(scope, path),
         ...(window.selector === undefined ? {} : { selector: window.selector }),
         ...(resourceFiles === undefined ? {} : { program_bytes: GLOBAL_BODY_MAX_BYTES }),
@@ -338,51 +255,48 @@ export function fsSource(
           selector: readSelectorKey(window.selector),
           complete: !display.truncated && display.next_selector === undefined,
         })
-        const produced = textProduced(display as unknown as Json, pageText(display, next))
+        const produced = textProduced(display, pageText(display, next))
         return history === undefined ? produced : { ...produced, history }
       })
     },
 
     async write(scope, path, content) {
       const precondition = mutationPrecondition(observations, scope, path, call)
-      const result = await rpc.request<FsWriteResult>(scope.node, METHOD_FS_WRITE, {
-        ...scopeParams(scope, undefined),
-        path,
-        content,
-        precondition:
-          resourceFiles?.createParents === true && precondition.kind === 'explicit_absent'
-            ? { kind: 'resource_absent' }
-            : precondition,
-      } satisfies FsWriteParams)
+      const result = await rpc.request<FsWriteResult & Record<string, Json>>(
+        scope.node,
+        METHOD_FS_WRITE,
+        {
+          ...scopeParams(scope, undefined),
+          path,
+          content,
+          precondition:
+            resourceFiles?.createParents === true && precondition.kind === 'explicit_absent'
+              ? { kind: 'resource_absent' }
+              : precondition,
+        } satisfies FsWriteParams,
+      )
       // The answer's version is what the next mutation must name, so the map
       // follows every successful write without a second read.
       recordVersion(observations, scope, path, result.path, result.version)
-      const produced = textProduced(result as unknown as Json, `wrote ${result.path}`)
+      const produced = textProduced(result, `wrote ${result.path}`)
       if (sdk === undefined) return produced
       const { before: _before, after: _after, ...receipt } = result
       return {
         ...produced,
-        program: programOf(receipt as unknown as Json, call?.program?.maxBytes),
+        program: programOf(receipt, call?.program?.maxBytes),
       }
     },
 
     async edit(scope, path, op: EditOp) {
-      const result = await rpc.request<WriteResult & { readonly replacements: number }>(
-        scope.node,
-        METHOD_FS_EDIT,
-        {
-          ...scopeParams(scope, path),
-          old_string: op.oldString,
-          new_string: op.newString,
-          replace_all: op.replaceAll,
-          precondition: mutationPrecondition(observations, scope, path, call),
-        },
-      )
+      const result = await rpc.request<FsEditResult & Json>(scope.node, METHOD_FS_EDIT, {
+        ...scopeParams(scope, path),
+        old_string: op.oldString,
+        new_string: op.newString,
+        replace_all: op.replaceAll,
+        precondition: mutationPrecondition(observations, scope, path, call),
+      })
       recordVersion(observations, scope, path, result.path, result.version)
-      return textProduced(
-        result as unknown as Json,
-        `edited ${result.path} (${result.replacements} replacements)`,
-      )
+      return textProduced(result, `edited ${result.path} (${result.replacements} replacements)`)
     },
 
     async delete(scope, path, recursive) {
@@ -429,7 +343,7 @@ export function fsSource(
     },
 
     async patch(scope, input) {
-      const result = await rpc.request<PatchReport>(scope.node, METHOD_FS_APPLY_PATCH, {
+      const result = await rpc.request<PatchReport & Json>(scope.node, METHOD_FS_APPLY_PATCH, {
         input,
         ...(scope.workspace === undefined ? {} : { workspace: scope.workspace }),
       })
@@ -439,13 +353,13 @@ export function fsSource(
           observations.record(scope, entry.from, null)
       }
       return {
-        ...textProduced(result as unknown as Json, JSON.stringify(result)),
+        ...textProduced(result, JSON.stringify(result)),
         isError: result.failed !== undefined,
       }
     },
 
     async glob(scope, path, pattern, selector) {
-      const result = await rpc.request<GlobResult>(scope.node, METHOD_SEARCH_GLOB, {
+      const result = await rpc.request<SearchGlobResult>(scope.node, METHOD_SEARCH_GLOB, {
         ...scopeParams(scope, path),
         pattern,
         ...(selector === undefined ? {} : { selector }),
@@ -456,13 +370,13 @@ export function fsSource(
           path: display.path,
           pattern,
         })
-        return textProduced(display as unknown as Json, pageText(display.page, next))
+        return textProduced(display, pageText(display.page, next))
       })
     },
 
     async grep(scope, path, pattern, options) {
       const mode = options.mode ?? 'content'
-      const result = await rpc.request<GrepResult>(scope.node, METHOD_SEARCH_GREP, {
+      const result = await rpc.request<SearchGrepResult>(scope.node, METHOD_SEARCH_GREP, {
         ...scopeParams(scope, path),
         pattern,
         ...(options.include === undefined ? {} : { include: options.include }),
@@ -479,7 +393,7 @@ export function fsSource(
           ...(options.include === undefined ? {} : { include: options.include }),
           ...(mode === 'count' ? { mode } : {}),
         })
-        return textProduced(display as unknown as Json, pageText(display.page, next))
+        return textProduced(display, pageText(display.page, next))
       })
     },
   }

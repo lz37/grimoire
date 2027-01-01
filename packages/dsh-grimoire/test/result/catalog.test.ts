@@ -172,9 +172,16 @@ describe('the durable result index', () => {
     writeFileSync(fileA, validA.subarray(0, Math.floor(validA.length / 2)))
     expect(() => index.load('agent-a')).toThrow()
 
-    const tampered = JSON.parse(validA.toString('utf8')) as { payload: string }
-    tampered.payload = tampered.payload.replace('local-1', 'local-x')
-    writeFileSync(fileA, JSON.stringify(tampered))
+    const tampered: unknown = JSON.parse(validA.toString('utf8'))
+    if (typeof tampered !== 'object' || tampered === null || !('payload' in tampered)) {
+      throw new Error('result index envelope lacked a payload')
+    }
+    const payload = tampered.payload
+    if (typeof payload !== 'string') throw new Error('result index payload was not text')
+    writeFileSync(
+      fileA,
+      JSON.stringify({ ...tampered, payload: payload.replace('local-1', 'local-x') }),
+    )
     expect(errorOf(() => index.load('agent-a')).message).toContain('checksum')
 
     writeFileSync(fileA, validB)
@@ -316,12 +323,13 @@ describe('the durable result index', () => {
     expect(() => index.save('agent-a', [{ ...entry(), lines: 1.5 }])).toThrow()
     expect(() => index.save('agent-a', [{ ...entry(), idleMs: -1 }])).toThrow()
     expect(() => index.save('agent-a', [{ ...entry(), lifetimeMs: 0.5 }])).toThrow()
-    expect(() =>
-      index.save('agent-a', [{ ...entry(), closed: 'yes' as unknown as boolean }]),
-    ).toThrow()
-    expect(() =>
-      index.save('agent-a', [{ ...entry(), extra: 'unknown' } as unknown as ResultEntry]),
-    ).toThrow()
+    for (const invalid of [
+      { ...entry(), closed: 'yes' },
+      { ...entry(), extra: 'unknown' },
+    ]) {
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- invalid persisted rows are passed deliberately to exercise catalog validation
+      expect(() => index.save('agent-a', [invalid as unknown as ResultEntry])).toThrow()
+    }
     expect(existsSync(join(catalog, `${agentHash('agent-a')}.json`))).toBe(false)
     expect(readdirSync(catalog)).toEqual([])
   })

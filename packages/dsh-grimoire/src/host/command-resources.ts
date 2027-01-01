@@ -73,25 +73,37 @@ export class CommandResources {
     // A later command's observation cannot authorize this one while it waits for I/O.
     const cutoff = this.#sequence
     const { source, address, path, version, createParents } = await call.query(async () => {
-      const source = await call.catalog.source({ target: target!, signal: call.signal })
-      const address = resourceAddress(source, family, name)
-      const { path } = group
-        ? resolveResourceReference(source, `skills/${name}`)
-        : file === undefined
-          ? address
-          : resolveResourceReference(address, file)
-      const observed = this.#layers.get(address.target)?.entries.get(path)
-      const version =
+      const selectedSource = await call.catalog.source({ target: target!, signal: call.signal })
+      const definition = resourceAddress(selectedSource, family, name)
+      const selectedPath = (
+        group
+          ? resolveResourceReference(selectedSource, `skills/${name}`)
+          : file === undefined
+            ? definition
+            : resolveResourceReference(definition, file)
+      ).path
+      const observed = this.#layers.get(definition.target)?.entries.get(selectedPath)
+      const observedVersion =
         observed !== undefined && observed.sequence <= cutoff ? observed.version : null
-      const createParents =
+      const guardedCreate =
         verb === 'write' &&
-        version === null &&
-        (source.kind === 'node' || source.kind === 'workspace')
+        observedVersion === null &&
+        (selectedSource.kind === 'node' || selectedSource.kind === 'workspace')
       // The guarded create checks both ancestry and final-name absence at the node.
-      if (!createParents) {
-        await call.checkResourcePath(source, group ? address.path : path, call.signal)
+      if (!guardedCreate) {
+        await call.checkResourcePath(
+          selectedSource,
+          group ? definition.path : selectedPath,
+          call.signal,
+        )
       }
-      return { source, address, path, version, createParents }
+      return {
+        source: selectedSource,
+        address: definition,
+        path: selectedPath,
+        version: observedVersion,
+        createParents: guardedCreate,
+      }
     })
     const layer = address.target
     const versions = this.#versions(layer)
@@ -102,8 +114,8 @@ export class CommandResources {
     const proof: Files = {
       origin: resourceTargetOrigin(source),
       observations: {
-        get: (_scope, path) => versions.entries.get(path)?.version,
-        record: (_scope, path, version) => this.#record(versions, path, version),
+        get: (_scope, key) => versions.entries.get(key)?.version,
+        record: (_scope, key, observedVersion) => this.#record(versions, key, observedVersion),
         clear: () => {
           this.#layers.delete(layer)
         },
@@ -166,8 +178,8 @@ function removalEvidence(
   group: boolean,
   cutoff: number,
 ): NonNullable<Files['removal']> {
-  const proof = versions.get(observed)
-  if (proof === undefined || proof.sequence > cutoff) {
+  const observedProof = versions.get(observed)
+  if (observedProof === undefined || observedProof.sequence > cutoff) {
     throw new CoreError(
       'precondition_failed',
       `Read ${observed} in this shell call before deleting it`,
@@ -178,7 +190,7 @@ function removalEvidence(
   }
   if (!group) {
     return {
-      versionFor: (key) => (key === path ? proof.version : undefined),
+      versionFor: (key) => (key === path ? observedProof.version : undefined),
       descendants: () => undefined,
     }
   }
@@ -199,15 +211,18 @@ async function discover(call: ResourceCall, kind: ResourceFamily): Promise<Produ
     kind,
     signal: call.signal,
   })
-  const visible = entries.map(({ name, target, root, path, description, selection }) => ({
-    kind,
-    name,
-    target,
-    path,
-    description,
-    ...(root === undefined ? {} : { root }),
-    readable: selection !== undefined,
-  }))
+  const visible = []
+  for (const { name, target, root, path, description, selection } of entries) {
+    visible.push({
+      kind,
+      name,
+      target,
+      path,
+      description,
+      ...(root === undefined ? {} : { root }),
+      readable: selection !== undefined,
+    })
+  }
   const lines = visible.map(
     ({ name, target, path, description, readable }) =>
       `${name}  ${target}  ${path}${readable ? '' : ' (unreadable)'}  ${description}`,

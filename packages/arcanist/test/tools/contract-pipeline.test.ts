@@ -347,6 +347,7 @@ describe('failure projection', () => {
     async (adapter) => {
       for (const delivery of ['unsent', 'sent'] as const) {
         let attempts = 0
+        // oxlint-disable-next-line no-await-in-loop -- each delivery outcome observes its own attempt count
         const outcome = await executeContract(
           contract(adapter),
           async () => {
@@ -391,6 +392,7 @@ describe('failure projection', () => {
 
   it('separates a missing provider before call from a storage failure after the answer', async () => {
     for (const completed of [false, true]) {
+      // oxlint-disable-next-line no-await-in-loop -- each storage outcome is checked before the next
       const outcome = await executeContract(
         contract('mcp.tool_call'),
         async () => {

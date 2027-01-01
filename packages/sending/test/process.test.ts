@@ -34,9 +34,12 @@ function runWorker(
   return { child, receipt, exited }
 }
 
+function job(partition: string): SendingJob {
+  return { id: randomUUID(), partition, text: partition }
+}
+
 test('a killed owner cannot leak the lock or replay abandoned delivery attempts', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grimoire-sending-process-'))
-  const job = (partition: string): SendingJob => ({ id: randomUUID(), partition, text: partition })
   const pending = job('pending synthetic')
   const unknown = job('claimed synthetic')
   const unsent = job('not started synthetic')

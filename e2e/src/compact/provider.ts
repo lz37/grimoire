@@ -512,7 +512,7 @@ export function defaultHandler(model: string): ProviderHandler {
       }
     }
     const messages = itemsOfType(request.body, 'message')
-    const lastUser = [...messages].reverse().find((item) => item.role === 'user')
+    const lastUser = messages.findLast((item) => item.role === 'user')
     const text = lastUser === undefined ? 'empty' : itemText(lastUser)
     return {
       kind: 'items',
@@ -579,7 +579,8 @@ function endpointFromPath(pathname: string): Endpoint | undefined {
 }
 
 function cloneBody(value: JsonRecord): JsonRecord {
-  return JSON.parse(JSON.stringify(value)) as JsonRecord
+  const copy: unknown = JSON.parse(JSON.stringify(value))
+  return object(copy) ? copy : {}
 }
 
 function filterSseText(text: string, options: StrippingProxyOptions): string {
@@ -698,12 +699,13 @@ export async function startStrippingProxy(options: StrippingProxyOptions): Promi
     }
     for (const field of options.stripRequestFields ?? []) delete forwarded[field]
     if (options.stripContextManagement === true) {
-      if (Array.isArray(forwarded['context_management'])) {
-        forwarded['context_management'] = (forwarded['context_management'] as unknown[]).filter(
+      const context = forwarded['context_management']
+      if (Array.isArray(context)) {
+        const kept: unknown[] = context.filter(
           (entry) => !(object(entry) && entry['type'] === 'compaction'),
         )
-        if ((forwarded['context_management'] as unknown[]).length === 0)
-          delete forwarded['context_management']
+        forwarded['context_management'] = kept
+        if (kept.length === 0) delete forwarded['context_management']
       }
       delete forwarded['compact_threshold']
     }
@@ -735,10 +737,7 @@ export async function startStrippingProxy(options: StrippingProxyOptions): Promi
     }
 
     const forwardBody = JSON.stringify(forwarded)
-    const headers: Record<string, string | string[]> = { ...req.headers } as Record<
-      string,
-      string | string[]
-    >
+    const headers: Record<string, string | string[] | undefined> = { ...req.headers }
     delete headers['content-length']
     delete headers['transfer-encoding']
     delete headers['host']

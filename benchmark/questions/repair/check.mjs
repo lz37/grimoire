@@ -137,8 +137,6 @@ if (visible.error && (visible.error.code === 'ETIMEDOUT' || visible.error.code =
   fail('visible test suite timed out')
 if (visible.error) fail(`visible test runner failed: ${visible.error.message}`)
 if (visible.status !== 0)
-  fail(
-    `visible tests failed: ${String(visible.stderr).trim().slice(0, 500) || `exit ${visible.status}`}`,
-  )
+  fail(`visible tests failed: ${visible.stderr.trim().slice(0, 500) || `exit ${visible.status}`}`)
 
 process.stdout.write('REPAIR_OK\n')

@@ -56,10 +56,9 @@ it('creates one Bank for concurrent writes to a shared project, not for readers 
   const independent = remote.open(directory())
   await independent.execute(project, { action: 'retain', text: 'independent deployment fact' })
   expect(new Set(remote.retained.map(({ bankId }) => bankId)).size).toBe(4)
-  expect((await left.execute(project, recall)).items?.map(({ text }) => text).sort()).toEqual([
-    'left shared fact',
-    'right shared fact',
-  ])
+  const sharedTexts = (await left.execute(project, recall)).items?.map(({ text }) => text)
+  sharedTexts?.sort()
+  expect(sharedTexts).toEqual(['left shared fact', 'right shared fact'])
   right.close()
   left.close()
   const reopened = remote.open(path, { apiKey: 'rotated-fixture-key' })

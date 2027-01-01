@@ -57,7 +57,12 @@ export async function r1Results(test: Case) {
         assert(hint, 'result read hint missing or malformed')
         const [, pathValue, selectorText] = hint
         assert(resultId.test(pathValue), `invalid result path ${pathValue}`)
-        const selector = JSON.parse(selectorText.replaceAll('\\"', '"')) as string[]
+        const parsed: unknown = JSON.parse(selectorText.replaceAll('\\"', '"'))
+        assert(Array.isArray(parsed))
+        const selector = parsed.map((entry: unknown) => {
+          assert(typeof entry === 'string', 'stored result hint selector must be strings')
+          return entry
+        })
         assert.deepEqual(selector, ['-200'], 'stored result hint selector')
         ids.set(target, pathValue)
       },
@@ -184,7 +189,7 @@ export async function r1Results(test: Case) {
   for (const [index, { target, peer }] of targets.entries()) {
     const row = bulkRows[index]
     assert(resultId.test(ids.get(target) ?? ''), `${target}: missing logical result path`)
-    assert.equal((row.input as Record<string, unknown>).target, target)
+    assert.equal(inputOf(row).target, target)
     assertStarts(peer, 1)
     assert(peer.receipts.every((r) => r.valid && r.auth))
     const calls = peer.receipts.filter((r) => r.method === 'tools/call')

@@ -87,11 +87,12 @@ export const localSnapScenario: LocalScenario = {
       )
       const starts = compactionStarts(visionSdk, id)
       const ends = compactionEnds(visionSdk, id)
+      const compactionId = starts[0]?.data['compactionId']
       checks.push(
         check(
           starts.length === 1 &&
-            typeof starts[0]?.data['compactionId'] === 'string' &&
-            String(starts[0].data['compactionId']).startsWith('snap-v1:') &&
+            typeof compactionId === 'string' &&
+            compactionId.startsWith('snap-v1:') &&
             ends.length === 1 &&
             ends[0]?.data['error'] === undefined,
           'pressure on the vision route records one successful snap-v1 compaction',

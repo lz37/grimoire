@@ -26,7 +26,7 @@ export class RunOutput {
   }
 
   get received(): { readonly bytes: number; readonly prefix: string } | undefined {
-    if (this.#received !== 0) return { bytes: this.#received, prefix: this.#prefix }
+    return this.#received === 0 ? undefined : { bytes: this.#received, prefix: this.#prefix }
   }
 
   /** Large returns cross the process boundary in chunks; retain only a preview in JS. */
@@ -54,7 +54,7 @@ export class RunOutput {
     inlineBytes?: number,
   ): ProgramResultPublication | undefined {
     const source = this.#received === 0 ? text : this.#stream
-    if (this.#provider === undefined || source === undefined) return
+    if (this.#provider === undefined || source === undefined) return undefined
     try {
       const body = storeProgramOutput(
         this.#provider,
@@ -63,14 +63,15 @@ export class RunOutput {
         complete,
         inlineBytes,
       )
-      if (body === undefined) return
+      if (body === undefined) return undefined
       const path = this.#core.registerProgramResult(this.#call.agentId, body.id, body)
-      if (path !== undefined) return { path, body }
+      return path === undefined ? undefined : { path, body }
     } catch (error) {
       this.#call.log(`code_mode: unable to store output: ${describeError(error)}`)
     } finally {
       // storeProgramOutput owns the stream handle once called.
       this.#stream = undefined
     }
+    return undefined
   }
 }

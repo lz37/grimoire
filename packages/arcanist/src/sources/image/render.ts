@@ -1,5 +1,7 @@
 import { DETAIL_IMAGE_TOO_LARGE, IMAGE_CHUNK_BYTES, MAX_IMAGE_BYTES, SigilError } from 'sigil'
 
+import { isRecord } from '#arcanist/domain/json'
+
 import type { ImageMediaType } from 'sigil'
 
 import type { ImageTransform } from '#arcanist/ports/types'
@@ -73,14 +75,10 @@ export function imageResult(
   if (stream.failure !== undefined) {
     throw new SigilError('bad_frame', `node ${node} sent ${stream.failure}`)
   }
-  const record =
-    typeof raw === 'object' && raw !== null && !Array.isArray(raw)
-      ? (raw as Record<string, unknown>)
-      : undefined
-  if (record === undefined) {
+  if (!isRecord(raw)) {
     throw new SigilError('upstream_error', `node ${node} answered fs.image with a non-object`)
   }
-  const { path, media_type: mediaType, bytes, chunks } = record
+  const { path, media_type: mediaType, bytes, chunks, width, height, version } = raw
   if (typeof path !== 'string' || path.length === 0) {
     throw new SigilError('upstream_error', `node ${node} answered fs.image without a path`)
   }
@@ -115,7 +113,6 @@ export function imageResult(
   // never decoded the file. Either way the store measures the bytes it actually
   // saved, so these are optional metadata rather than the attachment's size:
   // only a present value has to be a plausible pixel count.
-  const { width, height } = record
   for (const [name, value] of [
     ['width', width],
     ['height', height],
@@ -136,7 +133,7 @@ export function imageResult(
   }
   // The source version authorizes a later write. A transformed image has new
   // attachment bytes but still observes the same source file, so keep the token.
-  if (typeof record.version !== 'string' || record.version.length === 0) {
+  if (typeof version !== 'string' || version.length === 0) {
     throw new SigilError('upstream_error', `node ${node} answered fs.image without a version`)
   }
   // A node announcing more than the protocol ceiling broke the wire contract,
@@ -189,5 +186,5 @@ export function imageResult(
   if (data === undefined) {
     throw new SigilError('bad_frame', `node ${node} sent an unusable image stream`)
   }
-  return { path, mediaType: wireType, data, version: record.version }
+  return { path, mediaType: wireType, data, version }
 }

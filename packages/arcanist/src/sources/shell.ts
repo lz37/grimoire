@@ -329,7 +329,7 @@ export function shellSource(
           completeStoredBody(value.facts) && execution.storageError === undefined,
         )
         return {
-          value: value as Json,
+          value,
           text: render(display, execution, input.fresh === true, reset),
           execution,
           ...(history === undefined ? {} : { history }),

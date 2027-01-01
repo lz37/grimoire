@@ -65,13 +65,28 @@ function eventsOf(exchanges: readonly Exchange[], options: EventOptions = {}): D
   return events
 }
 
+function completed(tool: string, input: Record<string, unknown>, result: string): Exchange {
+  return { tool, input, status: 'completed', result }
+}
+
+function interveningExchanges(file: string): Exchange[] {
+  const calls = successfulExchanges()
+  const edit = calls.findIndex((call) => call.tool === 'edit')
+  for (const [index, content] of [
+    [edit, 'alpha-x\n'],
+    [edit + 2, 'beta\n'],
+  ] as const) {
+    calls.splice(index, 0, {
+      tool: 'write',
+      input: { target: `node:${FULL_NODE}`, path: `${ROOT}/${file}`, content },
+      status: 'completed',
+      result: `wrote ${ROOT}/${file}`,
+    })
+  }
+  return calls
+}
+
 function successfulExchanges(): Exchange[] {
-  const completed = (tool: string, input: Record<string, unknown>, result: string): Exchange => ({
-    tool,
-    input,
-    status: 'completed',
-    result,
-  })
   return [
     completed(
       'node_ls',
@@ -438,26 +453,10 @@ void test('replays intervening cycle.txt mutations instead of applying the edit 
 })
 
 void test('a node overwrite invalidates the workspace cycle for the same file only', () => {
-  const intervening = (file: string) => {
-    const calls = successfulExchanges()
-    const edit = calls.findIndex((call) => call.tool === 'edit')
-    for (const [index, content] of [
-      [edit, 'alpha-x\n'],
-      [edit + 2, 'beta\n'],
-    ] as const) {
-      calls.splice(index, 0, {
-        tool: 'write',
-        input: { target: `node:${FULL_NODE}`, path: `${ROOT}/${file}`, content },
-        status: 'completed',
-        result: `wrote ${ROOT}/${file}`,
-      })
-    }
-    return calls
-  }
   for (const relative of ['cycle.txt', './cycle.txt', './/.//cycle.txt']) {
-    assertFails(intervening(relative), 'edited from alpha to beta')
+    assertFails(interveningExchanges(relative), 'edited from alpha to beta')
   }
-  assertPasses(eventsOf(intervening('elsewhere/cycle.txt')))
+  assertPasses(eventsOf(interveningExchanges('elsewhere/cycle.txt')))
 })
 
 void test('invalidates the cycle write on delete and replacement', () => {

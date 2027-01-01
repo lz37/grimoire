@@ -123,7 +123,7 @@ describe('host MCP plane', () => {
       content:
         'bad arguments\n{"type":"resource","resource":{"uri":"file:///test","text":"detail"}}',
     })
-    expect(upstream.content[1]?.resource?._meta.trace).toBe('private')
+    expect(upstream.content[1]?.resource?.['_meta']?.trace).toBe('private')
   })
 
   it('renders a host overflow as the node summary and a result continuation', async () => {

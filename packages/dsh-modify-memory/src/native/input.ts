@@ -21,6 +21,7 @@ type Part = Exclude<MessageItem['content'], string>[number]
 
 function executionPath(ctx: Context, hostPath: string): string | undefined {
   // Same read-only path projection as dsh's LlmRuntime, not host filesystem access.
+  // oxlint-disable-next-line no-unsafe-type-assertion -- Cordis does not type the optional fs service here; only use dsh's path projection method.
   const fs = ctx.get('fs') as
     | { processPathFromHostPath(path: string): string | undefined }
     | undefined
@@ -110,6 +111,7 @@ async function appendMessage(
         break
       }
       case 'image':
+        // oxlint-disable-next-line no-await-in-loop -- Finish each attachment read before advancing the ordered message content.
         content.push(await imagePart(ctx, block, signal, images))
         break
       case 'reasoning':
@@ -177,6 +179,7 @@ export async function buildInput(
     ) {
       for (const item of replay.items) input.push(item)
     } else {
+      // oxlint-disable-next-line no-await-in-loop -- Append this message's complete projection before emitting the next history item.
       await appendMessage(
         ctx,
         input,

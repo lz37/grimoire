@@ -4,9 +4,11 @@ import { describe, expect, it, vi } from 'vitest'
 import { Bindings, NodeChains, WorkspaceCatalog } from '#arcanist/runtime/bindings'
 import { MirroringRpc } from '#arcanist/runtime/rpc'
 
+import { rpcFixture } from '../support/rpc.js'
+
 import type { WorkspaceInfo } from 'sigil'
 
-import type { NodeRegistryPort, RpcPort } from '#arcanist/ports/types'
+import type { NodeRegistryPort } from '#arcanist/ports/types'
 import type { CallContext } from '#arcanist/tools/spec'
 
 function ws(name: string, path = `/srv/${name}`): { name: string; path: string } {
@@ -50,23 +52,10 @@ function openBinding(
   agentId = 'agent',
 ) {
   const requests: SentRequest[] = []
-  const inner: RpcPort = {
-    request: vi.fn(
-      async (
-        node: string,
-        method: string,
-        params: unknown,
-        options?: {
-          readonly agent?: string
-          readonly deadlineMs?: number
-          readonly signal?: AbortSignal
-        },
-      ) => {
-        requests.push({ node, method, params, options: options ?? {} })
-        return method === METHOD_WORKSPACE_OPEN ? await open(node) : await close(node)
-      },
-    ) as unknown as RpcPort['request'],
-  }
+  const inner = rpcFixture(async (node, method, params, options) => {
+    requests.push({ node, method, params, options: options ?? {} })
+    return method === METHOD_WORKSPACE_OPEN ? await open(node) : await close(node)
+  })
   const registry: NodeRegistryPort = {
     list: async () => [],
     info: async () => undefined,
@@ -157,12 +146,12 @@ describe('Bindings.locate', () => {
     const catalog = new WorkspaceCatalog()
     catalog.upsert('dev', 'node-d', ws('proj'))
 
-    const registry = {
+    const registry: NodeRegistryPort = {
       list: async () => [],
       info: async () => undefined,
       nodeId: () => undefined,
-    } as unknown as NodeRegistryPort
-    const rpc = { request: async () => ({}) } as unknown as RpcPort
+    }
+    const rpc = rpcFixture(() => ({}))
     const bindings = new Bindings(registry, catalog, rpc, new NodeChains())
 
     expect(bindings.locate('proj')).toEqual({
@@ -397,20 +386,21 @@ describe('workspace lease identity', () => {
   })
 
   it('keeps the workspace mirrored while the node refuses or times out', async () => {
-    const failures: Array<{ code: string; reason: string }> = [
+    const failures = [
       { code: 'precondition_failed', reason: 'ws_in_use' },
       { code: 'timeout', reason: 'ws_close_in_progress' },
       { code: 'upstream_error', reason: 'workspace_close_failed' },
-    ]
+    ] as const
     for (const failure of failures) {
       const catalog = new WorkspaceCatalog()
       catalog.replace('dev', 'id-dev', [ws('repo')])
       const refused = openBinding(catalog, new NodeChains(), workspaceInfo, () => {
-        throw new SigilError(failure.code as never, 'close did not settle', {
+        throw new SigilError(failure.code, 'close did not settle', {
           data: { reason: failure.reason },
         })
       })
 
+      // oxlint-disable-next-line no-await-in-loop -- each refusal outcome finishes before the next
       await expect(
         refused.bindings.unbind('dev', 'repo', { timeoutMs: 1000 }),
       ).rejects.toMatchObject({ code: failure.code, data: { reason: failure.reason } })

@@ -1,6 +1,6 @@
 import { connect, createServer } from 'node:net'
 
-import type { AddressInfo, Socket } from 'node:net'
+import type { Socket } from 'node:net'
 
 /** A loopback-only test relay that drops one PostgreSQL COMMIT acknowledgement after observing it. */
 export async function commitRelay(target: URL) {
@@ -51,7 +51,9 @@ export async function commitRelay(target: URL) {
   listener.once('error', listening.reject)
   listener.listen(0, '127.0.0.1', listening.resolve)
   await listening.promise
-  const address = listener.address() as AddressInfo
+  const address = listener.address()
+  if (address === null || typeof address === 'string')
+    throw new Error('Commit relay did not bind a TCP address')
   const proxied = new URL(target)
   proxied.hostname = '127.0.0.1'
   proxied.port = String(address.port)

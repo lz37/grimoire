@@ -15,6 +15,12 @@ const FIBER_ACTIVE = 2
 const FIBER_FAILED = 3
 const FIBER_DISPOSED = 4
 
+function scribeReady(ctx: Context): ScribeReady | undefined {
+  // oxlint-disable-next-line no-unsafe-assignment -- Scribe is optional; Cordis erases the type of services outside the declared context.
+  const ready: ScribeReady | undefined = ctx.get('scribeReady')
+  return ready
+}
+
 const scribeFailed = () => new Error('Cannot select memory delivery: Scribe failed to start.')
 
 /**
@@ -60,14 +66,17 @@ async function waitForScribe(ctx: Context, entry: Entry): Promise<void> {
       if (entry.disabled) return
       const fiber = entry.fiber
       if (fiber === undefined) throw scribeFailed()
-      if (ctx.get('scribeReady') !== undefined) return
-      if (fiber.state === FIBER_FAILED) {
+      if (scribeReady(ctx) !== undefined) return
+      const state: number = fiber.state
+      if (state === FIBER_FAILED) {
+        // oxlint-disable-next-line no-await-in-loop -- Observe the failed fiber's own rejection before falling back to the startup error.
         await fiber.await()
         throw scribeFailed()
       }
-      if (fiber.state === FIBER_DISPOSED || fiber.state === FIBER_ACTIVE) throw scribeFailed()
+      if (state === FIBER_DISPOSED || state === FIBER_ACTIVE) throw scribeFailed()
       const gate = Promise.withResolvers<void>()
       wake = gate.resolve
+      // oxlint-disable-next-line no-await-in-loop -- Each lifecycle notification can change the fiber and the readiness service.
       await gate.promise
     }
   } finally {
@@ -88,7 +97,7 @@ export function retainScribeLifecycle(ctx: Context, cleanup: () => Promise<void>
   const entry: Entry | undefined = ctx.fiber.entry?.parent.tree.store['dsh-scribe']
   if (entry === undefined || entry.disabled) return
   ctx.inject(['scribeReady'], (scope) => {
-    const ready: ScribeReady | undefined = scope.get('scribeReady')
+    const ready = scribeReady(scope)
     if (ready?.postgres === undefined) return
     scope.effect(() => cleanup)
   })
@@ -142,7 +151,7 @@ export function deferredDelivery(opening: Promise<Sending>): Sending {
 export async function openMemoryDelivery(ctx: Context, directory: string): Promise<Sending> {
   const entry: Entry | undefined = ctx.fiber.entry?.parent.tree.store['dsh-scribe']
   if (entry && !entry.disabled) await waitForScribe(ctx, entry)
-  const scribe: ScribeReady | undefined = ctx.get('scribeReady')
+  const scribe = scribeReady(ctx)
   const postgres = scribe?.postgres
   // Only durable profiles load the queue backends (PGlite and pg-boss).
   const { openSending } = await import('sending')

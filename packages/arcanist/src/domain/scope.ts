@@ -44,12 +44,11 @@ export interface ScopeInput {
 export function resolveScope(input: ScopeInput, bindings: Bindings): Scope {
   const { node, workspace } = input
 
-  if (node === undefined && workspace === undefined) {
-    throw new CoreError('node_required', 'pass a target or set a default target')
-  }
-
   if (node === undefined) {
-    const candidates = bindings.nodesFor(workspace as WorkspaceName)
+    if (workspace === undefined) {
+      throw new CoreError('node_required', 'pass a target or set a default target')
+    }
+    const candidates = bindings.nodesFor(workspace)
     if (candidates.length === 0) {
       throw new CoreError('ws_unknown', `workspace ${workspace} is not open on any node`)
     }
@@ -61,7 +60,7 @@ export function resolveScope(input: ScopeInput, bindings: Bindings): Scope {
     return {
       node: candidates[0],
       workspace,
-      root: bindings.root(candidates[0], workspace as WorkspaceName),
+      root: bindings.root(candidates[0], workspace),
     }
   }
 

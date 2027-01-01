@@ -2,7 +2,7 @@ import { normalizeApiKey, resolveCredentialRef } from '@deepseek-ai/dsh-credenti
 import { attributionHeaders, LlmError } from '@deepseek-ai/dsh-llm'
 
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/cordis-plugin-http'
+import type { Http } from '@deepseek-ai/cordis-plugin-http'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
 
 import type { Route } from '#modify-memory/native/config'
@@ -89,7 +89,7 @@ export async function post(
       : { 'chatgpt-account-id': auth.accountId, 'openai-beta': 'responses=experimental' }),
   }
   signal.throwIfAborted()
-  const http = ctx.get('http')
+  const http: Http | undefined = ctx.get('http')
   const response = await (http === undefined
     ? fetch(url, {
         method: 'POST',
@@ -129,18 +129,21 @@ async function* bodyText(response: Response, signal: AbortSignal): AsyncGenerato
   try {
     while (true) {
       signal.throwIfAborted()
-      const { value, done } = await reader.read()
+      // oxlint-disable-next-line no-await-in-loop -- Read one chunk at a time to preserve stream backpressure and abort handling.
+      const chunk = await reader.read()
       signal.throwIfAborted()
-      if (done) {
+      if (chunk.done) {
         ended = true
         const rest = decoder.decode()
         if (rest.length !== 0) yield rest
         return
       }
-      total += value.byteLength
+      // oxlint-disable-next-line no-unsafe-assignment -- Fetch bodies emit bytes; the Node Response declaration leaves the stream element type unbound.
+      const bytes: Uint8Array = chunk.value
+      total += bytes.byteLength
       if (total > MAX_RESPONSE_BYTES)
         throw invalidResponse('Native Responses body exceeded the byte limit.')
-      yield decoder.decode(value, { stream: true })
+      yield decoder.decode(bytes, { stream: true })
     }
   } finally {
     try {

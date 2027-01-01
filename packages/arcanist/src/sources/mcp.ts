@@ -14,6 +14,7 @@ import {
 } from 'sigil'
 
 import { CoreError } from '#arcanist/domain/errors'
+import { isRecord } from '#arcanist/domain/json'
 import { formatTarget } from '#arcanist/domain/target'
 import { withPendingConfig } from '#arcanist/render/config-changes'
 import { continuation, pageText, textProduced } from '#arcanist/render/text'
@@ -48,9 +49,7 @@ import type { Execution } from '#arcanist/tools/outcome'
 import type { Produced, ProgramData } from '#arcanist/tools/produced'
 
 function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+  return isRecord(value) ? value : undefined
 }
 
 /** The read hint and the honesty notes a stored answer carries. */
@@ -194,17 +193,21 @@ function singleStoredText(
   program: ProgramData | undefined,
   parts: readonly FactPart[],
 ): string | undefined {
-  if (program?.status !== 'complete' || parts.length !== 1) return
+  if (program?.status !== 'complete' || parts.length !== 1) return undefined
   const [fact] = parts
-  if (fact.kind !== 'text' || !fact.stored) return
+  if (fact.kind !== 'text' || !fact.stored) return undefined
   const content = recordOf(program.value)?.['content']
   const block = Array.isArray(content) && content.length === 1 ? recordOf(content[0]) : undefined
   return block?.['type'] === 'text' && typeof block['text'] === 'string' ? block['text'] : undefined
 }
 
+type McpCallBody =
+  | { readonly id?: undefined; readonly value: Json }
+  | { readonly id: string; readonly value: McpSummary }
+
 /** One bounded dynamic answer: the upstream value when it fit, the summary when it did not. */
 function bounded(
-  result: McpResult,
+  result: Omit<McpResult, 'program'>,
   program: ProgramData | undefined,
   place: ResultPlace,
   server: string,
@@ -230,11 +233,13 @@ function bounded(
     source_complete,
     ...(incomplete_reason === undefined ? {} : { incomplete_reason }),
   }
-  const failed = recordOf(result.value)?.isError === true
-  if (result.id === undefined) {
-    const rendered = renderContent(result.value)
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Both producers pair their stored id with McpSummary; otherwise value is the upstream JSON reply.
+  const { id, value } = result as McpCallBody
+  const failed = recordOf(value)?.isError === true
+  if (id === undefined) {
+    const rendered = renderContent(value)
     const text = boundedMcpText(rendered, [], failed)
-    const answer = callAnswer(result.value as Json, text, {
+    const answer = callAnswer(value, text, {
       target,
       server,
       tool,
@@ -243,13 +248,13 @@ function bounded(
     const history = receiptHistory(undefined, completeStoredBody(facts), failed)
     return history === undefined ? answer : { ...answer, history }
   }
-  const receipt = storedReceipt(register, place, result.id, {
+  const receipt = storedReceipt(register, place, id, {
     bytes: bytes_kept,
     lines: total_lines,
     closed: true,
     createdMs: result.facts.created_s === undefined ? undefined : result.facts.created_s * 1000,
   })
-  const summary = result.value as McpSummary
+  const summary = value
   const notes: string[] = []
   if (!summary.complete) {
     notes.push('the stored result does not hold the whole answer')
@@ -282,11 +287,19 @@ function bounded(
  * replaced by a pointer the caller can only open with `result`. That is a
  * wire-contract violation here, and refusing it is the only honest answer.
  */
-function assertStatic(result: McpResult): void {
-  if (result.id === undefined) return
-  throw new CoreError('bad_frame', 'a static MCP answer must not be stored as a result', {
-    reason: 'static_result',
-    id: result.id,
+function resourceAnswer(result: McpResult, target: string, server: string, uri: string): Produced {
+  if (result.id !== undefined) {
+    throw new CoreError('bad_frame', 'a static MCP answer must not be stored as a result', {
+      reason: 'static_result',
+      id: result.id,
+    })
+  }
+  const page = resourcePage(result.value)
+  const next = continuation(page, 'mcp_res', { target, server, uri })
+  return withProgram(result, (display) => {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Both resource producers lay out the page inside a JSON payload before returning this envelope.
+    const value = display as typeof display & { value: Json }
+    return textProduced(value, pageText(page, next))
   })
 }
 
@@ -452,6 +465,12 @@ function catalogFailure(error: unknown, target: string): never {
   throw new SigilError(error.code, message, { data: error.data, cause: error })
 }
 
+function resourcesAnswer(result: McpResourcesResult, target: string, server: string): Produced {
+  const next = continuation(result.page, 'mcp_res_ls', { target, server })
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The listing preserves the original JSON resource/template rows from either producer.
+  return textProduced(result as McpResourcesResult & Json, pageText(result.page, next))
+}
+
 /** MCP servers and tools over one node or workspace, plus the host plane when mounted. */
 export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterResult): McpSource {
   return {
@@ -476,18 +495,22 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterR
 
     async describe(scope, server, tool, selector) {
       const current = targetOfScope(scope)
-      const result = await rpc.request<McpDescribeResult>(current.node, METHOD_MCP_DESCRIBE, {
-        ...scopeParams(current),
-        server,
-        tool,
-        ...(selector === undefined ? {} : { selector }),
-      })
+      const result = await rpc.request<McpDescribeResult & { tool: Record<string, Json> }>(
+        current.node,
+        METHOD_MCP_DESCRIBE,
+        {
+          ...scopeParams(current),
+          server,
+          tool,
+          ...(selector === undefined ? {} : { selector }),
+        },
+      )
       const next = continuation(result.page, 'mcp_tool_describe', {
         target: targetOf(current),
         server,
         tool,
       })
-      return textProduced(result as unknown as Json, pageText(result.page, next))
+      return textProduced(result, pageText(result.page, next))
     },
 
     async resources(scope, server, selector) {
@@ -497,11 +520,7 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterR
         servers: [server],
         ...(selector === undefined ? {} : { selector }),
       })
-      const next = continuation(result.page, 'mcp_res_ls', {
-        target: targetOf(current),
-        server,
-      })
-      return textProduced(result as unknown as Json, pageText(result.page, next))
+      return resourcesAnswer(result, targetOf(current), server)
     },
 
     async call(scope, server, tool, args, maxBytes, options) {
@@ -530,27 +549,18 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterR
         uri,
         ...(selector === undefined ? {} : { selector }),
       })
-      assertStatic(result)
-      const page = resourcePage(result.value)
-      const next = continuation(page, 'mcp_res', {
-        target: targetOf(current),
-        server,
-        uri,
-      })
-      return withProgram(result, (display) =>
-        textProduced(display as unknown as Json, pageText(page, next)),
-      )
+      return resourceAnswer(result, targetOf(current), server, uri)
     },
 
     async control(scope, op, server) {
       const current = targetOfScope(scope)
       const method =
         op === 'start' ? METHOD_MCP_START : op === 'stop' ? METHOD_MCP_STOP : METHOD_MCP_RESTART
-      const result = await rpc.request<unknown>(current.node, method, {
+      const result = await rpc.request<McpLifecycleResult & Json>(current.node, method, {
         ...scopeParams(current),
         ...(server === undefined ? {} : { servers: [server] }),
       })
-      return textProduced(result as Json, `${op} ${server ?? 'all servers'}`)
+      return textProduced(result, `${op} ${server ?? 'all servers'}`)
     },
 
     async reload(scope, server, timeout) {
@@ -564,11 +574,16 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterR
         ...(server === undefined ? {} : { servers: [server] }),
         timeout_ms: timeout,
       }
-      let result: McpLifecycleResult
+      let result: McpLifecycleResult & Json
       try {
-        result = await rpc.request<McpLifecycleResult>(current.node, METHOD_MCP_RELOAD, params, {
-          deadlineMs: Math.min(timeout + MCP_RELOAD_DEADLINE_HEADROOM_MS, MAX_TIMER_MILLISECONDS),
-        })
+        result = await rpc.request<McpLifecycleResult & Json>(
+          current.node,
+          METHOD_MCP_RELOAD,
+          params,
+          {
+            deadlineMs: Math.min(timeout + MCP_RELOAD_DEADLINE_HEADROOM_MS, MAX_TIMER_MILLISECONDS),
+          },
+        )
       } catch (error) {
         // The node-resident wait expiry is the one failure whose target needs
         // this side's alias; everything else keeps its own class and body.
@@ -581,7 +596,7 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterR
               `${row.server}: ${row.status}${row.error === undefined ? '' : ` — ${row.error.message}`}`,
           )
           .join('\n') || '(no MCP servers)'
-      return textProduced(result as unknown as Json, text)
+      return textProduced(result, text)
     },
 
     async hostList(server, selector) {
@@ -599,25 +614,12 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterR
 
     async hostResources(server, selector) {
       const result = await hostOf(host).resources(server, selector)
-      const next = continuation(result.page, 'mcp_res_ls', {
-        target: formatTarget({ kind: 'global' }),
-        server,
-      })
-      return textProduced(result as unknown as Json, pageText(result.page, next))
+      return resourcesAnswer(result, formatTarget({ kind: 'global' }), server)
     },
 
     async hostResource(server, uri, selector, options) {
       const result = await hostOf(host).resource(server, uri, selector, options)
-      assertStatic(result)
-      const page = resourcePage(result.value)
-      const next = continuation(page, 'mcp_res', {
-        target: formatTarget({ kind: 'global' }),
-        server,
-        uri,
-      })
-      return withProgram(result, (display) =>
-        textProduced(display as unknown as Json, pageText(page, next)),
-      )
+      return resourceAnswer(result, formatTarget({ kind: 'global' }), server, uri)
     },
 
     async hostDescribe(server, tool, selector) {
@@ -627,7 +629,7 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterR
         server,
         tool,
       })
-      return textProduced(described as unknown as Json, pageText(described.page, next))
+      return textProduced(described, pageText(described.page, next))
     },
 
     async hostReload(server, timeout) {
@@ -639,7 +641,7 @@ export function mcpSource(rpc: RpcPort, host?: HostMcpPort, register?: RegisterR
               `${row.server}: ${row.action} ${row.status}${row.error === undefined ? '' : ` — ${row.error.message}`}`,
           )
           .join('\n') || '(no MCP servers)'
-      return textProduced({ servers: [...outcomes] } as unknown as Json, text)
+      return textProduced({ servers: [...outcomes] }, text)
     },
 
     async hostCall(server, tool, args, options) {

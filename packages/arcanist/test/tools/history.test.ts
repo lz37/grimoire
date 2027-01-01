@@ -168,19 +168,20 @@ describe('tool history projection', () => {
   })
 
   it('bounds metadata and drops unknown fields at both boundaries', async () => {
+    const historyWithUnknown: ToolHistory & { readonly path: string; readonly token: string } = {
+      receipt: 'x'.repeat(2_000),
+      resource: 'r'.repeat(200),
+      version: 'v'.repeat(200),
+      selector: 's'.repeat(400),
+      failed: true,
+      complete: true,
+      path: '/private/raw/path',
+      token: 'secret',
+    }
     const oversized = await run(
       withProduced({
         value: {},
-        history: {
-          receipt: 'x'.repeat(2_000),
-          resource: 'r'.repeat(200),
-          version: 'v'.repeat(200),
-          selector: 's'.repeat(400),
-          failed: true,
-          complete: true,
-          path: '/private/raw/path',
-          token: 'secret',
-        } as unknown as ToolHistory,
+        history: historyWithUnknown,
       }),
     )
     expect(oversized.history).toEqual({ failed: true, complete: false })

@@ -46,7 +46,7 @@ export function parseModeArgs(argv) {
   if (Object.hasOwn(MODES, first)) return { mode: first, args: argv.slice(1) }
   // A leading option without a mode selects the default web profile and reaches the app.
   if (first.startsWith('-')) return { mode: 'web', args: argv }
-  fail(`unknown mode: ${first} (expected web, headless, scribe or scribe-headless)`)
+  return fail(`unknown mode: ${first} (expected web, headless, scribe or scribe-headless)`)
 }
 
 export function rejectProfileOverrides(args) {

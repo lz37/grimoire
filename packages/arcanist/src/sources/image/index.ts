@@ -12,7 +12,7 @@ import {
 import { saveFailure } from '#arcanist/sources/image/store'
 import { ImageStream } from '#arcanist/sources/image/stream'
 
-import type { FsImageParams, RequestEvent } from 'sigil'
+import type { FsImageParams } from 'sigil'
 
 import type { ImageAttachment } from '#arcanist/domain/image'
 import type { Scope } from '#arcanist/domain/scope'
@@ -141,9 +141,7 @@ export function imagePort(deps: ImagePortDeps): ImagePort {
           ...(options.signal === undefined ? {} : { signal: options.signal }),
           ...(options.agent === undefined ? {} : { agent: options.agent }),
           ...(options.binding === undefined ? {} : { binding: options.binding }),
-          onEvent: (event) => {
-            stream.accept(event as RequestEvent)
-          },
+          onEvent: (event) => stream.accept(event),
         })
       } catch (error) {
         if (!isSigilError(error)) throw error

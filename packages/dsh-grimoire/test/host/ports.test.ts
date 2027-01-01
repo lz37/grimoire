@@ -1,3 +1,4 @@
+import { Context } from '@deepseek-ai/cordis'
 import { MemoryAgentAccessStore, ProgramSession, createArcanist, programValue } from 'arcanist'
 import { describe, expect, it } from 'vitest'
 
@@ -7,8 +8,6 @@ import { GLOBAL_FILES_DOMAIN, GLOBAL_FILES_TABLE } from '#dsh-grimoire/storage/g
 
 import { unusedWait } from './wait-fixture.js'
 
-import type { Context } from '@deepseek-ai/cordis'
-import type { AgentAccessStore } from 'arcanist'
 import type { SigilHub, WorkspaceReleaseResult } from 'sigil'
 
 import type { AgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
@@ -28,6 +27,7 @@ function hubOf(answer: () => Promise<WorkspaceReleaseResult>): {
 } {
   const routed: Routed[] = []
   const row = { node_id: 'id-alpha', name: 'alpha', status: 'online' as const }
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the hub double implements only the registry and request surface these tests read
   const hub = {
     registry: {
       list: () => [row],
@@ -43,9 +43,9 @@ function hubOf(answer: () => Promise<WorkspaceReleaseResult>): {
   return { hub, routed }
 }
 
-function portsOf(hub: SigilHub, releases: AgentWorkspaceReleaser, ctx: Context = {} as Context) {
+function portsOf(hub: SigilHub, releases: AgentWorkspaceReleaser, ctx: Context = new Context()) {
   return buildPorts(ctx, hub, {
-    access: {} as AgentAccessStore,
+    access: new MemoryAgentAccessStore(),
     formatOnWrite: false,
     releases,
     wait: unusedWait,
@@ -69,19 +69,16 @@ function contextWithGlobal(records: Map<string, unknown>): Context {
       return count
     },
   }
-  return {
-    get: (service: string) =>
-      service === 'storageDomain'
+  const ctx = new Context()
+  ctx.provide('storageDomain', {
+    get: (domain: string) =>
+      domain === GLOBAL_FILES_DOMAIN
         ? {
-            get: (domain: string) =>
-              domain === GLOBAL_FILES_DOMAIN
-                ? {
-                    table: (name: string) => (name === GLOBAL_FILES_TABLE ? table : undefined),
-                  }
-                : undefined,
+            table: (name: string) => (name === GLOBAL_FILES_TABLE ? table : undefined),
           }
         : undefined,
-  } as unknown as Context
+  })
+  return ctx
 }
 
 describe('global deletion', () => {
@@ -155,7 +152,8 @@ describe('global deletion', () => {
 
     await expect(run('fs.readFile', manifest)).resolves.toBe('report')
     await expect(run('fs.readFile', guide)).resolves.toBe('guide')
-    expect(await ports.global.write(added, 'new')).toMatchObject({ updatedAt: expect.any(Number) })
+    const addedWrite = await ports.global.write(added, 'new')
+    expect(addedWrite.updatedAt).toEqual(expect.any(Number))
     await expect(run('fs.rm', 'skills/report')).rejects.toMatchObject({
       code: 'precondition_failed',
       data: { reason: 'not_observed', path: added },

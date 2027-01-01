@@ -62,8 +62,14 @@ export class ShellCommands {
         if (!message) return
         const channel = this.#channels.get(message.data.channel)
         if (channel?.link !== link) return
-        if (message.kind === NOTIFY_COMMAND_CHANNEL_CLOSED) return channel.close(false)
-        if (!channel.currentOwner()) return channel.close()
+        if (message.kind === NOTIFY_COMMAND_CHANNEL_CLOSED) {
+          channel.close(false)
+          return
+        }
+        if (!channel.currentOwner()) {
+          channel.close()
+          return
+        }
         if (message.kind === NOTIFY_COMMAND_CANCELLED) {
           channel.active.get(message.data.id)?.abort()
           return
@@ -73,7 +79,10 @@ export class ShellCommands {
         const id = BigInt(message.data.id)
         if (id <= channel.lastRequest) return
         channel.lastRequest = id
-        if (channel.active.size >= MAX_COMMAND_CLIENTS) return channel.close()
+        if (channel.active.size >= MAX_COMMAND_CLIENTS) {
+          channel.close()
+          return
+        }
         const controller = new AbortController()
         channel.active.set(message.data.id, controller)
         void this.#reply(
@@ -215,7 +224,10 @@ export class ShellCommands {
       }
     }
     if (!signal.aborted && this.#channels.get(channel) === session) {
-      if (!session.currentOwner()) return session.close()
+      if (!session.currentOwner()) {
+        session.close()
+        return
+      }
       await link.request(
         METHOD_COMMAND_REPLY,
         { channel, id, ...result },

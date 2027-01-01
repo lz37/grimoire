@@ -65,16 +65,9 @@ function joinRoot(root: string, path: string): string {
 }
 
 export function agentResourcePath(source: ResourceSource, relativePath: string): string {
-  switch (source.kind) {
-    case 'global':
-      return relativePath
-    case 'workspace':
-      return `.agents/${relativePath}`
-    case 'node':
-      return joinRoot(source.root, relativePath)
-    case 'directory':
-      return joinRoot(source.root, `.agents/${relativePath}`)
-  }
+  if (source.kind === 'global') return relativePath
+  if (source.kind === 'workspace') return `.agents/${relativePath}`
+  return joinRoot(source.root, source.kind === 'node' ? relativePath : `.agents/${relativePath}`)
 }
 
 export function resourceAddress(

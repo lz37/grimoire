@@ -93,6 +93,7 @@ const lifecycleCase = async (test: Case): Promise<void> => {
   fs.chmodSync(direnv, 0o755)
 
   for (const port of [PROVIDER_PORT, SIGIL_PORT, LINK_PORT]) {
+    // oxlint-disable-next-line no-await-in-loop -- Check fixed loopback ports in declaration order.
     assert(!(await isListening(port)), `busy port ${port}`)
   }
 
@@ -130,10 +131,12 @@ const lifecycleCase = async (test: Case): Promise<void> => {
         .replaceAll('ROOT_DIR', root)
     if (Array.isArray(value)) return value.map(fill)
     if (value !== null && typeof value === 'object')
-      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, fill(item)]))
+      return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, fill(item)]))
     return value
   }
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- fill replaces path tokens while preserving the fixture step shape.
   const steps = fill(parentSteps) as typeof parentSteps
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- fill replaces path tokens while preserving the fixture step shape.
   const child = fill(childSteps) as typeof childSteps
   const gate = path.join(dir, 'go')
   const script = path.join(dir, 'steps.json')

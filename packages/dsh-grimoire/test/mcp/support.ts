@@ -60,7 +60,7 @@ function countingTransport(clientSide: Transport, closed: () => void): Transport
           await target.close()
         }
       }
-      const value = Reflect.get(target, property, receiver)
+      const value: unknown = Reflect.get(target, property, receiver)
       return typeof value === 'function' ? value.bind(target) : value
     },
   })

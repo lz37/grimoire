@@ -26,27 +26,60 @@ const fsControl = vi.hoisted(() => ({ failWrites: false, failOpens: false }))
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFs>()
-  const openSync = actual.openSync as unknown as (...args: unknown[]) => number
-  const writeSync = actual.writeSync as unknown as (...args: unknown[]) => number
-  return {
-    ...actual,
-    openSync: ((...args: unknown[]) => {
-      if (fsControl.failOpens) {
-        const error = new Error('simulated open refusal') as NodeJS.ErrnoException
-        error.code = 'EACCES'
-        throw error
-      }
-      return openSync(...args)
-    }) as unknown as typeof actual.openSync,
-    writeSync: ((...args: unknown[]) => {
-      if (fsControl.failWrites) {
-        const error = new Error('simulated disk full') as NodeJS.ErrnoException
-        error.code = 'ENOSPC'
-        throw error
-      }
-      return writeSync(...args)
-    }) as unknown as typeof actual.writeSync,
+  function openSync(
+    path: NodeFs.PathLike,
+    flags: NodeFs.OpenMode,
+    mode?: NodeFs.Mode | null,
+  ): number {
+    if (fsControl.failOpens) {
+      const error = new Error('simulated open refusal') as NodeJS.ErrnoException
+      error.code = 'EACCES'
+      throw error
+    }
+    return actual.openSync(path, flags, mode)
   }
+  function writeSync(
+    fd: number,
+    buffer: NodeJS.ArrayBufferView,
+    offset?: number | null,
+    length?: number | null,
+    position?: number | null,
+  ): number
+  function writeSync(
+    fd: number,
+    string: string,
+    position?: number | null,
+    encoding?: BufferEncoding | null,
+  ): number
+  function writeSync(
+    fd: number,
+    data: NodeJS.ArrayBufferView | string,
+    offsetOrPosition?: number | null,
+    lengthOrEncoding?: number | null | BufferEncoding,
+    position?: number | null,
+  ): number {
+    if (fsControl.failWrites) {
+      const error = new Error('simulated disk full') as NodeJS.ErrnoException
+      error.code = 'ENOSPC'
+      throw error
+    }
+    if (typeof data === 'string') {
+      return actual.writeSync(
+        fd,
+        data,
+        offsetOrPosition ?? null,
+        typeof lengthOrEncoding === 'string' ? lengthOrEncoding : null,
+      )
+    }
+    return actual.writeSync(
+      fd,
+      data,
+      offsetOrPosition ?? null,
+      typeof lengthOrEncoding === 'number' ? lengthOrEncoding : null,
+      position ?? null,
+    )
+  }
+  return { ...actual, openSync, writeSync }
 })
 
 const roots: string[] = []

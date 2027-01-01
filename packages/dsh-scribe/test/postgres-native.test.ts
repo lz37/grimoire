@@ -158,46 +158,66 @@ function boot(binary: string, home: string, args: string[], env: Record<string, 
   }
 }
 
-interface ExposedReceipt {
-  exposed: boolean
-  deployment: string
-  identity: string
-  cacheStats: string
-  capabilityKeys: string[]
-  capabilityJson: string
-  distinctPools: boolean
-  poolOptionKeys: string[]
-  poolOptionsJson: string
-  poolTimeout: { connect: number; query: number }
-  database: string
-  storeId: string
-  firstPid: number
-  secondPid: number
-  applicationName: string
-  advisoryLocks: number
-}
-
-function expectExposed(raw: string, deployment: TestDeployment, marker: string): ExposedReceipt {
-  const receipt: ExposedReceipt = JSON.parse(raw)
+function expectExposed(
+  raw: string,
+  deployment: TestDeployment,
+  marker: string,
+): { readonly identity: unknown } {
+  const receipt: unknown = JSON.parse(raw)
+  if (
+    typeof receipt !== 'object' ||
+    receipt === null ||
+    !('exposed' in receipt) ||
+    !('deployment' in receipt) ||
+    !('identity' in receipt) ||
+    !('cacheStats' in receipt) ||
+    !('capabilityKeys' in receipt) ||
+    !('capabilityJson' in receipt) ||
+    !('distinctPools' in receipt) ||
+    !('poolOptionKeys' in receipt) ||
+    !('poolOptionsJson' in receipt) ||
+    !('poolTimeout' in receipt) ||
+    !('database' in receipt) ||
+    !('storeId' in receipt) ||
+    !('firstPid' in receipt) ||
+    !('secondPid' in receipt) ||
+    !('applicationName' in receipt) ||
+    !('advisoryLocks' in receipt)
+  )
+    throw new Error('Malformed Scribe PostgreSQL probe receipt')
+  const capabilityKeys = receipt.capabilityKeys
+  if (
+    !Array.isArray(capabilityKeys) ||
+    !capabilityKeys.every((key: unknown): key is string => typeof key === 'string')
+  )
+    throw new Error('Exposure receipt has invalid capability keys')
+  const poolTimeout = receipt.poolTimeout
+  if (
+    typeof poolTimeout !== 'object' ||
+    poolTimeout === null ||
+    !('connect' in poolTimeout) ||
+    !('query' in poolTimeout)
+  )
+    throw new Error('Exposure receipt has no pool timeout')
   expect(receipt.exposed).toBe(true)
   expect(receipt.deployment).toBe(deployment.name)
   expect(receipt.identity).toMatch(identityPattern)
   expect(receipt.storeId).toBe(receipt.identity)
   expect(receipt.cacheStats).toBe('function')
-  expect(receipt.capabilityKeys.sort()).toEqual(['deployment', 'identity', 'openPool', 'signal'])
+  expect(capabilityKeys.toSorted()).toEqual(['deployment', 'identity', 'openPool', 'signal'])
   expect(receipt.distinctPools).toBe(true)
   expect(receipt.firstPid).not.toBe(receipt.secondPid)
   expect(receipt.applicationName).toBe('scribe-exposed-probe')
   expect(receipt.advisoryLocks).toBe(0)
   expect(receipt.poolOptionKeys).not.toContain('connectionString')
-  expect(receipt.poolTimeout.connect).toBeGreaterThan(0)
-  expect(receipt.poolTimeout.query).toBeGreaterThan(0)
+  expect(poolTimeout.connect).toBeGreaterThan(0)
+  expect(poolTimeout.query).toBeGreaterThan(0)
   expect(receipt.capabilityJson).not.toContain(marker)
   expect(receipt.poolOptionsJson).not.toContain(marker)
   expect(raw).not.toContain(marker)
   expect(raw).not.toContain('postgresql:')
   expect(receipt.database).toBe(decodeURIComponent(localUrl(postgresUrl).pathname.slice(1)))
-  return receipt
+  return { identity: receipt.identity }
 }
 
 test.runIf(dsh !== undefined && postgresUrl !== undefined && process.platform !== 'win32')(
@@ -227,10 +247,14 @@ test.runIf(dsh !== undefined && postgresUrl !== undefined && process.platform !=
       const writer = await until(() => writerPid(control, deployment.name), 'native Scribe writer')
       await control.query('SELECT pg_terminate_backend($1, 2000)', [writer])
       writeRequest(root, 'revoked')
-      const checked = JSON.parse(await app.receipt('checked')) as {
-        openError: { code?: string; message?: string } | null
-        poolError: { code?: string; message?: string } | null
-      }
+      const checked: unknown = JSON.parse(await app.receipt('checked'))
+      if (
+        typeof checked !== 'object' ||
+        checked === null ||
+        !('openError' in checked) ||
+        !('poolError' in checked)
+      )
+        throw new Error('Malformed Scribe revocation receipt')
       expect(checked.openError).toMatchObject({ code: 'SCRIBE_WRITER_LOST' })
       expect(checked.poolError).not.toBeNull()
       expect(JSON.stringify(checked)).not.toContain(marker)

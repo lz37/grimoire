@@ -270,12 +270,14 @@ export async function snap(
       const page = pages[index]
       if (!page) break
       signal.throwIfAborted()
+      // oxlint-disable-next-line no-await-in-loop -- Save the next page only after the previous one passed the projection and budget checks.
       const ref = await attachments.saveImage({
         data: page.bytes,
         mediaType: 'image/png',
         name: estimate.attachment.name,
       })
       const target = ctx.llm.imageRequestTarget(provider, model, ref)
+      // oxlint-disable-next-line no-await-in-loop -- Its projected dimensions and byte count determine whether page admission continues.
       const encoded = await attachments.readImageRequest(ref, target, signal)
       // Unifont is 16 px high; do not commit a page downscaled below 12 px.
       if (encoded.width / page.width < 0.75 || encoded.height / page.height < 0.75) break

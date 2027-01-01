@@ -53,6 +53,27 @@ type DestinationReply<A extends TransferDestinationAction> = Extract<
   { kind: (typeof destinationReplies)[A['op']][number] }
 >
 
+function isSourceReply<A extends TransferSourceAction>(
+  result: unknown,
+  action: A,
+): result is SourceReply<A> {
+  const expected: readonly TransferSourceResult['kind'][] = sourceReplies[action.op]
+  return isSourceResult(result) && expected.includes(result.kind)
+}
+
+function isDestinationReply<A extends TransferDestinationAction>(
+  result: unknown,
+  action: A,
+): result is DestinationReply<A> {
+  const expected: readonly TransferDestinationResult['kind'][] = destinationReplies[action.op]
+  return (
+    isDestinationResult(result) &&
+    expected.includes(result.kind) &&
+    (action.op !== 'entry' ||
+      result.kind === (action.entry.kind === 'file' ? 'ready' : 'directory'))
+  )
+}
+
 export async function transferSource<A extends TransferSourceAction>(
   link: TransferLink,
   transferId: string,
@@ -64,12 +85,10 @@ export async function transferSource<A extends TransferSourceAction>(
     { transfer_id: transferId, action },
     options,
   )
-  const expected: readonly string[] = sourceReplies[action.op]
-  if (!isSourceResult(result) || !expected.includes(result.kind)) {
+  if (!isSourceReply(result, action)) {
     throw malformed(METHOD_TRANSFER_SOURCE)
   }
-  // The checked kind belongs to this action's row in sourceReplies.
-  return result as SourceReply<A>
+  return result
 }
 
 export async function transferDestination<A extends TransferDestinationAction>(
@@ -83,16 +102,10 @@ export async function transferDestination<A extends TransferDestinationAction>(
     { transfer_id: transferId, action },
     options,
   )
-  const expected: readonly string[] = destinationReplies[action.op]
-  if (
-    !isDestinationResult(result) ||
-    !expected.includes(result.kind) ||
-    (action.op === 'entry' &&
-      result.kind !== (action.entry.kind === 'file' ? 'ready' : 'directory'))
-  ) {
+  if (!isDestinationReply(result, action)) {
     throw malformed(METHOD_TRANSFER_DESTINATION)
   }
-  return result as DestinationReply<A>
+  return result
 }
 
 export async function abortTransfer(

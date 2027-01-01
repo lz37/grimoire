@@ -9,7 +9,6 @@ import { SigilLink } from '#sigil/sigil/link'
 import { NodeRegistry } from '#sigil/sigil/registry'
 
 import type { KeyObject } from 'node:crypto'
-import type { AddressInfo } from 'node:net'
 
 import type { RawData } from 'ws'
 
@@ -143,7 +142,7 @@ export function connectFakeNode(options: FakeNodeOptions): FakeNode {
     pongs += 1
   })
   socket.on('message', (data) => {
-    // The peer parses the frames the contract defines, then narrows on `type`.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The fake node consumes frames emitted by the Sigil implementation under test, not a second production decoder.
     const frame = JSON.parse(readText(data)) as SigilToWeaved
     switch (frame.type) {
       case 'challenge': {
@@ -259,7 +258,8 @@ export async function startSigil(options: SigilHarnessOptions): Promise<SigilHar
   const listening = Promise.withResolvers<void>()
   server.listen(0, '127.0.0.1', listening.resolve)
   await listening.promise
-  const address = server.address() as AddressInfo
+  const address = server.address()
+  if (address === null || typeof address === 'string') throw new Error('expected a TCP address')
   return {
     url: `ws://127.0.0.1:${address.port}/sigil`,
     registry,
@@ -291,6 +291,7 @@ export async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promi
   const deadline = Date.now() + timeoutMs
   while (!predicate()) {
     if (Date.now() > deadline) throw new Error('condition not reached before the timeout')
+    // oxlint-disable-next-line no-await-in-loop -- Poll again only after the previous interval lets the real watchdog timers advance.
     await sleep(5)
   }
 }

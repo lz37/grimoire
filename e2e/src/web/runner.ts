@@ -106,6 +106,7 @@ async function ready<T>(
     group.check()
     const value = inspect()
     if (value !== undefined) return value
+    // oxlint-disable-next-line no-await-in-loop -- Poll the browser fixture before the next wait.
     await sleep(100)
   }
   throw new Error(`Timed out waiting for ${label}; see the private evidence directory`)
@@ -240,13 +241,16 @@ export async function runWeb(scratch: string, signal: AbortSignal) {
       first.check()
       const down = fs.existsSync(offline)
       if (down && second !== undefined) {
+        // oxlint-disable-next-line no-await-in-loop -- Stop the offline second node before polling again.
         await second.stop()
         second = undefined
       } else if (!down && second === undefined) {
+        // oxlint-disable-next-line no-await-in-loop -- Boot the second node before polling health again.
         await bootSecond()
       } else {
         second?.check()
       }
+      // oxlint-disable-next-line no-await-in-loop -- Poll the offline marker before the next interval.
       await sleep(150)
     }
   } finally {

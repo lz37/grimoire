@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from '../harness/arguments.ts'
+
 /** Quote one path or word as a single POSIX shell word. */
 export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`
@@ -153,7 +155,7 @@ export function stopScratchProcesses(root: string): number[] {
       process.kill(pid, 'SIGKILL')
       owned.push(pid)
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+      if (!object(error) || error['code'] !== 'ESRCH') throw error
     }
   }
   return owned

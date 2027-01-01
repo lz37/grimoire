@@ -1,3 +1,4 @@
+import { Context } from '@deepseek-ai/cordis'
 import { METHOD_FS_STAT, METHOD_SEARCH_GLOB, METHOD_WORKSPACE_STATUS, SigilError } from 'sigil'
 import { describe, expect, it } from 'vitest'
 
@@ -5,19 +6,14 @@ import { LspConfigAdvice } from '#dsh-grimoire/lsp-hints/lsp-hints'
 import { LSP_HINT_LABEL } from '#dsh-grimoire/lsp-hints/render'
 
 import type { Logger } from '@deepseek-ai/cordis'
-import type { AdviceInput, Advisory } from 'arcanist'
+import type { AdviceInput, Advisory, Json } from 'arcanist'
 
 import type { RemoteLink } from '#dsh-grimoire/tools/link'
 
 const ROOT = '/home/zero/proj'
 const OTHER_ROOT = '/home/zero/other'
 
-const log = {
-  debug: () => undefined,
-  info: () => undefined,
-  warn: () => undefined,
-  error: () => undefined,
-} as unknown as Logger
+const log = new Context().logger('lsp-config-test')
 
 /** One held `search.glob`, released by the test. */
 interface HeldGlob {
@@ -50,21 +46,26 @@ class ScriptedLink implements RemoteLink {
 
   request<Result = unknown>(method: string, params: unknown, _options: unknown): Promise<Result> {
     this.calls.push(method)
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the link caller chooses Result for the answer to each scripted method
+    return this.#respond(method, params) as Promise<Result>
+  }
+
+  #respond(method: string, params: unknown): Promise<unknown> {
     if (method === METHOD_SEARCH_GLOB) {
       const held = Promise.withResolvers<unknown>()
       this.globs.push({ resolve: held.resolve })
-      return held.promise as Promise<Result>
+      return held.promise
     }
     if (method === METHOD_WORKSPACE_STATUS) {
       const name = fieldOf(params, 'name')
       const path = this.#roots[name] ?? ROOT
-      return Promise.resolve({ name, path, status: 'stopped', lsp: [], mcp: [] } as Result)
+      return Promise.resolve({ name, path, status: 'stopped', lsp: [], mcp: [] })
     }
     const config = this.config
     const path = fieldOf(params, 'path')
     if (config !== undefined && path.endsWith('/.lsp.json')) {
       return Promise.resolve(
-        (method === METHOD_FS_STAT ? statOf(path, config) : readOf(path, config)) as Result,
+        method === METHOD_FS_STAT ? statOf(path, config) : readOf(path, config),
       )
     }
     return Promise.reject(
@@ -77,7 +78,7 @@ class ScriptedLink implements RemoteLink {
 function fieldOf(params: unknown, key: string): string {
   if (typeof params !== 'object' || params === null) return ''
   if (!(key in params)) return ''
-  const value = (params as Record<string, unknown>)[key]
+  const value: unknown = Reflect.get(params, key)
   return typeof value === 'string' ? value : ''
 }
 
@@ -169,22 +170,44 @@ function writeInput(
   }
 }
 
-/** The structured half of one advisory, as these tests read it. */
-interface LspFields {
-  readonly node: string
-  readonly workspace: string
-  readonly path: string
-  readonly mode: string
-  readonly missing: readonly string[]
-  readonly example: readonly {
-    readonly groups: readonly string[]
-    readonly servers: readonly string[]
-    readonly text: string
-  }[]
+function isStringList(value: Json): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string')
 }
 
-function fieldsOf(advisory: Advisory): LspFields {
-  return advisory.fields() as unknown as LspFields
+function isExample(block: Json): block is { groups: string[]; servers: string[]; text: string } {
+  return (
+    block !== null &&
+    typeof block === 'object' &&
+    !Array.isArray(block) &&
+    isStringList(block.groups) &&
+    isStringList(block.servers) &&
+    typeof block.text === 'string'
+  )
+}
+
+/** Read the structured fields these tests inspect without changing the projected data. */
+function fieldsOf(advisory: Advisory) {
+  const fields = advisory.fields()
+  if (fields === null || typeof fields !== 'object' || Array.isArray(fields)) {
+    throw new Error('expected an advisory fields object')
+  }
+  const { example, missing, mode } = fields
+  if (!Array.isArray(example) || !example.every(isExample) || !isStringList(missing)) {
+    throw new Error('expected advisory examples and missing-server lists')
+  }
+  return { example, missing, mode }
+}
+
+async function expectQuiet(
+  advice: LspConfigAdvice,
+  link: ScriptedLink,
+  input: AdviceInput,
+  reply: unknown,
+): Promise<void> {
+  const pending = advice.collect(input)
+  await flush()
+  link.globs.at(-1)?.resolve(reply)
+  expect(await pending).toEqual([])
 }
 
 /** Every fenced `json` block in one message, in order. */
@@ -277,10 +300,8 @@ describe('LSP advice delivery', () => {
       { input: openInput('agent-2'), root: ROOT },
     ]
     for (const repeat of repeats) {
-      const repeated = advice.collect(repeat.input)
-      await flush()
-      link.globs.at(-1)?.resolve(glob(['Cargo.toml'], repeat.root))
-      expect(await repeated).toEqual([])
+      // oxlint-disable-next-line no-await-in-loop -- resolve the last held glob for this scope before probing another
+      await expectQuiet(advice, link, repeat.input, glob(['Cargo.toml'], repeat.root))
     }
   })
 
@@ -457,10 +478,13 @@ describe('LSP advice delivery', () => {
     expect(fieldsOf(advisory).example[0]?.groups.toSorted()).toEqual(['gopls', 'rust-analyzer'])
 
     for (const fileName of ['main.rs', 'main.go']) {
-      const mutated = advice.collect(writeInput('agent-1', fileName))
-      await flush()
-      link.globs.at(-1)?.resolve(glob(['Cargo.toml', 'go.mod']))
-      expect(await mutated).toEqual([])
+      // oxlint-disable-next-line no-await-in-loop -- the held glob at the tail must belong to this mutation
+      await expectQuiet(
+        advice,
+        link,
+        writeInput('agent-1', fileName),
+        glob(['Cargo.toml', 'go.mod']),
+      )
     }
   })
 

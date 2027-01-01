@@ -67,6 +67,12 @@ function recording() {
   return { ctx: context({ lsp: { list, query } }), list, query }
 }
 
+function contractNamed(name: string) {
+  const entry = CONTRACTS.find((candidate) => candidate.name === name)
+  if (entry === undefined) throw new Error(`missing ${name} contract`)
+  return entry
+}
+
 describe('lsp operations', () => {
   it('lists through the resolved workspace target with the required deadline', async () => {
     const { ctx, list } = recording()
@@ -458,20 +464,15 @@ describe('lsp operations', () => {
 
   it('applies each LSP contract default only when timeout is omitted', async () => {
     const { ctx, query } = recording()
-    const contract = (name: string) => {
-      const entry = CONTRACTS.find((candidate) => candidate.name === name)
-      if (entry === undefined) throw new Error(`missing ${name} contract`)
-      return entry
-    }
     const list = vi.fn(async () => produced)
     const listCtx = context({ lsp: { list, query } })
 
-    const listed = validateArguments(contract('lsp_ls').parameters, {})
+    const listed = validateArguments(contractNamed('lsp_ls').parameters, {})
     expect(listed.timeout_ms).toBe(30000)
     await lspList(listed, listCtx)
     expect(list).toHaveBeenCalledWith(scope, undefined, 30_000)
 
-    const diagnostics = validateArguments(contract('lsp_diagnostics').parameters, {
+    const diagnostics = validateArguments(contractNamed('lsp_diagnostics').parameters, {
       path: 'src/a.ts',
     })
     expect(diagnostics.timeout_ms).toBe(60000)
@@ -481,7 +482,7 @@ describe('lsp operations', () => {
       deadlineMs: 60_000,
     })
 
-    const explicit = validateArguments(contract('lsp_stat').parameters, { timeout_ms: 12000 })
+    const explicit = validateArguments(contractNamed('lsp_stat').parameters, { timeout_ms: 12000 })
     expect(explicit.timeout_ms).toBe(12000)
   })
 

@@ -6,14 +6,14 @@ import { dailyTotals } from '../src/report.js'
 
 const sample = JSON.parse(fs.readFileSync(new URL('../data/sample.json', import.meta.url), 'utf8'))
 
-test('sample report counts each order on its UTC day', () => {
+await test('sample report counts each order on its UTC day', () => {
   assert.deepEqual(dailyTotals(sample), [
     { date: '2026-03-01', count: 1, totalCents: 1250 },
     { date: '2026-03-02', count: 2, totalCents: 2050 },
   ])
 })
 
-test('same-day orders are summed', () => {
+await test('same-day orders are summed', () => {
   assert.deepEqual(
     dailyTotals([
       { id: 'a', placedAt: '2026-03-05T10:00:00.000Z', amountCents: 100 },
@@ -23,6 +23,6 @@ test('same-day orders are summed', () => {
   )
 })
 
-test('empty input returns no rows', () => {
+await test('empty input returns no rows', () => {
   assert.deepEqual(dailyTotals([]), [])
 })

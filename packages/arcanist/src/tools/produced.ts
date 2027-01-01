@@ -1,5 +1,7 @@
 import { MAX_PROGRAM_BYTES } from 'sigil'
 
+import type { ProgramData as WireProgramData } from 'sigil'
+
 import type { Json } from '#arcanist/domain/errors'
 import type { Advisory } from '#arcanist/tools/advisory'
 import type { ContentPart, Execution, ToolHistory } from '#arcanist/tools/outcome'
@@ -26,12 +28,14 @@ export function programOf(value: Json, maxBytes: number | undefined): ProgramDat
 
 /** Only call on a typed protocol envelope, never on the tool's business value. */
 export function withProgram<T extends object>(
-  result: T,
-  produce: (display: T, program: ProgramData | undefined) => Produced,
+  result: T & { readonly program?: WireProgramData },
+  produce: (display: Omit<T, 'program'>, program: ProgramData | undefined) => Produced,
 ): Produced {
   if (!Object.hasOwn(result, 'program')) return produce(result, undefined)
-  const { program, ...display } = result as T & { readonly program?: ProgramData }
-  const output = produce(display as T, program)
+  const { program: wire, ...display } = result
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The envelope carries decoded JSON; the generated DTO erases only its payload type.
+  const program = wire as ProgramData | undefined
+  const output = produce(display, program)
   return program === undefined ? output : { ...output, program }
 }
 

@@ -671,6 +671,16 @@ await test('operation identity uses the committed default target at call time ac
   assert.equal(failures(cleared).recovered, false)
 })
 
+const legacyNext = (selector: string[]) =>
+  `\nnext: result_read { target: "ws:lab", id: "old-id", selector: ${JSON.stringify(selector)} }`
+const legacyRead = (callId: string, selector: string[] | undefined, result: string) =>
+  row(
+    callId,
+    'result_read',
+    { target: 'ws:lab', id: 'old-id', ...(selector === undefined ? {} : { selector }) },
+    result,
+  )
+
 await test('result page classification handles revisits, default selectors, actual hints and legacy reporting', () => {
   const id = 'c'.repeat(32)
   const next = (selector: string[]) =>
@@ -714,15 +724,6 @@ await test('result page classification handles revisits, default selectors, actu
   assert.equal(jump.calls.reads.resultFirst, 2)
   assert.equal(jump.calls.reads.resultContinuation, 1)
   assert.equal(jump.calls.reads.resultRepeat, 0)
-  const legacyNext = (selector: string[]) =>
-    `\nnext: result_read { target: "ws:lab", id: "old-id", selector: ${JSON.stringify(selector)} }`
-  const legacyRead = (callId: string, selector: string[] | undefined, result: string) =>
-    row(
-      callId,
-      'result_read',
-      { target: 'ws:lab', id: 'old-id', ...(selector === undefined ? {} : { selector }) },
-      result,
-    )
   const legacy = measureTurn({
     rows: [
       legacyRead('l1', undefined, `1:a${legacyNext(['folded:2001-4000'])}`),

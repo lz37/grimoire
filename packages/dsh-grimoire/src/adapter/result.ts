@@ -72,7 +72,9 @@ export function renderOutcome(value: CanonicalOutcome): ContentBlock[] {
   const blocks: ContentBlock[] = []
   for (const part of value.content) {
     if (part.type === 'attachment') {
-      blocks.push({ type: 'image', attachment: part.attachment } as unknown as ImageBlock)
+      // oxlint-disable-next-line no-unsafe-type-assertion -- The store minted the same attachment reference with dsh's branded identity.
+      const attachment = part.attachment as ImageBlock['attachment']
+      blocks.push({ type: 'image', attachment })
       continue
     }
     const previous = blocks.at(-1)

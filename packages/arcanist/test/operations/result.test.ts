@@ -149,7 +149,7 @@ describe('read on the result target', () => {
   it('rejects every malformed path before asking a provider, with correction and no echo', async () => {
     const { ctx, list, read } = context()
     const secret = 'super-secret-value'
-    const invalidPaths: readonly unknown[] = [
+    const invalidPaths: readonly (string | null | undefined)[] = [
       undefined,
       null,
       '',
@@ -179,7 +179,8 @@ describe('read on the result target', () => {
 
     for (const path of invalidPaths) {
       const args: Record<string, Json> =
-        path === undefined ? { target: 'result' } : { target: 'result', path: path as Json }
+        path === undefined ? { target: 'result' } : { target: 'result', path }
+      // oxlint-disable-next-line no-await-in-loop -- each malformed path is rejected in turn through the shared spies
       const error = await failureOf(() => readStored(args, ctx))
       expect(error.code, String(path)).toBe('bad_frame')
       expect(error.data, String(path)).toMatchObject({
@@ -244,6 +245,7 @@ describe('read on the result target', () => {
     const imageSelectors = [['img'], ['img:rect=0,0,1,1'], ['img:scale=2']]
 
     for (const selector of imageSelectors) {
+      // oxlint-disable-next-line no-await-in-loop -- each image selector is rejected before the next
       await expect(
         readStored({ target: 'result', path: '.', selector }, ctx),
       ).rejects.toMatchObject({
@@ -255,6 +257,7 @@ describe('read on the result target', () => {
           action: 'result.list',
         },
       })
+      // oxlint-disable-next-line no-await-in-loop -- each image selector is rejected before the next
       await expect(
         readStored({ target: 'result', path: storedPath, selector }, ctx),
       ).rejects.toMatchObject({

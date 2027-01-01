@@ -16,6 +16,7 @@ export async function waitLog(
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (fs.existsSync(file) && fs.readFileSync(file, 'utf8').includes(needle)) return
+    // oxlint-disable-next-line no-await-in-loop -- Poll the log file before the next backoff.
     await sleep(100)
   }
   throw new Error(`${label} never logged ${JSON.stringify(needle)}`)

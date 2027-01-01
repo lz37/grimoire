@@ -144,7 +144,10 @@ export function createScopedResourceOperations(
   }
 
   function checkBinding(source: ResourceSource, signal?: AbortSignal): void {
-    if (source.kind === 'global') return ensureAllowed(source, signal)
+    if (source.kind === 'global') {
+      ensureAllowed(source, signal)
+      return
+    }
     if (source.kind === 'workspace') {
       ensureAllowed(source, signal)
       const where = locator.locate(source.workspace)
@@ -167,14 +170,14 @@ export function createScopedResourceOperations(
     destination: Destination,
     method: string,
     params: unknown,
-    check: () => void,
+    beforeSend: () => void,
     signal?: AbortSignal,
   ): Promise<Result> {
-    check()
+    beforeSend()
     const result = await rpc.request<Result>(destination.node, method, params, {
       agent: agentId,
       signal,
-      beforeSend: check,
+      beforeSend,
       binding: {
         node_id: destination.nodeId,
         ...(destination.workspace === undefined ? {} : { workspace: destination.workspace }),
@@ -183,7 +186,7 @@ export function createScopedResourceOperations(
           : { registration: destination.registration }),
       },
     })
-    check()
+    beforeSend()
     return result
   }
 
@@ -351,6 +354,7 @@ export function createScopedResourceOperations(
       const path = parent === '.' ? segment : `${parent.replace(/\/+$/u, '')}/${segment}`
       let selector: readonly string[] = ['raw']
       for (;;) {
+        // oxlint-disable-next-line no-await-in-loop -- The next selector and path decision come from this page.
         const listing = await fsRequest<FsListResult>(
           source,
           METHOD_FS_LIST,
@@ -505,7 +509,7 @@ export function createScopedResourceOperations(
           throw staleResource('file version changed')
         }
         let end = 0
-        for (let line = 0; maxLines !== undefined && line < maxLines; line++) {
+        for (let line = 0; line < (maxLines ?? 0); line++) {
           end = body.indexOf('\n', end) + 1
           if (end === 0) break
         }

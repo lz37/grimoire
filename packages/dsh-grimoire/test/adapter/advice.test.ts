@@ -1,3 +1,4 @@
+import { hasPlainPrototype } from '@deepseek-ai/dsh-util-values'
 import {
   ADVICE_DEADLINE_MS,
   CONTRACTS,
@@ -11,8 +12,9 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
 
-import type { Logger } from '@deepseek-ai/cordis'
-import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { makeContext } from '../../../arcanist/test/support/context.js'
+import { toolExecution } from '../support/plugin.js'
+
 import type {
   AdviceInput,
   AdviceProvider,
@@ -31,10 +33,19 @@ import type { RemoteLink } from '#dsh-grimoire/tools/link'
 const ROOT = '/home/zero/proj'
 const RESULT_PATH = `${ROOT}/main.rs`
 
-const exec = {
-  signal: new AbortController().signal,
-  agent: { id: 'agent-1' },
-} as unknown as ToolRunContext
+const exec = toolExecution({ id: 'agent-1' })
+
+function recordOf(value: unknown): Record<string, unknown> {
+  if (!hasPlainPrototype(value) || Array.isArray(value)) {
+    throw new Error('expected an adapter result object')
+  }
+  return value
+}
+
+function partsOf(value: unknown): readonly unknown[] {
+  if (!Array.isArray(value)) throw new Error('expected adapter result parts')
+  return value
+}
 
 const data: LspConfigData = {
   node: 'alpha',
@@ -89,15 +100,12 @@ function spec(name: string): ToolSpec {
  */
 function writeContext(produced: Produced, advice?: AdviceSeam): ToolContext {
   const answer = async (): Promise<Produced> => produced
+  const context = makeContext({ agentId: 'agent-1', access: undefined, advice })
   return {
-    agentId: 'agent-1',
-    signal: new AbortController().signal,
-    log: () => {},
-    bindings: {
-      nodesFor: () => ['alpha'],
-      root: () => ROOT,
-    },
+    ...context,
+    bindings: { ...context.bindings, nodesFor: () => ['alpha'], root: () => ROOT },
     fs: {
+      ...context.fs,
       read: answer,
       write: answer,
       edit: answer,
@@ -105,8 +113,7 @@ function writeContext(produced: Produced, advice?: AdviceSeam): ToolContext {
       glob: answer,
       grep: answer,
     },
-    ...(advice === undefined ? {} : { advice }),
-  } as unknown as ToolContext
+  }
 }
 
 /** The offer the core records for this mutation. */
@@ -125,12 +132,7 @@ function mutationOffer(): AdviceSeam['offers'][number] {
 }
 
 /** The logger every advice provider in this file is built with. */
-const log = {
-  debug: () => undefined,
-  info: () => undefined,
-  warn: () => undefined,
-  error: () => undefined,
-} as unknown as Logger
+const log = { debug: () => undefined, warn: () => undefined }
 
 /** A link that refuses every request, which is how a gone node answers. */
 const goneLink: RemoteLink = {
@@ -165,11 +167,7 @@ describe('advice at the result exit', () => {
       writeContext({ value, text: `wrote ${RESULT_PATH}` }, { provider, offers: [mutationOffer()] })
 
     const tool = toDshTool(spec('write'), contextFor, () => {})
-    const outcome = (await tool.execute(writeArgs, exec)) as {
-      value: unknown
-      content: unknown
-      advisories: unknown
-    }
+    const outcome = recordOf(await tool.execute(writeArgs, exec))
 
     expect(outcome.value).toEqual(value)
     // The sentence and the structured half come from the same advisory: the model
@@ -198,11 +196,12 @@ describe('advice at the result exit', () => {
       },
     ])
     // The provider is asked with the call's own facts and a budget.
+    const signal: unknown = expect.any(AbortSignal)
     expect(seen).toEqual([
       {
         ...mutationOffer(),
         agentId: 'agent-1',
-        signal: expect.any(AbortSignal),
+        signal,
         deadlineMs: ADVICE_DEADLINE_MS,
       },
     ])
@@ -221,11 +220,9 @@ describe('advice at the result exit', () => {
       writeContext({ value: { path: RESULT_PATH } }, { provider, offers: [mutationOffer()] })
 
     const tool = toDshTool(spec('write'), contextFor, () => {})
-    const outcome = (await tool.execute(writeArgs, exec)) as {
-      advisories: readonly { readonly kind: string }[]
-    }
+    const outcome = recordOf(await tool.execute(writeArgs, exec))
 
-    expect(outcome.advisories.map((advisory) => advisory.kind)).toEqual([
+    expect(partsOf(outcome.advisories).map((advisory) => recordOf(advisory).kind)).toEqual([
       'lsp-diagnostics',
       'lsp-config',
     ])
@@ -245,11 +242,7 @@ describe('advice at the result exit', () => {
       )
 
     const tool = toDshTool(spec('write'), contextFor, (message) => logged.push(message))
-    const outcome = (await tool.execute(writeArgs, exec)) as {
-      value: unknown
-      advisories: unknown
-      isError: boolean
-    }
+    const outcome = recordOf(await tool.execute(writeArgs, exec))
 
     expect(outcome.value).toEqual({ path: RESULT_PATH })
     expect(outcome.advisories).toEqual([])
@@ -269,10 +262,7 @@ describe('advice at the result exit', () => {
 
       const pending = tool.execute(writeArgs, exec)
       await vi.advanceTimersByTimeAsync(ADVICE_DEADLINE_MS)
-      const outcome = (await pending) as {
-        value: unknown
-        advisories: unknown
-      }
+      const outcome = recordOf(await pending)
 
       expect(outcome.value).toEqual({ path: RESULT_PATH })
       expect(outcome.advisories).toEqual([])
@@ -296,9 +286,7 @@ describe('advice at the result exit', () => {
       )
 
     const tool = toDshTool(spec('read'), contextFor, () => {})
-    const outcome = (await tool.execute({ path: '.' }, exec)) as {
-      advisories: unknown
-    }
+    const outcome = recordOf(await tool.execute({ path: '.' }, exec))
 
     expect(calls).toHaveLength(0)
     expect(outcome.advisories).toEqual([])
@@ -308,11 +296,7 @@ describe('advice at the result exit', () => {
     const contextFor: ContextFor = () => writeContext({ value: { path: RESULT_PATH } })
 
     const tool = toDshTool(spec('write'), contextFor, () => {})
-    const outcome = (await tool.execute(writeArgs, exec)) as {
-      value: unknown
-      content: unknown
-      advisories: unknown
-    }
+    const outcome = recordOf(await tool.execute(writeArgs, exec))
 
     expect(outcome.value).toEqual({ path: RESULT_PATH })
     expect(outcome.content).toEqual([])
@@ -349,19 +333,15 @@ describe('advice at the result exit', () => {
       )
 
     const tool = toDshTool(spec('write'), contextFor, () => {})
-    const outcome = (await tool.execute(writeArgs, exec)) as {
-      value: unknown
-      content: readonly { readonly type: string; readonly text?: string }[]
-      advisories: readonly { readonly kind: string }[]
-    }
+    const outcome = recordOf(await tool.execute(writeArgs, exec))
 
     expect(outcome.value).toEqual({ path: RESULT_PATH })
-    expect(outcome.advisories.map((advisory) => advisory.kind)).toEqual([
+    expect(partsOf(outcome.advisories).map((advisory) => recordOf(advisory).kind)).toEqual([
       'lsp-diagnostics',
       'lsp-config',
     ])
     // The sentence order follows the same decision as the structured order.
-    expect(outcome.content.map((part) => part.text)).toEqual([
+    expect(partsOf(outcome.content).map((part) => recordOf(part).text)).toEqual([
       'wrote it',
       expect.stringContaining('LSP DIAGNOSTICS'),
       '\n\nLSP CONFIG EXAMPLE',
@@ -379,7 +359,7 @@ describe('advice at the result exit', () => {
               ? params.server
               : undefined
           if (server !== 'ts') return Promise.withResolvers<never>().promise
-          return {
+          const reply = {
             workspace: 'proj',
             path: RESULT_PATH,
             version: 7,
@@ -395,7 +375,9 @@ describe('advice at the result exit', () => {
                 ],
               },
             ],
-          } as Result
+          }
+          // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the link caller supplies Result for the scripted diagnostics reply
+          return reply as Result
         },
       }
       const provider = new LspDiagnosticsAdvice({ link: () => link, log })
@@ -414,17 +396,14 @@ describe('advice at the result exit', () => {
       await vi.advanceTimersByTimeAsync(0)
       await vi.advanceTimersByTimeAsync(ADVICE_DEADLINE_MS)
 
-      const outcome = (await pending) as {
-        value: unknown
-        advisories: readonly { readonly kind: string; readonly fields: unknown }[]
-        isError: boolean
-      }
+      const outcome = recordOf(await pending)
 
       expect(outcome.value).toEqual(value)
       expect(outcome.isError).toBe(false)
       expect(outcome.advisories).toHaveLength(1)
-      expect(outcome.advisories[0]?.kind).toBe('lsp-diagnostics')
-      expect(outcome.advisories[0]?.fields).toMatchObject({
+      const advisory = recordOf(partsOf(outcome.advisories)[0])
+      expect(advisory.kind).toBe('lsp-diagnostics')
+      expect(advisory.fields).toMatchObject({
         path: RESULT_PATH,
         version: 7,
         server: 'ts',
@@ -441,12 +420,7 @@ describe('advice at the result exit', () => {
       writeContext({ value, text: `wrote ${RESULT_PATH}` }, { provider, offers: [mutationOffer()] })
 
     const tool = toDshTool(spec('write'), contextFor, () => {})
-    const outcome = (await tool.execute(writeArgs, exec)) as {
-      value: unknown
-      content: unknown
-      advisories: unknown
-      isError: boolean
-    }
+    const outcome = recordOf(await tool.execute(writeArgs, exec))
 
     expect(outcome.value).toEqual(value)
     expect(outcome.content).toEqual([{ type: 'text', text: `wrote ${RESULT_PATH}` }])
@@ -483,10 +457,7 @@ describe('advice at the result exit', () => {
       )
 
     const tool = toDshTool(spec('delete'), contextFor, () => {})
-    const outcome = (await tool.execute({ path: 'main.rs' }, exec)) as {
-      advisories: unknown
-      isError: boolean
-    }
+    const outcome = recordOf(await tool.execute({ path: 'main.rs' }, exec))
 
     // A removed document has no version to diagnose, so no advisory family is
     // declared for `delete` and the provider is never consulted.

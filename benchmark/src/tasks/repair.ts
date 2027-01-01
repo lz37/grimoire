@@ -88,7 +88,9 @@ function snapshot(work: string, target: string): string[] | undefined {
     return true
   }
   if (!copy(work) || Object.keys(frozen).some((name) => missing.has(name))) return undefined
-  return changed.concat([...missing]).sort()
+  changed.push(...missing)
+  changed.sort()
+  return changed
 }
 
 export interface RepairVerdict {

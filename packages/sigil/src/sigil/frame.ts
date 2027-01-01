@@ -31,6 +31,10 @@ export type CommandNotice =
   | { readonly kind: typeof NOTIFY_COMMAND_CHANNEL_CLOSED; readonly data: CommandChannelClosed }
   | { readonly kind: typeof NOTIFY_COMMAND_CANCELLED; readonly data: CommandCancelled }
 
+// Expose only protocol field names until the decoder has checked their values.
+type WireKeys<T> = T extends unknown ? keyof T : never
+type WireFields<T> = { readonly [K in WireKeys<T>]?: unknown }
+
 /** Check an unsolicited command notice at the authenticated wire boundary. */
 export function decodeCommandNotice(notice: NodeNotice): CommandNotice | undefined {
   const { kind, data } = notice
@@ -42,7 +46,7 @@ export function decodeCommandNotice(notice: NodeNotice): CommandNotice | undefin
     return undefined
   }
   if (data === null || typeof data !== 'object' || Array.isArray(data)) return undefined
-  const { channel, id, command, args, stdin } = data as Record<string, unknown>
+  const { channel, id, command, args, stdin }: WireFields<CommandRequest> = data
   if (!isIdentifier(channel)) return undefined
   if (kind === NOTIFY_COMMAND_CHANNEL_CLOSED) return { kind, data: { channel } }
   if (!isIdentifier(id)) return undefined
@@ -75,7 +79,7 @@ function isIdentifier(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 256
 }
 
-function decodeHello(record: Record<string, unknown>): FrameDecode {
+function decodeHello(record: WireFields<Hello>): FrameDecode {
   const { protocol_version, node_id, name, pubkey, os, arch, shells, capabilities } = record
   const agentsRoot = record.agents_root
   const workdir = record.default_workdir
@@ -171,7 +175,7 @@ function decodeHello(record: Record<string, unknown>): FrameDecode {
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
       return bad('hello.result_retention must be an object when present')
     }
-    const { idle_ttl_ms, max_lifetime_ms, store_id } = raw as Record<string, unknown>
+    const { idle_ttl_ms, max_lifetime_ms, store_id }: WireFields<ResultRetention> = raw
     if (
       store_id !== undefined &&
       (typeof store_id !== 'string' || !/^[0-9a-f]{32}$/u.test(store_id))
@@ -207,8 +211,7 @@ function decodeHello(record: Record<string, unknown>): FrameDecode {
       pubkey,
       os,
       arch,
-      // Shell entries are the node's own metadata for later slices; this slice
-      // stores and returns them verbatim, so they cross the boundary unread.
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The frame checks that shells is a map but forwards the node's entries unchanged.
       shells: shells as Hello['shells'],
       capabilities: capabilities,
       description,
@@ -221,7 +224,7 @@ function decodeHello(record: Record<string, unknown>): FrameDecode {
   }
 }
 
-function decodeResponse(record: Record<string, unknown>): FrameDecode {
+function decodeResponse(record: WireFields<Extract<NodeFrame, { type: 'response' }>>): FrameDecode {
   const { id, ok } = record
   if (!isIdentifier(id)) {
     return bad('response.id must be a non-empty string of at most 256 characters')
@@ -247,7 +250,7 @@ function decodeResponse(record: Record<string, unknown>): FrameDecode {
   if (typeof error !== 'object' || error === null || Array.isArray(error)) {
     return bad('response.error must be an object')
   }
-  const body = error as Record<string, unknown>
+  const body: WireFields<ProtocolError> = error
   if (!isIdentifier(body.code)) {
     return bad('response.error.code must be a non-empty string')
   }
@@ -255,8 +258,7 @@ function decodeResponse(record: Record<string, unknown>): FrameDecode {
     return bad('response.error.message must be a string')
   }
   const wire: ProtocolError = {
-    // An unrecognised code is passed through untouched: sigil never branches on
-    // it, it only reports it, so a newer node stays diagnosable.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Unknown codes from newer nodes are reported verbatim rather than rejected at the frame gate.
     code: body.code as ProtocolError['code'],
     message: body.message,
     ...(body.data === undefined ? {} : { data: body.data }),
@@ -264,7 +266,7 @@ function decodeResponse(record: Record<string, unknown>): FrameDecode {
   return { ok: true, frame: { type: 'response', id, ok: false, error: wire } }
 }
 
-function decodeEvent(record: Record<string, unknown>): FrameDecode {
+function decodeEvent(record: WireFields<RequestEvent>): FrameDecode {
   const { id, stream, seq, data, lost } = record
   if (!isIdentifier(id)) {
     return bad('event.id must be a non-empty string of at most 256 characters')
@@ -294,7 +296,7 @@ function decodeEvent(record: Record<string, unknown>): FrameDecode {
  * carries its own payload, so the gate checks the two halves and leaves the
  * payload to the kind's consumer.
  */
-function decodeNotify(record: Record<string, unknown>): FrameDecode {
+function decodeNotify(record: WireFields<NodeNotice>): FrameDecode {
   const { kind } = record
   if (!isIdentifier(kind)) {
     return bad('notify.kind must be a non-empty string of at most 256 characters')
@@ -320,7 +322,7 @@ export function decodeNodeFrame(raw: unknown): FrameDecode {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return bad('frame must be a JSON object')
   }
-  const record = raw as Record<string, unknown>
+  const record: WireFields<NodeFrame> = raw
   switch (record.type) {
     case 'hello':
       return decodeHello(record)

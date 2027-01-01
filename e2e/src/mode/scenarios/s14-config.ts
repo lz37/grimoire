@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from '../../harness/arguments.ts'
 import { readNdjson } from '../../harness/events.ts'
 import { configOf } from '../../harness/profile.ts'
 import { waitLog } from '../../harness/wait.ts'
@@ -15,6 +16,23 @@ const node = `node:${NODES.a.alias}`
 const target = 'ws:proj'
 const requests = (dir: string) => path.join(dir, `${id}-requests.ndjson`)
 
+function parseRequestBody(
+  file: string,
+): readonly { readonly role: unknown; readonly content: unknown }[] {
+  const value: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
+  if (!object(value)) return []
+  const messages = value['messages']
+  if (!Array.isArray(messages)) return []
+  return messages.filter(object).map((message) => ({
+    role: message['role'],
+    content: message['content'],
+  }))
+}
+
+function addedOnce(body: string, name: string): boolean {
+  return body.split(`added: ${name}`).length === 2
+}
+
 // Only user messages count. A status read, an assistant tool call or a fixture
 // mentioned in a tool result must not masquerade as a delivered notice.
 function inbox(dir: string, delegated: boolean): string {
@@ -22,12 +40,8 @@ function inbox(dir: string, delegated: boolean): string {
     (row) => row.delegated === delegated,
   )
   if (!last) throw new Error(`missing ${delegated ? 'child' : 'parent'} request`)
-  const body = JSON.parse(
-    fs.readFileSync(path.join(dir, `${id}-request-${String(last.index)}.json`), 'utf8'),
-  ) as {
-    messages: { role: string; content: unknown }[]
-  }
-  return body.messages
+  const messages = parseRequestBody(path.join(dir, `${id}-request-${String(last.index)}.json`))
+  return messages
     .filter(({ role }) => role === 'user')
     .map(({ content }) => (typeof content === 'string' ? content : JSON.stringify(content)))
     .join('\n')
@@ -79,10 +93,11 @@ export const s14Config: Scenario = {
       JSON.stringify({ mcpServers: { private_ws: { command } } }),
     )
     const catalog = path.join(ROOT_A, '.mcp.json')
-    const current = JSON.parse(fs.readFileSync(catalog, 'utf8')) as {
-      mcpServers: Record<string, unknown>
-    }
-    current.mcpServers.shared_service = { command }
+    const current: unknown = JSON.parse(fs.readFileSync(catalog, 'utf8'))
+    if (!object(current)) throw new Error(`invalid workspace MCP catalog: ${catalog}`)
+    const servers = current['mcpServers']
+    if (!object(servers)) throw new Error(`missing mcpServers in workspace catalog: ${catalog}`)
+    servers['shared_service'] = { command }
     replace(catalog, JSON.stringify(current))
     fs.unlinkSync(path.join(ROOT_A, '.lsp.json'))
     return { original }
@@ -91,17 +106,16 @@ export const s14Config: Scenario = {
     if (typeof during?.original === 'string') fs.writeFileSync(configOf(NODES.a), during.original)
     const parent = inbox(logDir, false)
     const child = inbox(logDir, true)
-    const once = (body: string, name: string) => body.split(`added: ${name}`).length === 2
     const result = (tool: string) => rows.find((row) => row.tool === tool)?.result ?? ''
     return [
       [
-        once(parent, 'private_node') &&
-          once(parent, 'private_ws') &&
-          once(parent, 'shared_service'),
+        addedOnce(parent, 'private_node') &&
+          addedOnce(parent, 'private_ws') &&
+          addedOnce(parent, 'shared_service'),
         'root receives each change once, including the other workspace and node',
       ],
       [
-        once(child, 'shared_service') &&
+        addedOnce(child, 'shared_service') &&
           child.includes('[config changed] target=ws:proj') &&
           child.includes('lsp removed: e2e'),
         'workspace child discovers MCP and LSP changes without a prompt or status call',

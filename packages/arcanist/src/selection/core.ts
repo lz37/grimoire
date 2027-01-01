@@ -1,4 +1,5 @@
 import { CoreError } from '#arcanist/domain/errors'
+import { isJson, isRecord } from '#arcanist/domain/json'
 import { READ_CAPABILITIES } from '#arcanist/selection/capabilities'
 /**
  * The shared Rust core, reached through its generated WASM binding.
@@ -10,7 +11,7 @@ import vfsCore from '#wasm'
 
 import type { FsListEntry, JobInfo, ReadPage, ResultInfo, ResultListResult } from 'sigil'
 
-import type { FailureCode, Json } from '#arcanist/domain/errors'
+import type { FailureCode } from '#arcanist/domain/errors'
 import type { ImageTransform, NodeInfo, WorkspaceSummary } from '#arcanist/ports/types'
 import type { ControllerJob } from '#arcanist/runtime/unseen-servant'
 import type { ReadCapability } from '#arcanist/selection/capabilities'
@@ -50,13 +51,6 @@ export interface ImageSelection {
   readonly transform?: ImageTransform
 }
 
-/** The failure object the core answers instead of a page. */
-interface FailurePayload {
-  readonly code?: unknown
-  readonly message?: unknown
-  readonly data?: unknown
-}
-
 /**
  * Entry points taken from the generated CommonJS default export.
  *
@@ -87,37 +81,28 @@ function coreFailure(action: string, thrown: unknown): CoreError {
   if (typeof payload !== 'string') {
     return new CoreError('bad_frame', `selector core failed for ${action}`)
   }
-  let parsed: FailurePayload | undefined
+  let parsed: unknown
   try {
-    parsed = JSON.parse(payload) as FailurePayload
+    parsed = JSON.parse(payload)
   } catch {
-    parsed = undefined
-  }
-  if (parsed === undefined || typeof parsed.message !== 'string') {
     return new CoreError('bad_frame', payload)
   }
-  const code: FailureCode =
-    typeof parsed.code === 'string' ? (parsed.code as FailureCode) : 'bad_frame'
-  const data = parsed.data === undefined ? undefined : (parsed.data as Json)
-  return data === undefined
-    ? new CoreError(code, parsed.message)
-    : new CoreError(code, parsed.message, data)
-}
-
-function invoke<T>(capability: ReadCapability, call: () => string): T {
-  try {
-    return JSON.parse(call()) as T
-  } catch (error) {
-    throw coreFailure(capability.action, error)
+  if (!isRecord(parsed) || typeof parsed.message !== 'string') {
+    return new CoreError('bad_frame', payload)
   }
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Rust serializes its typed protocol code; forward it without duplicating that registry.
+  const code = typeof parsed.code === 'string' ? (parsed.code as FailureCode) : 'bad_frame'
+  return new CoreError(code, parsed.message, isJson(parsed.data) ? parsed.data : undefined)
 }
 
-/** Run one image call and project its failure, which names the fixed action. */
-function invokeImage<T>(call: () => string): T {
+// oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- Each adapter names its own DTO; the generated WASM ABI exposes only a JSON string.
+function invoke<T>(action: string, call: () => string): T {
   try {
-    return JSON.parse(call()) as T
+    const parsed: unknown = JSON.parse(call())
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The paired Rust export serializes the DTO declared by this adapter.
+    return parsed as T
   } catch (error) {
-    throw coreFailure('read.img', error)
+    throw coreFailure(action, error)
   }
 }
 
@@ -133,7 +118,7 @@ function invokeImage<T>(call: () => string): T {
  *   `img_conflict`, and `invalid_selector` for a malformed image token.
  */
 export function parseImageSelector(tokens: readonly string[] | undefined): ImageSelection {
-  return invokeImage(() => parseImageSelectorCore(JSON.stringify({ tokens })))
+  return invoke('read.img', () => parseImageSelectorCore(JSON.stringify({ tokens })))
 }
 
 /**
@@ -146,7 +131,7 @@ export function parseImageSelector(tokens: readonly string[] | undefined): Image
  *   selector that names only text ranges.
  */
 export function imageTransform(tokens: readonly string[] | undefined): ImageTransform | undefined {
-  const transform = invokeImage<ImageTransform | null>(() =>
+  const transform = invoke<ImageTransform | null>('read.img', () =>
     imageTransformCore(JSON.stringify({ tokens })),
   )
   return transform ?? undefined
@@ -157,7 +142,7 @@ export function validateSelector(
   tokens: readonly string[] | undefined,
   capability: ReadCapability,
 ): void {
-  invoke(capability, () => validateSelectorCore(JSON.stringify({ tokens, capability })))
+  invoke(capability.action, () => validateSelectorCore(JSON.stringify({ tokens, capability })))
 }
 
 /** Read one page of logical lines from text the host already holds. */
@@ -166,7 +151,9 @@ export function selectLines(
   tokens: readonly string[] | undefined,
   capability: ReadCapability,
 ): LineSelection {
-  return invoke(capability, () => readLinesCore(JSON.stringify({ text, tokens, capability })))
+  return invoke(capability.action, () =>
+    readLinesCore(JSON.stringify({ text, tokens, capability })),
+  )
 }
 
 /** Render merged job facts and read a page in the document's line coordinates. */
@@ -176,7 +163,7 @@ export function readJobPage(
   tokens: readonly string[] | undefined,
 ): JobSelection {
   const capability = READ_CAPABILITIES['job.list']
-  return invoke(capability, () =>
+  return invoke(capability.action, () =>
     readJobPageCore(JSON.stringify({ rows, failures, tokens, capability })),
   )
 }
@@ -195,7 +182,7 @@ export function readResultPage(
   tokens: readonly string[] | undefined,
 ): ResultListResult {
   const capability = READ_CAPABILITIES['result.list']
-  return invoke(capability, () =>
+  return invoke(capability.action, () =>
     readResultsCore(JSON.stringify({ results, tokens: tokens ?? [] })),
   )
 }
@@ -282,7 +269,7 @@ export function readGlobalEntries(
   tokens: readonly string[] | undefined,
 ): CatalogPage {
   const capability = READ_CAPABILITIES['global.list']
-  return invoke(capability, () =>
+  return invoke(capability.action, () =>
     vfsCore.read_global_entries(JSON.stringify({ entries, tokens: tokens ?? [] })),
   )
 }
@@ -300,7 +287,7 @@ export function readNodeCatalog(
   tokens: readonly string[] | undefined,
 ): CatalogPage {
   const capability = READ_CAPABILITIES['node.list']
-  return invoke(capability, () =>
+  return invoke(capability.action, () =>
     vfsCore.read_node_catalog(JSON.stringify({ nodes, tokens: tokens ?? [] })),
   )
 }
@@ -316,7 +303,7 @@ export function readNodeCatalog(
  */
 export function readNodeDetail(node: NodeInfo, tokens: readonly string[] | undefined): ReadPage {
   const capability = READ_CAPABILITIES['node.info']
-  return invoke(capability, () =>
+  return invoke(capability.action, () =>
     vfsCore.read_node_detail(JSON.stringify({ node, tokens: tokens ?? [] })),
   )
 }
@@ -334,7 +321,7 @@ export function readWorkspaceCatalog(
   tokens: readonly string[] | undefined,
 ): CatalogPage {
   const capability = READ_CAPABILITIES['workspace.list']
-  return invoke(capability, () =>
+  return invoke(capability.action, () =>
     vfsCore.read_workspace_catalog(JSON.stringify({ workspaces, tokens: tokens ?? [] })),
   )
 }
@@ -418,7 +405,7 @@ export function readMcpCatalog(
 ): McpCatalogPage {
   const capability = READ_CAPABILITIES['mcp.list']
   const result = invoke<CorePage & { readonly rows: readonly (readonly number[])[] }>(
-    capability,
+    capability.action,
     () => readMcpCatalogCore(JSON.stringify({ servers, tokens: tokens ?? [], capability })),
   )
   return { page: wirePage(result, result.firstLine), rows: result.rows }
@@ -435,7 +422,7 @@ export function readMcpResources(
       readonly resources: readonly (readonly number[])[]
       readonly templates: readonly (readonly number[])[]
     }
-  >(capability, () =>
+  >(capability.action, () =>
     readMcpResourcesCore(JSON.stringify({ servers, tokens: tokens ?? [], capability })),
   )
   return {
@@ -456,7 +443,7 @@ export function readMcpResource(
       readonly kept: readonly number[]
       readonly bytesSeen: number
     }
-  >(capability, () =>
+  >(capability.action, () =>
     readMcpResourceCore(JSON.stringify({ parts, tokens: tokens ?? [], capability })),
   )
   return {

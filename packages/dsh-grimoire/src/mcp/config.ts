@@ -115,7 +115,8 @@ function definitionOf(name: string, body: unknown): McpServerDefinition {
     )
   }
   if (!record(headers)) invalid(name, 'headers', 'must be a string mapping')
-  const normalized: Record<string, string> = Object.create(null)
+  const normalized: Record<string, string> = {}
+  Object.setPrototypeOf(normalized, null)
   for (const [key, value] of Object.entries(headers)) {
     const lower = key.toLowerCase()
     if (
@@ -141,13 +142,13 @@ function definitionOf(name: string, body: unknown): McpServerDefinition {
 export function normalizeMcpConfig(config: unknown): readonly McpServerDefinition[] {
   if (config === undefined || config === null) return []
   if (!record(config)) invalid(undefined, 'mcp', 'must be a mapping')
-  return Object.keys(config)
-    .sort()
-    .map((name) => {
-      if (!isNodeName(name) || name === '.' || name === '..')
-        invalid(undefined, 'name', 'is not a valid server name')
-      return definitionOf(name, config[name])
-    })
+  const names = Object.keys(config)
+  names.sort()
+  return names.map((name) => {
+    if (!isNodeName(name) || name === '.' || name === '..')
+      invalid(undefined, 'name', 'is not a valid server name')
+    return definitionOf(name, config[name])
+  })
 }
 
 export function resolveMcpLaunch(
@@ -155,7 +156,8 @@ export function resolveMcpLaunch(
   environment: Readonly<Record<string, string | undefined>>,
 ): McpLaunch {
   const { name, type, url } = definition
-  const headers: Record<string, string> = Object.create(null)
+  const headers: Record<string, string> = {}
+  Object.setPrototypeOf(headers, null)
   for (const [key, template] of Object.entries(definition.headers)) {
     const value = template.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, variable: string) => {
       const resolved = Object.hasOwn(environment, variable) ? environment[variable] : undefined

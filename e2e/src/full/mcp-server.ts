@@ -81,6 +81,7 @@ process.stdin.on('data', (chunk) => {
     buffer = buffer.slice(newline + 1)
     if (line.length === 0) continue
     try {
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Trusted local JSON-RPC frame; the handler narrows every field it reads.
       handle(JSON.parse(line) as Message)
     } catch (error) {
       fs.writeSync(2, `${String(error)}\n`)

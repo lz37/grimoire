@@ -92,17 +92,22 @@ export function visibleInputText(request: CapturedRequest): string {
   return JSON.stringify(
     inputItems(request.body)
       .filter((item) => item.type !== 'compaction')
-      .map((item) => ({
-        ...item,
-        ...(item.type === 'reasoning' ? { encrypted_content: undefined } : {}),
-      })),
+      .map((item) => {
+        const visible: JsonRecord = Object.assign({}, item)
+        if (item.type === 'reasoning') visible['encrypted_content'] = undefined
+        return visible
+      }),
   )
 }
 
 export function containsMarker(body: JsonRecord, marker: string): boolean {
   const visible = inputItems(body)
     .filter((item) => item.type !== 'compaction')
-    .map((item) => ({ ...item, encrypted_content: undefined }))
+    .map((item) => {
+      const copy: JsonRecord = Object.assign({}, item)
+      copy['encrypted_content'] = undefined
+      return copy
+    })
   return JSON.stringify({ input: visible }).includes(marker)
 }
 

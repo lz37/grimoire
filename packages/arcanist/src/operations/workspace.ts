@@ -1,5 +1,6 @@
 import { describeError, isSigilError } from 'sigil'
 
+import { isRecord } from '#arcanist/domain/json'
 import { workspaceFilter } from '#arcanist/operations/access'
 import {
   optionalString,
@@ -14,7 +15,7 @@ import { unobservedOpen } from '#arcanist/sources/workspace'
 import { McpStartup } from '#arcanist/tools/advisory'
 import { agentIdentity } from '#arcanist/tools/spec'
 
-import type { McpLifecycleResult, McpServerState, ProtocolError } from 'sigil'
+import type { McpServerState, ProtocolError } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Advisory } from '#arcanist/tools/advisory'
@@ -83,9 +84,14 @@ async function startMcpServers(
       ? undefined
       : new McpStartup(unreportedStartup(configured, error))
   }
-  const lifecycle = started.value as unknown as McpLifecycleResult
-  if (!Array.isArray(lifecycle.servers)) throw new Error('MCP start returned no server statuses')
-  return lifecycle.servers.length === 0 ? undefined : new McpStartup(lifecycle.servers)
+  const value = started.value
+  if (!isRecord(value) || !Array.isArray(value.servers)) {
+    throw new Error('MCP start returned no server statuses')
+  }
+  const servers: readonly unknown[] = value.servers
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- mcp.start returns typed server states before the source projects them into Produced.value.
+  const states = servers as readonly McpServerState[]
+  return states.length === 0 ? undefined : new McpStartup(states)
 }
 
 export async function openWorkspaceWithMcp(

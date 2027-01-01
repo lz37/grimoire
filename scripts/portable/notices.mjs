@@ -349,8 +349,10 @@ function collectMaterials(units, members) {
       else throw error
     }
   }
-  if (missing.length)
-    throw new Error(`Incomplete Rust license material:\n${missing.sort().join('\n')}`)
+  if (missing.length) {
+    missing.sort()
+    throw new Error(`Incomplete Rust license material:\n${missing.join('\n')}`)
+  }
   return { packages, material }
 }
 
@@ -375,9 +377,8 @@ function render(input, units, { packages, material }, description, runtime) {
     if (pkg) linked.push({ key: tag(pkg), pkg, id })
   }
   const lines = [input, '', ...runtime, '## Linked Rust dependencies', '', description, '']
-  for (const { key, pkg, id } of linked.sort((a, b) =>
-    a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
-  )) {
+  linked.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+  for (const { key, pkg, id } of linked) {
     const references = []
     for (const [source, text] of material.get(id)) {
       if (!texts.has(text)) texts.set(text, texts.size + 1)

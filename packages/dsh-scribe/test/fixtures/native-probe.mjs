@@ -34,6 +34,7 @@ async function run(ctx) {
       throw new Error('No session persistence checkpoint participated')
     report('checkpoint', { id, turn })
     if (!fresh) return
+    // oxlint-disable-next-line no-await-in-loop -- wait for the parent to request the late write
     while (!existsSync(join(root, 'late-request'))) await sleep(20)
     session.append([
       ['turn/start', { turn: 99 }],

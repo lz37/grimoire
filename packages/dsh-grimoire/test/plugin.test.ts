@@ -14,12 +14,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { Config, apply } from '#dsh-grimoire/index'
 
-import { startPlugin } from './support/plugin.js'
+import { executeTool, startPlugin, toolExecution } from './support/plugin.js'
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { NodeMeta } from 'sigil'
 import type { FakeNode, KeyMaterial } from 'sigil/testing'
 
 import type { FakeAgent, PluginHost } from './support/plugin.js'
@@ -40,13 +40,19 @@ interface NodeValue {
   readonly capabilities?: readonly string[]
 }
 
+/** One node listing row. */
+interface NodeListing {
+  readonly nodes: readonly NodeValue[]
+  readonly total: number
+}
+
 /** Every tool execution in these tests is uncancelled and belongs to its Agent. */
 function execFor(agent: FakeAgent): ToolRunContext {
-  return {
-    signal: new AbortController().signal,
-    agent,
-    token: Symbol('call'),
-  } as unknown as ToolRunContext
+  return toolExecution(agent)
+}
+
+function messageText(content: UserMessage['content'] | undefined): string {
+  return (content ?? []).map((block) => (block.type === 'text' ? block.text : '')).join('\n')
 }
 
 const hosts: PluginHost[] = []
@@ -88,6 +94,7 @@ function stubContext(): {
 } {
   const routes: WebUpgradeRoute[] = []
   const tools: ToolDefinition[] = []
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the stub implements only the Cordis surface these plugin configuration tests read
   const ctx = {
     logger: () => recordingLogger([]),
     effect: () => () => {},
@@ -98,8 +105,8 @@ function stubContext(): {
       },
     },
     tools: {
-      register: (tool: ToolDefinition) => {
-        tools.push(tool)
+      register: (definition: ToolDefinition) => {
+        tools.push(definition)
       },
     },
     agents: { list: () => [] },
@@ -132,15 +139,8 @@ function tool(host: PluginHost, agent: FakeAgent, name: string): ToolDefinition 
 }
 
 /** Call `node_ls`, the flat listing. */
-async function callNode(
-  host: PluginHost,
-  agent: FakeAgent,
-): Promise<Canonical<{ readonly nodes: readonly NodeMeta[] } & NodeValue>> {
-  return (await tool(host, agent, 'node_ls').execute({}, execFor(agent))) as Canonical<
-    {
-      readonly nodes: readonly NodeMeta[]
-    } & NodeValue
-  >
+async function callNode(host: PluginHost, agent: FakeAgent): Promise<Canonical<NodeListing>> {
+  return await executeTool<NodeListing>(tool(host, agent, 'node_ls'), {}, execFor(agent))
 }
 
 /** Read one node's identity through `node_info`, addressed as a node target. */
@@ -149,10 +149,11 @@ async function nodeInfo(
   agent: FakeAgent,
   name: string,
 ): Promise<Canonical<NodeValue>> {
-  return (await tool(host, agent, 'node_info').execute(
+  return await executeTool<NodeValue>(
+    tool(host, agent, 'node_info'),
     { target: `node:${name}` },
     execFor(agent),
-  )) as Canonical<NodeValue>
+  )
 }
 
 /** What one failed flat call carries in `value`. */
@@ -168,7 +169,7 @@ async function failure(
   args: object,
   exec: ToolRunContext,
 ): Promise<Failure> {
-  const outcome = (await definition.execute(args, exec)) as Canonical<Failure>
+  const outcome = await executeTool<Failure>(definition, args, exec)
   expect(outcome.isError).toBe(true)
   return outcome.value
 }
@@ -200,10 +201,11 @@ async function listWorkspaces(
   agent: FakeAgent,
   node: string,
 ): Promise<Canonical<{ readonly workspaces: readonly unknown[] }>> {
-  return (await tool(host, agent, 'ws_ls').execute(
+  return await executeTool<{ readonly workspaces: readonly unknown[] }>(
+    tool(host, agent, 'ws_ls'),
     { target: `node:${node}` },
     execFor(agent),
-  )) as Canonical<{ readonly workspaces: readonly unknown[] }>
+  )
 }
 
 /**
@@ -325,13 +327,12 @@ describe('plugin configuration', () => {
   it('refuses a broken trust list before anything is registered', () => {
     const { publicKey } = keypair()
     const other = keypair()
-    const rowWithoutName = { key: publicKey } as unknown as Config['trusted'][number]
     const heartbeat = {
       pingIntervalMs: HEARTBEAT_PING_INTERVAL_MS,
       pongTimeoutMs: HEARTBEAT_PONG_TIMEOUT_MS,
     }
-    const cases: readonly [Config['trusted'], RegExp][] = [
-      [[rowWithoutName], /name is required/],
+    const cases: readonly [readonly unknown[], RegExp][] = [
+      [[{ key: publicKey }], /name is required/],
       [[{ name: 'Alpha', key: publicKey }], /must be lowercase letters/],
       [
         [
@@ -353,7 +354,10 @@ describe('plugin configuration', () => {
       // `apply` gets the row directly, as if a schema had let it through: the
       // plugin must refuse the list itself, before the upgrade route or any
       // tool exists, so nothing is half-served.
-      expect(() => apply(ctx, { trusted, heartbeat } as Config), String(detail)).toThrow(detail)
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- apply receives a schema-invalid row directly, as a broken loader would
+      expect(() => apply(ctx, { trusted, heartbeat } as unknown as Config), String(detail)).toThrow(
+        detail,
+      )
       expect(routes, String(detail)).toEqual([])
       expect(tools, String(detail)).toEqual([])
     }
@@ -368,7 +372,7 @@ describe('plugin over a real socket', () => {
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
 
     const listed = await callNode(host, agent)
-    const rows = listed.value.nodes as unknown as readonly NodeValue[]
+    const rows = listed.value.nodes
     expect(rows).toHaveLength(1)
     expect(rows[0]).toMatchObject({ name: 'workstation', online: true })
 
@@ -500,12 +504,13 @@ describe('host plane', () => {
         })
         const start = await serve({ mcp })
         await vi.waitFor(() =>
-          expect(start.host.logs).toContainEqual(
-            expect.objectContaining({
-              level: 'warn',
-              message: expect.stringMatching(/host MCP runtime did not start: .*spawned/),
-            }),
-          ),
+          expect(
+            start.host.logs.some(
+              (line) =>
+                line.level === 'warn' &&
+                /host MCP runtime did not start: .*spawned/u.test(line.message),
+            ),
+          ).toBe(true),
         )
         expect(JSON.stringify(start.host.logs)).not.toContain(marker)
         const refused = await failure(
@@ -530,10 +535,11 @@ describe('host plane', () => {
           recover,
         )
         expect(recover).not.toHaveBeenCalled()
-        const recovered = (await tool(start.host, start.agent, 'mcp_ls').execute(
+        const recovered = await executeTool<unknown>(
+          tool(start.host, start.agent, 'mcp_ls'),
           { target: 'global' },
           execFor(start.agent),
-        )) as Canonical<unknown>
+        )
         expect(recovered.isError).toBe(false)
         expect(recovered.content[0]?.text).not.toContain('[config changed]')
         await start.host.close()
@@ -595,20 +601,14 @@ describe('host plane', () => {
     expect(agent.wakes).toEqual([])
     expect(agent.injected).toHaveLength(1)
     const content = agent.injected[0]?.content
-    expect(content).toEqual([
-      {
-        type: 'text',
-        text: expect.stringMatching(
-          /\[config changed\] target=global\nmcp added: books .*reload .*"component":"mcp"/,
-        ),
-      },
-    ])
+    expect(content).toHaveLength(1)
+    expect(content?.[0]?.type).toBe('text')
+    expect(messageText(content)).toMatch(
+      /\[config changed\] target=global\nmcp added: books .*reload .*"component":"mcp"/,
+    )
     expect(JSON.stringify(content)).not.toMatch(/transient|127\.0\.0\.1|never-include/)
     const list = async () =>
-      (await tool(host, agent, 'mcp_ls').execute(
-        { target: 'global' },
-        execFor(agent),
-      )) as Canonical<unknown>
+      await executeTool<unknown>(tool(host, agent, 'mcp_ls'), { target: 'global' }, execFor(agent))
     const pending = await list()
     expect(pending.value).toMatchObject({ servers: [] })
     expect(pending.content[0]?.text).toContain('mcp added: books')
@@ -636,9 +636,10 @@ describe('host plane', () => {
     node.send({ type: 'notify', kind: NOTIFY_CONFIG_CHANGED, data: { node: 'spoofed', changes } })
     await waitFor(() => agent.injected.length > 0)
     expect(agent.injected).toHaveLength(1)
-    expect(agent.injected[0]?.content).toEqual([
-      { type: 'text', text: expect.stringContaining('target=node:alpha\nmcp removed: docs') },
-    ])
+    const noticeContent = agent.injected[0]?.content
+    expect(noticeContent).toHaveLength(1)
+    expect(noticeContent?.[0]?.type).toBe('text')
+    expect(messageText(noticeContent)).toContain('target=node:alpha\nmcp removed: docs')
     expect(JSON.stringify(agent.injected)).not.toMatch(/spoofed|untrusted|do-not-forward/)
     expect(child.injected).toEqual([])
     expect(node.requests).toEqual([])
@@ -714,27 +715,23 @@ describe('host plane', () => {
     await waitFor(() => agent.injected.length > 0)
     expect(agent.injected).toHaveLength(1)
     const notice = agent.injected[0]?.content
-    expect(notice).toEqual([
-      {
-        type: 'text',
-        text: expect.stringContaining(
-          'lsp added: TypeScript Language Server (not applied). To apply: reload {"target":"ws:proj","component":"lsp","server":"TypeScript Language Server","timeout_ms":60000}',
-        ),
-      },
-    ])
+    expect(notice).toHaveLength(1)
+    expect(notice?.[0]?.type).toBe('text')
+    expect(messageText(notice)).toContain(
+      'lsp added: TypeScript Language Server (not applied). To apply: reload {"target":"ws:proj","component":"lsp","server":"TypeScript Language Server","timeout_ms":60000}',
+    )
     const unsafeReload = `reload ${JSON.stringify({ target: 'ws:proj', component: 'lsp', server: unsafe, timeout_ms: 60000 })}`
-    const noticeText = (notice ?? [])
-      .map((block) => (block.type === 'text' ? block.text : ''))
-      .join('\n')
+    const noticeText = messageText(notice)
     expect(noticeText).toContain(`lsp modified: ${JSON.stringify(unsafe)}`)
     expect(noticeText).toContain(unsafeReload)
     expect(noticeText.split('\n')).toHaveLength(3)
     expect(hasRawControl(noticeText)).toBe(false)
 
-    const lsp = (await tool(host, agent, 'lsp_stat').execute(
+    const lsp = await executeTool<unknown>(
+      tool(host, agent, 'lsp_stat'),
       { target: 'ws:proj', timeout_ms: 10000 },
       execFor(agent),
-    )) as Canonical<unknown>
+    )
     expect(lsp.isError).toBe(false)
     const lspText = lsp.content[0]?.text ?? ''
     expect(lspText).toContain('[config changed] target=ws:proj')
@@ -742,10 +739,11 @@ describe('host plane', () => {
     expect(lspText).toContain(unsafeReload)
     expect(hasRawControl(lspText)).toBe(false)
 
-    const workspace = (await tool(host, agent, 'ws_stat').execute(
+    const workspace = await executeTool<unknown>(
+      tool(host, agent, 'ws_stat'),
       { target: 'ws:proj' },
       execFor(agent),
-    )) as Canonical<unknown>
+    )
     expect(workspace.isError).toBe(false)
     const workspaceText = workspace.content[0]?.text ?? ''
     expect(workspaceText).toContain('[config changed] target=ws:proj')

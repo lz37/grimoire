@@ -156,9 +156,10 @@ export function inputItems(body: JsonRecord): readonly ResponseItem[] {
   if (typeof input === 'string') return [userMessage('input-string', input)]
   if (!Array.isArray(input)) return []
   return input.flatMap((value): ResponseItem[] => {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) return []
-    const item = value as JsonRecord
-    if (typeof item['type'] !== 'string') {
+    if (!object(value)) return []
+    const item = value
+    const type = item['type']
+    if (typeof type !== 'string') {
       if (item['role'] === 'user' || item['role'] === 'assistant') {
         return [
           {
@@ -170,7 +171,7 @@ export function inputItems(body: JsonRecord): readonly ResponseItem[] {
       }
       return []
     }
-    return [item as ResponseItem]
+    return [{ ...item, type }]
   })
 }
 
@@ -187,9 +188,8 @@ export function itemText(item: ResponseItem): string {
   if (!Array.isArray(content)) return ''
   return content
     .map((block: unknown) => {
-      if (typeof block !== 'object' || block === null) return ''
-      const record = block as JsonRecord
-      return typeof record['text'] === 'string' ? record['text'] : ''
+      if (!object(block)) return ''
+      return typeof block['text'] === 'string' ? block['text'] : ''
     })
     .join('')
 }

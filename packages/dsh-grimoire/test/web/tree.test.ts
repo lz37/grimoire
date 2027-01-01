@@ -2,7 +2,8 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { CoreError } from 'arcanist'
+import { hasPlainPrototype } from '@deepseek-ai/dsh-util-values'
+import { CoreError, createArcanist, MemoryAgentAccessStore } from 'arcanist'
 import { METHOD_FS_LIST, METHOD_FS_STAT, SigilError } from 'sigil'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -18,15 +19,10 @@ import {
   workspaceDirectory,
 } from '#dsh-grimoire/web/tree'
 
-import type {
-  Arcanist,
-  GlobalEntry,
-  NodeInfo,
-  NodeRegistryPort,
-  RpcPort,
-  RuntimePorts,
-} from 'arcanist'
-import type { RequestBinding, SigilHub } from 'sigil'
+import { unusedWait } from '../host/wait-fixture.js'
+
+import type { GlobalEntry, NodeInfo, NodeRegistryPort, RpcPort, RuntimePorts } from 'arcanist'
+import type { FsListEntry, FsListResult, FsStatResult, RequestBinding } from 'sigil'
 
 import type { WebDirectory, WebDirectoryEntry } from '#dsh-grimoire/web/contract'
 import type { WebSession } from '#dsh-grimoire/web/session'
@@ -103,6 +99,10 @@ class FakeFs {
   }
 }
 
+function unused(): never {
+  throw new Error('unexpected web directory fixture operation')
+}
+
 function makeWorld() {
   const fs = new FakeFs()
   const nodes = new Map<string, FakeNode>()
@@ -145,22 +145,20 @@ function makeWorld() {
     },
   }
 
-  const core = {
-    locateWorkspace(name: string, expectedNodeId?: string) {
-      const row = workspaces.get(name)
-      if (row === undefined) return { kind: 'unknown' as const }
-      if (expectedNodeId !== undefined && row.nodeId !== expectedNodeId) {
-        return { kind: 'unknown' as const }
-      }
-      return {
-        kind: 'unique' as const,
-        node: row.node,
-        path: row.path,
-        nodeId: row.nodeId,
-        registration: row.registration,
-      }
-    },
-  } as unknown as Arcanist
+  function locateWorkspace(name: string, expectedNodeId?: string) {
+    const row = workspaces.get(name)
+    if (row === undefined) return { kind: 'unknown' as const }
+    if (expectedNodeId !== undefined && row.nodeId !== expectedNodeId) {
+      return { kind: 'unknown' as const }
+    }
+    return {
+      kind: 'unique' as const,
+      node: row.node,
+      path: row.path,
+      nodeId: row.nodeId,
+      registration: row.registration,
+    }
+  }
 
   const absolute = (params: Record<string, unknown>): string => {
     const raw = typeof params['path'] === 'string' ? params['path'] : ''
@@ -179,8 +177,7 @@ function makeWorld() {
       params: unknown,
       options?: { readonly binding?: RequestBinding },
     ): Promise<Result> {
-      const record: Record<string, unknown> =
-        typeof params === 'object' && params !== null ? (params as Record<string, unknown>) : {}
+      const record = hasPlainPrototype(params) && !Array.isArray(params) ? params : {}
       calls.push({
         node: _node,
         method,
@@ -196,6 +193,7 @@ function makeWorld() {
         })
       }
       if (!meta.online) throw new SigilError('node_offline', 'node offline')
+      let reply: FsStatResult | FsListResult
       if (method === METHOD_FS_STAT) {
         const resolved = absolute(record)
         const entry = fs.entries.get(resolved)
@@ -211,14 +209,13 @@ function makeWorld() {
               ? rawPath
               : '.'
             : resolved
-        return {
+        reply = {
           path: shown,
           kind: entry.kind === 'link' ? 'other' : entry.kind,
           size: 0,
           version: entry.version,
-        } as unknown as Result
-      }
-      if (method === METHOD_FS_LIST) {
+        }
+      } else if (method === METHOD_FS_LIST) {
         const requested = absolute(record)
         const entry = fs.entries.get(requested)
         if (entry === undefined) {
@@ -237,7 +234,7 @@ function makeWorld() {
         const start = range === null ? 0 : Math.max(0, Number(range[1]) - 3)
         const end = range === null ? all.length : Math.min(all.length, Number(range[2]) - 2)
         const page = all.slice(start, end)
-        return {
+        reply = {
           path:
             typeof record['workspace'] === 'string'
               ? typeof record['path'] === 'string'
@@ -245,15 +242,18 @@ function makeWorld() {
                 : '.'
               : requested,
           total: all.length,
-          entries: page.map((row) => ({
-            name: row.name,
-            kind: row.kind === 'directory' ? 'dir' : row.kind,
-            ...(row.kind === 'file' ? { size: 1 } : {}),
-          })),
+          entries: page.map((row): FsListEntry =>
+            row.kind === 'file'
+              ? { name: row.name, kind: 'file', size: 1 }
+              : { name: row.name, kind: row.kind === 'directory' ? 'dir' : row.kind },
+          ),
           page: { text: '', first_line: 1, last_line: 1, total_lines: 0, truncated: false },
-        } as unknown as Result
+        }
+      } else {
+        throw new Error(`unexpected method ${method}`)
       }
-      throw new Error(`unexpected method ${method}`)
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the RPC caller selects the wire result for the method handled above
+      return reply as Result
     },
   }
 
@@ -272,21 +272,31 @@ function makeWorld() {
     async delete() {},
   }
 
-  const ports = {
+  const ports: RuntimePorts = {
     registry,
     rpc,
     global,
-  } as unknown as RuntimePorts
+    access: new MemoryAgentAccessStore(),
+    image: { read: async () => unused() },
+    wait: unusedWait,
+    clock: { now: () => 0 },
+    metrics: { observe() {} },
+  }
+  const core = Object.assign(createArcanist(ports), { locateWorkspace })
 
   const session = () => {
     let live = true
     const changed = vi.fn()
-    const value = {
-      agent: {} as WebSession['agent'],
+    const value: WebSession = {
+      get agent() {
+        return unused()
+      },
       agentId: 'owner',
       core,
       ports,
-      hub: {} as SigilHub,
+      get hub() {
+        return unused()
+      },
       state: {},
       signal: new AbortController().signal,
       current() {
@@ -294,12 +304,16 @@ function makeWorld() {
       },
       changed,
       notify() {},
-      operations: {},
-      catalog: {},
+      get operations() {
+        return unused()
+      },
+      get catalog() {
+        return unused()
+      },
       async targets() {
         return []
       },
-    } as unknown as WebSession
+    }
     return {
       session: value,
       changed,
@@ -349,7 +363,7 @@ function asDirectory(entry: WebDirectoryEntry): WebDirectory {
 
 function reasonOf(data: unknown): string | undefined {
   if (typeof data !== 'object' || data === null || Array.isArray(data)) return undefined
-  const reason = Reflect.get(data, 'reason')
+  const reason: unknown = Reflect.get(data, 'reason')
   return typeof reason === 'string' ? reason : undefined
 }
 
@@ -378,12 +392,17 @@ describe('web directory tree', () => {
     const a = world.session()
     const roots = await treeRoots(a.session, { workspaces: [] })
     expect(roots.global).toMatchObject({ target: 'global', path: '.', type: 'directory' })
+    const directory: unknown = expect.objectContaining({
+      target: 'node:n1',
+      path: '/',
+      type: 'directory',
+    })
     expect(roots.nodes).toEqual([
       expect.objectContaining({
         target: 'node:n1',
         name: 'n1',
         online: true,
-        directory: expect.objectContaining({ target: 'node:n1', path: '/', type: 'directory' }),
+        directory,
       }),
     ])
     const again = await treeRoots(a.session, { workspaces: [] })
@@ -642,6 +661,7 @@ describe('web directory tree', () => {
     expect(a.changed).toHaveBeenCalled()
     for (let index = 0; index < 25; index++) {
       const directory = nodeDirectory(a.session, 'n1', `/visit${index}`)
+      // oxlint-disable-next-line no-await-in-loop -- each persisted visit must precede the next in recent order
       await bookmark(a.session, {
         sessionId: 's',
         op: 'bookmark',
@@ -654,10 +674,9 @@ describe('web directory tree', () => {
     const file = join(home, 'grimoire', 'web-bookmarks.json')
     const mode = (await stat(file)).mode & 0o777
     expect(mode).toBe(0o600)
-    const saved = JSON.parse(await readFile(file, 'utf8')) as {
-      version: number
-      favorites: unknown[]
-      recent: unknown[]
+    const saved: unknown = JSON.parse(await readFile(file, 'utf8'))
+    if (!hasPlainPrototype(saved) || Array.isArray(saved)) {
+      throw new Error('expected a bookmark file object')
     }
     expect(saved.version).toBe(1)
     expect(saved.favorites).toHaveLength(1)

@@ -71,7 +71,7 @@ const mcpEntry: CommandEntry = {
   schema: mcpSchema,
 }
 
-const catalog = new MageHand([lspEntry, mcpEntry])
+const flagCatalog = new MageHand([lspEntry, mcpEntry])
 
 interface Call {
   readonly entry: CommandEntry
@@ -92,7 +92,7 @@ async function run(
       ...response,
     }
   }
-  const result = await catalog.execute(command, args, invoke)
+  const result = await flagCatalog.execute(command, args, invoke)
   return { calls, result }
 }
 
@@ -275,22 +275,22 @@ describe('MageHand -j input', () => {
     expect(mcp.calls[0].input).toEqual({ query: 'q', rows: [{ id: 7 }] })
   })
 
-  it('rejects malformed, non-object, missing or repeated -j values', async () => {
-    for (const args of [
-      ['-j'],
-      ['-j', 'not json'],
-      ['-j', '[]'],
-      ['-j', 'null'],
-      ['-j', '"text"'],
-      ['-j', '{"path":"a.ts"}', '-j', '{"path":"b.ts"}'],
-    ]) {
+  for (const args of [
+    ['-j'],
+    ['-j', 'not json'],
+    ['-j', '[]'],
+    ['-j', 'null'],
+    ['-j', '"text"'],
+    ['-j', '{"path":"a.ts"}', '-j', '{"path":"b.ts"}'],
+  ]) {
+    it(`rejects malformed, non-object, missing or repeated -j values: ${args.join(' ')}`, async () => {
       const { calls, result } = await run('lsp_hover', args)
       expect(result.exit_code).toBe(2)
       expect(result.stdout).toBe('')
       expect(result.stderr).toContain('-j')
       expect(calls).toHaveLength(0)
-    }
-  })
+    })
+  }
 
   it('rejects mixing -j with named arguments in either order', async () => {
     const first = await run('lsp_hover', ['--path', 'a.ts', '-j', '{"path":"b.ts"}'])
@@ -331,12 +331,15 @@ describe('MageHand validation and errors', () => {
     expect(calls).toHaveLength(0)
   })
 
-  it('rejects bad integers, unsafe integers, non-finite numbers and bounds', async () => {
-    for (const value of ['abc', '1.5', '1e2', '0x10', '9007199254740993']) {
+  for (const value of ['abc', '1.5', '1e2', '0x10', '9007199254740993']) {
+    it(`rejects invalid integer input: ${value}`, async () => {
       const { result } = await run('lsp_hover', ['--path', 'a.ts', '--line', value])
       expect(result.exit_code).toBe(2)
       expect(result.stderr).toContain('--line expects integer')
-    }
+    })
+  }
+
+  it('rejects integers outside the declared bounds', async () => {
     const low = await run('lsp_hover', ['--path', 'a.ts', '--line', '0'])
     expect(low.result.exit_code).toBe(2)
     expect(low.result.stderr).toContain("argument 'line' must be at least 1")
@@ -344,8 +347,10 @@ describe('MageHand validation and errors', () => {
     const high = await run('lsp_hover', ['--path', 'a.ts', '--line', '11'])
     expect(high.result.exit_code).toBe(2)
     expect(high.result.stderr).toContain("argument 'line' must be at most 10")
+  })
 
-    for (const value of ['NaN', 'Infinity', '1e999']) {
+  for (const value of ['NaN', 'Infinity', '1e999']) {
+    it(`rejects non-finite numeric input: ${value}`, async () => {
       const { result } = await run('mcp__global__github_search_code', [
         '--query',
         'q',
@@ -354,8 +359,8 @@ describe('MageHand validation and errors', () => {
       ])
       expect(result.exit_code).toBe(2)
       expect(result.stderr).toContain('--ratio expects number')
-    }
-  })
+    })
+  }
 
   it('validates enums, nested requirements, array limits and object shape', async () => {
     const badEnum = await run('lsp_hover', ['--path', 'a.ts', '--config.mode', 'medium'])
@@ -432,20 +437,20 @@ describe('MageHand validation and errors', () => {
     expect(strayBoolValue.result.stderr).toContain("unexpected argument 'maybe'")
   })
 
-  it('rejects attempts to override the LSP target through flags or -j', async () => {
-    for (const args of [
-      ['--path', 'a.ts', '--target', 'global'],
-      ['--path', 'a.ts', '--target=node:dev'],
-      ['--path', 'a.ts', '--no-target'],
-      ['-j', '{"path":"a.ts","target":"global"}'],
-    ]) {
+  for (const args of [
+    ['--path', 'a.ts', '--target', 'global'],
+    ['--path', 'a.ts', '--target=node:dev'],
+    ['--path', 'a.ts', '--no-target'],
+    ['-j', '{"path":"a.ts","target":"global"}'],
+  ]) {
+    it(`rejects attempts to override the LSP target: ${args.join(' ')}`, async () => {
       const { calls, result } = await run('lsp_hover', args)
       expect(result.exit_code).toBe(2)
       expect(result.stdout).toBe('')
       expect(result.stderr).toContain("argument 'target' is fixed by the command route")
       expect(calls).toHaveLength(0)
-    }
-  })
+    })
+  }
 
   it('keeps --json stdout pure on validation and invoke failures', async () => {
     const invalid = await run('lsp_hover', ['--json', '--line', '2'])
@@ -456,7 +461,7 @@ describe('MageHand validation and errors', () => {
     const emptyText = await run('lsp_hover', ['--path', 'a.ts'], { text: '' })
     expect(emptyText.result).toEqual({ stdout: '', stderr: '', exit_code: 0 })
 
-    const invokeFailure = await catalog.execute(
+    const invokeFailure = await flagCatalog.execute(
       'lsp_hover',
       ['--json', '--path', 'a.ts'],
       async () => {
@@ -484,20 +489,25 @@ describe('MageHand validation and errors', () => {
 
     const helpJson = await run('lsp_hover', ['--help', '--json'])
     expect(helpJson.result.exit_code).toBe(0)
-    const document = JSON.parse(helpJson.result.stdout) as { arguments: Record<string, unknown> }
+    const document: unknown = JSON.parse(helpJson.result.stdout)
     expect(document).toMatchObject({
       name: 'lsp_hover',
       kind: 'lsp',
       target: 'ws:proj',
+      arguments: { path: { flag: '--path', type: 'string', required: true } },
     })
+    if (
+      typeof document !== 'object' ||
+      document === null ||
+      !('arguments' in document) ||
+      typeof document.arguments !== 'object' ||
+      document.arguments === null
+    ) {
+      throw new Error('expected a help document with an arguments object')
+    }
     expect(Object.keys(document.arguments)).toEqual(
       Object.keys(lspSchema.properties).filter((key) => key !== 'target'),
     )
-    expect(document.arguments.path).toMatchObject({
-      flag: '--path',
-      type: 'string',
-      required: true,
-    })
   })
 
   it('does not pollute Object.prototype through JSON input', async () => {
@@ -651,27 +661,21 @@ describe('MageHand reload route parsing', () => {
     })
   })
 
-  it('rejects missing or invalid layers and fixed target overrides', async () => {
-    for (const [args, message] of [
-      [['reload'], 'reload expects <layer>'],
-      [
-        ['reload', '--component', 'mcp'],
-        "reload expects <layer> before options; got '--component'",
-      ],
-      [['reload', 'ws', 'extra'], "unexpected argument 'extra'"],
-      [
-        ['reload', 'ws', '--layer', 'node:dev'],
-        "argument 'layer' is reserved by the command route",
-      ],
-      [['reload', 'ws', '--target', 'node:dev'], "argument 'target' is fixed by the command route"],
-      [
-        ['reload', 'ws', '-j', '{"target":"node:dev"}'],
-        "argument 'target' is fixed by the command route",
-      ],
-      [['reload', 'ws', '--component', 'env'], '--component must be one of'],
-      [['reload', 'ws', '--timeout_ms', '0'], "argument 'timeout_ms' must be at least 1"],
-      [['reload', 'ws', '--server'], '--server expects a value'],
-    ] as const) {
+  for (const [args, message] of [
+    [['reload'], 'reload expects <layer>'],
+    [['reload', '--component', 'mcp'], "reload expects <layer> before options; got '--component'"],
+    [['reload', 'ws', 'extra'], "unexpected argument 'extra'"],
+    [['reload', 'ws', '--layer', 'node:dev'], "argument 'layer' is reserved by the command route"],
+    [['reload', 'ws', '--target', 'node:dev'], "argument 'target' is fixed by the command route"],
+    [
+      ['reload', 'ws', '-j', '{"target":"node:dev"}'],
+      "argument 'target' is fixed by the command route",
+    ],
+    [['reload', 'ws', '--component', 'env'], '--component must be one of'],
+    [['reload', 'ws', '--timeout_ms', '0'], "argument 'timeout_ms' must be at least 1"],
+    [['reload', 'ws', '--server'], '--server expects a value'],
+  ] as const) {
+    it(`rejects invalid reload arguments: ${args.join(' ')}`, async () => {
       const calls: Call[] = []
       const result = await catalog.execute('targetcall', args, async (entry, input) => {
         calls.push({ entry, input })
@@ -681,7 +685,10 @@ describe('MageHand reload route parsing', () => {
       expect(result.stdout).toBe('')
       expect(result.stderr).toContain(message)
       expect(calls).toHaveLength(0)
-    }
+    })
+  }
+
+  it('rejects reload when the selected layer has no entry', async () => {
     const invalid = await catalog.execute(
       'targetcall',
       ['reload', 'global', '--component', 'mcp'],

@@ -15,6 +15,7 @@ import { describe, expect, it } from 'vitest'
 import { createSubagentTools } from '#dsh-grimoire/host/subagent'
 import { createWaitPort, HostBroker } from '#dsh-grimoire/host/wait'
 
+import { asHostAgent, toolExecution } from '../support/plugin.js'
 import { sessionFixture } from '../support/session.js'
 
 import { runWaitTool } from './wait-fixture.js'
@@ -105,7 +106,7 @@ function fakeParent(
 
 /** The body reads only the calling Agent and the cancellation signal. */
 function execFor(parent: FakeParent, signal: AbortSignal): ToolRunContext {
-  return { agent: parent, signal } as unknown as ToolRunContext
+  return toolExecution(parent, signal)
 }
 
 interface Harness {
@@ -200,7 +201,7 @@ function harness(options: {
       agents.delete(id)
     } else {
       // This fixture supplies the Agent fields read by this wrapper and the mode claim.
-      const live = parent as unknown as Agent
+      const live = asHostAgent(parent)
       agents.set(id, live)
       releases.set(id, tools.claim(live))
     }
@@ -232,6 +233,24 @@ function harness(options: {
 }
 
 const ARGS = { description: 'read the docs', prompt: 'do the task', permissions: {} }
+
+async function startSubagent(
+  h: Harness,
+  parent: FakeParent,
+  args: object = ARGS,
+  signal: AbortSignal = new AbortController().signal,
+): Promise<{ readonly activation_id: string }> {
+  const value: unknown = await h.tool.execute(args, execFor(parent, signal))
+  if (
+    typeof value !== 'object' ||
+    value === null ||
+    !('activation_id' in value) ||
+    typeof value.activation_id !== 'string'
+  ) {
+    throw new Error('subagent tool did not return an activation id')
+  }
+  return { activation_id: value.activation_id }
+}
 
 it('returns the native canonical name without confusing it with the activation address', async () => {
   const parent = fakeParent('parent')
@@ -265,10 +284,8 @@ it('does not dispatch through a genuinely replaced provider hidden by the same s
   const id = await writing.promise
   provider = { ...SPAWN_PROVIDER }
   release.resolve()
-  await expect(launch).rejects.toMatchObject({
-    code: 'upstream_error',
-    message: expect.stringContaining('provider changed'),
-  })
+  await expect(launch).rejects.toMatchObject({ code: 'upstream_error' })
+  await expect(launch).rejects.toThrow('provider changed')
   expect(h.starts).toEqual([])
   expect(h.access.get(id)).toBeUndefined()
 })
@@ -290,9 +307,7 @@ it('stops the exact resident activation on host unload, with no late parent noti
   const parent = fakeParent('parent')
   const h = harness({ parent })
   h.access.registerRoot(parent.id)
-  const receipt = (await h.tool.execute(ARGS, execFor(parent, new AbortController().signal))) as {
-    activation_id: string
-  }
+  const receipt = await startSubagent(h, parent)
   await h.close()
   expect(h.disposed).toEqual([receipt.activation_id])
   expect(parent.wakes).toEqual([])
@@ -414,9 +429,7 @@ it('lets a new mode generation wait for the old cancelled activation without sta
   const parent = fakeParent('parent')
   const h = harness({ parent })
   h.access.registerRoot(parent.id)
-  const started = (await h.tool.execute(ARGS, execFor(parent, new AbortController().signal))) as {
-    activation_id: string
-  }
+  const started = await startSubagent(h, parent)
   h.setParent(parent)
   await h.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'Late answer' }] })
   const port = createWaitPort({
@@ -513,10 +526,7 @@ describe('subagent wrapper: policy', () => {
     const signal = new AbortController().signal
 
     await h.access.registerManaged('parent', { permissions: {} })
-    const unrestricted = (await h.tool.execute(
-      { ...ARGS, permissions: {} },
-      execFor(parent, signal),
-    )) as { activation_id: string }
+    const unrestricted = await startSubagent(h, parent, { ...ARGS, permissions: {} }, signal)
     const unrestrictedPolicy = h.access.get(unrestricted.activation_id)?.permissions ?? {}
     expect(unrestrictedPolicy).toEqual({})
     expect(evaluateTarget(unrestrictedPolicy, parseTarget('node:alpha'))).toBe('allow')
@@ -529,18 +539,22 @@ describe('subagent wrapper: policy', () => {
     ).rejects.toMatchObject({ code: 'target_denied' })
     expect(h.starts).toHaveLength(1)
 
-    const emptyAllow = (await h.tool.execute(
+    const emptyAllow = await startSubagent(
+      h,
+      parent,
       { ...ARGS, permissions: { allow: [] } },
-      execFor(parent, signal),
-    )) as { activation_id: string }
+      signal,
+    )
     const emptyPolicy = h.access.get(emptyAllow.activation_id)?.permissions ?? {}
     expect(emptyPolicy).toEqual({ allow: [] })
     expect(evaluateTarget(emptyPolicy, parseTarget('node:alpha'))).toBe('deny')
 
-    const narrowed = (await h.tool.execute(
+    const narrowed = await startSubagent(
+      h,
+      parent,
       { ...ARGS, permissions: { allow: ['node:alpha'] } },
-      execFor(parent, signal),
-    )) as { activation_id: string }
+      signal,
+    )
     const narrowedPolicy = h.access.get(narrowed.activation_id)?.permissions ?? {}
     expect(narrowedPolicy).toEqual({ allow: [parseTarget('node:alpha')] })
     expect(evaluateTarget(narrowedPolicy, parseTarget('node:alpha'))).toBe('allow')
@@ -588,14 +602,11 @@ describe('subagent wrapper: policy', () => {
       permissions: { allow: [parseTarget('node:alpha')] },
     })
 
-    const started = (await h.tool.execute(
-      {
-        ...ARGS,
-        default_target: 'ws:proj',
-        permissions: { allow: ['node:alpha'] },
-      },
-      execFor(parent, new AbortController().signal),
-    )) as { activation_id: string }
+    const started = await startSubagent(h, parent, {
+      ...ARGS,
+      default_target: 'ws:proj',
+      permissions: { allow: ['node:alpha'] },
+    })
 
     expect(started.activation_id).toMatch(/^session-/u)
     expect(h.starts[0]?.childId).toBe(started.activation_id)
@@ -640,10 +651,12 @@ describe('subagent wrapper: policy', () => {
     const h = harness({ parent: root })
     h.access.registerRoot(root.id)
     const signal = new AbortController().signal
-    const first = (await h.tool.execute(
+    const first = await startSubagent(
+      h,
+      root,
       { ...ARGS, default_target: 'node:alpha', permissions: { allow: ['node:alpha'] } },
-      execFor(root, signal),
-    )) as { activation_id: string }
+      signal,
+    )
     const child = fakeParent(first.activation_id)
     h.setParent(child)
 
@@ -652,10 +665,12 @@ describe('subagent wrapper: policy', () => {
       cause: { data: { reason: 'permissions_not_subset' } },
     })
     expect(h.starts).toHaveLength(1)
-    const grandchild = (await h.tool.execute(
+    const grandchild = await startSubagent(
+      h,
+      child,
       { ...ARGS, permissions: { allow: ['node:alpha'], deny: ['ws:private'] } },
-      execFor(child, signal),
-    )) as { activation_id: string }
+      signal,
+    )
     expect(h.access.get(grandchild.activation_id)).toEqual({
       permissions: { allow: [parseTarget('node:alpha')], deny: [parseTarget('ws:private')] },
     })
@@ -669,10 +684,7 @@ describe('subagent wrapper: completion', () => {
     await h.access.registerManaged('parent', { permissions: {} })
     const announced: (string | undefined)[] = []
 
-    const started = (await h.tool.execute(
-      { ...ARGS, prompt: 'summarise the module' },
-      execFor(parent, new AbortController().signal),
-    )) as { activation_id: string }
+    const started = await startSubagent(h, parent, { ...ARGS, prompt: 'summarise the module' })
     expect(h.starts[0]).toMatchObject({
       delivery: 'caller',
       provider: 'spawn',
@@ -739,10 +751,7 @@ describe('subagent wrapper: completion', () => {
     const h = harness({ parent })
     await h.access.registerManaged('parent', { permissions: {} })
 
-    const started = (await h.tool.execute(
-      { ...ARGS },
-      execFor(parent, new AbortController().signal),
-    )) as { activation_id: string }
+    const started = await startSubagent(h, parent, { ...ARGS })
 
     await h.reject(new Error('the child lost its provider'))
     expect(parent.injected).toHaveLength(1)
@@ -760,10 +769,7 @@ describe('subagent wrapper: completion', () => {
     const parent = fakeParent('parent', 'idle')
     const h = harness({ parent })
     await h.access.registerManaged('parent', { permissions: {} })
-    const started = (await h.tool.execute(
-      { ...ARGS },
-      execFor(parent, new AbortController().signal),
-    )) as { activation_id: string }
+    const started = await startSubagent(h, parent, { ...ARGS })
 
     h.ledger.removeParent('parent')
     h.setParent(undefined)

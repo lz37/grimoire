@@ -8,12 +8,13 @@ export const MCP_SERVER = 'bridge'
 // Only the operator can revise this script. Every tool request still goes through dsh.
 type Step = TransformResult & { readonly gate?: string }
 
+const openWorkspace = (name: string, directory: string) => ({
+  tool: 'ws_open',
+  args: { target: 'node:web-a', path: directory, name },
+})
+
 export function webTurns(alpha: string, gamma: string) {
   const workspace = 'ws:alpha'
-  const open = (name: string, directory: string) => ({
-    tool: 'ws_open',
-    args: { target: 'node:web-a', path: directory, name },
-  })
   const check = 'IFS= read -r answer < answer.txt && test "$answer" = 42'
   const handoff = `#!/bin/sh
 set -eu
@@ -24,7 +25,7 @@ test "$answer" = 42
   const wait = { tool: 'wait', args: { subagents: ['$CHILD_ID'], timeout_ms: 90_000 } }
   return {
     'W3 PRESENT': [
-      open('alpha', alpha),
+      openWorkspace('alpha', alpha),
       {
         tool: 'shell',
         args: { target: workspace, command: "printf 'node-data\\000file-end\\n' > report.bin" },
@@ -65,12 +66,15 @@ test "$answer" = 42
       { gate: 'release-inference', tool: 'ws_ls', args: {} },
       { text: 'Inference hold released.' },
     ],
-    'W2 OPEN GAMMA': [open('gamma', gamma), { text: 'Agent open attempt recorded.' }],
+    'W2 OPEN GAMMA': [openWorkspace('gamma', gamma), { text: 'Agent open attempt recorded.' }],
     'W2 CLOSE GAMMA': [
       { tool: 'ws_close', args: { target: 'ws:gamma' } },
       { text: 'Agent close attempt recorded.' },
     ],
-    'W2 HOLD ALPHA': [open('alpha', alpha), { text: 'Second Root lease attempt recorded.' }],
+    'W2 HOLD ALPHA': [
+      openWorkspace('alpha', alpha),
+      { text: 'Second Root lease attempt recorded.' },
+    ],
     'W2 HANDOFF': [
       { tool: 'shell', args: { target: workspace, command: check } },
       { tool: 'read', args: { target: workspace, path: 'answer.txt' } },

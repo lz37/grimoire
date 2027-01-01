@@ -317,6 +317,7 @@ async function main() {
       const local = []
       for (const arm of single ? [single] : arms) {
         stage = `compaction/${arm}`
+        // oxlint-disable-next-line no-await-in-loop -- Measure one arm at a time so the arms do not overlap.
         local.push(await measureArm(join(root, arm), arm))
       }
       report['compaction'] = local

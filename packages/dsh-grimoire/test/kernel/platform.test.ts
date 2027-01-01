@@ -181,10 +181,9 @@ describe.skipIf(process.platform !== 'linux')('Kernel isolation platform', () =>
       const binary = path.join(installed, 'familiar-kernel')
       const moduleUrl = pathToFileURL(path.join(installed, 'worker.js')).href
       const memoryBytes = 32 * 1024 * 1024
-      expect(resolveIsolation(memoryBytes, moduleUrl)).toMatchObject({
-        ok: false,
-        reason: expect.stringContaining(binary),
-      })
+      const isolation = resolveIsolation(memoryBytes, moduleUrl)
+      expect(isolation).toMatchObject({ ok: false })
+      expect(isolation).toHaveProperty('reason', expect.stringContaining(binary))
 
       symlinkSync(source, binary)
       const { args } = resolved(memoryBytes, moduleUrl)
@@ -304,9 +303,15 @@ it.skipIf(process.platform !== 'win32' || process.arch !== 'x64')(
       writeFileSync(sourceBinary, '')
       mkdirSync(installed, { recursive: true })
 
-      expect(
-        resolveKernelLaunch(DEFAULT_KERNEL_SETTINGS, identity, memory, installedModuleUrl, target),
-      ).toMatchObject({ ok: false, reason: expect.stringContaining(installedBinary) })
+      const installedLaunch = resolveKernelLaunch(
+        DEFAULT_KERNEL_SETTINGS,
+        identity,
+        memory,
+        installedModuleUrl,
+        target,
+      )
+      expect(installedLaunch).toMatchObject({ ok: false })
+      expect(installedLaunch).toHaveProperty('reason', expect.stringContaining(installedBinary))
       expect(
         resolveKernelLaunch(
           DEFAULT_KERNEL_SETTINGS,

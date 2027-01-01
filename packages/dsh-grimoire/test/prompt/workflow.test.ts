@@ -137,11 +137,14 @@ describe('workflow prompt', () => {
   it('refuses an incomplete catalog even when every declaration has an executor', () => {
     const incomplete = withoutCodeMode.filter(({ adapter }) => adapter !== 'workspace.open')
     expect(() => buildWorkflowSection(incomplete, incomplete)).toThrow('missing from this surface')
-    const drift = withoutCodeMode.map((contract) =>
-      contract.adapter === 'workspace.open'
-        ? { ...contract, parameters: { ...contract.parameters, properties: {} } }
-        : contract,
-    )
+    const drift: typeof withoutCodeMode = []
+    for (const contract of withoutCodeMode) {
+      drift.push(
+        contract.adapter === 'workspace.open'
+          ? { ...contract, parameters: { ...contract.parameters, properties: {} } }
+          : contract,
+      )
+    }
     expect(() => buildWorkflowSection(drift, drift)).toThrow('teaches target for workspace.open')
     const strict = CONTRACTS.map((contract) => {
       const { parameters } = contract

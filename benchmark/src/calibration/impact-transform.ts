@@ -20,7 +20,7 @@ function input(ctx: TransformContext) {
 function replies(ctx: TransformContext, operation: string) {
   const { target } = input(ctx)
   const results = new Map(ctx.results.map((result) => [result.callId, result]))
-  const replies: { args: Record<string, unknown>; result: ScriptedResult }[] = []
+  const matches: { args: Record<string, unknown>; result: ScriptedResult }[] = []
   for (const message of ctx.messages) {
     for (const call of message.toolCalls ?? []) {
       const args: unknown = JSON.parse(call.arguments)
@@ -30,10 +30,10 @@ function replies(ctx: TransformContext, operation: string) {
       const result = results.get(call.callId)
       if (args.target !== target || !result || result.tool !== call.tool)
         throw new Error(`Missing, ambiguous or misaddressed ${operation} result`)
-      replies.push({ args, result })
+      matches.push({ args, result })
     }
   }
-  return replies
+  return matches
 }
 
 function locations(ctx: TransformContext): Location[] {
@@ -41,8 +41,8 @@ function locations(ctx: TransformContext): Location[] {
   const rows = responses[0]?.result.json
   if (responses.length !== 1 || !Array.isArray(rows) || rows.length !== 2)
     throw new Error('Expected both server receipts from one query')
-  const good = rows.find((row: unknown) => object(row) && row.mode === 'semantic')
-  const failed = rows.find((row: unknown) => object(row) && row.mode === 'broken')
+  const good: unknown = rows.find((row: unknown) => object(row) && row.mode === 'semantic')
+  const failed: unknown = rows.find((row: unknown) => object(row) && row.mode === 'broken')
   if (!object(good) || !Array.isArray(good.result) || !object(failed) || !object(failed.error))
     throw new Error('Expected a successful and a failed reference service')
   const unique = new Map<string, Location>()
@@ -164,10 +164,10 @@ function writeCall(ctx: TransformContext, locs: Location[]) {
       throw new Error('Uncorrelated ownership response')
     owners.set(text, answer.owner)
   }
-  const references = contents(ctx, locs).map((row) => {
-    const owner = owners.get(row.content)
+  const references = contents(ctx, locs).map(({ path, line, column, content }) => {
+    const owner = owners.get(content)
     if (owner === undefined) throw new Error('Missing ownership response')
-    return { ...row, owner }
+    return { path, line, column, content, owner }
   })
   return {
     tool: 'write',

@@ -6,7 +6,6 @@ import { imageTransform, parseImageSelector } from '#arcanist/selection/core'
 function malformed(token: string) {
   return {
     code: 'bad_frame',
-    message: expect.stringContaining(token),
     data: { reason: 'invalid_selector', field: 'selector', token, action: 'read.img' },
   }
 }
@@ -118,6 +117,7 @@ describe('image selector', () => {
     ]
     for (const token of cases) {
       expect(() => parseImageSelector([token])).toThrow(expect.objectContaining(malformed(token)))
+      expect(() => parseImageSelector([token])).toThrow(token)
     }
   })
 
@@ -138,6 +138,7 @@ describe('image selector', () => {
     ]
     for (const token of cases) {
       expect(() => parseImageSelector([token])).toThrow(expect.objectContaining(malformed(token)))
+      expect(() => parseImageSelector([token])).toThrow(token)
     }
   })
 })

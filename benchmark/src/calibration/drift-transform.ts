@@ -11,6 +11,8 @@
 // The grading implementation lives separately in tasks/drift.ts and recomputes from
 // protected host originals after the solve is locked.
 
+import { object } from 'e2e/harness/arguments'
+
 interface ToolCall {
   readonly callId?: unknown
   readonly tool?: unknown
@@ -34,8 +36,6 @@ interface TransformContext {
   readonly latest: readonly unknown[]
 }
 
-type Component = Record<string, unknown> & { name: string }
-
 function stripReadLines(content: string): string {
   return content
     .split(/\r?\n/u)
@@ -45,22 +45,18 @@ function stripReadLines(content: string): string {
 }
 
 function stable(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value)
-  if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`
-  const record = value as Record<string, unknown>
-  return `{${Object.keys(record)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${stable(record[key])}`)
-    .join(',')}}`
+  if (!object(value))
+    return Array.isArray(value) ? `[${value.map(stable).join(',')}]` : JSON.stringify(value)
+  const keys = Object.keys(value)
+  keys.sort()
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stable(value[key])}`).join(',')}}`
 }
 
-function parse(content: string, label: string): Map<string, Component> {
-  const map = new Map<string, Component>()
+function parse(content: string, label: string) {
+  const map = new Map<string, Record<string, unknown>>()
   for (const line of stripReadLines(content).split('\n')) {
-    const value: unknown = JSON.parse(line)
-    if (typeof value !== 'object' || value === null || Array.isArray(value))
-      throw new Error(`${label} inventory line is not an object`)
-    const component = value as Component
+    const component: unknown = JSON.parse(line)
+    if (!object(component)) throw new Error(`${label} inventory line is not an object`)
     if (typeof component.name !== 'string' || map.has(component.name))
       throw new Error(`${label} inventory name is missing or duplicated`)
     map.set(component.name, component)
@@ -88,21 +84,17 @@ function callTargets(ctx: TransformContext): Map<string, string> {
           parsed = undefined
         }
       }
-      if (
-        typeof parsed === 'object' &&
-        parsed !== null &&
-        !Array.isArray(parsed) &&
-        typeof (parsed as Record<string, unknown>).target === 'string'
+      targets.set(
+        call.callId,
+        object(parsed) && typeof parsed.target === 'string' ? parsed.target : '',
       )
-        targets.set(call.callId, (parsed as Record<string, unknown>).target as string)
-      else targets.set(call.callId, '')
     }
   }
   return targets
 }
 
 function nodeTargets(ctx: TransformContext): { bench: string; peer: string } {
-  const found: Record<string, string[]> = { bench: [], peer: [] }
+  const found = { bench: new Set<string>(), peer: new Set<string>() }
   for (const result of ctx.results) {
     if (result.tool !== 'ws_open') continue
     const match = /\btarget=([^\s]+) node=([^\s]+) workspace=([^\s]+) path=\/work /u.exec(
@@ -111,15 +103,14 @@ function nodeTargets(ctx: TransformContext): { bench: string; peer: string } {
     if (!match) continue
     const target = match[1]
     const node = match[2]
-    if (node === 'bench' || node === 'peer') found[node].push(target)
+    if (node === 'bench' || node === 'peer') found[node].add(target)
   }
-  const unique = (values: string[]) => [...new Set(values)]
-  const bench = unique(found.bench)
-  const peer = unique(found.peer)
-  if (bench.length !== 1 || peer.length !== 1)
+  if (found.bench.size !== 1 || found.peer.size !== 1)
     throw new Error('drift transform needs one ws_open result for bench and one for peer')
-  if (bench[0] === peer[0]) throw new Error('bench and peer resolved to the same target')
-  return { bench: bench[0], peer: peer[0] }
+  const [bench] = found.bench
+  const [peer] = found.peer
+  if (bench === peer) throw new Error('bench and peer resolved to the same target')
+  return { bench, peer }
 }
 
 function driftFromResults(ctx: TransformContext): string {

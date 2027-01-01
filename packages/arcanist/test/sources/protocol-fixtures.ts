@@ -17,6 +17,7 @@ export function makeRpc(handler: (node: string, method: string, params: unknown)
   const request = vi.fn(async (node: string, method: string, params: unknown) =>
     handler(node, method, params),
   )
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- vi.fn mock keeps call inspection without the generic request signature
   return { port: { request: request as unknown as RpcPort['request'] }, request }
 }
 

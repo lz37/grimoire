@@ -103,66 +103,79 @@ function fixture() {
     lsp: [{ server: 'language', status: 'running' }],
     mcp: [],
   })
+  async function respond(
+    method: string,
+    params: unknown,
+    options?: Parameters<RpcPort['request']>[3],
+  ) {
+    const agent = options?.agent ?? 'anonymous'
+    if (method === METHOD_WORKSPACE_OPEN) {
+      await behavior.beforeOpen?.()
+      options?.beforeSend?.()
+    }
+    calls.push({ method, agent, params })
+    switch (method) {
+      case METHOD_FS_STAT:
+        return {
+          path: ROOT,
+          kind: 'directory',
+          size: 0,
+          version: 'private-proof',
+        } satisfies FsStatResult
+      case METHOD_WORKSPACE_LIST: {
+        const reply = {
+          workspaces: registered ? [info()] : [],
+          ...(params &&
+          typeof params === 'object' &&
+          'include_held' in params &&
+          params.include_held === true
+            ? { held: registered && holders.has(agent) ? ['repo'] : [] }
+            : {}),
+        }
+        await behavior.beforeListReply?.()
+        return reply
+      }
+      case METHOD_WORKSPACE_OPEN:
+        registered = true
+        holders.add(agent)
+        return info()
+      case METHOD_MCP_START:
+        return { workspace: 'repo', servers: [] }
+      case METHOD_WORKSPACE_STATUS: {
+        if (behavior.failStatus) throw new SigilError('timeout', 'status did not answer')
+        if (!registered) throw new SigilError('ws_unknown', 'workspace closed')
+        const page: ReadPage = {
+          text: 'workspace repo',
+          first_line: 1,
+          last_line: 1,
+          total_lines: 3,
+          truncated: false,
+        }
+        return { ...info(), page }
+      }
+      case METHOD_WORKSPACE_CLOSE:
+        if (holders.size > Number(holders.has(agent))) {
+          throw new SigilError('precondition_failed', 'workspace still held', {
+            data: { reason: 'ws_in_use' },
+          })
+        }
+        registered = false
+        holders.delete(agent)
+        return { ...info(), lifecycle: 'closing', status: 'stopped' }
+      default:
+        return unexpected()
+    }
+  }
   const rpc: RpcPort = {
-    request: (async (_node, method, params, options) => {
-      const agent = options?.agent ?? 'anonymous'
-      if (method === METHOD_WORKSPACE_OPEN) {
-        await behavior.beforeOpen?.()
-        options?.beforeSend?.()
-      }
-      calls.push({ method, agent, params })
-      switch (method) {
-        case METHOD_FS_STAT:
-          return {
-            path: ROOT,
-            kind: 'directory',
-            size: 0,
-            version: 'private-proof',
-          } satisfies FsStatResult
-        case METHOD_WORKSPACE_LIST: {
-          const reply = {
-            workspaces: registered ? [info()] : [],
-            ...(params &&
-            typeof params === 'object' &&
-            'include_held' in params &&
-            params.include_held === true
-              ? { held: registered && holders.has(agent) ? ['repo'] : [] }
-              : {}),
-          }
-          await behavior.beforeListReply?.()
-          return reply
-        }
-        case METHOD_WORKSPACE_OPEN:
-          registered = true
-          holders.add(agent)
-          return info()
-        case METHOD_MCP_START:
-          return { workspace: 'repo', servers: [] }
-        case METHOD_WORKSPACE_STATUS: {
-          if (behavior.failStatus) throw new SigilError('timeout', 'status did not answer')
-          if (!registered) throw new SigilError('ws_unknown', 'workspace closed')
-          const page: ReadPage = {
-            text: 'workspace repo',
-            first_line: 1,
-            last_line: 1,
-            total_lines: 3,
-            truncated: false,
-          }
-          return { ...info(), page }
-        }
-        case METHOD_WORKSPACE_CLOSE:
-          if (holders.size > Number(holders.has(agent))) {
-            throw new SigilError('precondition_failed', 'workspace still held', {
-              data: { reason: 'ws_in_use' },
-            })
-          }
-          registered = false
-          holders.delete(agent)
-          return { ...info(), lifecycle: 'closing', status: 'stopped' }
-        default:
-          return unexpected()
-      }
-    }) as RpcPort['request'],
+    request<Result>(
+      _node: string,
+      method: string,
+      params: unknown,
+      options?: Parameters<RpcPort['request']>[3],
+    ): Promise<Result> {
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the RPC caller selects Result for this fixture's method-specific reply
+      return respond(method, params, options) as Promise<Result>
+    },
   }
   const ports: RuntimePorts = {
     access,

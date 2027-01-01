@@ -153,10 +153,11 @@ function readEnvelope(text: string): Envelope {
   if (typeof error !== 'object' || error === null) {
     throw new SchemaTsError('bad_frame', 'the schema-ts core refused the request')
   }
-  const code =
-    'code' in error && typeof error.code === 'string'
-      ? (error.code as SchemaTsErrorCode)
-      : 'bad_frame'
+  let code: SchemaTsErrorCode = 'bad_frame'
+  if ('code' in error && typeof error.code === 'string') {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Preserve the binding's error code verbatim, including codes added by a newer renderer.
+    code = error.code as SchemaTsErrorCode
+  }
   const message =
     'message' in error ? String(error.message) : 'the schema-ts core refused the request'
   const field =
@@ -200,6 +201,21 @@ function readText(envelope: Envelope): string {
   return envelope.text
 }
 
+function call(request: unknown): Envelope {
+  let text: string
+  try {
+    text = generated.render_json(JSON.stringify(request))
+  } catch (thrown) {
+    throw new SchemaTsError(
+      'bad_frame',
+      `the schema-ts wasm module failed the call: ${
+        thrown instanceof Error ? thrown.message : String(thrown)
+      }`,
+    )
+  }
+  return readEnvelope(text)
+}
+
 /**
  * Initialize one renderer from caller-supplied WASM bytes or URL.
  *
@@ -225,21 +241,6 @@ export async function loadSchemaTs(options: LoadSchemaTsOptions | undefined): Pr
   }
 
   const version = generated.envelope_version()
-  const call = (request: unknown): Envelope => {
-    let text: string
-    try {
-      text = generated.render_json(JSON.stringify(request))
-    } catch (thrown) {
-      throw new SchemaTsError(
-        'bad_frame',
-        `the schema-ts wasm module failed the call: ${
-          thrown instanceof Error ? thrown.message : String(thrown)
-        }`,
-      )
-    }
-    return readEnvelope(text)
-  }
-
   return {
     version,
     renderTool(tool) {

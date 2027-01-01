@@ -201,6 +201,7 @@ describe('native Responses settlement', () => {
             throw new Error('invalid terminal settled')
           },
         )
+        // oxlint-disable-next-line no-await-in-loop -- Settle each stream before opening the next on the test's shared signal.
         await expect(stream.next()).rejects.toThrow('invalid terminal response')
       }
     },
@@ -230,6 +231,7 @@ describe('native Responses settlement', () => {
           throw new Error('duplicate tool settled')
         },
       )
+      // oxlint-disable-next-line no-await-in-loop -- Settle each stream before opening the next on the test's shared signal.
       await expect(stream.next()).rejects.toThrow('duplicate tool call')
     }
   })

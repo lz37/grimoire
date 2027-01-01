@@ -458,14 +458,17 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
   // Arcanist's LSP hints are opt-in here: they make detection requests after an
   // open or mutation, so a test that is not about them keeps its wire quiet.
   // A real home can require a durable journal even when this fixture has no
-  // storage service. Capture both paths in an isolated home during sync apply.
+  // storage service. Capture both paths in an isolated home while apply
+  // starts. Durable memory startup opens asynchronously after installing the
+  // surface, so restore the environment before awaiting that readiness.
   // The default-path test (results: false) already supplies its own home.
   const ownedHome =
     options.results === false ? undefined : await mkdtemp(join(tmpdir(), 'grimoire-dsh-home-'))
   const previous = process.env['DSH_HOME']
   if (ownedHome !== undefined) process.env['DSH_HOME'] = ownedHome
+  let startup: Promise<void> | undefined
   try {
-    apply(
+    const started = apply(
       ctx,
       Config({
         trusted: options.trusted,
@@ -478,10 +481,12 @@ export async function startPlugin(options: PluginHostOptions): Promise<PluginHos
         ...(options.results ? { results: options.results } : {}),
       }),
     )
+    if (started !== undefined) startup = started
   } finally {
     if (previous === undefined) delete process.env['DSH_HOME']
     else process.env['DSH_HOME'] = previous
   }
+  if (startup !== undefined) await startup
   if (!options.modeBeforeHost) mountMode()
 
   const server = createServer()

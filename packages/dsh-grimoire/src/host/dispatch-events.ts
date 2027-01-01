@@ -14,7 +14,9 @@ export function dispatchEvent(
   partial = false,
 ): void {
   if (!completed.hasSubscribers) return
-  const { path, server, tool } = args as Record<string, unknown>
+  const path: unknown = Reflect.get(args, 'path')
+  const server: unknown = Reflect.get(args, 'server')
+  const tool: unknown = Reflect.get(args, 'tool')
   const data = result.program
   completed.publish({
     entry,

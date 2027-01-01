@@ -98,6 +98,7 @@ function isResource(family: ContractFamily): family is ResourceFamily {
   return family === 'skill' || family === 'command'
 }
 
+// oxlint-disable-next-line consistent-return -- The switch exhausts the target kinds; a default would hide catalog additions.
 function matches(kind: NonNullable<Route['targets']>, target: string): boolean {
   switch (kind) {
     case 'all':
@@ -154,9 +155,12 @@ export function builtinEntries(
     schema: { ...parameters, properties, required },
   }
   const allowed = route.targets
-  return allowed === undefined
-    ? [entry]
-    : layers.filter((target) => matches(allowed, target)).map((target) => ({ ...entry, target }))
+  if (allowed === undefined) return [entry]
+  const entries: CommandEntry[] = []
+  for (const target of layers) {
+    if (matches(allowed, target)) entries.push({ ...entry, target })
+  }
+  return entries
 }
 
 type Input = Record<string, unknown>

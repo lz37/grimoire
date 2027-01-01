@@ -1,12 +1,10 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import { jobSource } from '#arcanist/sources/job'
 
 import { makeRpc } from './protocol-fixtures.js'
 
 import type { RequestBinding } from 'sigil'
-
-import type { RpcPort } from '#arcanist/ports/types'
 
 describe('job source', () => {
   it('asks for neutral facts once, forwards one node view, and kills by id', async () => {
@@ -76,13 +74,13 @@ describe('job source', () => {
       total_lines: 1,
       truncated: false,
     }
-    const request = vi.fn(async (_node: string, method: string) => {
+    const { port, request } = makeRpc((_node, method) => {
       if (method === 'job.kill') {
         return { outcome: 'cancellation-requested', job: listed }
       }
       return { jobs: [listed], total: 1, page }
     })
-    const source = jobSource({ request } as unknown as RpcPort)
+    const source = jobSource(port)
     const binding: RequestBinding = {
       node_id: 'node-1',
       workspace: 'proj',

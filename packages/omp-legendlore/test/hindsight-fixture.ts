@@ -98,7 +98,11 @@ function reply(response: ServerResponse, body: unknown, status = 200): void {
   response.end(payload)
 }
 
-function page<T>(request: RecordedRequest, response: ServerResponse, entries: readonly T[]): void {
+function page(
+  request: RecordedRequest,
+  response: ServerResponse,
+  entries: readonly unknown[],
+): void {
   const limit = Number(request.query.get('limit') ?? '10')
   const offset = Number(request.query.get('offset') ?? '0')
   reply(response, {
@@ -250,7 +254,7 @@ export async function hindsightFixture(bankName = 'test-bank'): Promise<Hindsigh
           typeof sourceId !== 'string' ||
           typeof content !== 'string' ||
           !Array.isArray(tagsValue) ||
-          tagsValue.some((tag) => typeof tag !== 'string') ||
+          !tagsValue.every((tag) => typeof tag === 'string') ||
           !isRecord(metadataValue)
         ) {
           reply(res, { error: 'invalid retain item' }, 400)
@@ -264,7 +268,7 @@ export async function hindsightFixture(bankName = 'test-bank'): Promise<Hindsigh
           }
           metadata[key] = value
         }
-        const tags = tagsValue as string[]
+        const tags = tagsValue
         const timestamp = nextTimestamp()
         const fact: FixtureFact = {
           id: randomUUID(),
@@ -289,11 +293,10 @@ export async function hindsightFixture(bankName = 'test-bank'): Promise<Hindsigh
         })
         return
       }
+      const bodyTags = field(body, 'tags')
       const tags = [
         ...request.query.getAll('tags'),
-        ...((Array.isArray(field(body, 'tags')) ? field(body, 'tags') : []) as unknown[]).filter(
-          (tag): tag is string => typeof tag === 'string',
-        ),
+        ...(Array.isArray(bodyTags) ? bodyTags : []).filter((tag) => typeof tag === 'string'),
       ]
       const scoped = [...bank.facts.values()].filter((fact) => exactTag(fact, tags))
       if (request.method === 'POST' && route === '/memories/recall') {

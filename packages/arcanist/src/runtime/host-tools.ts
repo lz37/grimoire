@@ -254,7 +254,8 @@ export function createHostTools(port: HostToolPort): HostTools {
             check,
             checkDelivery,
             question: rule.mode === 'question',
-            interact: (signal, requestedMs) => questionWindow(call, signal, requestedMs),
+            interact: (interactionSignal, requestedMs) =>
+              questionWindow(call, interactionSignal, requestedMs),
           })
           signal.throwIfAborted()
           // Do not deliver through a revoked channel, even if the tool had already committed.

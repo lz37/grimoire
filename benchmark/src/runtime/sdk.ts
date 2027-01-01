@@ -395,8 +395,15 @@ export function session(
     }
   }
   async function close() {
-    if (!readyForShutdown || transportError || child.exitCode !== null || child.signalCode !== null)
-      return stop(child)
+    if (
+      !readyForShutdown ||
+      transportError ||
+      child.exitCode !== null ||
+      child.signalCode !== null
+    ) {
+      await stop(child)
+      return
+    }
     const timer = setTimeout(() => child.kill('SIGKILL'), 5000)
     try {
       await request('shutdown')

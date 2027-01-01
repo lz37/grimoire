@@ -80,6 +80,7 @@ function headerOf(id: SessionId, value: unknown): SessionHeader {
   try {
     // The public log validator owns the header grammar. Its empty synthetic
     // slice validates the header only; the real inherited cut is in PostgreSQL.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- checkSessionLog validates the decoded header grammar at runtime.
     return checkSessionLog(id, value as SessionHeader, [], ZERO, 'detached').header
   } catch (cause) {
     throw new SessionPersistenceCorruptionError(`Session '${id}' has an invalid stored header`, {
@@ -126,7 +127,7 @@ function decodeChunk(header: SessionHeader, row: ChunkRow, document: string): Se
     const events: unknown = JSON.parse(document)
     if (!Array.isArray(events) || events.length !== row.event_count)
       throw new Error('Invalid chunk length')
-    const checked = validateStoredEvents(header, events as SessionEvent[])
+    const checked = validateStoredEvents(header, events)
     assertContiguous(header.id, checked, Number(row.first_seq))
     return checked
   } catch (cause) {
@@ -292,6 +293,7 @@ export class ScribeSessionLog {
           next = Math.min(cap, first + events.length)
           if (next - first < events.length) {
             events.length = next - first
+            // oxlint-disable-next-line no-await-in-loop -- Contiguous rows allow only the single chunk crossing the fork cut to be inserted here.
             await this.insertChunks(sql, childKey, first, events)
           }
         }

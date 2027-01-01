@@ -76,6 +76,14 @@ interface TestEvidence {
   traces: Record<string, Record<string, unknown>[]>
 }
 
+function lspRow(fixture: string, method: string): Record<string, unknown> {
+  return { fixture, method, id: 1, params: {} }
+}
+
+function numberedLspRow(fixture: string, method: string, id: number): Record<string, unknown> {
+  return { fixture, method, id, params: {} }
+}
+
 function goodEvidence(): TestEvidence {
   const expected = expectedReferences()
   const first = expected[0]
@@ -91,12 +99,6 @@ function goodEvidence(): TestEvidence {
       arguments: { text: alphaContent },
     },
   ]
-  const lspRow = (fixture: string, method: string): Record<string, unknown> => ({
-    fixture,
-    method,
-    id: 1,
-    params: {},
-  })
   return {
     alpha: {
       diagnostics: {
@@ -357,19 +359,13 @@ await test('semantic verification requires beta to return the exact alpha line c
 
 await test('semantic verification counts LSP requests per fixture server and checks the broken server failure', () => {
   const combinedOnly = goodEvidence()
-  const row = (fixture: string, method: string, id: number): Record<string, unknown> => ({
-    fixture,
-    method,
-    id,
-    params: {},
-  })
   combinedOnly.traces.alphaLsp = [
-    row('semantic', 'initialize', 1),
-    row('semantic', 'initialize', 2),
-    row('semantic', 'textDocument/didOpen', 3),
-    row('semantic', 'textDocument/didOpen', 4),
-    row('semantic', 'textDocument/references', 5),
-    row('semantic', 'textDocument/references', 6),
+    numberedLspRow('semantic', 'initialize', 1),
+    numberedLspRow('semantic', 'initialize', 2),
+    numberedLspRow('semantic', 'textDocument/didOpen', 3),
+    numberedLspRow('semantic', 'textDocument/didOpen', 4),
+    numberedLspRow('semantic', 'textDocument/references', 5),
+    numberedLspRow('semantic', 'textDocument/references', 6),
   ]
   assertFails(combinedOnly, /one LSP references call per tracked server/u)
 

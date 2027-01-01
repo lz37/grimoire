@@ -73,6 +73,63 @@ async function failureOf(write: Promise<unknown>): Promise<unknown> {
   )
 }
 
+async function exerciseSkillBudget(name: string, store: GlobalStore): Promise<void> {
+  for (let index = 0; index < GLOBAL_REMOVE_MAX_KEYS; index += 1) {
+    // oxlint-disable-next-line no-await-in-loop -- each part must count against the ordered skill budget
+    await store.write(`skills/report/part${String(index)}.md`, 'x')
+  }
+  const extra = await failureOf(store.write('skills/report/extra.md', 'y'))
+  expect(extra, name).toMatchObject({
+    code: 'path_invalid',
+    data: { reason: 'too_many_entries' },
+  })
+  const overwrite = await store.write('skills/report/part0.md', 'updated')
+  expect(overwrite.body, name).toBe('updated')
+  expect((await store.list('skills/report/')).length, name).toBe(GLOBAL_REMOVE_MAX_KEYS)
+}
+
+async function exerciseSkillRemoval(name: string, store: GlobalStore): Promise<void> {
+  const missing = await failureOf(
+    store.removeUnit('skills/report', {
+      versions: { 'skills/report/SKILL.md': '5' },
+    }),
+  )
+  expect(missing, name).toMatchObject({
+    code: 'precondition_failed',
+    data: { reason: 'not_observed', path: 'skills/report/references/guide.md' },
+  })
+  expect((await store.list('skills/report/')).length, name).toBe(2)
+
+  const stale = await failureOf(
+    store.removeUnit('skills/report', {
+      versions: {
+        'skills/report/SKILL.md': '5',
+        'skills/report/references/guide.md': '4',
+      },
+    }),
+  )
+  expect(stale, name).toMatchObject({
+    code: 'precondition_failed',
+    data: { reason: 'stale_version' },
+  })
+  expect((await store.list('skills/report/')).length, name).toBe(2)
+
+  const directManifest = await failureOf(store.removeUnit('skills/report/SKILL.md'))
+  expect(directManifest, name).toMatchObject({ code: 'path_invalid' })
+  expect((await store.list('skills/report/')).length, name).toBe(2)
+
+  await store.removeUnit('skills/report', {
+    versions: {
+      'skills/report/SKILL.md': '5',
+      'skills/report/references/guide.md': '6',
+    },
+  })
+  expect(await store.list('skills/report/'), name).toEqual([])
+  expect(await store.list('skills/'), name).toEqual([
+    { path: 'skills/report-extra/SKILL.md', bytes: 7, version: '8' },
+  ])
+}
+
 /**
  * The global store: both implementations, the domain opener, the core port, and
  * the structural seam that finds an open `grimoire_files` domain.
@@ -158,10 +215,9 @@ describe('domain global store', () => {
   })
 
   it('raises a corrupt record instead of calling it missing', async () => {
-    expect(await store.read('skills/y/SKILL.md').catch((error: unknown) => error)).toMatchObject({
-      code: 'upstream_error',
-      message: expect.stringContaining('skills/y/SKILL.md'),
-    })
+    const corrupt = await store.read('skills/y/SKILL.md').catch((error: unknown) => error)
+    expect(corrupt).toMatchObject({ code: 'upstream_error' })
+    expect(corrupt).toHaveProperty('message', expect.stringContaining('skills/y/SKILL.md'))
   })
 })
 
@@ -249,7 +305,10 @@ describe('global writes', () => {
       .write(GLOBAL_AGENTS_PATH, 'x'.repeat(GLOBAL_BODY_MAX_BYTES + 1))
       .catch((error: unknown) => error)
     expect(tooLarge).toMatchObject({ code: 'path_invalid' })
-    expect((tooLarge as SigilError).data).toMatchObject({ reason: 'body_too_large' })
+    if (!(tooLarge instanceof SigilError)) {
+      throw new Error('expected the oversize refusal to be a SigilError')
+    }
+    expect(tooLarge.data).toMatchObject({ reason: 'body_too_large' })
 
     const outside = await store.write('notes.md', 'body').catch((error: unknown) => error)
     expect(outside).toMatchObject({ code: 'path_invalid' })
@@ -411,6 +470,7 @@ describe('global version guards', () => {
       expect(records.get(GLOBAL_AGENTS_PATH)).toEqual({ body: 'three\n', updatedAt: 1002 })
 
       for (const oldVersion of [created.version, next.version]) {
+        // oxlint-disable-next-line no-await-in-loop -- each stale write must settle before the next version check
         const stale = await failureOf(second.write(GLOBAL_AGENTS_PATH, 'four\n', oldVersion))
         expect(stale).toMatchObject({
           code: 'precondition_failed',
@@ -431,18 +491,8 @@ describe('global skill groups', () => {
       ['domain', () => new DomainGlobalStore(tableOf(new Map()))],
     ]
     for (const [name, makeStore] of freshStores) {
-      const store = makeStore()
-      for (let index = 0; index < GLOBAL_REMOVE_MAX_KEYS; index += 1) {
-        await store.write(`skills/report/part${String(index)}.md`, 'x')
-      }
-      const extra = await failureOf(store.write('skills/report/extra.md', 'y'))
-      expect(extra, name).toMatchObject({
-        code: 'path_invalid',
-        data: { reason: 'too_many_entries' },
-      })
-      const overwrite = await store.write('skills/report/part0.md', 'updated')
-      expect(overwrite.body, name).toBe('updated')
-      expect((await store.list('skills/report/')).length, name).toBe(GLOBAL_REMOVE_MAX_KEYS)
+      // oxlint-disable-next-line no-await-in-loop -- the memory and domain stores are exercised in a fixed order
+      await exerciseSkillBudget(name, makeStore())
     }
   })
 
@@ -472,46 +522,8 @@ describe('global skill groups', () => {
       ],
     ]
     for (const [name, makeStore] of freshStores) {
-      const store = makeStore()
-      const missing = await failureOf(
-        store.removeUnit('skills/report', {
-          versions: { 'skills/report/SKILL.md': '5' },
-        }),
-      )
-      expect(missing, name).toMatchObject({
-        code: 'precondition_failed',
-        data: { reason: 'not_observed', path: 'skills/report/references/guide.md' },
-      })
-      expect((await store.list('skills/report/')).length, name).toBe(2)
-
-      const stale = await failureOf(
-        store.removeUnit('skills/report', {
-          versions: {
-            'skills/report/SKILL.md': '5',
-            'skills/report/references/guide.md': '4',
-          },
-        }),
-      )
-      expect(stale, name).toMatchObject({
-        code: 'precondition_failed',
-        data: { reason: 'stale_version' },
-      })
-      expect((await store.list('skills/report/')).length, name).toBe(2)
-
-      const directManifest = await failureOf(store.removeUnit('skills/report/SKILL.md'))
-      expect(directManifest, name).toMatchObject({ code: 'path_invalid' })
-      expect((await store.list('skills/report/')).length, name).toBe(2)
-
-      await store.removeUnit('skills/report', {
-        versions: {
-          'skills/report/SKILL.md': '5',
-          'skills/report/references/guide.md': '6',
-        },
-      })
-      expect(await store.list('skills/report/'), name).toEqual([])
-      expect(await store.list('skills/'), name).toEqual([
-        { path: 'skills/report-extra/SKILL.md', bytes: 7, version: '8' },
-      ])
+      // oxlint-disable-next-line no-await-in-loop -- the memory and domain stores are exercised in a fixed order
+      await exerciseSkillRemoval(name, makeStore())
     }
   })
 

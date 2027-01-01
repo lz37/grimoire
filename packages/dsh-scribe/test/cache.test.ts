@@ -43,6 +43,7 @@ test.runIf(postgresUrl !== undefined && redisUrl !== undefined)(
       connectTimeout: 1_000,
       commandTimeout: 1_000,
     })
+    // oxlint-disable-next-line no-underscore-dangle -- A using binding is consumed only at scope disposal, so no-unused-vars requires the underscore.
     using _redisCleanup = { [Symbol.dispose]: () => redis.disconnect() }
     await redis.connect()
     await using scribe = await host(deployment.name, {
@@ -112,6 +113,7 @@ test.runIf(postgresUrl !== undefined && redisUrl !== undefined)(
       connectTimeout: 1_000,
       commandTimeout: 1_000,
     })
+    // oxlint-disable-next-line no-underscore-dangle -- A using binding is consumed only at scope disposal, so no-unused-vars requires the underscore.
     using _redisCleanup = { [Symbol.dispose]: () => redis.disconnect() }
     await redis.connect()
     const env = 'SCRIBE_TEST_INVALID_DATABASE_REDIS_URL'

@@ -1,8 +1,10 @@
 import type { ToolContract } from '#arcanist/contracts/types'
 import type { AgentAccess } from '#arcanist/domain/access'
-import type { Target } from '#arcanist/domain/target'
+import type { Json } from '#arcanist/domain/errors'
+import type { ResolvedTarget, Target } from '#arcanist/domain/target'
 import type { TransferInput } from '#arcanist/operations/arcanegate'
 import type { CodeModeInput } from '#arcanist/operations/code-mode'
+import type { ReloadPort } from '#arcanist/operations/reload'
 import type { MemoryPort } from '#arcanist/ports/memory'
 import type { BindingPort, Metrics, ObservationStore } from '#arcanist/ports/types'
 import type { FileRemovalEvidence } from '#arcanist/program/context'
@@ -92,10 +94,10 @@ export interface CallContext {
 
 /** The port set the adapter builds once per plugin. */
 export interface Runtime {
-  readonly reload?: import('#arcanist/operations/reload').ReloadPort
+  readonly reload?: ReloadPort
   readonly present?: (
-    target: import('#arcanist/domain/target').ResolvedTarget | undefined,
-    files: import('#arcanist/domain/errors').Json | undefined,
+    target: ResolvedTarget | undefined,
+    files: Json | undefined,
   ) => Promise<Produced>
   readonly hostTools?: HostTools
   readonly transfer?: (input: TransferInput) => Promise<Produced>

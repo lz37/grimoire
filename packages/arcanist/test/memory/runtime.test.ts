@@ -35,10 +35,10 @@ function workspace(name: string): Workspace {
 async function setup(
   routes: Workspace[],
   probe: (name: string) => WorkspaceIdentityResult | Promise<WorkspaceIdentityResult>,
-  options: { readonly agent?: 'root' | 'child'; readonly config?: Partial<MemoryConfig> } = {},
+  settings: { readonly agent?: 'root' | 'child'; readonly config?: Partial<MemoryConfig> } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), 'grimoire-memory-context-'))
-  const agentId = options.agent ?? 'root'
+  const agentId = settings.agent ?? 'root'
   const signal = new AbortController().signal
   const access = new MemoryAgentAccessStore()
   access.registerRoot('root')
@@ -63,7 +63,7 @@ async function setup(
         project: target.workspace,
         remote,
       })),
-      ...options.config,
+      ...settings.config,
     },
   )
   memory.claim('root')

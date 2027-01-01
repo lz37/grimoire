@@ -100,6 +100,7 @@ async function waitToolResult(
     }
     const pause = Promise.withResolvers<void>()
     setTimeout(pause.resolve, 50)
+    // oxlint-disable-next-line no-await-in-loop -- Poll for the tool result before the next wait.
     await pause.promise
   }
   throw new Error(`tool result for ${needle} missing within ${timeoutMs} ms`)
@@ -117,6 +118,7 @@ export async function waitCondition(
     if (check()) return
     const pause = Promise.withResolvers<void>()
     setTimeout(pause.resolve, 50)
+    // oxlint-disable-next-line no-await-in-loop -- Poll for the expected record before the next wait.
     await pause.promise
   }
   throw new Error(`${label} missing within ${timeoutMs} ms`)

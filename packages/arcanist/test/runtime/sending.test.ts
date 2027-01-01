@@ -10,14 +10,17 @@ import { composedRuntime } from './target-stages-fixture.js'
 
 import type { ReloadCommitResult, ReloadPreviewResult } from 'sigil'
 
+function affected(agent: string) {
+  return {
+    agent,
+    impacts: [{ component: 'mcp' as const, server: `svc-${agent}` }],
+  }
+}
+
 function setup() {
   const access = new MemoryAgentAccessStore()
   const instances = new Map<string, object>()
   const notices: { to: string; text: string }[] = []
-  const affected = (agent: string) => ({
-    agent,
-    impacts: [{ component: 'mcp' as const, server: `svc-${agent}` }],
-  })
   const state: ReloadPreviewResult = {
     configuration: 'first',
     revision: '1',
@@ -75,7 +78,6 @@ function setup() {
     arcanist,
     access,
     state,
-    affected,
     accepted,
     notices,
     instances,
@@ -108,6 +110,7 @@ describe('reload coordination', () => {
       { timeout_ms: 2147478648 },
       { target: undefined },
     ]) {
+      // oxlint-disable-next-line no-await-in-loop -- each invalid combination is rejected before the next
       expect((await reload(input)).isError, JSON.stringify(input)).toBe(true)
     }
     expect(notices).toEqual([])
@@ -117,6 +120,7 @@ describe('reload coordination', () => {
   it('gives only impact facts before asking, recomputes them on retry, and skips a vanished impact', async () => {
     const { reload, state, notices, accepted } = setup()
     for (const input of [{}, { reason: '   ' }]) {
+      // oxlint-disable-next-line no-await-in-loop -- each invalid reason previews before the next
       const response = await reload(input)
       expect(response.value).toMatchObject({
         code: 'precondition_failed',
@@ -139,7 +143,7 @@ describe('reload coordination', () => {
   })
 
   it('requires every actual voter, addresses their own impacts and does not treat defer as a vote', async () => {
-    const { state, affected, accepted, ask, notices, reply } = setup()
+    const { state, accepted, ask, notices, reply } = setup()
     state.affected.push(affected('charlie'))
     const id = await ask()
     expect(notices.map(({ to }) => to)).toEqual(['bob', 'charlie'])
@@ -155,8 +159,10 @@ describe('reload coordination', () => {
       (await reply('bob', id, 'defer', { reason: 'busy', retry_after_ms: 300 })).value,
     ).toMatchObject({ status: 'deferred' })
     expect(notices.at(-1)?.text).toContain('busy')
-    for (let index = 0; index < 2; index++)
+    for (let index = 0; index < 2; index++) {
+      // oxlint-disable-next-line no-await-in-loop -- each approval answer settles before the next reply
       expect((await reply('charlie', id)).value).toMatchObject({ status: 'approved' })
+    }
     expect((await reply('charlie', id, 'reject', { reason: 'too late' })).isError).toBe(true)
     expect(accepted).toEqual([])
     state.revision = 'updated'
@@ -167,7 +173,7 @@ describe('reload coordination', () => {
   })
 
   it('anonymizes both directions across roots and terminates on a single rejection', async () => {
-    const { state, affected, accepted, ask, notices, reply } = setup()
+    const { state, accepted, ask, notices, reply } = setup()
     state.affected.push(affected('other'))
     const id = await ask()
     expect(notices[1].text).not.toMatch(/alice|private endpoint/u)
@@ -211,7 +217,7 @@ describe('reload coordination', () => {
   )
 
   it('reissues consent for an additional resource user without applying old replies to the new request', async () => {
-    const { accepted, ask, notices, state, affected, reply, pause } = setup()
+    const { accepted, ask, notices, state, reply, pause } = setup()
     const id = await ask()
     const resume = pause()
     await reply('bob', id)
@@ -228,7 +234,7 @@ describe('reload coordination', () => {
   })
 
   it('keeps the original caller abort across a changed-impact reissue', async () => {
-    const { accepted, ask, notices, state, affected, reply, pause } = setup()
+    const { accepted, ask, notices, state, reply, pause } = setup()
     const stop = new AbortController()
     const id = await ask(stop.signal)
     const resume = pause()
@@ -246,7 +252,7 @@ describe('reload coordination', () => {
   })
 
   it('requires fresh consent when a generation changes without changing the visible impact', async () => {
-    const { accepted, ask, notices, state, affected, reply, pause } = setup()
+    const { accepted, ask, notices, state, reply, pause } = setup()
     state.affected = [
       { ...affected('bob'), impacts: [{ component: 'shell', generation: 'gen-1' }] },
     ]

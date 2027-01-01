@@ -4,25 +4,27 @@ import { CAPABILITY_COMMAND_BRIDGE, NOTIFY_COMMAND_CANCELLED, NOTIFY_COMMAND_REQ
 import { connectFakeNode, keypair, waitFor } from 'sigil/testing'
 import { expect, it } from 'vitest'
 
-import { startPlugin } from '../support/plugin.js'
+import { startPlugin, toolExecution } from '../support/plugin.js'
 
-import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { ShellStartParams } from 'sigil'
 import type { FakeNode } from 'sigil/testing'
 
-import type { PluginHost } from '../support/plugin.js'
-
-function execFor(host: PluginHost): ToolRunContext {
-  return {
-    agent: host.agent('owner'),
-    signal: new AbortController().signal,
-    token: Symbol('call'),
-  } as unknown as ToolRunContext
-}
-
-function shellChannel(peer: FakeNode) {
-  const start = peer.requests.find((request) => request.method === 'shell.start')!
-  return (start.params as ShellStartParams).commands!.channel
+function shellChannel(peer: FakeNode): string {
+  const start = peer.requests.find((request) => request.method === 'shell.start')
+  if (start === undefined) throw new Error('shell did not start')
+  const params = start.params
+  if (typeof params !== 'object' || params === null || !('commands' in params)) {
+    throw new Error('shell.start did not carry commands')
+  }
+  const commands = params.commands
+  if (
+    typeof commands !== 'object' ||
+    commands === null ||
+    !('channel' in commands) ||
+    typeof commands.channel !== 'string'
+  ) {
+    throw new Error('shell did not receive a command channel')
+  }
+  return commands.channel
 }
 
 it('binds reverse requests to one link, rejects replays, cancels discovery and revokes a live job channel on disposal', async () => {
@@ -77,7 +79,10 @@ it('binds reverse requests to one link, rejects replays, cancels discovery and r
     await Promise.all([peer.welcome, foreign.welcome])
     const start = await host
       .tool('owner', 'shell')!
-      .execute({ target: 'node:alpha', command: 'run', run_in_background: true }, execFor(host))
+      .execute(
+        { target: 'node:alpha', command: 'run', run_in_background: true },
+        toolExecution(host.agent('owner')),
+      )
     expect(start).toMatchObject({ isError: false })
     const requests = (method: string) => peer.requests.filter((r) => r.method === method)
     const channel = shellChannel(peer)
@@ -210,7 +215,7 @@ it('keeps mixed LSP bridge results usable while failed, limited, and MCP partial
     })
     await peer.welcome
     await waitFor(() => host.logs.some((line) => line.message.includes('is online')))
-    const exec = execFor(host)
+    const exec = toolExecution(host.agent('owner'))
     const listed = await host.tool('owner', 'ws_ls')!.execute({ target: 'node:alpha' }, exec)
     expect(listed).toMatchObject({ isError: false })
     const start = await host

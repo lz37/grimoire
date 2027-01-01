@@ -1,3 +1,5 @@
+import { object } from '../harness/arguments.ts'
+
 import { DRIFT_FILES, PROGRAM_BYTES } from './program-fixtures.ts'
 import { diskText, observed } from './program-types.ts'
 
@@ -13,23 +15,23 @@ export interface DriftCallers {
   readonly setupCall: (tool: string, args: Record<string, unknown>) => Promise<ProgramResult>
 }
 
+function parseRows(text: string): Map<string, Record<string, unknown>> {
+  const rows = new Map<string, Record<string, unknown>>()
+  for (const raw of text.split('\n')) {
+    if (raw.trim().length === 0) continue
+    const value: unknown = JSON.parse(raw)
+    if (!object(value)) continue
+    if (typeof value['name'] === 'string') rows.set(value['name'], value)
+  }
+  return rows
+}
+
 function driftAnswer(left: unknown, right: unknown): string {
   if (typeof left !== 'string' || typeof right !== 'string') {
     throw new Error('drift program data did not return complete file text')
   }
-  const parse = (text: string): Map<string, Record<string, unknown>> => {
-    const rows = new Map<string, Record<string, unknown>>()
-    for (const raw of text.split('\n')) {
-      if (raw.trim().length === 0) continue
-      const value: unknown = JSON.parse(raw)
-      if (typeof value !== 'object' || value === null || Array.isArray(value)) continue
-      const row = value as Record<string, unknown>
-      if (typeof row['name'] === 'string') rows.set(row['name'], row)
-    }
-    return rows
-  }
-  const leftRows = parse(left)
-  const rightRows = parse(right)
+  const leftRows = parseRows(left)
+  const rightRows = parseRows(right)
   const names = [...new Set([...leftRows.keys(), ...rightRows.keys()])].toSorted()
   const onlyLeft: string[] = []
   const onlyRight: string[] = []
@@ -153,6 +155,5 @@ export async function runDriftExercise(input: DriftCallers): Promise<ProgramEvid
 }
 
 function recordVersion(value: unknown): unknown {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
-  return (value as Record<string, unknown>)['version']
+  return object(value) ? value['version'] : undefined
 }

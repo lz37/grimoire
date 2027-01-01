@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
+import { isRecord } from '#arcanist/domain/json'
 import { MemoryObservationStore } from '#arcanist/ports/types'
 import { fsSource } from '#arcanist/sources/fs'
 
@@ -13,14 +14,55 @@ function makeRpc(handler: (method: string, params: unknown) => unknown) {
   const request = vi.fn(async (_node: string, method: string, params: unknown) =>
     handler(method, params),
   )
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- vi.fn mock keeps call inspection without the generic request signature
   return { port: { request: request as unknown as RpcPort['request'] }, request }
 }
 
+interface RecordedRequest {
+  readonly mock: {
+    readonly calls: readonly (readonly [string, string, unknown])[]
+  }
+}
+
 /** The params one call sent, narrowed for assertions. */
-function paramsOf(request: ReturnType<typeof vi.fn>, method: string): Record<string, unknown> {
+function paramsOf(request: RecordedRequest, method: string) {
   const call = request.mock.calls.find(([, name]) => name === method)
   if (call === undefined) throw new Error(`no ${method} call`)
-  return call[2] as Record<string, unknown>
+  const params: unknown = call[2]
+  if (!isRecord(params)) throw new Error(`${method} params is not a record`)
+  return { ...params }
+}
+
+function callFor(agentId: string, program?: CallContext['program']): CallContext {
+  return {
+    agentId,
+    signal: new AbortController().signal,
+    log: () => {},
+    ...(program === undefined ? {} : { program }),
+  }
+}
+
+function programCall(program?: CallContext['program'], agentId = 'agent-a'): CallContext {
+  return {
+    agentId,
+    signal: new AbortController().signal,
+    log: () => {},
+    ...(program === undefined ? {} : { program }),
+  }
+}
+
+function programReadPage(version: string, overrides: Record<string, unknown> = {}) {
+  return {
+    path: 'a.ts',
+    text: '1:raw display',
+    first_line: 1,
+    last_line: 1,
+    total_lines: 1,
+    truncated: false,
+    version,
+    resolved_as: 'literal',
+    ...overrides,
+  }
 }
 
 /**
@@ -249,7 +291,8 @@ describe('read-before-write', () => {
     const { port, request } = makeRpc((method, params) => {
       if (method === 'fs.stat') return { kind: 'file' }
       if (method === 'fs.read') {
-        const called = params as Record<string, unknown>
+        if (!isRecord(params)) throw new Error('fs.read params is not a record')
+        const called = params
         return {
           path: called.path === '/tmp/b' ? '/tmp/b' : '/tmp/a',
           text: '1:x',
@@ -286,7 +329,9 @@ describe('read-before-write', () => {
     const { port, request } = makeRpc((method) => {
       if (method === 'fs.stat') return { kind: 'file' }
       if (method === 'fs.read') {
-        const called = request.mock.calls.at(-1)?.[2] as Record<string, unknown>
+        const recorded: unknown = request.mock.calls.at(-1)?.[2]
+        if (!isRecord(recorded)) throw new Error('fs.read params is not a record')
+        const called = recorded
         return {
           path: String(called.path),
           text: '1:x',
@@ -317,6 +362,7 @@ describe('read-before-write', () => {
     const source = fsSource(port, undefined, store)
 
     for (const path of ['dir', 'dir/a.ts', 'dir/sub/b.ts', 'dir/keep.ts']) {
+      // oxlint-disable-next-line no-await-in-loop -- each read records its observation before the delete
       await source.read(scope, path, { mode: 'text' })
     }
     await source.delete(scope, 'dir', true)
@@ -392,7 +438,8 @@ describe('read-before-write', () => {
     const { port, request } = makeRpc((method, params) => {
       if (method === 'fs.stat') return { kind: 'file' }
       if (method === 'fs.read') {
-        const called = params as Record<string, unknown>
+        if (!isRecord(params)) throw new Error('fs.read params is not a record')
+        const called = params
         return {
           path: called.path === '/tmp/link' ? '/tmp/a.txt' : String(called.path),
           text: '1:x',
@@ -489,19 +536,13 @@ describe('read-before-write', () => {
       }
       return { path: 'a.ts', version: 'v2' }
     })
-    const call = (agentId: string, program?: CallContext['program']): CallContext => ({
-      agentId,
-      signal: new AbortController().signal,
-      log: () => {},
-      ...(program === undefined ? {} : { program }),
-    })
-    const first = fsSource(port, undefined, firstStore, call('agent-a'))
-    const second = fsSource(port, undefined, secondStore, call('agent-b'))
+    const first = fsSource(port, undefined, firstStore, callFor('agent-a'))
+    const second = fsSource(port, undefined, secondStore, callFor('agent-b'))
     const secondProgram = fsSource(
       port,
       undefined,
       secondStore,
-      call('agent-b', { maxBytes: 1024, version: 'v1' }),
+      callFor('agent-b', { maxBytes: 1024, version: 'v1' }),
     )
 
     await first.read(scope, 'a.ts', { mode: 'text' })
@@ -553,29 +594,6 @@ describe('read-before-write', () => {
 })
 
 describe('program observations and mutations', () => {
-  function call(program?: CallContext['program'], agentId = 'agent-a'): CallContext {
-    return {
-      agentId,
-      signal: new AbortController().signal,
-      log: () => {},
-      ...(program === undefined ? {} : { program }),
-    }
-  }
-
-  function readPage(version: string, overrides: Record<string, unknown> = {}) {
-    return {
-      path: 'a.ts',
-      text: '1:raw display',
-      first_line: 1,
-      last_line: 1,
-      total_lines: 1,
-      truncated: false,
-      version,
-      resolved_as: 'literal',
-      ...overrides,
-    }
-  }
-
   it('records an observation only for a complete program read', async () => {
     const completeStore = new MemoryObservationStore()
     const complete = fsSource(
@@ -583,13 +601,13 @@ describe('program observations and mutations', () => {
         method === 'fs.stat'
           ? { kind: 'file' }
           : {
-              ...readPage('v1'),
+              ...programReadPage('v1'),
               program: { status: 'complete', value: 'raw\r\n中文 ending' },
             },
       ).port,
       undefined,
       completeStore,
-      call({ maxBytes: 1024 }),
+      programCall({ maxBytes: 1024 }),
     )
 
     const completeOutcome = await complete.read(scope, 'a.ts', { mode: 'text' })
@@ -605,11 +623,11 @@ describe('program observations and mutations', () => {
       makeRpc((method) =>
         method === 'fs.stat'
           ? { kind: 'file' }
-          : { ...readPage('v1'), program: { status: 'limit', reason: 'program_bytes' } },
+          : { ...programReadPage('v1'), program: { status: 'limit', reason: 'program_bytes' } },
       ).port,
       undefined,
       limitedStore,
-      call({ maxBytes: 1 }),
+      programCall({ maxBytes: 1 }),
     )
 
     const limitedOutcome = await limited.read(scope, 'a.ts', { mode: 'text' })
@@ -625,7 +643,7 @@ describe('program observations and mutations', () => {
       if (method === 'fs.stat') return { kind: 'file' }
       if (method === 'fs.read') {
         return {
-          ...readPage(program ? 'v2' : 'v1'),
+          ...programReadPage(program ? 'v2' : 'v1'),
           ...(program ? { program: { status: 'limit', reason: 'program_bytes' } } : {}),
         }
       }
@@ -634,13 +652,13 @@ describe('program observations and mutations', () => {
 
     await fsSource(port, undefined, store).read(scope, 'a.ts', { mode: 'text' })
     program = true
-    await fsSource(port, undefined, store, call({ maxBytes: 2 })).read(scope, 'a.ts', {
+    await fsSource(port, undefined, store, programCall({ maxBytes: 2 })).read(scope, 'a.ts', {
       mode: 'text',
     })
     expect(store.get(scope, 'a.ts')).toBe('v1')
 
     await expect(
-      fsSource(port, undefined, store, call({ maxBytes: 1024, version: 'v2' })).write(
+      fsSource(port, undefined, store, programCall({ maxBytes: 1024, version: 'v2' })).write(
         scope,
         'a.ts',
         'next',
@@ -651,7 +669,7 @@ describe('program observations and mutations', () => {
     })
     expect(request.mock.calls.filter(([, method]) => method === 'fs.write')).toHaveLength(0)
 
-    await fsSource(port, undefined, store, call({ maxBytes: 1024, version: 'v1' })).write(
+    await fsSource(port, undefined, store, programCall({ maxBytes: 1024, version: 'v1' })).write(
       scope,
       'a.ts',
       'next',
@@ -667,7 +685,7 @@ describe('program observations and mutations', () => {
       if (method === 'fs.stat') return { kind: 'file' }
       if (method === 'fs.read') {
         return {
-          ...readPage('v1'),
+          ...programReadPage('v1'),
           program: { status: 'complete', value: 'raw' },
         }
       }
@@ -678,7 +696,7 @@ describe('program observations and mutations', () => {
         port,
         undefined,
         observationStore,
-        call({ maxBytes: 1024, ...(version === undefined ? {} : { version }) }),
+        programCall({ maxBytes: 1024, ...(version === undefined ? {} : { version }) }),
       )
 
     await source(undefined).read(scope, 'a.ts', { mode: 'text' })
@@ -742,7 +760,7 @@ describe('program observations and mutations', () => {
     const store = new MemoryObservationStore()
     const { port, request } = makeRpc((method) => {
       if (method === 'fs.stat') return { kind: 'file' }
-      if (method === 'fs.read') return readPage('v2')
+      if (method === 'fs.read') return programReadPage('v2')
       return { path: 'a.ts', version: 'v3' }
     })
 
@@ -751,20 +769,20 @@ describe('program observations and mutations', () => {
       makeRpc((method) => {
         if (method === 'fs.stat') return { kind: 'file' }
         return {
-          ...readPage('v1'),
+          ...programReadPage('v1'),
           program: { status: 'complete', value: 'raw' },
         }
       }).port,
       undefined,
       store,
-      call({ maxBytes: 1024 }),
+      programCall({ maxBytes: 1024 }),
     )
     await first.read(scope, 'a.ts', { mode: 'text' })
     await fsSource(port, undefined, store).read(scope, 'a.ts', { mode: 'text' })
     expect(store.get(scope, 'a.ts')).toBe('v2')
 
     await expect(
-      fsSource(port, undefined, store, call({ maxBytes: 1024, version: 'v1' })).write(
+      fsSource(port, undefined, store, programCall({ maxBytes: 1024, version: 'v1' })).write(
         scope,
         'a.ts',
         'next',
@@ -787,7 +805,7 @@ describe('program observations and mutations', () => {
       port,
       undefined,
       new MemoryObservationStore(),
-      call({ maxBytes: 1024, version: 'anything' }),
+      programCall({ maxBytes: 1024, version: 'anything' }),
     )
 
     await source.delete(scope, 'a.ts', false)

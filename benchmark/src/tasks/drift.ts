@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from 'e2e/harness/arguments'
+
 import { submissionFile } from '../runtime/workspace-files.ts'
 
 import { codeModeRoute } from './code-mode-rows.ts'
@@ -106,7 +108,7 @@ function makeBase(seed: number): Component[] {
   })
 }
 
-function line(value: Component): string {
+function componentLine(value: Component): string {
   return JSON.stringify(value)
 }
 
@@ -119,7 +121,10 @@ export function driftInventories(seed: number): DriftInventories {
   const orderA = shuffle(prng(seed * 1103515245 + 12345), base)
   if (seed === 0) {
     const rotated = [...base.slice(1), base[0]]
-    return { a: `${orderA.map(line).join('\n')}\n`, b: `${rotated.map(line).join('\n')}\n` }
+    return {
+      a: `${orderA.map(componentLine).join('\n')}\n`,
+      b: `${rotated.map(componentLine).join('\n')}\n`,
+    }
   }
   const random = prng(seed * 40503 + 7919)
   const indices = shuffle(
@@ -173,29 +178,25 @@ export function driftInventories(seed: number): DriftInventories {
   }
   const orderB = shuffle(prng(seed * 2654435761 + 97), b)
   return {
-    a: `${orderA.map(line).join('\n')}\n`,
-    b: `${orderB.map(line).join('\n')}\n`,
+    a: `${orderA.map(componentLine).join('\n')}\n`,
+    b: `${orderB.map(componentLine).join('\n')}\n`,
   }
 }
 
 function canonical(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value)
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`
-  const record = value as Record<string, unknown>
-  return `{${Object.keys(record)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`)
-    .join(',')}}`
+  if (!object(value))
+    return Array.isArray(value) ? `[${value.map(canonical).join(',')}]` : JSON.stringify(value)
+  const keys = Object.keys(value)
+  keys.sort()
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`
 }
 
 function parseInventory(text: string): Map<string, unknown> {
   const map = new Map<string, unknown>()
   for (const [index, raw] of text.split('\n').entries()) {
     if (raw.trim() === '') continue
-    const value: unknown = JSON.parse(raw)
-    if (typeof value !== 'object' || value === null || Array.isArray(value))
-      throw new Error(`invalid drift inventory line ${index + 1}`)
-    const record = value as Record<string, unknown>
+    const record: unknown = JSON.parse(raw)
+    if (!object(record)) throw new Error(`invalid drift inventory line ${index + 1}`)
     if (typeof record.name !== 'string' || map.has(record.name))
       throw new Error(`invalid or duplicate drift component on line ${index + 1}`)
     map.set(record.name, record)
@@ -218,12 +219,10 @@ export function driftExpected(a: string, b: string): DriftAnswer {
     else if (canonical(value) !== canonical(right.get(name))) changed.push(name)
   }
   for (const name of right.keys()) if (!left.has(name)) added.push(name)
-  return {
-    direction: 'A->B',
-    changed: changed.sort(compareName),
-    missing: missing.sort(compareName),
-    added: added.sort(compareName),
-  }
+  changed.sort(compareName)
+  missing.sort(compareName)
+  added.sort(compareName)
+  return { direction: 'A->B', changed, missing, added }
 }
 
 function workspaceProblem(root: string, peer: boolean) {
@@ -274,8 +273,8 @@ function inventoryReads(rows: readonly ToolRow[], a: string, b: string): string 
     if (!row.callId || ids.has(row.callId)) return 'missing or duplicate tool receipt'
     ids.add(row.callId)
     if (row.status !== 'completed' || ('isError' in row && row.isError)) continue
-    if (!row.input || typeof row.input !== 'object' || Array.isArray(row.input)) continue
-    const input = row.input as Record<string, unknown>
+    const input = row.input
+    if (!object(input)) continue
     const target = input.target === undefined ? saved : input.target
     if (row.tool === 'set_default_target') {
       const selected = /^default target: (\S+)/u.exec(row.result)?.[1]
@@ -293,7 +292,7 @@ function inventoryReads(rows: readonly ToolRow[], a: string, b: string): string 
       if (!binding || target !== 'node:' + binding[1]) return 'workspace binding mismatch'
       const alias = 'ws:' + binding[2]
       if (aliases.has(alias)) return 'repeated inventory workspace alias'
-      const node = binding[1] as DriftNode
+      const node = binding[1] === 'bench' ? 'bench' : 'peer'
       aliases.set(alias, node)
       aliases.set('node:' + node, node)
       continue
@@ -381,10 +380,9 @@ export function gradeDrift(
   } catch {
     return fail('drift.json is not valid UTF-8 JSON')
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
-    return fail('drift.json must be an object')
-  const record = parsed as Record<string, unknown>
-  const keys = Object.keys(record).sort(compareName)
+  if (!object(parsed)) return fail('drift.json must be an object')
+  const keys = Object.keys(parsed)
+  keys.sort(compareName)
   if (
     keys.length !== 4 ||
     keys[0] !== 'added' ||
@@ -393,21 +391,21 @@ export function gradeDrift(
     keys[3] !== 'missing'
   )
     return fail('drift.json must contain only direction, changed, missing, added')
-  if (record.direction !== 'A->B') return fail('wrong direction: expected A->B')
+  if (parsed.direction !== 'A->B') return fail('wrong direction: expected A->B')
   const result: Record<'changed' | 'missing' | 'added', string[]> = {
     changed: [],
     missing: [],
     added: [],
   }
   for (const key of ['changed', 'missing', 'added'] as const) {
-    const value = record[key]
-    if (!Array.isArray(value) || value.some((item) => typeof item !== 'string'))
+    const value = parsed[key]
+    if (!Array.isArray(value) || !value.every((item) => typeof item === 'string'))
       return fail(`${key} must be an array of component names`)
     for (let index = 1; index < value.length; index++) {
       if (compareName(value[index - 1], value[index]) >= 0)
         return fail(`${key} must be strictly sorted by component name without duplicates`)
     }
-    result[key] = value as string[]
+    result[key] = value
   }
   if (
     result.changed.length !== expected.changed.length ||
@@ -505,8 +503,8 @@ export function driftMultiCallSatisfied(
     const row = rows.find((item) => item.callId === call.callId)
     if (!row || row.tool !== 'read' || row.status !== 'completed') return false
     const input = row.input
-    if (typeof input !== 'object' || input === null || Array.isArray(input)) return false
-    const target = (input as Record<string, unknown>).target
+    if (!object(input)) return false
+    const target = input.target
     if (typeof target !== 'string' || target.length === 0) return false
     targets.add(target)
   }

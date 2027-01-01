@@ -1,6 +1,8 @@
 import { SigilError } from 'sigil'
 import { describe, expect, it, vi } from 'vitest'
 
+import { isRecord } from '#arcanist/domain/json'
+
 import {
   IDLE_MS,
   LIFETIME_MS,
@@ -83,11 +85,14 @@ describe('runtime result recovery and lifetime', () => {
     h.rpcCalls.length = 0
     h.routes['result.read'] = () => readPage('1:private output')
     for (policy of [undefined, limits]) {
+      // oxlint-disable-next-line no-await-in-loop -- each revoked policy is observed before the next
       expect(failureOf(await read())).toMatchObject({
         code: 'gone',
         data: { reason: 'result_unavailable' },
       })
+      // oxlint-disable-next-line no-await-in-loop -- the listing observes the same revoked policy
       expect((await list()).value).toMatchObject({ total: 0 })
+      // oxlint-disable-next-line no-await-in-loop -- each inspection refreshes the admission before the next policy
       await h.call('node_info', { target: 'node:alpha' })
     }
     expect(h.rpcCalls).toEqual([])
@@ -161,8 +166,14 @@ describe('runtime result recovery and lifetime', () => {
       const result = await list()
       expect(result.value).toMatchObject({
         total: 1,
-        results: [{ id: expect.stringMatching(/^[0-9a-f]{32}$/u), closed: true, lines: 2 }],
+        results: [{ closed: true, lines: 2 }],
       })
+      if (!isRecord(result.value)) throw new Error('listing value is not a record')
+      const results = result.value['results']
+      if (!Array.isArray(results)) throw new Error('listing results are not an array')
+      const [firstResult] = results
+      if (!isRecord(firstResult)) throw new Error('listing result is not a record')
+      expect(firstResult['id']).toMatch(/^[0-9a-f]{32}$/u)
       const path = result.text?.match(/\b[0-9a-f]{32}\b/u)?.[0]
       if (path === undefined) throw new Error('the listing did not publish a logical path')
       h.routes['result.read'] = (_node, params) =>
@@ -574,17 +585,17 @@ describe('runtime result recovery and lifetime', () => {
 
     const inspected = await harness.call('node_info', { target: 'node:alpha' }, 'child')
     expect(inspected.isError).toBeUndefined()
-    expect(harness.rpcCalls).toEqual([
-      expect.objectContaining({
+    expect(harness.rpcCalls).toMatchObject([
+      {
         node: 'alpha',
         method: 'result.list',
         params: { selector: ['-64'] },
-        options: expect.objectContaining({
+        options: {
           agent: 'child',
           deadlineMs: 2_000,
           binding: { node_id: 'alpha-id' },
-        }),
-      }),
+        },
+      },
     ])
     expect(harness.rpcCalls.some((call) => call.method === 'result.read')).toBe(false)
 

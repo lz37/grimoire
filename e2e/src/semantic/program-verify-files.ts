@@ -91,11 +91,13 @@ export function verifyFilesChecks(evidence: ProgramEvidence): Check[] {
   const sameName = b3.sameName
   const expectedGlob = expectedSearchFiles(filesAlpha)
   const expectedMatches = expectedGrepMatches(filesAlpha, 'needle').map(
-    ({ before, after, ...hit }) => ({
-      ...hit,
-      ...(before === undefined ? {} : { before: [before] }),
-      ...(after === undefined ? {} : { after: [after] }),
-    }),
+    ({ before, after, ...hit }) => {
+      const match: Record<string, unknown> = {}
+      Object.assign(match, hit)
+      if (before !== undefined) match['before'] = [before]
+      if (after !== undefined) match['after'] = [after]
+      return match
+    },
   )
   const expectedCounts = expectedGrepCounts(filesAlpha, 'needle')
   const listValue = recordOf(b3.list.program?.value)
@@ -110,14 +112,15 @@ export function verifyFilesChecks(evidence: ProgramEvidence): Check[] {
   })
   const programMatches = arrayOf(grepContentValue?.['matches']).map((entry) => {
     const row = recordOf(entry)
-    return {
+    const match: Record<string, unknown> = {
       path: row?.['path'],
       line: row?.['line'],
       column: row?.['column'],
       text: row?.['text'],
-      ...(row?.['before'] === undefined ? {} : { before: row['before'] }),
-      ...(row?.['after'] === undefined ? {} : { after: row['after'] }),
     }
+    if (row?.['before'] !== undefined) match['before'] = row['before']
+    if (row?.['after'] !== undefined) match['after'] = row['after']
+    return match
   })
   checks.push([
     programComplete(sameName.alphaA) &&

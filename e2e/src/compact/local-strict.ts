@@ -1,3 +1,5 @@
+import { object } from '../harness/arguments.ts'
+
 import { check } from './assertions.ts'
 import {
   bootLocal,
@@ -94,11 +96,10 @@ function errorOf(reason: JsonRecord | undefined): {
   readonly message: string
 } {
   const error = reason?.['error']
-  if (error === null || typeof error !== 'object') return { code: '', message: '' }
-  const record = error as Record<string, unknown>
+  if (!object(error)) return { code: '', message: '' }
   return {
-    code: typeof record['code'] === 'string' ? record['code'] : '',
-    message: typeof record['message'] === 'string' ? record['message'] : '',
+    code: typeof error['code'] === 'string' ? error['code'] : '',
+    message: typeof error['message'] === 'string' ? error['message'] : '',
   }
 }
 

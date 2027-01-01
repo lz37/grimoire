@@ -308,6 +308,7 @@ export function apply(ctx: Context, config?: Config): void | Promise<void> {
     return startMemoryDelivery(ctx, config)
   }
   install(ctx, config)
+  return undefined
 }
 
 /**

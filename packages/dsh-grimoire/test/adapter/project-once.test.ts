@@ -11,24 +11,27 @@ vi.mock('arcanist', async (importOriginal) => {
   return { ...actual, project: projectSpy }
 })
 
+import { hasPlainPrototype } from '@deepseek-ai/dsh-util-values'
 import { beforeEach, describe, expect, it } from 'vitest'
 
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
 
-import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { makeContext } from '../../../arcanist/test/support/context.js'
+import { toolExecution } from '../support/plugin.js'
+
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 
 import type { ContextFor } from '#dsh-grimoire/adapter/tool'
 
 /** A context the probe tools never read: they answer from the spec itself. */
-const contextFor = (() => ({})) as unknown as ContextFor
+const contextFor: ContextFor = (call) => makeContext(call)
 
-const exec = { signal: new AbortController().signal } as unknown as ToolRunContext
-
-/** The canonical value dsh receives; the adapter's documented output shape. */
-interface Canonical {
-  readonly value: unknown
-  readonly content: readonly { readonly type: string; readonly text?: string }[]
-  readonly isError: boolean
+async function executeProbe(tool: ToolDefinition): Promise<Record<string, unknown>> {
+  const outcome = await tool.execute({}, toolExecution())
+  if (!hasPlainPrototype(outcome) || Array.isArray(outcome)) {
+    throw new Error('expected a canonical result object')
+  }
+  return outcome
 }
 
 function probe(produced: Produced) {
@@ -55,7 +58,7 @@ describe('toDshTool', () => {
   it('projects each result exactly once', async () => {
     const tool = toDshTool(probe({ value: { ok: true }, text: 'body' }), contextFor, () => {})
 
-    const outcome = (await tool.execute({}, exec)) as Canonical
+    const outcome = await executeProbe(tool)
 
     expect(projectSpy).toHaveBeenCalledTimes(1)
     expect(outcome.value).toEqual({ ok: true })
@@ -71,11 +74,15 @@ describe('toDshTool', () => {
       () => {},
     )
 
-    const outcome = (await tool.execute({}, exec)) as Canonical
+    const outcome = await executeProbe(tool)
 
     expect(projectSpy).toHaveBeenCalledTimes(1)
     expect(outcome.content).toHaveLength(2)
-    const part = outcome.content[1] as unknown as { type: string; attachment: unknown }
+    if (!Array.isArray(outcome.content)) throw new Error('expected canonical content parts')
+    const part: unknown = outcome.content[1]
+    if (!hasPlainPrototype(part) || Array.isArray(part)) {
+      throw new Error('expected an attachment part object')
+    }
     expect(part.type).toBe('attachment')
     expect(part.attachment).toBe(attachment)
   })

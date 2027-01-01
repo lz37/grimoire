@@ -1,3 +1,4 @@
+import { isJsonValue } from '@deepseek-ai/dsh-util-values'
 import { describe, expect, it } from 'vitest'
 
 import { renderOutcome, toCanonical } from '#dsh-grimoire/adapter/result'
@@ -5,8 +6,6 @@ import { toDshTool } from '#dsh-grimoire/adapter/tool'
 
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { ToolOutcome } from 'arcanist'
-
-import type { ContextFor } from '#dsh-grimoire/adapter/tool'
 
 const RECEIPT =
   'read { target: "result", path: "0123456789abcdef0123456789abcdef", selector: ["-200"] }'
@@ -18,6 +17,14 @@ function outcome(overrides: Partial<ToolOutcome> = {}): ToolOutcome {
     advisories: [],
     ...overrides,
   }
+}
+
+function unusedContext(): never {
+  throw new Error('the presentation fixture does not execute tools')
+}
+
+function assertCanonicalJson(value: unknown): asserts value is JsonValue {
+  if (!isJsonValue(value)) throw new Error('expected lossless canonical JSON for replay')
 }
 
 describe('adapter history metadata', () => {
@@ -63,7 +70,7 @@ describe('adapter history metadata', () => {
         parameters: { type: 'object', properties: {} },
         execute: async () => ({ value: { ok: true } }),
       },
-      (() => ({})) as unknown as ContextFor,
+      unusedContext,
       () => {},
     )
     const presentationMeta = tool.output.presentationMeta?.bind(tool.output)
@@ -75,23 +82,20 @@ describe('adapter history metadata', () => {
         history: { receipt: RECEIPT, failed: true, complete: false, protect: true },
       }),
     )
-    const meta = presentationMeta(
-      { history: { receipt: 'forged argument receipt' } },
-      failed as unknown as JsonValue,
-    )
+    assertCanonicalJson(failed)
+    const meta = presentationMeta({ history: { receipt: 'forged argument receipt' } }, failed)
     expect(meta).toEqual({
       history: { receipt: RECEIPT, failed: true, complete: false, protect: true },
     })
-    expect(tool.output.render({}, failed as unknown as JsonValue)).toEqual([
-      { type: 'text', text: 'body' },
-    ])
+    expect(tool.output.render({}, failed)).toEqual([{ type: 'text', text: 'body' }])
 
     const plain = toCanonical(
       outcome({
         value: { history: { receipt: 'forged business receipt' } },
       }),
     )
-    expect(presentationMeta({}, plain as unknown as JsonValue)).toEqual({})
+    assertCanonicalJson(plain)
+    expect(presentationMeta({}, plain)).toEqual({})
   })
 
   it('keeps partial and file coverage fields unchanged through the projection', () => {
@@ -112,10 +116,11 @@ describe('adapter history metadata', () => {
         parameters: { type: 'object', properties: {} },
         execute: async () => ({ value: {} }),
       },
-      (() => ({})) as unknown as ContextFor,
+      unusedContext,
       () => {},
     )
-    const meta = tool.output.presentationMeta?.({}, canonical as unknown as JsonValue)
+    assertCanonicalJson(canonical)
+    const meta = tool.output.presentationMeta?.({}, canonical)
     expect(meta).toEqual({
       history: { resource: 'f1:abc', version: 'v2', selector: '2-3', complete: false },
     })

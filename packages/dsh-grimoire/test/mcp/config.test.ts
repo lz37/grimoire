@@ -52,43 +52,49 @@ describe('trusted global MCP configuration', () => {
 
   it('rejects non-network and mixed entries without exposing field values', () => {
     const secret = randomUUID()
-    for (const entry of [
-      {},
-      { type: secret },
-      { type: 'http' },
-      { ...ENDPOINT, url: 42 },
-      ...['command', 'args', 'cwd', 'env'].map((field) => ({ ...ENDPOINT, [field]: secret })),
-      ...[
-        'relative',
-        'http:relative',
-        'https:///path',
-        'ftp://example.test',
-        'https://@example.test',
-        `https://user:${secret}@example.test`,
-      ].map((url) => ({ ...ENDPOINT, url })),
-      { ...ENDPOINT, allowInsecureHttp: 'true' },
-      ...[
-        [],
-        null,
-        { X: 3 },
-        { 'bad name': secret },
-        { X: '1', x: '2' },
-        { Host: secret },
-        { 'mcp-session-id': secret },
-        { authorization: secret },
-        { a: `${secret}\n` },
-      ].map((headers) => ({ ...ENDPOINT, headers })),
-    ]) {
+    const fieldName: unknown = expect.any(String)
+    function expectInvalid(entry: unknown): void {
       try {
         normalizeMcpConfig({ alpha: entry })
         throw new Error('invalid configuration accepted')
       } catch (error) {
         expect(error).toMatchObject({
           code: 'bad_frame',
-          data: { reason: 'invalid_config', server: 'alpha', field: expect.any(String) },
+          data: { reason: 'invalid_config', server: 'alpha', field: fieldName },
         })
         expect(`${String(error)} ${JSON.stringify(error)}`.includes(secret)).toBe(false)
       }
+    }
+
+    for (const entry of [{}, { type: secret }, { type: 'http' }, { ...ENDPOINT, url: 42 }]) {
+      expectInvalid(entry)
+    }
+    for (const field of ['command', 'args', 'cwd', 'env']) {
+      expectInvalid({ ...ENDPOINT, [field]: secret })
+    }
+    for (const url of [
+      'relative',
+      'http:relative',
+      'https:///path',
+      'ftp://example.test',
+      'https://@example.test',
+      `https://user:${secret}@example.test`,
+    ]) {
+      expectInvalid({ ...ENDPOINT, url })
+    }
+    expectInvalid({ ...ENDPOINT, allowInsecureHttp: 'true' })
+    for (const headers of [
+      [],
+      null,
+      { X: 3 },
+      { 'bad name': secret },
+      { X: '1', x: '2' },
+      { Host: secret },
+      { 'mcp-session-id': secret },
+      { authorization: secret },
+      { a: `${secret}\n` },
+    ]) {
+      expectInvalid({ ...ENDPOINT, headers })
     }
   })
 
@@ -141,24 +147,28 @@ describe('trusted global MCP configuration', () => {
       { alpha: ENDPOINT },
       { transport: factoryOf([alpha]) },
     )
+    async function expectStdioRefused(entry: object): Promise<void> {
+      const config = { alpha: entry }
+      const message: unknown = expect.stringMatching(/node:.*ws:/)
+      await expect(createHostMcpRuntime(config)).rejects.toMatchObject({
+        code: 'bad_frame',
+        message,
+      })
+      expect(runtime.observeConfig(config)).toEqual([{ family: 'mcp', kind: 'invalid' }])
+      expect(runtime.observeConfig(config)).toEqual([])
+      expect(runtime.pendingConfig()).toEqual([{ family: 'mcp', kind: 'invalid' }])
+      await expect(runtime.reload('alpha', { timeout: 1000 })).rejects.toMatchObject({
+        code: 'bad_frame',
+        data: { reason: 'invalid_config', server: 'alpha' },
+      })
+      expect(await runtime.listTools('alpha')).toMatchObject([{ name: 'active' }])
+      expect(runtime.observeConfig({ alpha: ENDPOINT })).toEqual([])
+      expect(runtime.pendingConfig()).toEqual([])
+    }
     try {
-      for (const entry of [program, { type: 'stdio', ...program }, { ...ENDPOINT, ...program }]) {
-        const config = { alpha: entry }
-        await expect(createHostMcpRuntime(config)).rejects.toMatchObject({
-          code: 'bad_frame',
-          message: expect.stringMatching(/node:.*ws:/),
-        })
-        expect(runtime.observeConfig(config)).toEqual([{ family: 'mcp', kind: 'invalid' }])
-        expect(runtime.observeConfig(config)).toEqual([])
-        expect(runtime.pendingConfig()).toEqual([{ family: 'mcp', kind: 'invalid' }])
-        await expect(runtime.reload('alpha', { timeout: 1000 })).rejects.toMatchObject({
-          code: 'bad_frame',
-          data: { reason: 'invalid_config', server: 'alpha' },
-        })
-        expect(await runtime.listTools('alpha')).toMatchObject([{ name: 'active' }])
-        expect(runtime.observeConfig({ alpha: ENDPOINT })).toEqual([])
-        expect(runtime.pendingConfig()).toEqual([])
-      }
+      await expectStdioRefused(program)
+      await expectStdioRefused({ type: 'stdio', ...program })
+      await expectStdioRefused({ ...ENDPOINT, ...program })
       expect(alpha.closes()).toBe(0)
       expect(existsSync(marker)).toBe(false)
     } finally {

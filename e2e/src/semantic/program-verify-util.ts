@@ -1,9 +1,9 @@
+import { object } from '../harness/arguments.ts'
+
 import type { Observed, ProgramData } from './program-types.ts'
 
 export function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+  return object(value) ? value : undefined
 }
 
 export function arrayOf(value: unknown): readonly unknown[] {

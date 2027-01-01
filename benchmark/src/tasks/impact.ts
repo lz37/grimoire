@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from 'e2e/harness/arguments'
+
 import { questions } from './catalog.ts'
 import { codeModeRoute } from './code-mode-rows.ts'
 import { semanticDispatchProof } from './dispatch-evidence.ts'
@@ -37,9 +39,7 @@ function compareName(a: string, b: string): number {
 }
 
 function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+  return object(value) ? value : undefined
 }
 
 /** One code-token occurrence scan, independent of the scripted transform. */

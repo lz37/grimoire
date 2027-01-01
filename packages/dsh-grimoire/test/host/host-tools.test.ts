@@ -388,6 +388,7 @@ it('opens only a live card on the original Agent and leaves direct timed cards u
           throw new HarnessError('private routing diagnostic', 'NO_PROVIDER')
         },
       )
+      // oxlint-disable-next-line oxc/no-map-spread -- clone each answer row so tool output cannot mutate framework state
       return { answers: answer.answers.map((entry) => ({ ...entry })) }
     },
   })

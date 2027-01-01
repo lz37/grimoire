@@ -9,7 +9,7 @@ import { finalText, readNdjson, terminalFinal, toolOutcomes } from '../harness/e
 import { isListening, waitPort } from '../harness/ports.ts'
 import { start } from '../harness/process.ts'
 import { ensureIdentity, writeNodeConfig, writeProfile } from '../harness/profile.ts'
-import { correlatedResults } from '../harness/scripted.ts'
+import { correlatedResults, parseJsonObject } from '../harness/scripted.ts'
 import { auditProviderSurface } from '../harness/surface.ts'
 import { waitLog } from '../harness/wait.ts'
 import { CONTEXT, PROVIDER_PORT, SIGIL_PORT, STANDARD_PATCH } from '../mode/config.ts'
@@ -53,6 +53,32 @@ interface Check {
   readonly evidence?: Record<string, unknown>
 }
 
+function isCheck(value: unknown): value is Check {
+  return (
+    object(value) &&
+    typeof value['name'] === 'string' &&
+    typeof value['ok'] === 'boolean' &&
+    typeof value['detail'] === 'string'
+  )
+}
+
+function readReadyInfo(file: string): {
+  readonly netns: string
+  readonly marker: boolean
+  readonly counter: boolean
+} {
+  const value: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
+  if (
+    !object(value) ||
+    typeof value['netns'] !== 'string' ||
+    typeof value['marker'] !== 'boolean' ||
+    typeof value['counter'] !== 'boolean'
+  ) {
+    throw new Error(`invalid ready info: ${file}`)
+  }
+  return { netns: value['netns'], marker: value['marker'], counter: value['counter'] }
+}
+
 function record(
   checks: Check[],
   name: string,
@@ -71,7 +97,10 @@ function finishChecks(
   fs.mkdirSync(dir, { recursive: true })
   const body = sanitize(`${JSON.stringify(checks, null, 2)}\n`, 'checks.json')
   fs.writeFileSync(path.join(dir, 'checks.json'), body)
-  const redacted = JSON.parse(body) as Check[]
+  const parsed: unknown = JSON.parse(body)
+  assert(Array.isArray(parsed))
+  const redacted = parsed.filter(isCheck)
+  assert.equal(redacted.length, parsed.length, 'checks.json contains an invalid check record')
   const failed = redacted.filter((entry) => !entry.ok)
   assert.equal(failed.length, 0, failed.map((entry) => `${entry.name}: ${entry.detail}`).join('\n'))
 }
@@ -113,10 +142,18 @@ function transcriptMessages(dir: string, id: string, delegated: boolean): RawMes
   const last = rows.at(-1)
   if (last === undefined)
     throw new Error(`missing ${delegated ? 'child' : 'parent'} provider request`)
-  const body = JSON.parse(
+  const body = parseJsonObject(
     fs.readFileSync(path.join(dir, `${id}-request-${String(last.index)}.json`), 'utf8'),
-  ) as { messages?: RawMessage[] }
-  return body.messages ?? []
+  )
+  const messages = body['messages']
+  if (!Array.isArray(messages)) return []
+  return messages.filter(object).map((message) => ({
+    role: message['role'],
+    content: message['content'],
+    tool_call_id: message['tool_call_id'],
+    name: message['name'],
+    tool_calls: message['tool_calls'],
+  }))
 }
 
 /** Status cell of one target's row in a `node_ls` table, if present. */
@@ -251,6 +288,7 @@ const egressCase = async (test: Case): Promise<void> => {
   writeNodeEntry(path.join(runtimeDir, 'entry.mjs'))
 
   for (const port of [PROVIDER_PORT, SIGIL_PORT, ISOLATED_PORT, A_COUNTER_PORT]) {
+    // oxlint-disable-next-line no-await-in-loop -- Check fixed loopback ports in declaration order.
     assert(!(await isListening(port)), `busy port ${port}`)
   }
 
@@ -428,16 +466,8 @@ const egressCase = async (test: Case): Promise<void> => {
       logB,
     )
     await Promise.all([waitFile(readyA, 'node A ready'), waitFile(readyB, 'node B ready')])
-    const readyInfoA = JSON.parse(fs.readFileSync(readyA, 'utf8')) as {
-      netns: string
-      marker: boolean
-      counter: boolean
-    }
-    const readyInfoB = JSON.parse(fs.readFileSync(readyB, 'utf8')) as {
-      netns: string
-      marker: boolean
-      counter: boolean
-    }
+    const readyInfoA = readReadyInfo(readyA)
+    const readyInfoB = readReadyInfo(readyB)
     const hostNetns = fs.readlinkSync('/proc/self/ns/net')
     record(
       checks,

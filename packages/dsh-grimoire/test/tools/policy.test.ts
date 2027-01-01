@@ -16,7 +16,15 @@ afterEach(async () => {
 
 /** A stand-in for one inherited dsh tool; the policy only reads its name. */
 function builtin(name: string): ToolDefinition {
-  return { name } as ToolDefinition
+  return {
+    name,
+    description: 'Inherited test tool',
+    parameters: {},
+    output: { schema: {}, render: () => [] },
+    async execute() {
+      throw new Error(`unexpected call to inherited tool ${name}`)
+    },
+  }
 }
 
 const EXCLUDED = [

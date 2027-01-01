@@ -145,7 +145,7 @@ void test('a workflow retry reuses one npm version, but a different run cannot s
     ],
   )
   for (const pkg of [...result.packages, ...result.npmjs]) {
-    assert.deepEqual(Object.keys(pkg).sort(), [
+    assert.deepEqual(Object.keys(pkg).toSorted(), [
       'bytes',
       'file',
       'integrity',
@@ -240,6 +240,7 @@ for (const { field, mutate, failure } of [
     const dir = fixture(t)
     for (const registry of ['github', 'npmjs']) {
       packPlugin(dir, products.plugins[0], registry, mutate)
+      // oxlint-disable-next-line no-await-in-loop -- restore this tarball before corrupting the next
       await assert.rejects(seal(dir, source, run, false), failure)
       packPlugin(dir, products.plugins[0], registry)
     }

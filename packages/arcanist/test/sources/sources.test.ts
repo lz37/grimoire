@@ -1,12 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { MemoryAgentAccessStore } from '#arcanist/domain/access'
+import { isRecord } from '#arcanist/domain/json'
 import { createArcanist } from '#arcanist/runtime/compose'
 import { globalSource } from '#arcanist/sources/global'
 import { lspSource } from '#arcanist/sources/lsp'
 import { nodeSource } from '#arcanist/sources/node'
 import { workspaceSource } from '#arcanist/sources/workspace'
 
+import { rpcFixture } from '../support/rpc.js'
 import { unusedWait } from '../support/wait.js'
 
 import type {
@@ -14,7 +16,6 @@ import type {
   GlobalStorePort,
   NodeInfo,
   NodeRegistryPort,
-  RpcPort,
   WorkspaceSummary,
 } from '#arcanist/ports/types'
 import type { ResultEntry, ResultIndexStore } from '#arcanist/runtime/result-index'
@@ -221,7 +222,7 @@ describe('workspace source', () => {
     root: () => '/home/dev/proj',
     list: async () => [summary],
     bind: async () => summary,
-    unbind: vi.fn(async (_node, name) => ({
+    unbind: vi.fn<BindingPort['unbind']>(async (_node, name) => ({
       ...summary,
       name,
       lifecycle: 'closing',
@@ -246,10 +247,11 @@ describe('workspace source', () => {
         truncated: false,
       },
     }
-    const request = vi.fn(async (_node: string, method: string) =>
-      method === 'workspace.reload' ? { ...wire, status: 'running' } : wire,
-    )
-    const rpc: RpcPort = { request: request as unknown as RpcPort['request'] }
+    const calls: unknown[] = []
+    const rpc = rpcFixture((node, method, params) => {
+      calls.push([node, method, params])
+      return method === 'workspace.reload' ? { ...wire, status: 'running' } : wire
+    })
     const source = workspaceSource(rpc, bindings)
 
     const listed = await source.list()
@@ -271,10 +273,7 @@ describe('workspace source', () => {
       value: { node: 'dev', status: 'running', mcp: ['full'], lsp: ['tsgo'] },
     })
     const status = await source.status('dev', 'proj')
-    expect(request).toHaveBeenLastCalledWith('dev', 'workspace.status', {
-      name: 'proj',
-      selector: [],
-    })
+    expect(calls.at(-1)).toEqual(['dev', 'workspace.status', { name: 'proj', selector: [] }])
     expect(status.value).toStrictEqual({
       node: 'dev',
       name: 'proj',
@@ -317,14 +316,17 @@ describe('workspace source', () => {
         next_selector: ['11-11'],
       },
     }
-    const request = vi.fn(async () => wire)
-    const source = workspaceSource({ request: request as unknown as RpcPort['request'] }, bindings)
+    const calls: unknown[] = []
+    const source = workspaceSource(
+      rpcFixture((node, method, params) => {
+        calls.push([node, method, params])
+        return wire
+      }),
+      bindings,
+    )
 
     const page = await source.status('dev', 'proj', ['8-10'])
-    expect(request).toHaveBeenCalledExactlyOnceWith('dev', 'workspace.status', {
-      name: 'proj',
-      selector: ['8-10'],
-    })
+    expect(calls).toEqual([['dev', 'workspace.status', { name: 'proj', selector: ['8-10'] }]])
     expect(page.value).toMatchObject({
       node: 'dev',
       name: 'proj',
@@ -354,12 +356,18 @@ describe('workspace source', () => {
       lsp: [{ server: 'tsgo', status: 'stopped' }],
       mcp: [{ server: 'full', status: 'running' }],
     }
-    const request = vi.fn(async () => wire)
-    const source = workspaceSource({ request: request as unknown as RpcPort['request'] }, bindings)
+    const calls: unknown[] = []
+    const source = workspaceSource(
+      rpcFixture((node, method, params) => {
+        calls.push([node, method, params])
+        return wire
+      }),
+      bindings,
+    )
 
     const observed = await source.observe('dev', 'proj', true)
 
-    expect(request).toHaveBeenCalledExactlyOnceWith('dev', 'workspace.status', { name: 'proj' })
+    expect(calls).toEqual([['dev', 'workspace.status', { name: 'proj' }]])
     expect(observed.value).toStrictEqual({
       target: 'ws:proj',
       node: 'dev',
@@ -387,31 +395,37 @@ describe('workspace source', () => {
       mcp: [{ server: 's2001', status: 'running' }],
     }
     const total_lines = 2008
-    const request = vi.fn(
-      async (_node: string, _method: string, params: { selector: string[] }) => ({
-        ...wire,
-        page:
-          params.selector.length === 0
-            ? {
-                text: '1:| Workspace | Root | Status |',
-                first_line: 1,
-                last_line: 2000,
-                total_lines,
-                truncated: true,
-                next_selector: ['folded:2001-2008'],
-              }
-            : params.selector[0] === 'folded:2001-2008'
+    const source = workspaceSource(
+      rpcFixture((_node, _method, params) => {
+        if (!isRecord(params) || !Array.isArray(params['selector'])) {
+          throw new Error('workspace.status expects a selector')
+        }
+        const selector = params['selector']
+        return {
+          ...wire,
+          page:
+            selector.length === 0
               ? {
-                  text: '2008:| mcp | s2001 | running |',
-                  first_line: 2001,
-                  last_line: 2008,
+                  text: '1:| Workspace | Root | Status |',
+                  first_line: 1,
+                  last_line: 2000,
                   total_lines,
-                  truncated: false,
+                  truncated: true,
+                  next_selector: ['folded:2001-2008'],
                 }
-              : { text: '', first_line: 1, last_line: 0, total_lines, truncated: false },
+              : selector[0] === 'folded:2001-2008'
+                ? {
+                    text: '2008:| mcp | s2001 | running |',
+                    first_line: 2001,
+                    last_line: 2008,
+                    total_lines,
+                    truncated: false,
+                  }
+                : { text: '', first_line: 1, last_line: 0, total_lines, truncated: false },
+        }
       }),
+      bindings,
     )
-    const source = workspaceSource({ request: request as unknown as RpcPort['request'] }, bindings)
     const page = await source.status('dev', 'proj')
     expect(page.value).toMatchObject({
       total_lines,
@@ -448,10 +462,13 @@ describe('workspace source', () => {
         truncated: false,
       },
     }
-    const source = workspaceSource({ request: vi.fn(async () => wire) } as unknown as RpcPort, {
-      ...bindings,
-      list: async () => [],
-    })
+    const source = workspaceSource(
+      rpcFixture(() => wire),
+      {
+        ...bindings,
+        list: async () => [],
+      },
+    )
 
     const status = await source.status('dev', 'proj', ['3-5'])
 
@@ -543,23 +560,23 @@ describe('workspace source', () => {
   })
 })
 
-describe('global source', () => {
-  function store(): GlobalStorePort & { body: string } {
-    let body = 'hello world'
-    return {
-      get body() {
-        return body
-      },
-      list: async () => [{ file: 'AGENTS.md', bytes: body.length, updatedAt: 1 }],
-      read: async () => ({ body, updatedAt: 1 }),
-      write: async (_file, next) => {
-        body = next
-        return { updatedAt: 2 }
-      },
-      delete: vi.fn(async () => {}),
-    }
+function store(): GlobalStorePort & { body: string } {
+  let body = 'hello world'
+  return {
+    get body() {
+      return body
+    },
+    list: async () => [{ file: 'AGENTS.md', bytes: body.length, updatedAt: 1 }],
+    read: async () => ({ body, updatedAt: 1 }),
+    write: async (_file, next) => {
+      body = next
+      return { updatedAt: 2 }
+    },
+    delete: vi.fn(async () => {}),
   }
+}
 
+describe('global source', () => {
   it('reads and writes', async () => {
     const source = globalSource(store())
     await expect(source.read('AGENTS.md')).resolves.toMatchObject({ value: { file: 'AGENTS.md' } })
@@ -666,22 +683,20 @@ describe('lsp source', () => {
       truncated: true,
       next_selector: ['2-2'],
     }
-    const rpc: RpcPort = {
-      request: vi.fn(async (_node, method) =>
-        method === 'lsp.diagnostics'
-          ? {
-              workspace: 'proj',
-              path: '/srv/a.ts',
-              version: 1,
-              page: { ...page, text: '1:| ra | error | bad |' },
-            }
-          : {
-              workspace: 'proj',
-              path: '/srv/a.ts',
-              page: { ...page, text: '1:| ra | b.ts | 3 | 1 |' },
-            },
-      ) as unknown as RpcPort['request'],
-    }
+    const rpc = rpcFixture((_node, method) =>
+      method === 'lsp.diagnostics'
+        ? {
+            workspace: 'proj',
+            path: '/srv/a.ts',
+            version: 1,
+            page: { ...page, text: '1:| ra | error | bad |' },
+          }
+        : {
+            workspace: 'proj',
+            path: '/srv/a.ts',
+            page: { ...page, text: '1:| ra | b.ts | 3 | 1 |' },
+          },
+    )
     const source = lspSource(rpc)
     const scope = { node: 'dev', workspace: 'proj', root: '/srv' }
 
@@ -706,47 +721,45 @@ describe('result target through the runtime', () => {
     const access = new MemoryAgentAccessStore()
     access.registerRoot('agent')
     const requests: { node: string; method: string; params: unknown }[] = []
-    const rpc: RpcPort = {
-      async request<T>(node: string, method: string, params: unknown): Promise<T> {
-        requests.push({ node, method, params })
-        if (method === 'shell.run') {
-          return {
-            resolved_as: 'bash',
-            tail: { stdout: 'ok', stderr: '' },
-            id: 'local-1',
-            facts: {
-              bytes_seen: 10,
-              bytes_kept: 10,
-              total_lines: 2,
-              head_dropped: false,
-              partial_first_line: false,
-              source_complete: true,
-              exit_code: 0,
-            },
-          } as T
-        }
-        if (method === 'result.read') {
-          return {
-            text: '1:ok',
-            first_line: 1,
-            last_line: 1,
+    const rpc = rpcFixture((node, method, params) => {
+      requests.push({ node, method, params })
+      if (method === 'shell.run') {
+        return {
+          resolved_as: 'bash',
+          tail: { stdout: 'ok', stderr: '' },
+          id: 'local-1',
+          facts: {
+            bytes_seen: 10,
+            bytes_kept: 10,
             total_lines: 2,
-            truncated: true,
-            next_selector: ['2-2'],
-            closed: true,
-            facts: {
-              bytes_seen: 10,
-              bytes_kept: 10,
-              total_lines: 2,
-              head_dropped: false,
-              partial_first_line: false,
-              source_complete: true,
-            },
-          } as T
+            head_dropped: false,
+            partial_first_line: false,
+            source_complete: true,
+            exit_code: 0,
+          },
         }
-        throw new Error(`unexpected rpc ${method}`)
-      },
-    }
+      }
+      if (method === 'result.read') {
+        return {
+          text: '1:ok',
+          first_line: 1,
+          last_line: 1,
+          total_lines: 2,
+          truncated: true,
+          next_selector: ['2-2'],
+          closed: true,
+          facts: {
+            bytes_seen: 10,
+            bytes_kept: 10,
+            total_lines: 2,
+            head_dropped: false,
+            partial_first_line: false,
+            source_complete: true,
+          },
+        }
+      }
+      throw new Error(`unexpected rpc ${method}`)
+    })
     const registry: NodeRegistryPort = {
       list: async () => [{ name: 'alpha', online: true, nodeId: 'alpha-id' }],
       info: async (name) =>
@@ -819,17 +832,16 @@ describe('result target through the runtime', () => {
     expect(page.text).toBe(
       `1:ok\nnext: read { target: "result", path: ${JSON.stringify(stored.path)}, selector: ["2-2"] }`,
     )
-    expect(requests).toEqual([
-      {
-        node: 'alpha',
-        method: 'shell.run',
-        params: expect.objectContaining({ command: 'echo ok' }),
-      },
-      {
-        node: 'alpha',
-        method: 'result.read',
-        params: { id: 'local-1', selector: stored.selector },
-      },
-    ])
+    expect(requests).toHaveLength(2)
+    expect(requests[0]).toMatchObject({
+      node: 'alpha',
+      method: 'shell.run',
+      params: { command: 'echo ok' },
+    })
+    expect(requests[1]).toEqual({
+      node: 'alpha',
+      method: 'result.read',
+      params: { id: 'local-1', selector: stored.selector },
+    })
   })
 })

@@ -102,8 +102,10 @@ test('only explicit unsent releases retry, and a spent job leaves no payload', a
   const job = { id: randomUUID(), partition, text: 'retryable synthetic message' }
   await sending.enqueue(job)
   for (const expected of ['released', 'released', 'exhausted']) {
+    // oxlint-disable-next-line no-await-in-loop -- Each attempt observes the retry state left by the previous releaseUnsent.
     let lease = await sending.take(partition)
     if (!lease) {
+      // oxlint-disable-next-line no-await-in-loop -- The next retry becomes available only after the previous release delay elapses.
       lease = await vi.waitFor(
         async () => {
           const next = await sending.take(partition)
@@ -114,8 +116,11 @@ test('only explicit unsent releases retry, and a spent job leaves no payload', a
       )
     }
     expect(lease.job).toEqual(job)
+    // oxlint-disable-next-line no-await-in-loop -- The release outcome follows the attempt claimed above.
     expect(await lease.releaseUnsent()).toBe(expected)
+    // oxlint-disable-next-line no-await-in-loop -- Ack observes the lease after this release attempt.
     expect(await lease.ack()).toBe(false)
+    // oxlint-disable-next-line no-await-in-loop -- The final release reports the lease spent by the preceding release and failed ack.
     expect(await lease.releaseUnsent()).toBe('lost')
   }
   expect(await sending.inspect(partition, job.id)).toBeUndefined()

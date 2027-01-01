@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { lspPort, mcpPort } from '#arcanist/runtime/fanout'
 
+import { rpcFixture } from '../support/rpc.js'
+
 import type { BindingPort, RpcPort, WorkspaceSummary } from '#arcanist/ports/types'
 
 const WORKSPACES: WorkspaceSummary[] = [
@@ -25,21 +27,19 @@ function bindings(): BindingPort {
 }
 
 function rpc(onCall: (node: string, method: string, params: unknown) => unknown): RpcPort {
-  return {
-    request: async (node, method, params) => onCall(node, method, params) as never,
-  }
+  return rpcFixture((node, method, params) => onCall(node, method, params))
 }
 
-describe('MCP fan-out', () => {
-  /** The one catalog page a node or host answer always carries. */
-  const catalogPage = (total: number) => ({
-    text: '1:| Server | Tool | Description |',
-    first_line: 1,
-    last_line: 1,
-    total_lines: total,
-    truncated: false,
-  })
+/** The one catalog page a node or host answer always carries. */
+const catalogPage = (total: number) => ({
+  text: '1:| Server | Tool | Description |',
+  first_line: 1,
+  last_line: 1,
+  total_lines: total,
+  truncated: false,
+})
 
+describe('MCP fan-out', () => {
   it('lists each workspace and truncates at the configured budget', async () => {
     const calls: string[] = []
     const source = mcpPort(

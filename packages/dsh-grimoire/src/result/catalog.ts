@@ -155,7 +155,7 @@ function parseJson(text: string, message: string): unknown {
   try {
     return JSON.parse(text)
   } catch (error) {
-    fail(message, error)
+    return fail(message, error)
   }
 }
 
@@ -255,6 +255,7 @@ function writeSnapshotAtomic(catalog: string, target: string, bytes: Buffer): vo
       try {
         rollbackSnapshot(catalog, target, previous, directory)
       } catch (rollbackError) {
+        // oxlint-disable-next-line preserve-caught-error -- Both failures are in errors; cause identifies the original flush failure.
         throw new AggregateError([error, rollbackError], 'result index rollback failed', {
           cause: error,
         })

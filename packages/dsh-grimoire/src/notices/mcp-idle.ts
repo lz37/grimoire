@@ -33,10 +33,9 @@ export function asMcpIdleStop(notice: NodeNotice): McpIdleStop | undefined {
   if (notice.kind !== NOTIFY_MCP_IDLE_STOPPED) return undefined
   const data = notice.data
   if (typeof data !== 'object' || data === null || Array.isArray(data)) return undefined
-  const record = data as Record<string, unknown>
-  const workspace = record.workspace
-  const server = record.server
-  const idleMs = record.idle_ms
+  const workspace: unknown = Reflect.get(data, 'workspace')
+  const server: unknown = Reflect.get(data, 'server')
+  const idleMs: unknown = Reflect.get(data, 'idle_ms')
   if (typeof workspace !== 'string' || !isNodeName(workspace)) return undefined
   if (typeof server !== 'string' || server.length === 0) return undefined
   if (typeof idleMs !== 'number' || !Number.isSafeInteger(idleMs) || idleMs < 0) return undefined

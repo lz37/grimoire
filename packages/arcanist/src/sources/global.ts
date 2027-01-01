@@ -22,7 +22,6 @@ import { programOf, withProgram } from '#arcanist/tools/produced'
 
 import type { FsListEntry } from 'sigil'
 
-import type { Json } from '#arcanist/domain/errors'
 import type { GlobalRemovalTarget } from '#arcanist/domain/global'
 import type { Scope } from '#arcanist/domain/scope'
 import type { GlobalStorePort, ObservationStore } from '#arcanist/ports/types'
@@ -147,7 +146,7 @@ export function globalSource(
     }
     const path = canonical === '.' ? '.' : (prefix ?? '.')
     if (sdk?.read === 'directory') {
-      const value = { path, files: entries, total: entries.length } as unknown as Json
+      const value = { path, files: entries, total: entries.length }
       return { value, program: programOf(value, call?.program?.maxBytes) }
     }
     const { page, indices } = readGlobalEntries(
@@ -168,15 +167,12 @@ export function globalSource(
         : {
             ...display,
             program: programOf(
-              { path, files: entries, total: entries.length } as unknown as Json,
+              { path, files: entries, total: entries.length },
               call.program.maxBytes,
             ),
           }
     return withProgram(result, (shown) =>
-      textProduced(
-        shown as unknown as Json,
-        pageText(page, continuation(page, 'read', { target: 'global', path })),
-      ),
+      textProduced(shown, pageText(page, continuation(page, 'read', { target: 'global', path }))),
     )
   }
 
@@ -238,7 +234,7 @@ export function globalSource(
         if (call?.program === undefined || attached?.status === 'complete') {
           observations.record(GLOBAL_SCOPE, file, globalVersion(row.updatedAt))
         }
-        return textProduced(shown as unknown as Json, notes)
+        return textProduced(shown, notes)
       })
       return history === undefined ? produced : { ...produced, history }
     },

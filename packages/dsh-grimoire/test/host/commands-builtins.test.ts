@@ -17,10 +17,28 @@ import { GLOBAL_FILES_DOMAIN, GLOBAL_FILES_TABLE } from '#dsh-grimoire/storage/g
 import { managedStorage } from '../support/agent-storage.js'
 import { asHostAgent, executeTool, startPlugin, toolExecution } from '../support/plugin.js'
 
-import type { CommandReplyParams, JobInfo, Request, ShellStartParams } from 'sigil'
+import type { CommandReplyParams, JobInfo, Request } from 'sigil'
 import type { FakeNode } from 'sigil/testing'
 
 import type { FakeAgent } from '../support/plugin.js'
+
+function isCommandReply(value: unknown): value is CommandReplyParams {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    'channel' in value &&
+    typeof value.channel === 'string' &&
+    'id' in value &&
+    typeof value.id === 'string' &&
+    'stdout' in value &&
+    typeof value.stdout === 'string' &&
+    'stderr' in value &&
+    typeof value.stderr === 'string' &&
+    'exit_code' in value &&
+    typeof value.exit_code === 'number'
+  )
+}
 
 const page = { text: 'page', first_line: 1, last_line: 1, total_lines: 1, truncated: false }
 const job = {
@@ -38,8 +56,19 @@ function reply(peer: FakeNode, request: Request, result: unknown): void {
 }
 
 function channelFrom(request: Request): string {
-  const { commands } = request.params as ShellStartParams
-  if (commands === undefined) throw new Error('shell did not receive a command channel')
+  const params = request.params
+  if (typeof params !== 'object' || params === null || !('commands' in params)) {
+    throw new Error('shell did not receive a command channel')
+  }
+  const { commands } = params
+  if (
+    typeof commands !== 'object' ||
+    commands === null ||
+    !('channel' in commands) ||
+    typeof commands.channel !== 'string'
+  ) {
+    throw new Error('shell did not receive a command channel')
+  }
   return commands.channel
 }
 
@@ -56,7 +85,8 @@ function reverse(
 function answered(peer: FakeNode, channel: string, id: string): CommandReplyParams | undefined {
   for (const request of peer.requests) {
     if (request.method !== METHOD_COMMAND_REPLY) continue
-    const answer = request.params as CommandReplyParams
+    const answer = request.params
+    if (!isCommandReply(answer)) throw new Error('command.reply did not carry CommandReplyParams')
     if (answer.channel === channel && answer.id === id) return answer
   }
   return undefined
@@ -158,11 +188,10 @@ it('lists only captured routes and refuses an early self-wait without sending a 
       ),
     ).toMatchObject({ isError: false })
     const id = channel!
-    expect(await answerFor(peer, id, '0')).toMatchObject({
-      exit_code: 1,
-      stdout: '',
-      stderr: expect.stringContaining('cannot wait for itself'),
-    })
+    const selfWait = await answerFor(peer, id, '0')
+    expect(selfWait.exit_code).toBe(1)
+    expect(selfWait.stdout).toBe('')
+    expect(selfWait.stderr).toContain('cannot wait for itself')
     const seen = peer.requests.length
     const foreignBefore = foreign.requests.length
     const run = client(peer, id)
@@ -295,11 +324,11 @@ it('dispatches reload by an explicit layer through target.reload and refuses sel
       await host.tool('owner', 'ws_ls')!.execute({ target: 'node:alpha' }, exec),
     ).toMatchObject({ isError: false })
     for (const target of ['ws:left', 'node:alpha']) {
-      expect(
-        await host
-          .tool('owner', 'shell')!
-          .execute({ target, command: 'run', run_in_background: true }, exec),
-      ).toMatchObject({ isError: false })
+      // oxlint-disable-next-line no-await-in-loop -- each shell start must record its channel before the next
+      const started = await host
+        .tool('owner', 'shell')!
+        .execute({ target, command: 'run', run_in_background: true }, exec)
+      expect(started).toMatchObject({ isError: false })
     }
     const wsRun = client(peer, channels[0])
     const nodeRun = client(peer, channels[1])
@@ -314,6 +343,7 @@ it('dispatches reload by an explicit layer through target.reload and refuses sel
       ['reload', 'ws'],
       ['reload', 'ws', '--component', 'all', '--reason', 'refresh project'],
     ]) {
+      // oxlint-disable-next-line no-await-in-loop -- each refusal must settle before the next command id
       const refused = await wsRun(args)
       expect(refused.exit_code).toBe(1)
       expect(refused.stdout).toBe('')
@@ -323,6 +353,7 @@ it('dispatches reload by an explicit layer through target.reload and refuses sel
       ['reload', 'node', '--component', 'shell'],
       ['reload', 'node', '--component', 'all'],
     ]) {
+      // oxlint-disable-next-line no-await-in-loop -- each refusal must settle before the next command id
       const refused = await nodeRun(args)
       expect(refused.exit_code).toBe(1)
       expect(refused.stdout).toBe('')
@@ -336,6 +367,7 @@ it('dispatches reload by an explicit layer through target.reload and refuses sel
       [['reload', 'node', '--component', 'lsp'], 'has no lsp component'],
       [['reload', 'global', '--component', 'shell'], 'has no shell component'],
     ] as const) {
+      // oxlint-disable-next-line no-await-in-loop -- each refusal must settle before the next command id
       const invalid = await wsRun(args)
       expect(invalid.exit_code).toBe(1)
       expect(invalid.stdout).toBe('')
@@ -345,9 +377,28 @@ it('dispatches reload by an explicit layer through target.reload and refuses sel
 
     const help = await wsRun(['reload', 'ws', '--help', '--json'])
     expect(help.exit_code).toBe(0)
-    const document = JSON.parse(help.stdout) as {
-      readonly arguments: Record<string, unknown>
-      readonly schema: { readonly properties: Record<string, unknown> }
+    const document: unknown = JSON.parse(help.stdout)
+    if (
+      typeof document !== 'object' ||
+      document === null ||
+      !('arguments' in document) ||
+      !('schema' in document)
+    ) {
+      throw new Error('reload help lacked arguments or schema')
+    }
+    const { arguments: helpArgs, schema } = document
+    if (
+      typeof helpArgs !== 'object' ||
+      helpArgs === null ||
+      typeof schema !== 'object' ||
+      schema === null ||
+      !('properties' in schema)
+    ) {
+      throw new Error('reload help lacked schema properties')
+    }
+    const { properties } = schema
+    if (typeof properties !== 'object' || properties === null) {
+      throw new Error('reload help lacked schema properties')
     }
     expect(document).toMatchObject({
       name: 'reload',
@@ -356,9 +407,9 @@ it('dispatches reload by an explicit layer through target.reload and refuses sel
       target: 'ws:left',
       tool: 'reload',
     })
-    expect(Object.keys(document.arguments)).toEqual(['component', 'server', 'reason', 'timeout_ms'])
-    expect(document.schema.properties).not.toHaveProperty('target')
-    expect(document.schema.properties).not.toHaveProperty('layer')
+    expect(Object.keys(helpArgs)).toEqual(['component', 'server', 'reason', 'timeout_ms'])
+    expect(properties).not.toHaveProperty('target')
+    expect(properties).not.toHaveProperty('layer')
     const textHelp = await wsRun(['reload', 'ws', '--help'])
     expect(textHelp.stdout).toContain('targetcall reload ws [options]')
     expect(textHelp.stdout).toContain('--timeout_ms <integer>  (optional; default: 60000')
@@ -382,7 +433,7 @@ it('dispatches reload by an explicit layer through target.reload and refuses sel
     expect(lsp).toMatchObject({ exit_code: 0, stderr: '' })
     expect(lsp.stdout).toContain('ts: running')
     expect(
-      peer.requests.filter(({ method }) => method === METHOD_RELOAD_PREVIEW).at(-1)?.params,
+      peer.requests.findLast(({ method }) => method === METHOD_RELOAD_PREVIEW)?.params,
     ).toMatchObject({ workspace: 'left', component: 'lsp', server: 'ts' })
     expect(lastCommit(peer, 5000)).toMatchObject({
       workspace: 'left',
@@ -441,9 +492,9 @@ it('dispatches reload by an explicit layer through target.reload and refuses sel
     const mcp = await nodeRun(['reload', 'node', '--component', 'mcp', '--server', 'ops'])
     expect(mcp.exit_code).toBe(0)
     expect(mcp.stdout).toContain('ops: running')
-    const previewParams = peer.requests
-      .filter(({ method }) => method === METHOD_RELOAD_PREVIEW)
-      .at(-1)?.params
+    const previewParams = peer.requests.findLast(
+      ({ method }) => method === METHOD_RELOAD_PREVIEW,
+    )?.params
     expect(previewParams).toMatchObject({ component: 'mcp', server: 'ops' })
     expect(previewParams).not.toHaveProperty('workspace')
     expect(lastCommit(peer, 60000)).toMatchObject({
@@ -492,24 +543,27 @@ it('dispatches reload by an explicit layer through target.reload and refuses sel
       '--json',
     ])
     expect(pending.exit_code).toBe(0)
-    const pendingValue = JSON.parse(pending.stdout) as {
-      readonly status: unknown
-      readonly request: unknown
-      readonly expires_in_ms: unknown
+    const pendingValue: unknown = JSON.parse(pending.stdout)
+    if (typeof pendingValue !== 'object' || pendingValue === null) {
+      throw new Error('reload pending answer was not an object')
     }
-    expect(pendingValue.status).toBe('pending')
-    expect(typeof pendingValue.request).toBe('string')
-    expect(typeof pendingValue.expires_in_ms).toBe('number')
+    const status = 'status' in pendingValue ? pendingValue.status : undefined
+    const requestId = 'request' in pendingValue ? pendingValue.request : undefined
+    const expiresIn = 'expires_in_ms' in pendingValue ? pendingValue.expires_in_ms : undefined
+    expect(status).toBe('pending')
+    expect(typeof requestId).toBe('string')
+    expect(typeof expiresIn).toBe('number')
     expect(peer.requests.filter(({ method }) => method === METHOD_RELOAD_COMMIT).length).toBe(
       commitsBeforePending,
     )
     expect(JSON.stringify(other.injected.at(-1)?.content)).toContain('[reload request]')
-    expect(JSON.stringify(other.injected.at(-1)?.content)).toContain(String(pendingValue.request))
+    expect(JSON.stringify(other.injected.at(-1)?.content)).toContain(String(requestId))
 
     const old = await nodeRun(['lsp', 'reload'])
     expect(old.exit_code).toBe(2)
     expect(old.stderr).toContain("no LSP tool 'reload' is available")
     for (const name of ['lsp_reload', 'mcp_reload', 'reload_reply']) {
+      // oxlint-disable-next-line no-await-in-loop -- each refusal must settle before the next command id
       const gone = await nodeRun([name])
       expect(gone.exit_code).toBe(2)
       expect(gone.stderr).toContain(`unknown command '${name}'`)
@@ -546,13 +600,15 @@ it('shows canonical MCP required names in command listings from Sigil summaries'
             workdir: '/home/test',
           })
         case 'mcp.list': {
-          const params = request.params as { workspace?: string } | undefined
+          const params = request.params
+          const hasWorkspace =
+            typeof params === 'object' &&
+            params !== null &&
+            'workspace' in params &&
+            params.workspace !== undefined
           return reply(peer, request, {
             page,
-            servers:
-              params?.workspace === undefined
-                ? [{ server: 'ops', total: tools.length, tools }]
-                : [],
+            servers: hasWorkspace ? [] : [{ server: 'ops', total: tools.length, tools }],
           })
         }
         default:
@@ -579,12 +635,24 @@ it('shows canonical MCP required names in command listings from Sigil summaries'
 
     const json = await run(['ls', '--json'])
     expect(json.exit_code).toBe(0)
-    const rows = JSON.parse(json.stdout) as Array<Record<string, unknown>>
-    expect(rows.find((row) => row.name === 'mcp__ops_search')).toMatchObject({
+    const parsedRows: unknown = JSON.parse(json.stdout)
+    if (!Array.isArray(parsedRows)) throw new Error('command listing was not a JSON array')
+    const rows: object[] = []
+    for (const row of parsedRows) {
+      if (typeof row !== 'object' || row === null) {
+        throw new Error('command listing row was not an object')
+      }
+      rows.push(row)
+    }
+    expect(rows.find((row) => 'name' in row && row.name === 'mcp__ops_search')).toMatchObject({
       required: ['query', 'limit'],
     })
-    expect(rows.find((row) => row.name === 'mcp__ops_ping')).not.toHaveProperty('required')
-    expect(rows.find((row) => row.name === 'mcp__ops_dynamic')).not.toHaveProperty('required')
+    expect(rows.find((row) => 'name' in row && row.name === 'mcp__ops_ping')).not.toHaveProperty(
+      'required',
+    )
+    expect(rows.find((row) => 'name' in row && row.name === 'mcp__ops_dynamic')).not.toHaveProperty(
+      'required',
+    )
     for (const row of rows) expect(row).not.toHaveProperty('schema')
     expect(peer.requests.filter(({ method }) => method === 'mcp.describe')).toEqual([])
   } finally {
@@ -715,10 +783,17 @@ it('pages stored results by logical ID and never sends an ownership miss to the 
       }
       if (request.method === 'mcp.list') return reply(peer, request, { page, servers: [] })
       if (request.method === 'result.read') {
-        const params = request.params as { id: string; selector?: readonly string[] }
-        expect(params.id).toBe('12-1')
+        const params = request.params
+        const id =
+          typeof params === 'object' && params !== null && 'id' in params ? params.id : undefined
+        if (typeof id !== 'string') throw new Error('result.read params lacked id')
+        const selector =
+          typeof params === 'object' && params !== null && 'selector' in params
+            ? params.selector
+            : undefined
+        expect(id).toBe('12-1')
         expect(request.agent).toBe('owner')
-        const last = params.selector?.[0] === '2-'
+        const last = Array.isArray(selector) && selector[0] === '2-'
         return reply(peer, request, {
           text: last ? 'tail' : 'first',
           first_line: 1,
@@ -776,11 +851,10 @@ it('pages stored results by logical ID and never sends an ownership miss to the 
       ),
     ).toMatchObject({ isError: false })
     const unauthorized = client(peer, channels.get('reader')!)
-    expect(await unauthorized(['result', 'read', '--path', path!])).toMatchObject({
-      exit_code: 1,
-      stdout: '',
-      stderr: expect.stringContaining('result unavailable'),
-    })
+    const unauthorizedReply = await unauthorized(['result', 'read', '--path', path!])
+    expect(unauthorizedReply.exit_code).toBe(1)
+    expect(unauthorizedReply.stdout).toBe('')
+    expect(unauthorizedReply.stderr).toContain('result unavailable')
     expect(
       await unauthorized(['result', 'read', '--layer', 'global', '--path', path!]),
     ).toMatchObject({ exit_code: 2, stdout: '' })
@@ -808,9 +882,9 @@ it('protects global definition groups with file proofs from the current channel 
       records.set(key, value)
     },
     delete: async (key: string) => records.delete(key),
-    deleteMany: async (keys: readonly string[]) => {
+    deleteMany: async (removed: readonly string[]) => {
       let count = 0
-      for (const key of new Set(keys)) {
+      for (const key of new Set(removed)) {
         if (records.delete(key)) count += 1
       }
       return count
@@ -883,17 +957,15 @@ it('protects global definition groups with file proofs from the current channel 
 
     // A later writer changes the attachment without lending this channel its evidence.
     records.set(attachment, { body: 'guide-after', updatedAt: 4 })
-    expect(await run(remove)).toMatchObject({
-      exit_code: 1,
-      stderr: expect.stringContaining('stale'),
-    })
+    const staleReply = await run(remove)
+    expect(staleReply.exit_code).toBe(1)
+    expect(staleReply.stderr).toContain('stale')
     expect(records.get(manifest)?.body).toBe('manifest')
     expect(records.get(attachment)?.body).toBe('guide-after')
     const separate = await newJob()
-    expect(await separate(remove)).toMatchObject({
-      exit_code: 1,
-      stderr: expect.stringContaining('Read'),
-    })
+    const separateReply = await separate(remove)
+    expect(separateReply.exit_code).toBe(1)
+    expect(separateReply.stderr).toContain('Read')
     expect((await run([...read, ...guide])).stdout).toContain('guide-after')
     expect(await run(remove)).toMatchObject({ exit_code: 0 })
     expect(records.has(manifest)).toBe(false)

@@ -71,7 +71,9 @@ export function bank(name: string): TestBank {
 
 const resources: Array<() => void | Promise<void>> = []
 afterEach(async () => {
-  for (const close of resources.splice(0).reverse()) {
+  const pending = resources.splice(0)
+  pending.reverse()
+  for (const close of pending) {
     // oxlint-disable-next-line no-await-in-loop -- Close stores and listener before deleting fixtures.
     await close()
   }
@@ -210,11 +212,11 @@ export async function fixture(): Promise<HindsightFixture> {
       return
     }
     if (req.method === 'POST' && route === '/memories/recall') {
-      reply(res, {
-        results: scoped()
-          .filter((row) => row.state === 'valid')
-          .map((row) => ({ ...row, type: row.fact_type })),
-      })
+      const results = []
+      for (const row of scoped()) {
+        if (row.state === 'valid') results.push({ ...row, type: row.fact_type })
+      }
+      reply(res, { results })
       return
     }
     if (req.method === 'GET' && route === '/memories/list') {

@@ -14,6 +14,23 @@ interface Request {
   readonly options: SigilRequestOptions
 }
 
+function jobWaitParams(value: unknown): JobWaitParams {
+  if (typeof value !== 'object' || value === null) {
+    throw new Error('job.wait params were not an object')
+  }
+  const ids = 'ids' in value ? value.ids : undefined
+  if (!Array.isArray(ids)) throw new Error('job.wait ids were not an array')
+  const checkedIds = Array.from(ids, (id: unknown) => {
+    if (typeof id !== 'string') throw new Error('job.wait ids must be strings')
+    return id
+  })
+  const mode = 'mode' in value ? value.mode : undefined
+  if (mode !== 'all' && mode !== 'any') throw new Error('job.wait mode was not all or any')
+  const timeout = 'timeout_ms' in value ? value.timeout_ms : undefined
+  if (typeof timeout !== 'number') throw new Error('job.wait timeout_ms was not a number')
+  return { ids: checkedIds, mode, timeout_ms: timeout }
+}
+
 function scenario(reply: (request: Request) => Promise<JobWaitResult>) {
   const calls: Request[] = []
   const ledger = new ActivationLedger()
@@ -29,9 +46,10 @@ function scenario(reply: (request: Request) => Promise<JobWaitResult>) {
         options: SigilRequestOptions = {},
       ): Promise<Result> {
         expect(method).toBe(METHOD_JOB_WAIT)
-        const call = { node, params: params as JobWaitParams, options }
+        const call = { node, params: jobWaitParams(params), options }
         calls.push(call)
         const value: unknown = await reply(call)
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the fake hub answers the caller's requested Result type
         return value as Result
       },
     },

@@ -81,8 +81,10 @@ export async function host(
 export async function until<T>(probe: () => Promise<T | undefined>, label: string): Promise<T> {
   const deadline = Date.now() + 4_000
   do {
+    // oxlint-disable-next-line no-await-in-loop -- Each probe must settle before the next timed observation.
     const result = await probe()
     if (result !== undefined) return result
+    // oxlint-disable-next-line no-await-in-loop -- Polling requires a real delay between probes.
     await sleep(15)
   } while (Date.now() < deadline)
   throw new Error(`Timed out waiting for ${label}`)

@@ -58,8 +58,10 @@ const ENCODE = new TextEncoder()
 
 /** A failure shaped the way the bridge reads one. */
 function failure(refusal: Refusal): Error {
-  const error = new Error(refusal.message) as Error & { code: string; dataJson?: string }
-  error.code = refusal.code
+  const error: Error & { code: string; dataJson?: string } = Object.assign(
+    new Error(refusal.message),
+    { code: refusal.code },
+  )
   if (refusal.data !== undefined) error.dataJson = JSON.stringify(refusal.data)
   return error
 }

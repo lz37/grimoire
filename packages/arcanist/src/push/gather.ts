@@ -1,6 +1,6 @@
 import { describeError, isSigilError, METHOD_FS_READ, METHOD_SEARCH_GLOB } from 'sigil'
 
-import type { FsReadResult, SearchGlobResult } from 'sigil'
+import { isRecord } from '#arcanist/domain/json'
 
 import type { RpcPort } from '#arcanist/ports/types'
 
@@ -261,9 +261,8 @@ function describeFailure(error: unknown): string {
 
 /** Narrow one `fs.read` answer to its page. */
 function readPage(raw: unknown): ReadPage | undefined {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
-  const { text, total_lines, truncated, last_line } = raw as Partial<FsReadResult> &
-    Record<string, unknown>
+  if (!isRecord(raw)) return undefined
+  const { text, total_lines, truncated, last_line } = raw
   if (typeof text !== 'string' || typeof total_lines !== 'number') return undefined
   if (typeof truncated !== 'boolean' || typeof last_line !== 'number') return undefined
   return { text, totalLines: total_lines, truncated, lastLine: last_line }
@@ -271,13 +270,14 @@ function readPage(raw: unknown): ReadPage | undefined {
 
 /** Narrow one `search.glob` answer to its root and match paths. */
 function globMatches(raw: unknown): GlobMatches | undefined {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
-  const { path, matches } = raw as Partial<SearchGlobResult> & Record<string, unknown>
+  if (!isRecord(raw)) return undefined
+  const { path, matches } = raw
   if (typeof path !== 'string' || path.length === 0 || !Array.isArray(matches)) return undefined
   const paths: string[] = []
-  for (const match of matches as readonly unknown[]) {
-    if (typeof match !== 'object' || match === null || Array.isArray(match)) return undefined
-    const value = (match as Record<string, unknown>)['path']
+  const entries: readonly unknown[] = matches
+  for (const match of entries) {
+    if (!isRecord(match)) return undefined
+    const value = match['path']
     if (typeof value !== 'string' || value.length === 0) return undefined
     paths.push(value)
   }
@@ -511,9 +511,11 @@ async function readDescriptions(
   const answers: SourceAnswer<string>[] = []
   for (let at = 0; at < paths.length; at += DESCRIPTION_CONCURRENCY) {
     const chunk = paths.slice(at, at + DESCRIPTION_CONCURRENCY)
-    answers.push(
-      ...(await Promise.all(chunk.map((path) => readSkillDescription(context, path, workspace)))),
+    // oxlint-disable-next-line no-await-in-loop -- Finish this batch before issuing more description reads.
+    const descriptions = await Promise.all(
+      chunk.map((path) => readSkillDescription(context, path, workspace)),
     )
+    answers.push(...descriptions)
   }
   return answers
 }

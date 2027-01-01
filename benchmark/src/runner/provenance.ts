@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from 'e2e/harness/arguments'
 import { REPO_ROOT } from 'e2e/harness/context'
 
 export interface BuildFacts {
@@ -47,11 +48,14 @@ export function buildFacts(base: string): BuildFacts {
   // in a standalone dependency that a newer package builds into its own lib/.
   const packages = new Set(['dsh-grimoire'])
   for (const name of packages) {
-    const manifest = JSON.parse(include(`${name}/package.json`).toString('utf8')) as {
-      dependencies?: Record<string, string>
-      files: string[]
-    }
-    for (const [dependency, version] of Object.entries(manifest.dependencies ?? {})) {
+    const manifest: unknown = JSON.parse(include(`${name}/package.json`).toString('utf8'))
+    if (!object(manifest) || !Array.isArray(manifest.files))
+      throw new Error(`Missing file list in ${name}/package.json`)
+    const dependencies = manifest.dependencies ?? {}
+    if (!object(dependencies)) throw new Error(`Invalid dependencies in ${name}/package.json`)
+    for (const [dependency, version] of Object.entries(dependencies)) {
+      if (typeof version !== 'string')
+        throw new Error(`Invalid version of ${dependency} in ${name}/package.json`)
       if (version.startsWith('workspace:')) packages.add(dependency)
     }
     for (const root of manifest.files) {

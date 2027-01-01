@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 
-import type {} from '@deepseek-ai/dsh-agent'
+import type { InboxTarget } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 
@@ -28,7 +28,7 @@ export interface InboxProvenance {
 
 /** Raw native seeds carry both inbox splices and the delivered transcript. */
 export function inboxProvenance(): InboxProvenance {
-  const queues: Record<Splice['target'], UserMessage[]> = { 'next-turn': [], 'next-step': [] }
+  const queues: Record<InboxTarget, UserMessage[]> = { 'next-turn': [], 'next-step': [] }
   const claimed = new Map<UserMessage['id'], UserMessage>()
 
   return {

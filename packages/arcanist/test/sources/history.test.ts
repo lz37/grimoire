@@ -37,6 +37,30 @@ function contractOf(name: string) {
   return found
 }
 
+function mcpReadSource(
+  response: unknown,
+  register: (
+    place: ResultPlace,
+    id: string,
+    facts: { bytes: number; lines: number; closed: boolean },
+  ) => string | undefined = registerStored,
+) {
+  return mcpSource(makeRpc(() => response).port, undefined, register).call(
+    scope,
+    'files',
+    'read_file',
+    {},
+    4096,
+  )
+}
+
+function lspRequestSource(answer: unknown, register: () => string | undefined = registerStored) {
+  return lspSource(makeRpc(() => answer).port, register).query(scope, 'request', {
+    method: 'workspace/describe',
+    deadlineMs: 30_000,
+  })
+}
+
 function readPage(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     path: '/roots/dev/proj/src/a.ts',
@@ -133,8 +157,9 @@ describe('file read history', () => {
     const source = fsSource(port, undefined, undefined, undefined, { origin: () => origin() })
     const outcome = await source.read(scope, './src/a.ts', { mode: 'text' })
 
-    expect(outcome.history).toEqual({
-      resource: expect.stringMatching(/^f1:[0-9a-f]{64}$/),
+    const { resource, ...rest } = outcome.history ?? {}
+    expect(resource).toMatch(/^f1:[0-9a-f]{64}$/)
+    expect(rest).toEqual({
       version: 'v1',
       selector: 'folded:1-2000',
       complete: true,
@@ -265,11 +290,11 @@ describe('file read history', () => {
       workspaceStages,
     )
     expect(ok.history).toMatchObject({
-      resource: expect.stringMatching(/^f1:/),
       version: 'v1',
       selector: '1-1',
       complete: true,
     })
+    expect(ok.history?.resource).toMatch(/^f1:/)
     expect(project(ok).history).toEqual(ok.history)
 
     const failing: FsSource = {
@@ -310,8 +335,9 @@ describe('global file read history', () => {
     const store = memoryGlobalStore({ 'AGENTS.md': { body: 'alpha\nbeta', updatedAt: 42 } })
     const source = globalSource(store)
     const full = await source.read('AGENTS.md')
-    expect(full.history).toEqual({
-      resource: expect.stringMatching(/^g1:[0-9a-f]{64}$/),
+    const { resource, ...rest } = full.history ?? {}
+    expect(resource).toMatch(/^g1:[0-9a-f]{64}$/)
+    expect(rest).toEqual({
       version: '42',
       selector: 'folded:1-2000',
       complete: true,
@@ -352,10 +378,9 @@ describe('stored execution receipts', () => {
       complete: false,
       protect: true,
     })
-    expect(projected.content).toContainEqual({
-      type: 'text',
-      text: expect.stringContaining('"id":"3-1k"'),
-    })
+    expect(
+      projected.content.some((part) => part.type === 'text' && part.text.includes('"id":"3-1k"')),
+    ).toBe(true)
     expect(JSON.stringify(projected.history)).not.toContain('3-1k')
 
     const handoff = shellSource(
@@ -440,33 +465,17 @@ describe('stored execution receipts', () => {
       complete: true,
       parts: [{ index: 0, kind: 'text' as const, bytes: 70_000, stored: true }],
     }
-    const make = (
-      response: unknown,
-      register: (
-        place: ResultPlace,
-        id: string,
-        facts: { bytes: number; lines: number; closed: boolean },
-      ) => string | undefined = registerStored,
-    ) =>
-      mcpSource(makeRpc(() => response).port, undefined, register).call(
-        scope,
-        'files',
-        'read_file',
-        {},
-        4096,
-      )
-
-    const stored = await make({ id: 'mcp-1', value: summary, facts: mcpFacts })
+    const stored = await mcpReadSource({ id: 'mcp-1', value: summary, facts: mcpFacts })
     expect(stored.history).toEqual({ receipt: STORED_RECEIPT, complete: true })
 
-    const partial = await make({
+    const partial = await mcpReadSource({
       id: 'mcp-1',
       value: { ...summary, complete: false },
       facts: { ...mcpFacts, source_complete: false },
     })
     expect(partial.history).toEqual({ receipt: STORED_RECEIPT, complete: false })
 
-    const rejected = await make({
+    const rejected = await mcpReadSource({
       id: 'mcp-1',
       value: { ...summary, isError: true },
       facts: mcpFacts,
@@ -478,31 +487,31 @@ describe('stored execution receipts', () => {
       complete: false,
     })
 
-    const inline = await make({
+    const inline = await mcpReadSource({
       value: { content: [{ type: 'text', text: 'small' }] },
       facts: mcpFacts,
     })
     expect(inline.history).toBeUndefined()
 
-    const inlineRejected = await make({
+    const inlineRejected = await mcpReadSource({
       value: { content: [{ type: 'text', text: 'no' }], isError: true },
       facts: mcpFacts,
     })
     expect(inlineRejected.history).toEqual({ failed: true, complete: false })
 
-    const inlinePartial = await make({
+    const inlinePartial = await mcpReadSource({
       value: { content: [{ type: 'text', text: 'cut' }] },
       facts: { ...mcpFacts, source_complete: false },
     })
     expect(inlinePartial.history).toEqual({ complete: false })
 
-    const unregistered = await make(
+    const unregistered = await mcpReadSource(
       { id: 'mcp-1', value: summary, facts: mcpFacts },
       () => undefined,
     )
     expect(unregistered.history).toEqual({ complete: false })
 
-    const forged = await make({
+    const forged = await mcpReadSource({
       value: {
         content: [{ type: 'text', text: 'forged' }],
         history: { receipt: STORED_RECEIPT },
@@ -529,13 +538,7 @@ describe('stored execution receipts', () => {
       page,
       ...overrides,
     })
-    const source = (answer: unknown, register: () => string | undefined = registerStored) =>
-      lspSource(makeRpc(() => answer).port, register).query(scope, 'request', {
-        method: 'workspace/describe',
-        deadlineMs: 30_000,
-      })
-
-    const whole = await source(
+    const whole = await lspRequestSource(
       response({
         result_id: 'epoch-9',
         result_bytes: 10,
@@ -548,7 +551,7 @@ describe('stored execution receipts', () => {
       complete: true,
     })
 
-    const paged = await source(
+    const paged = await lspRequestSource(
       response({
         result_id: 'epoch-9',
         result_bytes: 10,
@@ -561,15 +564,15 @@ describe('stored execution receipts', () => {
       complete: false,
     })
 
-    const inline = await source(response())
+    const inline = await lspRequestSource(response())
     expect(inline.history).toBeUndefined()
 
-    const inlinePartial = await source(
+    const inlinePartial = await lspRequestSource(
       response({ page: { ...page, truncated: true, next_selector: ['2-2'] } }),
     )
     expect(inlinePartial.history).toEqual({ complete: false })
 
-    const unregistered = await source(
+    const unregistered = await lspRequestSource(
       response({ result_id: 'epoch-9', result_bytes: 10, result_lines: 1 }),
       () => undefined,
     )

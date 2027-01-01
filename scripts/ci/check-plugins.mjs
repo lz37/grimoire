@@ -125,10 +125,7 @@ function installPlugin({
   assert(dsh.profile.bundles.includes(name), `dsh did not discover ${name}`)
   for (const other of products.plugins) {
     if (other === plugin) continue
-    for (const absent of [
-      other,
-      ...REGISTRIES.map((registry) => pluginTarget(other, registry).name),
-    ]) {
+    for (const absent of [other, ...REGISTRIES.map((source) => pluginTarget(other, source).name)]) {
       assert(!lstatSync(join(path, 'node_modules', absent), { throwIfNoEntry: false }))
     }
   }
@@ -189,7 +186,7 @@ async function runProfile({ entry, cwd, profile, env, packageName, phase, args =
   }
 }
 
-async function withPostgres(scratch, env, check) {
+async function withPostgres(scratch, env, runProbe) {
   const socket = join(scratch, 'pg')
   const data = join(socket, 'data')
   mkdirSync(socket, { mode: 0o700 })
@@ -225,7 +222,7 @@ async function withPostgres(scratch, env, check) {
     )
     const url = new URL('postgresql://postgres@localhost/postgres')
     url.searchParams.set('host', socket)
-    await check(url.href)
+    await runProbe(url.href)
   } finally {
     if (lstatSync(join(data, 'postmaster.pid'), { throwIfNoEntry: false })) {
       execFileSync('pg_ctl', ['-D', data, '-m', 'fast', '-w', 'stop'], opts)
@@ -269,6 +266,7 @@ async function check(artifacts) {
       })
       for (const enabled of [false, true]) {
         profilePatch(grimoire, probe.href, [{ id: GRIMOIRE, config: { codeMode: { enabled } } }])
+        // oxlint-disable-next-line no-await-in-loop -- both launches use the same profile patch
         await runProfile({
           ...host,
           ...web,
@@ -294,12 +292,14 @@ async function check(artifacts) {
         { id: 'session-persistence-jsonl', disabled: true },
       ])
       const scribeRun = { ...host, packageName: scribeName, profile }
+      // oxlint-disable-next-line no-await-in-loop -- verify refusal before supplying credentials
       await runProfile({
         ...scribeRun,
         env: scribeEnv,
         phase: 'scribe-refusal',
         refusal: /Missing Scribe connection credential SCRIBE_POSTGRES_URL/u,
       })
+      // oxlint-disable-next-line no-await-in-loop -- finish each registry's database lifecycle in turn
       await withPostgres(state, env, async (url) => {
         const scribeDb = { ...scribeEnv, SCRIBE_POSTGRES_URL: url }
         await runProfile({ ...scribeRun, env: scribeDb, phase: 'scribe-write' })

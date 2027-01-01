@@ -4,6 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
+import { object } from 'e2e/harness/arguments'
+
 import { transforms } from '../calibration/drift-transform.ts'
 
 import {
@@ -15,6 +17,17 @@ import {
 } from './drift.ts'
 
 import type { ToolRow } from 'e2e/harness/events'
+
+function componentNames(text: string) {
+  return text
+    .trimEnd()
+    .split('\n')
+    .map((line) => {
+      const item: unknown = JSON.parse(line)
+      assert.ok(object(item) && typeof item.name === 'string')
+      return item.name
+    })
+}
 
 function numbered(text: string) {
   return text
@@ -115,19 +128,15 @@ await test('deterministic inventories vary the expected answer by seed and cover
         lines.some((line) => /café|模块|组件|naïve/u.test(line)),
     )
   }
-  const parsed = (text: string) =>
-    text
-      .trimEnd()
-      .split('\n')
-      .map((line) => JSON.parse(line) as { name: string })
-  const namesA = parsed(driftInventories(1).a).map((item) => item.name)
-  const namesB = parsed(driftInventories(1).b).map((item) => item.name)
+  const namesA = componentNames(first.a)
+  const namesB = componentNames(first.b)
   const commonNames = namesA.filter((name) => namesB.includes(name))
   const orderA = commonNames.join('|')
   const orderB = namesB.filter((name) => namesA.includes(name)).join('|')
   assert.notEqual(orderA, orderB)
-  const one = driftExpected(driftInventories(1).a, driftInventories(1).b)
-  const two = driftExpected(driftInventories(2).a, driftInventories(2).b)
+  const second = driftInventories(2)
+  const one = driftExpected(first.a, first.b)
+  const two = driftExpected(second.a, second.b)
   assert.notDeepEqual([one.changed, one.missing, one.added], [two.changed, two.missing, two.added])
   const empty = driftInventories(0)
   assert.deepEqual(driftExpected(empty.a, empty.b), {
@@ -170,14 +179,16 @@ await test('grader rejects wrong direction, duplicates, missing and extra entrie
 
   write({
     ...data.expected,
-    changed: [...data.expected.changed, data.expected.changed[0]].sort(),
+    changed: [data.expected.changed[0], ...data.expected.changed],
   })
   assert.match(check().detail, /without duplicates/u)
 
   write({ ...data.expected, changed: data.expected.changed.slice(1) })
   assert.match(check().detail, /changed list/u)
 
-  write({ ...data.expected, added: [...data.expected.added, 'zz-extra'].sort() })
+  const added = [...data.expected.added, 'zz-extra']
+  added.sort()
+  write({ ...data.expected, added })
   assert.match(check().detail, /added list/u)
 
   write({ ...data.expected, extra: true })
@@ -525,7 +536,7 @@ await test('admission rejects incomplete ranges, tampered previews and forged li
       tool: 'read',
       input: { target: 'ws:lab', path: 'inventory.jsonl', selector: ['1-16', 'raw'] },
       status: 'completed',
-      result: rawSlice(data.a, 1, 16).split('\n').reverse().join('\n'),
+      result: rawSlice(data.a, 1, 16).split('\n').toReversed().join('\n'),
     },
     data.rows[2],
     fullB,

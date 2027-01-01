@@ -192,7 +192,10 @@ void test('calls are deterministic', async () => {
 
 void test('envelope failures surface as stable codes', async () => {
   const schema = await core()
-  const invalid = failureOf(() => schema.renderTool({ name: 't' } as unknown as ToolSchemaInput))
+  const invalid = failureOf(() =>
+    // @ts-expect-error -- JavaScript callers can omit the required server; the renderer must reject it.
+    schema.renderTool({ name: 't' }),
+  )
   assert.equal(invalid.code, 'invalid_request')
 })
 

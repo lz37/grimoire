@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from '../harness/arguments.ts'
 import { valueOf } from '../harness/events.ts'
 import { parseJsonObject } from '../harness/scripted.ts'
 import { waitLog } from '../harness/wait.ts'
@@ -186,10 +187,9 @@ export async function x2Rebind(test: Case) {
         (entry) =>
           entry.method === 'tools/call' &&
           entry.tool === 'gated' &&
-          typeof entry.arguments === 'object' &&
-          entry.arguments !== null &&
-          (entry.arguments as Record<string, unknown>)['gate'] === 'ws-old-call' &&
-          (entry.arguments as Record<string, unknown>)['text'] === 'old-inflight',
+          object(entry.arguments) &&
+          entry.arguments['gate'] === 'ws-old-call' &&
+          entry.arguments['text'] === 'old-inflight',
       )
       assert(receipt, 'ws-old-call did not reach the old workspace server')
       assertOldInflightOutcome(row.result, oldPeer.marker, oldPeer.trace, receipt.id)
@@ -340,9 +340,8 @@ export async function x2Rebind(test: Case) {
         (e) =>
           e.event === 'request' &&
           e.tool === 'echo' &&
-          typeof e.arguments === 'object' &&
-          e.arguments !== null &&
-          (e.arguments as Record<string, unknown>)['text'] === 'trigger-config',
+          object(e.arguments) &&
+          e.arguments['text'] === 'trigger-config',
         'trigger-config request',
       ),
       'trigger-config request',
@@ -354,9 +353,8 @@ export async function x2Rebind(test: Case) {
         (e) =>
           e.event === 'request' &&
           e.tool === 'gated' &&
-          typeof e.arguments === 'object' &&
-          e.arguments !== null &&
-          (e.arguments as Record<string, unknown>)['gate'] === 'ws-old-call',
+          object(e.arguments) &&
+          e.arguments['gate'] === 'ws-old-call',
         'ws-old-call request',
       ),
       'ws-old-call request',
@@ -367,9 +365,8 @@ export async function x2Rebind(test: Case) {
         (e) =>
           e.event === 'request' &&
           e.tool === 'gated' &&
-          typeof e.arguments === 'object' &&
-          e.arguments !== null &&
-          (e.arguments as Record<string, unknown>)['gate'] === 'child-barrier',
+          object(e.arguments) &&
+          e.arguments['gate'] === 'child-barrier',
         'child-barrier request',
       ),
       'child-barrier request',
@@ -414,9 +411,8 @@ export async function x2Rebind(test: Case) {
         (e) =>
           e.event === 'request' &&
           e.tool === 'gated' &&
-          typeof e.arguments === 'object' &&
-          e.arguments !== null &&
-          (e.arguments as Record<string, unknown>)['gate'] === 'node-offline',
+          object(e.arguments) &&
+          e.arguments['gate'] === 'node-offline',
         'node-offline request',
       ),
       'node-offline request',
@@ -522,10 +518,7 @@ export async function x2Rebind(test: Case) {
   const afterCloseArrivals = (peer: typeof oldPeer) =>
     peer.receipts.filter(
       (r) =>
-        r.method === 'tools/call' &&
-        typeof r.arguments === 'object' &&
-        r.arguments !== null &&
-        (r.arguments as Record<string, unknown>)['text'] === 'after-close',
+        r.method === 'tools/call' && object(r.arguments) && r.arguments['text'] === 'after-close',
     )
   assert.equal(
     afterCloseArrivals(oldPeer).length,
@@ -545,12 +538,7 @@ export async function x2Rebind(test: Case) {
   oldInflightSettlement(oldPeer.trace, oldGated.id)
   assert.equal(oldCalls.filter((r) => r.tool === 'echo').length, 1)
   assert.equal(
-    oldCalls.some(
-      (r) =>
-        typeof r.arguments === 'object' &&
-        r.arguments !== null &&
-        (r.arguments as Record<string, unknown>)['text'] === 'pending-old',
-    ),
+    oldCalls.some((r) => object(r.arguments) && r.arguments['text'] === 'pending-old'),
     true,
   )
   const newCalls = newPeer.receipts.filter((r) => r.method === 'tools/call')
@@ -563,31 +551,20 @@ export async function x2Rebind(test: Case) {
   assert.equal(
     newCalls.some((r) => {
       const args = r.arguments
-      return (
-        typeof args === 'object' &&
-        args !== null &&
-        (args as Record<string, unknown>)['text'] === 'pending-old'
-      )
+      return object(args) && args['text'] === 'pending-old'
     }),
     false,
     'pending config reached new server before reload',
   )
   assert(
-    newCalls.some(
-      (r) =>
-        typeof r.arguments === 'object' &&
-        r.arguments !== null &&
-        (r.arguments as Record<string, unknown>)['text'] === 'after-reopen',
-    ),
+    newCalls.some((r) => object(r.arguments) && r.arguments['text'] === 'after-reopen'),
     'reopened workspace did not use new binding',
   )
   const nodeCalls = nodePeer.receipts.filter((r) => r.method === 'tools/call')
   const nodeGated = nodeCalls.filter((r) => r.tool === 'gated')
   const gateOf = (receipt: (typeof nodeGated)[number]) => {
     const args = receipt.arguments
-    return typeof args === 'object' && args !== null
-      ? (args as Record<string, unknown>)['gate']
-      : undefined
+    return object(args) ? args['gate'] : undefined
   }
   assert.equal(
     nodeGated.filter((receipt) => gateOf(receipt) === 'child-barrier').length,
@@ -601,12 +578,7 @@ export async function x2Rebind(test: Case) {
   )
   assert.equal(nodeGated.length, 2, 'unexpected gated call on node')
   assert.equal(
-    nodeCalls.some(
-      (r) =>
-        typeof r.arguments === 'object' &&
-        r.arguments !== null &&
-        (r.arguments as Record<string, unknown>)['text'] === 'node-after-reconnect',
-    ),
+    nodeCalls.some((r) => object(r.arguments) && r.arguments['text'] === 'node-after-reconnect'),
     true,
   )
   const hostCalls = hostPeer.receipts.filter((r) => r.method === 'tools/call')

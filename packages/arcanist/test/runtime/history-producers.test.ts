@@ -207,11 +207,11 @@ describe('composed file read history', () => {
     )
     expect(read.isError).toBeUndefined()
     expect(read.history).toMatchObject({
-      resource: expect.stringMatching(/^f1:[0-9a-f]{64}$/),
       version: 'v1',
       selector: '1-1',
       complete: true,
     })
+    expect(read.history?.resource).toMatch(/^f1:[0-9a-f]{64}$/)
     expect(JSON.stringify(read.history)).not.toContain('/roots')
     expect(JSON.stringify(read.history)).not.toContain('registration')
   })

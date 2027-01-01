@@ -160,6 +160,7 @@ describe('production target authorization', () => {
     expect(unrestricted.operation).toHaveBeenCalledOnce()
 
     for (const target of ['global', 'node:dev', 'ws:repo']) {
+      // oxlint-disable-next-line no-await-in-loop -- each denial re-registers the managed agent
       const empty = await run({ allow: [] }, { target })
       expect(empty.produced.value, target).toMatchObject({ code: 'target_denied' })
       expect(empty.operation).not.toHaveBeenCalled()
@@ -171,6 +172,7 @@ describe('production target authorization', () => {
     )
     expect(workspaceOnly.produced.isError).toBeUndefined()
     for (const target of ['node:dev', 'global']) {
+      // oxlint-disable-next-line no-await-in-loop -- each denial re-registers the managed agent
       const denied = await run({ allow: [{ kind: 'workspace', workspace: 'repo' }] }, { target })
       expect(denied.produced.value, target).toMatchObject({ code: 'target_denied' })
       expect(denied.operation).not.toHaveBeenCalled()
@@ -179,6 +181,7 @@ describe('production target authorization', () => {
     const covered = await run({ allow: [{ kind: 'node', node: 'dev' }] }, { target: 'ws:repo' })
     expect(covered.produced.isError).toBeUndefined()
     for (const target of ['node:prod', 'ws:other', 'global', 'ws:unknown']) {
+      // oxlint-disable-next-line no-await-in-loop -- each denial re-registers the managed agent
       const denied = await run({ allow: [{ kind: 'node', node: 'dev' }] }, { target })
       expect(denied.produced.value, target).toMatchObject({ code: 'target_denied' })
       expect(denied.operation).not.toHaveBeenCalled()
@@ -197,6 +200,7 @@ describe('production target authorization', () => {
     const globalOnly = await run({ allow: [{ kind: 'global' }] }, { target: 'global' })
     expect(globalOnly.produced.isError).toBeUndefined()
     for (const target of ['node:dev', 'ws:repo']) {
+      // oxlint-disable-next-line no-await-in-loop -- each denial re-registers the managed agent
       const denied = await run({ allow: [{ kind: 'global' }] }, { target })
       expect(denied.produced.value, target).toMatchObject({ code: 'target_denied' })
       expect(denied.operation).not.toHaveBeenCalled()
@@ -236,6 +240,7 @@ describe('production target authorization', () => {
       ['wait', { jobs: [{ target: 'node:alpha', id: 'j1' }] }],
     ]
     for (const [name, args] of denied) {
+      // oxlint-disable-next-line no-await-in-loop -- each denied call is checked before the next
       const produced = await call(name, args, 'blocked')
       expect(produced.isError, name).toBe(true)
       expect(produced.value, name).toMatchObject({ code: 'target_denied' })
@@ -289,10 +294,13 @@ describe('production target authorization', () => {
     using clock = vi.spyOn(performance, 'now')
     clock.mockReturnValue(0)
     for (const target of ['node:alpha', 'ws:repo']) {
+      // oxlint-disable-next-line no-await-in-loop -- each target keeps its request order
       const shell = await call('shell', { target, command: 'true' }, 'agent')
       expect(shell.isError, target).toBeUndefined()
+      // oxlint-disable-next-line no-await-in-loop -- each target keeps its request order
       const glob = await call('glob', { target, pattern: '*' }, 'agent')
       expect(glob.isError, target).toBeUndefined()
+      // oxlint-disable-next-line no-await-in-loop -- each target keeps its request order
       const grep = await call('grep', { target, pattern: 'x' }, 'agent')
       expect(grep.isError, target).toBeUndefined()
     }
@@ -416,6 +424,7 @@ describe('production target authorization', () => {
       '0123456789ABCDEF0123456789ABCDEF',
       'result://0123456789abcdef0123456789abcdef',
     ]) {
+      // oxlint-disable-next-line no-await-in-loop -- each malformed path is rejected before the next
       const rejected = await call('read', { target: 'result', path: invalid }, 'parent')
       expect(rejected.value, invalid).toMatchObject({
         code: 'bad_frame',

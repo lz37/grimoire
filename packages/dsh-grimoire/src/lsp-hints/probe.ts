@@ -141,6 +141,7 @@ async function hiddenEntries(
   const found: string[] = []
   for (let at = 0; at < MARKERS.hidden.length; at += STAT_CONCURRENCY) {
     const chunk = MARKERS.hidden.slice(at, at + STAT_CONCURRENCY)
+    // oxlint-disable-next-line no-await-in-loop -- Drain each batch before starting the next to enforce STAT_CONCURRENCY.
     const results = await Promise.all(
       chunk.map(async (name): Promise<string | undefined> => {
         try {

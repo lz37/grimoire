@@ -327,9 +327,11 @@ describe('surface registration', () => {
       SURFACE.filter((name) => name !== 'subagent' && name !== 'subagent_fork'),
     )
     expect([...host.registry.global.keys()]).toEqual([])
-    expect(host.registry.own(agent.id)).toEqual(
-      SURFACE.filter((name) => name !== 'present' && (enabled || name !== 'code_mode')).sort(),
+    const installed = SURFACE.filter(
+      (name) => name !== 'present' && (enabled || name !== 'code_mode'),
     )
+    installed.sort()
+    expect(host.registry.own(agent.id)).toEqual(installed)
     // No grouped tool survives the switch: every one of these was a single
     // model-facing name in the previous surface.
     for (const name of ['node', 'workspace', 'anchor', 'lsp', 'mcp', 'result', 'global', 'job']) {

@@ -112,6 +112,7 @@ async function main(): Promise<number> {
       console.log(`\n== ${scenario.id}: ${scenario.description}`)
       let checks: Check[]
       try {
+        // oxlint-disable-next-line no-await-in-loop -- Scenarios share ports and fixture roots; run one at a time.
         checks = await scenario.run(context)
       } catch (error) {
         const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)

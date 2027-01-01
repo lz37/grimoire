@@ -205,10 +205,8 @@ function resultUnavailableAfterExecution(): CoreError {
 }
 
 /** One record view of a JSON value, for the fields a projection reads. */
-function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+function recordOf(value: Json | undefined): Readonly<Record<string, Json>> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value : undefined
 }
 
 /**
@@ -242,7 +240,7 @@ function textBlock(text: string): AnswerBlock {
 }
 
 /** One embedded resource: its text is named, never written to the body. */
-function resourceBlock(value: unknown): AnswerBlock {
+function resourceBlock(value: Json | undefined): AnswerBlock {
   const resource = recordOf(value)
   const mime = resource?.['mimeType']
   const declared = typeof mime === 'string' ? { mime } : {}
@@ -267,7 +265,7 @@ function resourceBlock(value: unknown): AnswerBlock {
  * @param value - one element of the answer's `content` array.
  * @returns the block, or `undefined` when it contributes no part.
  */
-function blockOf(value: unknown): AnswerBlock | undefined {
+function blockOf(value: Json): AnswerBlock | undefined {
   const block = recordOf(value)
   const declared = block?.['mimeType']
   const mime = typeof declared === 'string' ? { mime: declared } : {}
@@ -430,7 +428,7 @@ interface ResourcePart {
  * @param value - one element of the answer's `contents` array.
  * @returns the projected part, or `undefined` when it carries no resource.
  */
-function resourcePartOf(value: unknown): ResourcePart | undefined {
+function resourcePartOf(value: Json): ResourcePart | undefined {
   const contents = recordOf(value)
   if (contents === undefined) return undefined
   const uri = contents['uri']
@@ -495,6 +493,8 @@ function pagedResource(
     contents: parts.map((part) => part.contents),
     page: rendered.page,
   }
+  const facts: FactPart[] = []
+  for (const part of parts) facts.push({ ...part.fact, index: facts.length, stored: false })
   return {
     value,
     // A resource answer is never stored: these numbers describe the page rather
@@ -506,7 +506,7 @@ function pagedResource(
       head_dropped: false,
       partial_first_line: false,
       source_complete: !rendered.page.truncated,
-      parts: parts.map((part, index) => ({ ...part.fact, index, stored: false })),
+      parts: facts,
     },
   }
 }
@@ -522,20 +522,20 @@ function withGlobalTarget(error: unknown): unknown {
   const data = recordOf(error.data)
   if (data === undefined || data['reason'] !== REASON_MCP_RELOAD_IN_PROGRESS) return error
   // The runtime's own `data` is already wire JSON; this adds the target it runs as.
-  const timedOut = { ...data, target: 'global' } as Json
+  const timedOut = { ...data, target: 'global' }
   return new CoreError(error.code, error.message, timedOut)
 }
 
 /**
  * Build the host plane's port from the runtime this deployment started.
  *
- * @param options - the started runtime and the provider oversized answers use.
+ * @param adapterOptions - the started runtime and the provider oversized answers use.
  * @returns the port the core's `global` MCP operations drive.
  */
-export function createHostMcpPort(options: HostMcpAdapterOptions): HostMcpAdapter {
-  const started = Promise.resolve(options.runtime)
-  const inlineBytes = options.inlineBytes ?? DEFAULT_RESULT_BYTES
-  const results = options.results
+export function createHostMcpPort(adapterOptions: HostMcpAdapterOptions): HostMcpAdapter {
+  const started = Promise.resolve(adapterOptions.runtime)
+  const inlineBytes = adapterOptions.inlineBytes ?? DEFAULT_RESULT_BYTES
+  const results = adapterOptions.results
 
   /**
    * File one answer under the caller's own result store, or hand it back whole.

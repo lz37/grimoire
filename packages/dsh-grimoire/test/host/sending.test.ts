@@ -59,6 +59,13 @@ function fakeSending(overrides: Partial<Sending> = {}): Sending {
   }
 }
 
+async function settleMicrotasks(turns = 5): Promise<void> {
+  for (let index = 0; index < turns; index += 1) {
+    // oxlint-disable-next-line no-await-in-loop -- each queued microtask must settle before the next
+    await Promise.resolve()
+  }
+}
+
 function provideService(ctx: Context, name: string, value: unknown): void {
   ctx.provide(name, value)
 }
@@ -266,6 +273,7 @@ describe('memory delivery startup', () => {
     const events: string[] = []
     const scribe = fakeScribe('first-deployment', events)
     harness.configure(async () => fakeSending())
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the fixture supplies only the Agent surface the mode claim reads
     const agent = {
       id: SessionId('first'),
       status: 'idle',
@@ -433,7 +441,7 @@ describe('memory delivery startup', () => {
       await mount(ctx, 'gate-storage', 'cordis:gate-storage')
       await mount(ctx, 'dsh-scribe', 'cordis:broken-scribe')
       await mount(ctx, 'consumer', 'cordis:consumer')
-      for (let index = 0; index < 5; index++) await Promise.resolve()
+      await settleMicrotasks()
       expect(failure).toBeUndefined()
       provideService(ctx, 'gate', {})
       await vi.waitFor(() => {
@@ -483,7 +491,7 @@ describe('memory delivery startup', () => {
       await mount(ctx, 'gate-storage', 'cordis:gate-storage')
       await mount(ctx, 'dsh-scribe', 'cordis:pending-scribe')
       await mount(ctx, 'consumer', 'cordis:consumer')
-      for (let index = 0; index < 5; index++) await Promise.resolve()
+      await settleMicrotasks()
       expect(failure).toBeUndefined()
       const fiber = ctx.loader.store['consumer']?.fiber
       if (fiber === undefined) throw new Error('Consumer entry did not start')
@@ -605,7 +613,7 @@ describe('deferred delivery', () => {
     void queued.then(() => {
       settled = true
     })
-    for (let index = 0; index < 5; index++) await Promise.resolve()
+    await settleMicrotasks()
     expect(settled).toBe(false)
     opening.resolve(
       fakeSending({

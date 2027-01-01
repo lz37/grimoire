@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from '../harness/arguments.ts'
+
 import { functionOutputs, messageItems } from './assertions.ts'
 import { launchSdk, writeCompactProfile } from './dsh.ts'
 import { itemText } from './protocol.ts'
@@ -330,16 +332,15 @@ export function outputText(request: CapturedRequest, callId: string): string {
 export function hasImageInput(request: CapturedRequest): boolean {
   const input = request.body['input']
   if (!Array.isArray(input)) return false
-  return input.some((item) => {
-    if (typeof item !== 'object' || item === null) return false
-    if (item['type'] === 'input_image' || item['type'] === 'image') return true
-    const content = item['content']
+  return input.some((entry: unknown) => {
+    if (!object(entry)) return false
+    if (entry['type'] === 'input_image' || entry['type'] === 'image') return true
+    const content = entry['content']
     return (
       Array.isArray(content) &&
       content.some(
-        (block) =>
-          typeof block === 'object' &&
-          block !== null &&
+        (block: unknown) =>
+          object(block) &&
           (block['type'] === 'input_image' ||
             block['type'] === 'image' ||
             typeof block['image_url'] === 'string'),
@@ -351,7 +352,7 @@ export function hasImageInput(request: CapturedRequest): boolean {
 export function sessionSettled(sdk: SdkClient, sessionId: string): JsonRecord | undefined {
   const ends = eventsOf(sdk, sessionId).filter((event) => event.type === 'turn/end')
   const reason = ends.at(-1)?.data['reason']
-  return reason !== null && typeof reason === 'object' ? (reason as JsonRecord) : undefined
+  return object(reason) ? reason : undefined
 }
 
 export function toolResultEvents(sdk: SdkClient, sessionId: string) {

@@ -42,6 +42,13 @@ const cmLogFile = path.join(ROOT_A, 'cm-log.txt')
 const shellKillReady = path.join(ROOT_A, 'shell-kill.ready')
 const controllerReady = path.join(ROOT_A, 'controller-ready.txt')
 
+function noticeParts(text: string) {
+  const newline = text.indexOf('\n')
+  return newline < 0
+    ? { header: text, body: '' }
+    : { header: text.slice(0, newline), body: text.slice(newline + 1) }
+}
+
 const BINARY_SIZE = 1024 * 1024
 function binaryOf(size: number): Buffer {
   const out = Buffer.allocUnsafe(size)
@@ -644,12 +651,6 @@ export const s20CrossNode: Scenario = {
       const prefix = `[job finished] job ${jobId} finished`
       return userTexts.filter((text) => text.startsWith(prefix))
     }
-    const noticeParts = (text: string) => {
-      const newline = text.indexOf('\n')
-      return newline < 0
-        ? { header: text, body: '' }
-        : { header: text.slice(0, newline), body: text.slice(newline + 1) }
-    }
 
     const openA = rows.find((item) => item.tool === 'ws_open' && inputOf(item).name === 'cross-a')
     const openB = rows.find((item) => item.tool === 'ws_open' && inputOf(item).name === 'cross-b')
@@ -975,7 +976,7 @@ export const s20CrossNode: Scenario = {
         inputOf(shortRead).target === 'result' &&
         isResultPath(inputOf(shortRead).path) &&
         nodeNotices(shortRef.id).length === 1 &&
-        nodeNotices(shortRef.id)[0]?.includes('(completed,') === true,
+        nodeNotices(shortRef.id)[0]?.includes('(completed,'),
       `the short notice job completed and its result is readable: ${shortRead?.result.slice(0, 200)}`,
     ])
 
@@ -1016,12 +1017,12 @@ export const s20CrossNode: Scenario = {
     const ctrlKill = codeRow('controller-ready.txt')
     const ctrlKillRef = controllerJobOf(ctrlKill.result, 'code_mode')
     const killCtrl = rows.find((item) => {
-      const { id, reason } = inputOf(item)
+      const { id: jobId, reason } = inputOf(item)
       return (
         item.tool === 'job_kill' &&
         reason === 'controller-stop' &&
-        typeof id === 'string' &&
-        id.startsWith('ctl:')
+        typeof jobId === 'string' &&
+        jobId.startsWith('ctl:')
       )
     })
     checks.push([
@@ -1041,7 +1042,7 @@ export const s20CrossNode: Scenario = {
         killedCtrlWait.result.includes(`job {"id":"${ctrlKillRef.id}"} (killed)`) &&
         controllerNotices('code_mode', ctrlKillRef.id).length === 1 &&
         ctrlKillParts?.header.includes(' killed') === true &&
-        ctrlKillParts?.body.includes('controller-stop') === true,
+        ctrlKillParts?.body.includes('controller-stop'),
       `controller kill settles once with its reason in the notice: ${ctrlKillNotice?.slice(0, 300)}`,
     ])
 
@@ -1093,7 +1094,7 @@ export const s20CrossNode: Scenario = {
         autoCodeNotice.length === 1 &&
         autoCodeNotice[0]?.startsWith(
           `[job_finished] code_mode {"id":"${autoCtrl.id}"} completed`,
-        ) === true &&
+        ) &&
         autoTransferCtrl !== undefined &&
         autoTransferNotice !== undefined &&
         controllerNotices('transfer', autoTransferCtrl.id).length === 1 &&
@@ -1109,7 +1110,7 @@ export const s20CrossNode: Scenario = {
         bgCodeNotice !== undefined &&
         controllerNotices('code_mode', bgCodeCtrl.id).length === 1 &&
         bgCodeParts?.header.includes(' completed') === true &&
-        bgCodeParts?.body.includes('iso:undefined') === true &&
+        bgCodeParts?.body.includes('iso:undefined') &&
         bgTransferCtrl !== undefined &&
         bgTransferNotice !== undefined &&
         controllerNotices('transfer', bgTransferCtrl.id).length === 1 &&

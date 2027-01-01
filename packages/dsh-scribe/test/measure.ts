@@ -82,6 +82,7 @@ async function write(persistence: Persistence, workload: Workload, report: Repor
   const started = performance.now()
   const handle = await persistence.create(header(workload))
   const created = performance.now()
+  // oxlint-disable-next-line no-await-in-loop -- Batches must append in order to measure the real serial write path.
   for (const batch of batches) await handle.append(batch)
   const appended = performance.now()
   await handle.flush()
@@ -177,6 +178,7 @@ export function apply(ctx: Context): void {
     if (mode === 'write') {
       for (const workload of workloads) {
         step = `write-${workload.size}`
+        // oxlint-disable-next-line no-await-in-loop -- Each workload is timed separately in a single process.
         await write(ctx.sessionPersistence, workload, report)
       }
       return
@@ -188,23 +190,28 @@ export function apply(ctx: Context): void {
           step = 'cache-disconnect'
           const { SCRIBE_MEASURE_DEPLOYMENT: deployment, SCRIBE_REDIS_URL: url } = process.env
           ok(deployment && url)
+          // oxlint-disable-next-line no-await-in-loop -- The cache connection must close before disconnected-state reads start.
           await disconnectCache(deployment, url)
         }
         for (const workload of workloads) {
           step = `read-${state}-${workload.size}`
+          // oxlint-disable-next-line no-await-in-loop -- Each workload read completes before the next report in this cache state.
           await read(ctx, workload, state, report)
         }
       }
     } else {
       for (const workload of workloads) {
         step = `read-first-${workload.size}`
+        // oxlint-disable-next-line no-await-in-loop -- The first read populates the cache before the repeat read of the same workload.
         await read(ctx, workload, 'first', report)
         step = `read-repeat-${workload.size}`
+        // oxlint-disable-next-line no-await-in-loop -- The repeat read follows the first read for the same workload.
         await read(ctx, workload, 'repeat', report)
       }
     }
     for (const workload of workloads) {
       step = `bounds-${workload.size}`
+      // oxlint-disable-next-line no-await-in-loop -- Bounds checks run serially after the timed read phases.
       await checkBounds(ctx.sessionPersistence, workload)
     }
   }

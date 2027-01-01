@@ -189,6 +189,7 @@ function fixture(
   const adapter = new FixtureRoute(pageTokens ?? undefined)
   llm.registerAdapter([route.provider], adapter)
   const agent: Pick<Agent, 'session'> = { session }
+  // oxlint-disable-next-line no-unsafe-type-assertion -- Snap only reads the live session; this fixture must not start a host agent.
   return { ctx, session, attachments, adapter, agent: agent as Agent }
 }
 

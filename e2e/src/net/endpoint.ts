@@ -312,7 +312,7 @@ export async function endpoint(
       res.writeHead(200, { 'content-type': 'application/json' })
       traceOnCompletion(
         res,
-        () => Boolean(res.writableFinished),
+        () => res.writableFinished,
         (done) => {
           res.end(json, done)
         },
@@ -327,7 +327,7 @@ export async function endpoint(
       res.write(': heartbeat\r\n\r\nevent: message\r\nda')
       traceOnCompletion(
         res,
-        () => Boolean(res.writableFinished),
+        () => res.writableFinished,
         (done) => {
           setImmediate(() => res.end(`ta: ${json}\r\n\r\n`, done))
         },
@@ -371,11 +371,12 @@ export async function endpoint(
     let body = ''
     req.setEncoding('utf8')
     for await (const chunk of req) body += String(chunk)
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Loopback fixture clients send the JSON-RPC body; the endpoint reads optional fields defensively.
     const rpc = JSON.parse(body) as Rpc
     const { id, method, params } = rpc
     const probe = method === 'server/discover'
     const initialize = method === 'initialize'
-    const meta = params?._meta
+    const meta = params?.['_meta']
     const protocol = req.headers['mcp-protocol-version']
     const valid = legacy
       ? url.pathname === '/messages' && stream !== undefined

@@ -39,7 +39,8 @@ export const s9ProtocolVersion: Scenario = {
       )
       const line = result.stdout.trim().split('\n').at(-1) ?? '{}'
       try {
-        return JSON.parse(line) as ProbeOutcome
+        const parsed: unknown = JSON.parse(line)
+        return outcomeOf(parsed)
       } catch {
         return { outcome: 'unparsed', raw: line, stderr: result.stderr }
       }

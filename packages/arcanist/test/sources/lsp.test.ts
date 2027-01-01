@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { lspSource } from '#arcanist/sources/lsp'
 
-import type { RpcPort } from '#arcanist/ports/types'
+import { rpcFixture } from '../support/rpc.js'
 
 const scope = { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' }
 
@@ -15,11 +15,11 @@ interface Call {
 
 function makeRpc(handler: (method: string, params: unknown) => unknown) {
   const calls: Call[] = []
-  const request = vi.fn(async (node: string, method: string, params: unknown, options: unknown) => {
+  const port = rpcFixture((node, method, params, options) => {
     calls.push({ node, method, params, options })
     return handler(method, params)
   })
-  return { port: { request: request as unknown as RpcPort['request'] }, request, calls }
+  return { port, calls }
 }
 
 /** The `apply` flag a recorded params object carries, without trusting its shape. */
@@ -83,14 +83,14 @@ describe('lsp source', () => {
   })
 
   it('refuses a listing without a workspace before any request', async () => {
-    const { port, request } = makeRpc(() => ({ lsp: [], page: page('') }))
+    const { port, calls } = makeRpc(() => ({ lsp: [], page: page('') }))
     const source = lspSource(port)
 
     await expect(source.list({ node: 'dev' })).rejects.toMatchObject({ code: 'target_required' })
     await expect(
       source.query({ node: 'dev' }, 'status', { deadlineMs: 30_000 }),
     ).rejects.toMatchObject({ code: 'target_required' })
-    expect(request).not.toHaveBeenCalled()
+    expect(calls).toEqual([])
   })
 
   it('refuses a listing answer that lost its page', async () => {
@@ -122,6 +122,7 @@ describe('lsp source', () => {
     const source = lspSource(port)
 
     for (const [op, tool] of ops) {
+      // oxlint-disable-next-line no-await-in-loop -- each operation is checked before the next
       const outcome = await source.query(scope, op, {
         path: 'src/a.ts',
         line: 1,
@@ -530,7 +531,7 @@ describe('lsp source', () => {
     const path = '0123456789abcdef0123456789abcdef'
     const text = '1:start\n' + '2:\u{20000}\u21b3'.repeat(7000) + 'last-on-page'
     const answerPage = page(text, ['folded:2001-4000'])
-    const { port, request } = makeRpc(() => ({
+    const { port, calls } = makeRpc(() => ({
       workspace: 'proj',
       server: 'ra',
       method: 'workspace/describe',
@@ -549,7 +550,7 @@ describe('lsp source', () => {
     expect(answer.text).toContain(
       `next: read { target: "result", path: "${path}", selector: ["folded:2001-4000"] }`,
     )
-    expect(request).toHaveBeenCalledTimes(1)
+    expect(calls).toHaveLength(1)
   })
   it('hands off a stored request to read, not another LSP request', async () => {
     const logical = '0123456789abcdef0123456789abcdef'
@@ -564,7 +565,7 @@ describe('lsp source', () => {
       result_created_s: 1_700_000_000,
       page: page('1:preview', ['folded:2001-4000']),
     }
-    const { port, request } = makeRpc(() => reply)
+    const { port, calls } = makeRpc(() => reply)
     const register = vi.fn(() => logical)
     const answer = await lspSource(port, register).query(scope, 'request', {
       method: reply.method,
@@ -593,7 +594,7 @@ describe('lsp source', () => {
       closed: true,
       createdMs: 1_700_000_000_000,
     })
-    expect(request).toHaveBeenCalledTimes(1)
+    expect(calls).toHaveLength(1)
   })
 
   it('names a sealed result even when its entire preview fits', async () => {

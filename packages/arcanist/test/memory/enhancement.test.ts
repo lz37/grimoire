@@ -39,7 +39,11 @@ const state = vi.hoisted(() => ({
 
 vi.mock('legendlore', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>()
-  const make = (): MemoryService => ({
+  return { ...actual, createMemoryService: () => memoryService() }
+})
+
+function memoryService(): MemoryService {
+  return {
     generation: 1,
     async execute(ctx, request) {
       state.requests.push({ space: ctx.space, request })
@@ -118,15 +122,14 @@ vi.mock('legendlore', async (importOriginal) => {
       return { source: 'test-memory' }
     },
     current: () => true,
-    currentContext: (_space, item) => {
-      state.contextChecks.push(item.text)
+    currentContext: (_space, entry) => {
+      state.contextChecks.push(entry.text)
       return state.currentContext
     },
     close: () => {},
     ...(state.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: state.requestTimeoutMs }),
-  })
-  return { ...actual, createMemoryService: () => make() }
-})
+  }
+}
 
 function item(text: string): MemoryItem {
   return {
@@ -267,7 +270,10 @@ describe('role-based automatic memory enhancement', () => {
     const fixture = await setup({ rootRecall: 'recall', childRecall: 'reflect' })
     try {
       await fixture.step('child', 'inspect release')
-      expect(state.requests.map(({ space }) => space).sort()).toEqual(['global', 'node:alpha-id'])
+      expect(state.requests.map(({ space }) => space).toSorted()).toEqual([
+        'global',
+        'node:alpha-id',
+      ])
       for (const { request } of state.requests) {
         expect(request).toEqual({
           action: 'recall',

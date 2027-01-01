@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { object } from 'e2e/harness/arguments'
+
 import { REVIEW_LIMIT, solveLimit } from '../runtime/config.ts'
 
 import { scenarioTransform, scriptedScenario } from './scripted-scenario.ts'
@@ -29,15 +31,7 @@ await test('scripted code calibration probes result reads within the same task b
   const afterProbes = after.steps.filter(
     (step) => 'transform' in step && typeof step.transform === 'string',
   )
-  assert.ok(
-    afterProbes.every((step) => {
-      const input =
-        typeof step.input === 'object' && step.input !== null
-          ? (step.input as Record<string, unknown>)
-          : undefined
-      return input?.arm === 'after'
-    }),
-  )
+  assert.ok(afterProbes.every((step) => object(step.input) && step.input.arm === 'after'))
   for (const callMode of [undefined, 'multi'] as const) {
     const drift = scriptedScenario('drift', { seed: 41, callMode })
     const end = drift.steps.findIndex((step) => 'text' in step)
@@ -111,10 +105,10 @@ await test('paired code-mode and command bridge scenarios stay on their real cal
     assert.ok(solve.length > 1)
     if (path === 'bridge') {
       const shell = solve.find((step) => 'tool' in step && step.tool === 'shell')
-      if (!shell || !('args' in shell)) return assert.fail('missing bridge shell step')
+      if (!shell || !('args' in shell)) assert.fail('missing bridge shell step')
       const args = shell.args
       if (typeof args !== 'object' || args === null || !('command' in args))
-        return assert.fail('missing bridge shell command')
+        assert.fail('missing bridge shell command')
       assert.match(String(args.command), /\btargetcall\b/u)
     } else {
       assert.ok(solve.some((step) => 'tool' in step && step.tool === 'lsp_references'))

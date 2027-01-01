@@ -5,9 +5,10 @@ import path from 'node:path'
 import test from 'node:test'
 
 import { ProtocolError } from '@modelcontextprotocol/client'
+import { object } from 'e2e/harness/arguments'
 
 import { failures } from '../metrics/activity.ts'
-import { rescoreRun, savedSolve, scorePair } from '../rescore.ts'
+import { isPhase, rescoreRun, savedSolve, scorePair } from '../rescore.ts'
 import { feedbackClient } from '../review/feedback-client.ts'
 import { modelResponse } from '../runtime/model.ts'
 import { capture } from '../runtime/sdk.ts'
@@ -17,6 +18,12 @@ import { phaseEvidence, workspaceProjection } from './evidence.ts'
 import { outcome } from './rows.ts'
 
 import type { ProviderCall } from 'e2e/harness/arguments'
+
+function replayPhase(bytes: string) {
+  const phase: unknown = JSON.parse(bytes)
+  assert.ok(object(phase) && isPhase(phase))
+  return phase
+}
 
 const target = 'ws:lab'
 const outer = { target, server: 'blame', tool: 'blame' }
@@ -190,8 +197,8 @@ await test('receiver binds real JSON-RPC replies, including rejections, to SDK c
   const missing = receiver.map((r) => ({ ...r, arguments: receiver[1].arguments }))
   assert.equal(traceCalls(rows, calls, missing)[1].attribution, 'dsh-to-receiver')
   assert.equal(traceCalls(rows, calls.concat(calls), receiver)[1].attribution, 'unknown')
-  const child = calls.map((call) => ({ ...call, delegated: true }))
-  assert.equal(traceCalls(rows, child, receiver)[1].attribution, 'unknown')
+  for (const call of calls) call.delegated = true
+  assert.equal(traceCalls(rows, calls, receiver)[1].attribution, 'unknown')
 })
 
 await test('a misaddressed blame attempt counts even if the correct workspace accepts the retry', () => {
@@ -284,20 +291,21 @@ await test('SDK pairs interleaved results by call ID, treats malformed or absent
   assert.equal(outcome({ ...delivered, result: '{"isError":true}' }), 'isError')
 })
 
+const sdkResult = (toolCallId: string) => ({
+  type: 'tool/result',
+  surfaceOp: 'append',
+  data: { message: { toolCallId, content: [] } },
+})
+
 await test('duplicate and unattributed SDK receipts cannot establish overlapping call times', () => {
   const turn = capture()
   turn.observe(user('p'))
-  const result = (toolCallId: string) => ({
-    type: 'tool/result',
-    surfaceOp: 'append',
-    data: { message: { toolCallId, content: [] } },
-  })
-  turn.observe(result('orphan'))
+  turn.observe(sdkResult('orphan'))
   for (const callId of ['orphan', 'reused', 'reused', 'twice']) {
     turn.observe({ type: 'tool/call', data: { callId, name: 'read', arguments: '{}' } })
-    turn.observe(result(callId))
+    turn.observe(sdkResult(callId))
   }
-  turn.observe(result('twice'))
+  turn.observe(sdkResult('twice'))
   turn.observe({
     type: 'assistant/message',
     surfaceOp: 'append',
@@ -363,9 +371,9 @@ await test('redacted retries preserve input equality without storing paths or MC
     const rows = [call('private-a', 'upstream_error: failure'), call('private-b', 'ok')]
     for (const recovered of [false, true]) {
       if (recovered) rows.push(call('private-a', 'ok'))
-      const safe = JSON.stringify(phaseEvidence({ task: 'impact', rows }))
+      const safe = JSON.stringify(phaseEvidence({ ...solve, task: 'impact', rows }))
       assert.doesNotMatch(safe, /private-/u)
-      assert.equal(failures(JSON.parse(safe).rows).recovered, recovered)
+      assert.equal(failures(replayPhase(safe).rows).recovered, recovered)
       assert.equal(failures(rows).recovered, recovered)
     }
   }
@@ -402,10 +410,13 @@ await test('redacted evidence keeps committed default-target switches and resets
       result: '1:{}',
     },
   ]
-  const safe = JSON.parse(JSON.stringify(phaseEvidence({ task: 'drift', rows })))
+  const safe = replayPhase(JSON.stringify(phaseEvidence({ ...solve, task: 'drift', rows })))
   const readOps = safe.rows
-    .filter((row: { tool: string }) => row.tool === 'read')
-    .map((row: { observation: { operation: number } }) => row.observation.operation)
+    .filter((row) => row.tool === 'read')
+    .map((row) => {
+      assert.ok(row.observation)
+      return row.observation.operation
+    })
   assert.equal(new Set(readOps).size, 2)
   assert.equal(failures(safe.rows).recovered, false)
   assert.equal(failures(rows).recovered, false)
@@ -421,11 +432,16 @@ await test('redacted evidence keeps committed default-target switches and resets
     },
     rows[3],
   ]
-  const resetSafe = JSON.parse(JSON.stringify(phaseEvidence({ task: 'drift', rows: resetRows })))
+  const resetSafe = replayPhase(
+    JSON.stringify(phaseEvidence({ ...solve, task: 'drift', rows: resetRows })),
+  )
+  assert.ok(resetSafe.rows[1].observation && resetSafe.rows[3].observation)
   assert.notEqual(resetSafe.rows[1].observation.operation, resetSafe.rows[3].observation.operation)
   assert.equal(failures(resetSafe.rows).recovered, false)
   const failedRows = [rows[0], rows[1], { ...rows[2], callId: 'd4', status: 'error' }, rows[3]]
-  const failedSafe = JSON.parse(JSON.stringify(phaseEvidence({ task: 'drift', rows: failedRows })))
+  const failedSafe = replayPhase(
+    JSON.stringify(phaseEvidence({ ...solve, task: 'drift', rows: failedRows })),
+  )
   assert.equal(failures(failedSafe.rows).recovered, true)
 })
 
@@ -434,6 +450,7 @@ await test('opaque aliases correlate non-default targets across phases and hide 
   const task = 'drift'
   const before = phaseEvidence(
     {
+      ...solve,
       task,
       rows: [
         { ...open, result: 'node=bench workspace=private-work path=/work (running)' },
@@ -444,6 +461,7 @@ await test('opaque aliases correlate non-default targets across phases and hide 
   )
   const after = phaseEvidence(
     {
+      ...review,
       task,
       rows: [
         { ...absent, input: { target: 'ws:private-peer' } },
@@ -459,10 +477,15 @@ await test('opaque aliases correlate non-default targets across phases and hide 
     },
     projection,
   )
-  const safe = JSON.stringify([before, after])
-  assert.doesNotMatch(safe, /private-/u)
-  const [a, b] = JSON.parse(safe)
+  const left = JSON.stringify(before)
+  const right = JSON.stringify(after)
+  assert.doesNotMatch(left, /private-/u)
+  assert.doesNotMatch(right, /private-/u)
+  const a = replayPhase(left)
+  const b = replayPhase(right)
+  assert.ok(object(b.rows[0].input) && object(b.rows[1].input) && object(b.reload))
   const first = b.rows[1].input.target
+  assert.ok(typeof first === 'string')
   assert.equal(b.reload.target, first)
   assert.notEqual(b.rows[0].input.target, first)
   assert.ok(a.rows[0].result.includes('workspace=' + first.slice(3) + ' '))
@@ -479,6 +502,7 @@ await test('private routing strings and arbitrary dictionary keys never reach re
   const shape = { state: 'populated', type: 'object', fields: { 'private-key': 'number' } }
   const text = JSON.stringify(
     phaseEvidence({
+      ...solve,
       task: 'impact',
       rows: [{ ...delivered, input }],
       wire: {
@@ -491,7 +515,8 @@ await test('private routing strings and arbitrary dictionary keys never reach re
     }),
   )
   assert.doesNotMatch(text, /private-/u)
-  const safe = JSON.parse(text)
+  const safe = replayPhase(text)
+  assert.ok(safe.wire?.calls && safe.receiver && safe.rows[0].observation)
   assert.equal(safe.wire.requests, 10)
   assert.equal(safe.wire.requestLimit, 16)
   assert.equal('privateNote' in safe.wire, false)
@@ -513,11 +538,13 @@ await test('replaying a different workspace path does not misclassify it as reop
   }
   const before = { ...solve, task: 'impact' }
   const after = { ...review, task: 'impact', rows: [extra, ...review.rows] }
-  const safe = JSON.stringify([phaseEvidence(before), phaseEvidence(after)])
-  assert.doesNotMatch(safe, /private-other/u)
-  const [a, b] = JSON.parse(safe)
-  assert.equal(scorePair(a, b).reload.path, 'explicit reload')
-  assert.equal(scorePair(a, b).reload.path, scorePair(before, after).reload.path)
+  const left = JSON.stringify(phaseEvidence(before))
+  const right = JSON.stringify(phaseEvidence(after))
+  assert.doesNotMatch(left, /private-other/u)
+  assert.doesNotMatch(right, /private-other/u)
+  const replay = scorePair(replayPhase(left), replayPhase(right))
+  assert.equal(replay.reload.path, 'explicit reload')
+  assert.equal(replay.reload.path, scorePair(before, after).reload.path)
 })
 
 await test('redacted evidence replays only matching control receipts, never prompt, payload, code or feedback text', (t) => {
@@ -579,9 +606,9 @@ await test('redacted evidence replays only matching control receipts, never prom
   for (const [name, phase] of Object.entries(phases)) {
     const bytes = JSON.stringify(phaseEvidence(phase))
     assert.doesNotMatch(bytes, /private/u)
-    const safe = JSON.parse(bytes)
+    const safe = replayPhase(bytes)
     assert.equal(safe.maxTokens, 2048)
-    if (name === 'review') assert.equal(safe.wire.entries[0].maxTokens, 3072)
+    if (name === 'review') assert.equal(safe.wire?.entries?.[0].maxTokens, 3072)
     fs.writeFileSync(`${dir}/drift-before-${name}.json`, bytes)
   }
   const { maxTokens: historical, ...legacy } = phases.solve

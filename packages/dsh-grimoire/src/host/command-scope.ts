@@ -158,11 +158,17 @@ export class CommandScope {
     ]
     for (const method of methods) {
       if (method.name === 'ls') continue
+      const { parameters } = method
+      const schema =
+        typeof parameters === 'object' && parameters !== null && !Array.isArray(parameters)
+          ? // oxlint-disable-next-line no-unsafe-type-assertion -- Only the record shape is required; schema fields stay unknown.
+            (parameters as CommandEntry['schema'])
+          : { type: 'unknown' }
       const entry: CommandEntry = {
         family: 'host',
         name: method.name,
         description: method.description,
-        schema: record(method.parameters) ?? { type: 'unknown' },
+        schema,
       }
       this.#hostMethods.set(entry, { name: method.name, token: method.token, destination })
       entries.push(entry)
@@ -199,12 +205,17 @@ export class CommandScope {
       },
     )
     if (desc.isError) throw new Error(desc.text ?? 'MCP schema lookup failed')
-    const tool = record(record(desc.value)?.tool)
-    if (tool === undefined) throw new Error('MCP description has no tool record')
-    const raw = tool.inputSchema
-    if (raw === undefined || raw === null) return {}
-    const schema = record(raw)
-    if (schema === undefined) throw new Error('MCP description has an invalid input schema')
+    const { value } = desc
+    const tool =
+      typeof value === 'object' && value !== null && !Array.isArray(value) ? value.tool : undefined
+    if (typeof tool !== 'object' || tool === null || Array.isArray(tool)) {
+      throw new Error('MCP description has no tool record')
+    }
+    const schema = tool.inputSchema
+    if (schema === undefined || schema === null) return {}
+    if (typeof schema !== 'object' || Array.isArray(schema)) {
+      throw new Error('MCP description has an invalid input schema')
+    }
     return schema
   }
 
@@ -342,12 +353,12 @@ export class CommandScope {
                     slot.release()
                   }
                 },
-                execute: (method, target, args, files) =>
+                execute: (method, resourceTarget, resourceArgs, files) =>
                   this.#builtin(
                     { ...call, bridge: { ...call.bridge, files } },
                     method,
-                    target,
-                    args,
+                    resourceTarget,
+                    resourceArgs,
                   ),
               },
               kind,
@@ -467,12 +478,6 @@ export class CommandScope {
     if (output.isError) throw new Error(output.text ?? `${spec.name} failed`)
     return output
   }
-}
-
-function record(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
 }
 
 function stale(): CoreError {

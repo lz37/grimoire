@@ -136,6 +136,7 @@ function ResourceExplorer({
       const chunks: BlobPart[] = []
       let offset = 0
       for (;;) {
+        // oxlint-disable-next-line no-await-in-loop -- The next request needs this page's offset and done flag.
         const page = await call(
           { op: 'download', sessionId, binding: file.binding, offset },
           signal,

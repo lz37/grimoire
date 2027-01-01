@@ -325,6 +325,7 @@ export class SigilLink {
         }),
       )
     }
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The transport checks the response envelope; the RPC caller owns the method-specific result.
     return (await response) as Result
   }
 

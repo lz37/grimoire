@@ -86,6 +86,17 @@ interface SourceFile {
 /** One open file: a write handle, or a reader with its own position. */
 type OpenFile = AppendFile | SourceFile
 
+function prepareWrite(fd: number, truncate = false): AppendFile {
+  try {
+    if (!WINDOWS) fchmodSync(fd, RESULT_FILE_MODE)
+    if (truncate) ftruncateSync(fd)
+    return { kind: 'append', fd }
+  } catch (error) {
+    closeSync(fd)
+    throw error
+  }
+}
+
 /**
  * One refusal, in the shape the core reads from a host call.
  *
@@ -271,17 +282,6 @@ export function createResultFileBridge(options: ResultBridgeOptions): ResultFile
       return register(open(path))
     } catch (error) {
       throw refusedWhat(what, key, error)
-    }
-  }
-
-  const prepareWrite = (fd: number, truncate = false): AppendFile => {
-    try {
-      if (!WINDOWS) fchmodSync(fd, RESULT_FILE_MODE)
-      if (truncate) ftruncateSync(fd)
-      return { kind: 'append', fd }
-    } catch (error) {
-      closeSync(fd)
-      throw error
     }
   }
 

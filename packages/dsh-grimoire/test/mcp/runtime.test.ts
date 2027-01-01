@@ -311,6 +311,7 @@ describe('createHostMcpRuntime', () => {
     }
     const runtime = await createHostMcpRuntime({ broken: ENDPOINT, alpha: ENDPOINT }, { transport })
     try {
+      const message: unknown = expect.stringContaining('connection failed')
       expect(runtime.listServers()).toEqual([
         { name: 'alpha', status: 'running' },
         {
@@ -318,7 +319,7 @@ describe('createHostMcpRuntime', () => {
           status: 'failed',
           error: {
             code: 'mcp_unavailable',
-            message: expect.stringContaining('connection failed'),
+            message,
             data: { reason: 'mcp_start_failed', server: 'broken' },
           },
         },
@@ -354,13 +355,14 @@ describe('createHostMcpRuntime', () => {
     )
     try {
       expect(started).toBe(0)
+      const message: unknown = expect.stringContaining('required header variable is missing')
       expect(runtime.listServers()).toEqual([
         {
           name: 'secret',
           status: 'failed',
           error: {
             code: 'upstream_error',
-            message: expect.stringContaining('required header variable is missing'),
+            message,
             data: {
               reason: 'mcp_env_missing',
               server: 'secret',
@@ -441,6 +443,7 @@ describe('createHostMcpRuntime', () => {
     )
     try {
       for (const timeout of [0, -1, 1.5, Number.NaN]) {
+        // oxlint-disable-next-line no-await-in-loop -- test each refusal before making the next call on the same link
         await expect(runtime.callTool('alpha', 'echo', {}, { timeout })).rejects.toMatchObject({
           code: 'bad_frame',
           data: { reason: 'invalid_arguments', field: 'timeout' },

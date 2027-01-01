@@ -7,12 +7,8 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 
 import type { Context } from '@deepseek-ai/cordis'
 
-import type * as Archive from '#modify-memory/archive'
-import type * as Engine from '#modify-memory/index'
-import type * as Policy from '#modify-memory/policy'
-import type * as Snap from '#modify-memory/snap/index'
-
-export const name = 'continuity-measure'
+const pluginName = 'continuity-measure'
+export { pluginName as name }
 export const inject = [
   'llm',
   'tokenMeter',
@@ -39,7 +35,8 @@ export async function apply(
   const hook = registerHooks({
     resolve(specifier, context, next) {
       return next(
-        context.parentURL?.startsWith(source.href) && specifier.startsWith(prefix)
+        (context.parentURL === import.meta.url || context.parentURL?.startsWith(source.href)) &&
+          specifier.startsWith(prefix)
           ? new URL(`${specifier.slice(prefix.length)}.ts`, source).href
           : specifier,
         context,
@@ -50,17 +47,14 @@ export async function apply(
     yield () => hook.deregister()
   }, 'measurement source resolver')
   // Import only after installing the source resolver; eager imports would load lib/.
-  const [{ default: ModifyMemory }, { historyPage }, { snap }, { parsePolicy }]: [
-    typeof Engine,
-    typeof Archive,
-    typeof Snap,
-    typeof Policy,
-  ] = await Promise.all([
-    import(new URL('index.ts', source).href),
-    import(new URL('archive.ts', source).href),
-    import(new URL('snap/index.ts', source).href),
-    import(new URL('policy.ts', source).href),
-  ])
+  const [{ default: ModifyMemory }, { historyPage }, { snap }, { parsePolicy }] = await Promise.all(
+    [
+      import('#modify-memory/index'),
+      import('#modify-memory/archive'),
+      import('#modify-memory/snap/index'),
+      import('#modify-memory/policy'),
+    ],
+  )
   const body = await readFile(bodyPath, 'utf8')
   for (const name of ['measure_transient', 'measure_payload']) {
     ctx.tools.register(
@@ -108,7 +102,7 @@ export async function apply(
     return next()
   })
 
-  ctx.on('agent/pre-step', async ({ agent, modelSelection, signal }, next) => {
+  ctx.on('agent/pre-step', async ({ agent: activeAgent, modelSelection, signal }, next) => {
     const decision = await next()
     if (
       decision.kind !== 'enter' ||
@@ -119,7 +113,7 @@ export async function apply(
       )
     )
       return decision
-    const { session } = agent
+    const { session } = activeAgent
     const original = await session.readEvents()
     const toolResults = original.filter((e) => e.type === 'tool/result' && e.surfaceOp === 'append')
     assert.equal(toolResults.length, 2, 'Expected two settled fixture results')
@@ -131,7 +125,7 @@ export async function apply(
     )
     const start = performance.now()
     if (arm === 'no-gain') {
-      const result = await snap(ctx, agent, parsePolicy({}), signal, {
+      const result = await snap(ctx, activeAgent, parsePolicy({}), signal, {
         ...modelSelection,
         manual: false,
         goal: 0,
@@ -140,7 +134,7 @@ export async function apply(
     } else if (arm !== 'baseline') {
       const compaction = ctx.get('compaction')
       assert(compaction, 'Missing the source ModifyMemory service')
-      await compaction.compactIfNeeded(agent, 'pressure', signal)
+      await compaction.compactIfNeeded(activeAgent, 'pressure', signal)
     }
     const elapsedMs = Math.round((performance.now() - start) * 100) / 100
     const after = ctx.tokenMeter.measure(session)
@@ -157,7 +151,7 @@ export async function apply(
     if (arm === 'snap') assert(images.length > 0 && price?.length === images.length)
     const stored = []
     for (const { attachment } of images) {
-      // Read the real store: it can normalize Snap's rendered PNG before persistence.
+      // oxlint-disable-next-line no-await-in-loop -- Measure actual stored images in message order without concurrent reads.
       const { ref, data } = await ctx.attachments.readImage(attachment, signal)
       stored.push({
         mediaType: ref.mediaType,
@@ -185,18 +179,19 @@ export async function apply(
     for (const { seq } of toolResults) {
       let offset = 0
       while (true) {
+        // oxlint-disable-next-line no-await-in-loop -- The next offset comes from the current archive page.
         const page = await historyPage(session, seq, offset)
-        const next = /\nNext: read_history\(\{"seq":\d+,"offset":(\d+)\}\)$/u.exec(page)
-        const visible = next ? page.slice(0, next.index) : page
+        const nextPage = /\nNext: read_history\(\{"seq":\d+,"offset":(\d+)\}\)$/u.exec(page)
+        const visible = nextPage ? page.slice(0, nextPage.index) : page
         const end = offset + visible.length
         assert(visible === body.slice(offset, end), 'Historical body changed')
         lookupPages++
         lookupBytes += Buffer.byteLength(visible)
-        if (!next) {
+        if (!nextPage) {
           assert.equal(end, body.length)
           break
         }
-        assert(end > offset && end < body.length && end === Number(next[1]))
+        assert(end > offset && end < body.length && end === Number(nextPage[1]))
         offset = end
       }
     }

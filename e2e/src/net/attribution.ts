@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 
+import { object } from '../harness/arguments.ts'
 import { valueOf } from '../harness/events.ts'
 
 import {
@@ -155,9 +156,8 @@ export async function x1Attribution(test: Case) {
         (e) =>
           e.event === 'request' &&
           e.tool === 'gated' &&
-          typeof e.arguments === 'object' &&
-          e.arguments !== null &&
-          (e.arguments as Record<string, unknown>)['gate'] === 'host-order',
+          object(e.arguments) &&
+          e.arguments['gate'] === 'host-order',
         'host-order request',
       ),
       'host-order request',
@@ -168,9 +168,8 @@ export async function x1Attribution(test: Case) {
         (e) =>
           e.event === 'request' &&
           e.tool === 'gated' &&
-          typeof e.arguments === 'object' &&
-          e.arguments !== null &&
-          (e.arguments as Record<string, unknown>)['gate'] === 'child-start',
+          object(e.arguments) &&
+          e.arguments['gate'] === 'child-start',
         'child-start request',
       ),
       'child-start request',
@@ -187,9 +186,8 @@ export async function x1Attribution(test: Case) {
         (e) =>
           e.event === 'request' &&
           e.tool === 'gated' &&
-          typeof e.arguments === 'object' &&
-          e.arguments !== null &&
-          (e.arguments as Record<string, unknown>)['gate'] === 'ws-order',
+          object(e.arguments) &&
+          e.arguments['gate'] === 'ws-order',
         'ws-order request',
       ),
       'ws-order request',
@@ -274,12 +272,7 @@ export async function x1Attribution(test: Case) {
   const nodeCalls = nodePeer.receipts.filter((r) => r.method === 'tools/call')
   assert.equal(nodeCalls.length, 2, 'denied call reached the node or calls were replayed')
   assert(
-    !nodeCalls.some(
-      (r) =>
-        typeof r.arguments === 'object' &&
-        r.arguments !== null &&
-        (r.arguments as Record<string, unknown>)['text'] === 'deny-attempt',
-    ),
+    !nodeCalls.some((r) => object(r.arguments) && r.arguments['text'] === 'deny-attempt'),
     'denied child reached upstream',
   )
   const refuse = nodeCalls.find((r) => r.tool === 'refuse')

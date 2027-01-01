@@ -87,12 +87,12 @@ function fixture(kind: 'docker' | 'kubernetes', initial: FixtureState = { resour
             image: 'kernel:lab',
           },
         }
-  const resolved = resolveKernelSettings(
+  const settingsResult = resolveKernelSettings(
     { ...backend, deployment: deadOwner.deployment },
     { stateDir },
   )
-  if (!resolved.ok) throw new Error(resolved.reason)
-  const settings = resolved.settings
+  if (!settingsResult.ok) throw new Error(settingsResult.reason)
+  const settings = settingsResult.settings
   writeFileSync(store, JSON.stringify(initial))
   writeFileSync(
     path.join(dir, kind === 'docker' ? 'docker' : 'kubectl'),
@@ -197,6 +197,7 @@ switch (command) {
   )
 
   function read(): FixtureState {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the test fixture owns the JSON file it writes and reads
     return JSON.parse(readFileSync(store, 'utf8')) as FixtureState
   }
   return {

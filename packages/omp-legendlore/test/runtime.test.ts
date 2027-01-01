@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 vi.setConfig({ testTimeout: 120_000 })
 
 import { loadConfig } from '#omp-legendlore/config'
+import { isRecord } from '#omp-legendlore/protocol'
 
 import { hindsightFixture } from './hindsight-fixture.js'
 import { modelFixture } from './model-fixture.js'
@@ -33,7 +34,10 @@ import type { OmpHome } from './omp-runtime.js'
 const cleanups: Array<() => Promise<void> | void> = []
 
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) {
+  const pending = cleanups.splice(0)
+  pending.reverse()
+  for (const cleanup of pending) {
+    // oxlint-disable-next-line no-await-in-loop -- Close services and listeners before deleting their state directories.
     await cleanup()
   }
 })
@@ -79,10 +83,9 @@ function grimoire(
 function messageText(value: unknown): string {
   if (typeof value === 'string') return value
   if (Array.isArray(value)) return value.map((entry) => messageText(entry)).join('\n')
-  if (value !== null && typeof value === 'object') {
-    const record = value as Record<string, unknown>
-    if (typeof record.text === 'string') return record.text
-    if ('content' in record) return messageText(record.content)
+  if (isRecord(value)) {
+    if (typeof value.text === 'string') return value.text
+    if ('content' in value) return messageText(value.content)
   }
   return ''
 }
@@ -94,9 +97,8 @@ function requestMessagesText(request: ModelRequest): string {
 function lastToolResultText(request: ModelRequest): string {
   for (let index = request.messages.length - 1; index >= 0; index -= 1) {
     const message = request.messages[index]
-    if (message === null || typeof message !== 'object' || Array.isArray(message)) continue
-    const record = message as Record<string, unknown>
-    if (record.role === 'tool' || record.role === 'toolResult') return messageText(record)
+    if (!isRecord(message)) continue
+    if (message.role === 'tool' || message.role === 'toolResult') return messageText(message)
   }
   return ''
 }
@@ -104,12 +106,13 @@ function lastToolResultText(request: ModelRequest): string {
 function toolNames(request: ModelRequest): string[] {
   const names: string[] = []
   for (const entry of request.tools) {
-    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue
-    const record = entry as Record<string, unknown>
-    if (typeof record.name === 'string') names.push(record.name)
-    else if (record.function !== null && typeof record.function === 'object') {
-      const fn = record.function as Record<string, unknown>
-      if (typeof fn.name === 'string') names.push(fn.name)
+    if (!isRecord(entry)) continue
+    if (typeof entry.name === 'string') names.push(entry.name)
+    else {
+      const fn = entry.function
+      if (fn !== null && typeof fn === 'object' && 'name' in fn && typeof fn.name === 'string') {
+        names.push(fn.name)
+      }
     }
   }
   return names
@@ -404,7 +407,7 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
     const byB = await b.execute(legendContext(bConfig.config, 'project:atlas'), {
       action: 'recall',
     })
-    expect(byB.items?.map((item) => item.text).sort()).toEqual(
+    expect(byB.items?.map((item) => item.text)).toEqual(
       expect.arrayContaining([
         'OMP synthetic fact',
         'OMP synthetic lesson\n\nContext: synthetic source context',
@@ -1097,10 +1100,9 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
     expect(resultX.status, `${resultX.stderr}\n${resultX.stdout}`).toBe(0)
     expect(resultY.status, `${resultY.stderr}\n${resultY.stdout}`).toBe(0)
     expect(remote.retained).toHaveLength(2)
-    expect(remote.retained.map((entry) => entry.metadata.grimoire_legend_writer).sort()).toEqual([
-      'writer-x',
-      'writer-y',
-    ])
+    const writers = remote.retained.map((entry) => entry.metadata.grimoire_legend_writer)
+    writers.sort()
+    expect(writers).toEqual(['writer-x', 'writer-y'])
     for (const state of [join(root, 'state-x'), join(root, 'state-y')]) {
       expect(readdirSync(state).some((name) => name.startsWith('legend-'))).toBe(true)
       expect(existsSync(join(state, 'sending'))).toBe(false)
@@ -1110,6 +1112,7 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
   it('revalidates automatic recall on repeated before_agent_start attempts for correction, forgetting and revoked mapping', async () => {
     for (const scenario of ['corrected', 'forgotten', 'revoked'] as const) {
       const root = tempDir()
+      // oxlint-disable-next-line no-await-in-loop -- Keep each retry probe isolated from the preceding scenario's execution.
       const { remote, modelUrl, requests } = await fixtureAndModel(() => ({
         text: 'Retry probe complete.',
       }))
@@ -1128,11 +1131,13 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       })
       const seed = grimoire(root, remote, 'retry-seed', seedConfig.config)
       const seedCtx = legendContext(seedConfig.config, 'project:atlas')
+      // oxlint-disable-next-line no-await-in-loop -- Seed the current scenario before its first recall.
       const retained = await seed.execute(seedCtx, {
         action: 'retain',
         text: 'Retry correctable synthetic fact',
       })
       expect(retained.status).toBe('accepted')
+      // oxlint-disable-next-line no-await-in-loop -- Capture this scenario's revision for the later correction or forget.
       const initial = await seed.execute(seedCtx, { action: 'recall' })
       const item = initial.items?.[0]
       if (item === undefined) throw new Error('expected seeded retry fact')
@@ -1160,6 +1165,7 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       const seeded = recalls()
       let firstAttempt = 0
       let mutated = false
+      // oxlint-disable-next-line no-await-in-loop -- The control listener must be ready before starting this scenario's OMP process.
       const control = await retryControl(async () => {
         firstAttempt = recalls() - seeded
         if (scenario === 'corrected') {
@@ -1183,6 +1189,7 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
         mutated = true
       })
       const probePath = writeRetryProbeExtension(root, control.url)
+      // oxlint-disable-next-line no-await-in-loop -- Finish the child run and assert its request counts before advancing to the next case.
       const result = await runOmp({
         ompHome: home,
         configPath,

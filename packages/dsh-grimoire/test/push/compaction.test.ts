@@ -1,9 +1,9 @@
 import { connectFakeNode, keypair } from 'sigil/testing'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { startPlugin } from '../support/plugin.js'
+import { executeTool, startPlugin, toolExecution } from '../support/plugin.js'
 
-import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { Request, WeavedToSigil } from 'sigil'
 import type { FakeNode } from 'sigil/testing'
 
@@ -71,7 +71,10 @@ const reply = (request: Request): WeavedToSigil => {
 
 afterEach(async () => {
   for (const node of nodes.splice(0)) node.close()
-  for (const host of hosts.splice(0)) await host.close()
+  for (const host of hosts.splice(0)) {
+    // oxlint-disable-next-line no-await-in-loop -- finish disposing each process-wide plugin before the next
+    await host.close()
+  }
 })
 
 /** One started plugin, one agent, and the `ws_open` tool it resolves. */
@@ -98,13 +101,6 @@ async function serve(): Promise<{
   return { host, agent, tool, node }
 }
 
-/** The canonical outcome every adapter tool returns. */
-interface Canonical {
-  readonly value: unknown
-  readonly content: readonly { readonly type: 'text'; readonly text: string }[]
-  readonly isError: boolean
-}
-
 /**
  * One open, with the agent identity the push keys on, answering its push block.
  *
@@ -113,11 +109,11 @@ interface Canonical {
  * still needs to be told. An empty string therefore means "already delivered".
  */
 async function open(tool: ToolDefinition): Promise<string> {
-  const exec = {
-    signal: new AbortController().signal,
-    agent: { id: 'agent-1' },
-  } as unknown as ToolRunContext
-  const outcome = (await tool.execute({ target: 'node:alpha', path: ROOT }, exec)) as Canonical
+  const outcome = await executeTool<unknown>(
+    tool,
+    { target: 'node:alpha', path: ROOT },
+    toolExecution({ id: 'agent-1' }),
+  )
   return outcome.content
     .slice(1)
     .map((part) => part.text)

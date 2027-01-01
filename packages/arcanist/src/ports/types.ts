@@ -6,8 +6,10 @@ import type {
   ReadPage,
   ReloadPreviewResult,
   RequestBinding,
+  RequestEvent,
   ResultListResult,
   ResultReadResult,
+  ShellLimits,
 } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
@@ -30,7 +32,7 @@ export interface RpcPort {
       /** Audit label: the Agent whose call issued the request. */
       readonly agent?: string
       /** Streaming fragments for a request that answers with events. */
-      readonly onEvent?: (event: unknown) => void
+      readonly onEvent?: (event: RequestEvent) => void
       /** Whether a workspace answer should replace the alias mirror. */
       readonly mirror?: boolean
     },
@@ -132,13 +134,13 @@ export interface HostMcpResourceOptions {
 }
 
 /** One host tool description rendered by the shared schema-ts core. */
-export interface HostMcpToolDescription {
+export type HostMcpToolDescription = {
   readonly tool: Json
   readonly page: ReadPage
 }
 
 /** One accepted host reload's final server state. */
-export interface HostMcpReloadOutcome {
+export type HostMcpReloadOutcome = {
   readonly server: string
   readonly action: 'started' | 'restarted' | 'removed'
   readonly status: 'running' | 'failed' | 'closed'
@@ -275,7 +277,7 @@ export interface WorkspaceSummary {
 /** One node as the model sees it. */
 export interface NodeInfo {
   readonly defaultWorkdir?: string
-  readonly shellLimits?: import('sigil').ShellLimits
+  readonly shellLimits?: ShellLimits
   readonly shells?: readonly string[]
   readonly name: string
   readonly online: boolean
@@ -305,7 +307,7 @@ export interface NodeRegistryPort {
 }
 
 /** One global-layer entry. */
-export interface GlobalEntry {
+export type GlobalEntry = {
   readonly file: string
   readonly bytes: number
   readonly updatedAt: number

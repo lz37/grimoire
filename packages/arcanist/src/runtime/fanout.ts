@@ -1,6 +1,7 @@
 import { describeError, METHOD_WORKSPACE_STATUS } from 'sigil'
 
 import { CoreError } from '#arcanist/domain/errors'
+import { isRecord } from '#arcanist/domain/json'
 import { textProduced } from '#arcanist/render/text'
 import { lspSource } from '#arcanist/sources/lsp'
 import { mcpSource } from '#arcanist/sources/mcp'
@@ -25,7 +26,7 @@ export interface FanoutOptions {
 }
 
 /** One workspace a fan-out addresses. */
-interface FanoutTarget {
+type FanoutTarget = {
   readonly node: string
   readonly workspace: string
 }
@@ -43,6 +44,7 @@ async function inChunks<Item, Result>(
 ): Promise<Result[]> {
   const results: Result[] = []
   for (let at = 0; at < items.length; at += options.concurrency) {
+    // oxlint-disable-next-line no-await-in-loop -- Starting another batch early would exceed the concurrency cap.
     results.push(...(await Promise.all(items.slice(at, at + options.concurrency).map(work))))
   }
   return results
@@ -52,7 +54,7 @@ async function inChunks<Item, Result>(
 async function fanoutTargets(
   bindings: BindingPort,
   options: FanoutOptions,
-): Promise<{ readonly targets: readonly FanoutTarget[]; readonly total: number }> {
+): Promise<{ readonly targets: FanoutTarget[]; readonly total: number }> {
   const rows = await bindings.list()
   return {
     targets: rows
@@ -64,9 +66,7 @@ async function fanoutTargets(
 
 /** A record view of a JSON value. */
 function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
+  return isRecord(value) ? value : undefined
 }
 
 /** The server rows one `mcp.list` value carries, narrowed to names. */
@@ -146,7 +146,7 @@ export function mcpPort(
         {
           total,
           truncated: total > options.maxWorkspaces,
-          workspaces: targets.map((target) => ({ ...target })),
+          workspaces: targets,
           servers,
           errors,
         },
@@ -185,10 +185,9 @@ export function lspPort(
           })
           return {
             target,
-            rows: (Array.isArray(info?.lsp) ? info.lsp : []).map((service) => ({
-              server: service.server,
-              ...(service.status === undefined ? {} : { status: String(service.status) }),
-            })),
+            rows: (Array.isArray(info?.lsp) ? info.lsp : []).map(({ server, status }) =>
+              status === undefined ? { server } : { server, status },
+            ),
           }
         } catch (error) {
           return { target, error: describeError(error) }
@@ -216,7 +215,7 @@ export function lspPort(
         {
           total,
           truncated: total > options.maxWorkspaces,
-          workspaces: targets.map((target) => ({ ...target })),
+          workspaces: targets,
           servers,
           errors,
         },

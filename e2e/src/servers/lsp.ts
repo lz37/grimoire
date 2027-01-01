@@ -200,6 +200,7 @@ process.stdin.on('data', (chunk: Buffer) => {
     const text = buffer.subarray(start, start + body).toString('utf8')
     buffer = buffer.subarray(start + body)
     try {
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Trusted local JSON-RPC frame; the handler narrows every field it reads.
       handle(JSON.parse(text) as Message)
     } catch (error) {
       record({ direction: 'decode-error', detail: String(error) })

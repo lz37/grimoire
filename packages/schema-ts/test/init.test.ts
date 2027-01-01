@@ -14,7 +14,7 @@ import { SchemaTsError, loadSchemaTs } from '../dist/index.js'
 
 void test('importing the package initializes nothing and exposes only the loader', () => {
   assert.deepEqual(Object.keys(packageExports).toSorted(), ['SchemaTsError', 'loadSchemaTs'])
-  const exports = packageExports as unknown as Record<string, unknown>
+  const exports: Record<string, unknown> = packageExports
   assert.equal(exports.renderTool, undefined)
   assert.equal(exports.renderMcpDescribe, undefined)
   assert.equal(exports.renderCodeModeSdk, undefined)

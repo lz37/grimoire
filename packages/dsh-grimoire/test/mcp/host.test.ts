@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { hasPlainPrototype } from '@deepseek-ai/dsh-util-values'
 import { ResourceTemplate } from '@modelcontextprotocol/server'
 import { CoreError } from 'arcanist'
 import { recordingLogger } from 'sigil/testing'
@@ -31,7 +32,10 @@ import type { RestartableServers, ServerTemplate, TestServer } from './support.j
 const cleanups: Array<() => Promise<void>> = []
 
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup()
+  for (const cleanup of cleanups.splice(0).toReversed()) {
+    // oxlint-disable-next-line no-await-in-loop -- close the client before its server and result store
+    await cleanup()
+  }
 })
 
 /** The agent these calls belong to; one id is enough to prove ownership. */
@@ -39,10 +43,10 @@ const AGENT = 'agent-alpha'
 
 /** One record view of a JSON value, for the fields a test reads. */
 function recordOf(value: unknown): Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+  if (!hasPlainPrototype(value) || Array.isArray(value)) {
     throw new Error(`expected an object, got ${JSON.stringify(value)}`)
   }
-  return value as Record<string, unknown>
+  return value
 }
 
 /** One text block of an answer. */
@@ -497,7 +501,7 @@ describe('createHostMcpPort calls', () => {
       .call('alpha', 'counted', {}, { timeout: 5000, agent: AGENT })
       .catch((error: unknown) => error)
     expect(refused).toMatchObject({ code: 'gone', data: { reason: 'result_unavailable' } })
-    expect(recordOf(recordOf(refused)['data'])).not.toHaveProperty('execution_completed')
+    expect(refused).not.toHaveProperty('data.execution_completed')
     expect(ran).toBe(0)
   })
 
@@ -574,6 +578,7 @@ describe('createHostMcpPort calls', () => {
 
     for (const mode of ['write', 'finish', 'disconnect'] as const) {
       failing = mode
+      // oxlint-disable-next-line no-await-in-loop -- the result store reads the shared failure mode during the call
       const refused = await port
         .call('alpha', 'counted', {}, { timeout: 5000, agent: AGENT })
         .catch((error: unknown) => error)
@@ -606,6 +611,13 @@ describe('createHostMcpPort calls', () => {
   })
 })
 
+async function closeLinkedServers(linked: RestartableServers): Promise<void> {
+  for (const server of linked.servers()) {
+    // oxlint-disable-next-line no-await-in-loop -- preserve teardown order for links created across restart attempts
+    await server.server.close().catch(() => undefined)
+  }
+}
+
 /** One started restartable plane: the port under test and what it built. */
 interface Restartable {
   readonly port: HostMcpAdapter
@@ -635,11 +647,7 @@ async function restartableHost(
   )
   // Teardown runs in reverse: the runtime closes its clients first, while every
   // server it built is still listening.
-  cleanups.push(async () => {
-    for (const server of linked.servers()) {
-      await server.server.close().catch(() => undefined)
-    }
-  })
+  cleanups.push(() => closeLinkedServers(linked))
   cleanups.push(async () => {
     await runtime.close().catch(() => undefined)
   })
@@ -743,7 +751,10 @@ describe('createHostMcpPort resources', () => {
       ],
     })
 
-    const rest = await port.resource('alpha', 'doc:///big', next as string[])
+    if (!Array.isArray(next) || !next.every((part) => typeof part === 'string')) {
+      throw new Error('expected the next page selector to contain strings')
+    }
+    const rest = await port.resource('alpha', 'doc:///big', next)
     const restPage = recordOf(recordOf(rest.value)['page'])
     expect(restPage).toMatchObject({
       first_line: 2001,
@@ -1043,19 +1054,18 @@ describe('createHostMcpPort reload', () => {
       return linked.factory(launch)
     }
     const runtime = await createHostMcpRuntime({ alpha: ENDPOINT }, { transport, environment: {} })
-    cleanups.push(async () => {
-      for (const server of linked.servers()) await server.server.close().catch(() => undefined)
-    })
+    cleanups.push(() => closeLinkedServers(linked))
     cleanups.push(async () => {
       await runtime.close().catch(() => undefined)
     })
     const port = createHostMcpPort({ runtime })
 
+    const error: unknown = expect.objectContaining({ code: 'mcp_unavailable' })
     expect(runtime.listServers()).toEqual([
       {
         name: 'alpha',
         status: 'failed',
-        error: expect.objectContaining({ code: 'mcp_unavailable' }),
+        error,
       },
     ])
     const rows = await port.reload('alpha', { timeout: 5000 })
@@ -1132,6 +1142,7 @@ describe('createHostMcpPort reload', () => {
       data: { reason: 'invalid_params', field: 'servers', unknown: ['nobody'], known: ['alpha'] },
     })
     for (const timeout of [0, -1, 1.5, Number.NaN]) {
+      // oxlint-disable-next-line no-await-in-loop -- exercise each refusal against the same runtime without overlapping reloads
       await expect(port.reload(undefined, { timeout })).rejects.toMatchObject({
         code: 'bad_frame',
         data: { reason: 'invalid_arguments', field: 'timeout' },

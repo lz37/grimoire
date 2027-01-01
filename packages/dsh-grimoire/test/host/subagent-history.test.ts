@@ -4,9 +4,9 @@ import { expect, it } from 'vitest'
 
 import { claimForkHistory } from '#dsh-grimoire/host/subagent-history'
 
+import { asHostAgent } from '../support/plugin.js'
 import { sessionFixture } from '../support/session.js'
 
-import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { AgentAccess } from 'arcanist'
@@ -36,7 +36,7 @@ function caller(
     },
   }
   // The actual Session validates and persists events; this scope supplies the live cut.
-  const agent = fixture as unknown as Agent
+  const agent = asHostAgent(fixture)
   return {
     session,
     agent,
@@ -94,6 +94,7 @@ it.each(['proven', 'different directory', 'different approval', 'additional text
     const cwd = '/controller/session'
     const c = caller(sessionFixture(buildSessionHeader(SessionId('parent'), { cwd })))
     // The optional pinned approval plugin owns this SessionEventMap member.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- approval/policy is declared only by the optional approval plugin
     const appendApproval = c.session.append.bind(c.session) as unknown as (
       type: 'approval/policy',
       data: { policy: 'ask' | 'never' },
@@ -118,6 +119,7 @@ it.each(['proven', 'different directory', 'different approval', 'additional text
     const source = { kind: 'runtime-context', form: 'snapshot', sections }
     c.message(
       // The pinned agent-loop owns the runtime-context message kind.
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the pinned agent-loop owns the runtime-context message kind
       source as unknown as UserMessage['source'],
       `<system-reminder>\nThe following information describes your current session:\n\n${body}${extra}\n</system-reminder>`,
     )
@@ -298,6 +300,7 @@ it.each(['stock', 'manual', 'different title input'])(
     const text = 'An audited human request.'
     const prompt = c.message({ kind: 'user' }, text)
     // These two event types belong to optional, separately shipped dsh plugins.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- title events are declared only by their optional dsh plugins
     const appendTitle = c.session.append.bind(c.session) as unknown as (
       type: 'session/title' | 'session/title-llm-request',
       data: object,

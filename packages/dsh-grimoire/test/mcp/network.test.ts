@@ -15,7 +15,10 @@ import type { RequestListener } from 'node:http'
 const cleanup: (() => void | Promise<void>)[] = []
 
 afterEach(async () => {
-  for (const close of cleanup.splice(0).toReversed()) await close()
+  for (const close of cleanup.splice(0).toReversed()) {
+    // oxlint-disable-next-line no-await-in-loop -- disconnect the client before closing its endpoint and removing receipts
+    await close()
+  }
 })
 
 async function listen(handler: RequestListener): Promise<string> {
@@ -57,8 +60,9 @@ describe('network MCP client', () => {
       expect(await runtime.listResources('local')).toMatchObject({
         resources: [{ uri: 'memo://one' }, { uri: 'memo://two' }],
       })
+      const resourceText: unknown = expect.stringContaining('local resource')
       expect(await runtime.readResource('local', 'memo://two')).toMatchObject({
-        contents: [{ text: expect.stringContaining('local resource') }],
+        contents: [{ text: resourceText }],
       })
       expect(await runtime.reload('local', { timeout: 1500 })).toMatchObject([
         { action: 'restarted', status: 'running' },

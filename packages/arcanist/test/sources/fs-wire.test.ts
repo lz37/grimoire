@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import { isRecord } from '#arcanist/domain/json'
 import { MemoryObservationStore } from '#arcanist/ports/types'
 import { ProgramBudget } from '#arcanist/runtime/budget'
 import { fsSource } from '#arcanist/sources/fs'
@@ -38,8 +39,9 @@ describe('fs source wire shape', () => {
     })
     // The old window fields and the hidden page budget are gone from the
     // request, not merely unused.
-    const params = request.mock.calls.at(-1)?.[2] as Record<string, unknown>
-    expect(Object.keys(params).sort()).toEqual(['path', 'selector', 'workspace'])
+    const params: unknown = request.mock.calls.at(-1)?.[2]
+    if (!isRecord(params)) throw new Error('fs.read params is not a record')
+    expect(Object.keys(params).toSorted()).toEqual(['path', 'selector', 'workspace'])
   })
 
   it.each([

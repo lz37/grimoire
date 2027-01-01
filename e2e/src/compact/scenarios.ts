@@ -1153,6 +1153,7 @@ export const forkScenario: CompactScenario = {
       )
       return checks
     } finally {
+      // oxlint-disable-next-line no-await-in-loop -- Stop SDK processes in startup order.
       for (const sdk of sdks) await sdk.kill().catch(() => undefined)
       await closeQuietly(provider)
     }
@@ -1540,6 +1541,7 @@ export const failureScenario: CompactScenario = {
       sdks.pop()
       return checks
     } finally {
+      // oxlint-disable-next-line no-await-in-loop -- Stop SDK processes in startup order.
       for (const sdk of sdks) await sdk.kill().catch(() => undefined)
       await closeQuietly(provider)
     }
@@ -1776,6 +1778,7 @@ export const abortScenario: CompactScenario = {
       sdks.pop()
       return checks
     } finally {
+      // oxlint-disable-next-line no-await-in-loop -- Stop SDK processes in startup order.
       for (const sdk of sdks) await sdk.kill().catch(() => undefined)
       await closeQuietly(provider)
     }
@@ -2746,6 +2749,7 @@ export const n2CodexFailureScenario: CompactScenario = {
         let authTurnFailed = false
         let local: SdkClient | undefined
         try {
+          // oxlint-disable-next-line no-await-in-loop -- Each login failure boots sequentially before the next attempt.
           local = await boot(ctx, {
             boot: ++bootNumber,
             patchPath: patchReplay,
@@ -2754,8 +2758,10 @@ export const n2CodexFailureScenario: CompactScenario = {
             dshHome,
             provider: 'native-codex',
           })
+          // oxlint-disable-next-line no-await-in-loop -- Resume the same session before its next prompt.
           await local.resume(sid)
           const eventsStart = local.events.length
+          // oxlint-disable-next-line no-await-in-loop -- Observe the failed turn before the next auth attempt.
           await promptWait(local, sid, AUTH_FAIL_PROMPT)
           authTurnFailed = local.events
             .slice(eventsStart)
@@ -2770,6 +2776,7 @@ export const n2CodexFailureScenario: CompactScenario = {
         } catch {
           failedVisible = true
         } finally {
+          // oxlint-disable-next-line no-await-in-loop -- Stop the failed client before the next auth attempt.
           await local?.kill().catch(() => undefined)
         }
         checks.push(
@@ -2781,6 +2788,7 @@ export const n2CodexFailureScenario: CompactScenario = {
       }
       return checks
     } finally {
+      // oxlint-disable-next-line no-await-in-loop -- Stop SDK processes in startup order.
       for (const sdk of sdks) await sdk.kill().catch(() => undefined)
       await closeQuietly(provider)
     }

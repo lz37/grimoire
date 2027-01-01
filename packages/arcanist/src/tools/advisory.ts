@@ -1,3 +1,5 @@
+import { isRecord } from '#arcanist/domain/json'
+
 import type { McpServerState } from 'sigil'
 
 import type { FailureCode, Json } from '#arcanist/domain/errors'
@@ -124,7 +126,12 @@ export class McpStartup implements Advisory {
               error: {
                 code: row.error.code,
                 message: row.error.message,
-                ...(row.error.data === undefined ? {} : { data: row.error.data as Json }),
+                ...(row.error.data === undefined
+                  ? {}
+                  : {
+                      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Protocol error data is decoded wire JSON, or copied from the typed startup failure.
+                      data: row.error.data as Json,
+                    }),
               },
             }),
       })),
@@ -165,10 +172,9 @@ export interface LspDiagnosticsData {
 
 /** Narrow one LSP position to its two numbers. */
 function positionOf(value: unknown): [number, number] | undefined {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
-  const shape = value as { readonly [key: string]: unknown }
-  const line = shape['line']
-  const character = shape['character']
+  if (!isRecord(value)) return undefined
+  const line = value['line']
+  const character = value['character']
   if (typeof line !== 'number' || typeof character !== 'number') return undefined
   return [line, character]
 }
@@ -176,9 +182,8 @@ function positionOf(value: unknown): [number, number] | undefined {
 /** The two ends of one LSP range, or `undefined` for a shape this build never saw. */
 function rangeEnds(range: Json): { from: [number, number]; to: [number, number] } | undefined {
   if (typeof range !== 'object' || range === null || Array.isArray(range)) return undefined
-  const shape = range as { readonly [key: string]: Json }
-  const from = positionOf(shape['start'])
-  const to = positionOf(shape['end'])
+  const from = positionOf(range['start'])
+  const to = positionOf(range['end'])
   if (from === undefined || to === undefined) return undefined
   return { from, to }
 }

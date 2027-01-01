@@ -84,7 +84,7 @@ function lddRoots(binary: string): string[] {
 /** The store closure needed to run the binaries inside a bubblewrap root. */
 export function sandboxClosure(binaries: SandboxBinaries, weaved: string): string[] {
   const roots = new Set<string>()
-  for (const binary of [...Object.values(binaries), weaved]) {
+  for (const binary of [binaries.bash, binaries.sh, binaries.node, binaries.curl, weaved]) {
     const root = storeRoot(binary)
     if (root !== undefined) roots.add(root)
     for (const dependency of lddRoots(fs.realpathSync(binary))) roots.add(dependency)
@@ -311,12 +311,12 @@ export async function unixRelay(
 ): Promise<() => Promise<void>> {
   fs.rmSync(socketPath, { force: true })
   const sockets = new Set<net.Socket>()
+  const track = (socket: net.Socket) => {
+    sockets.add(socket)
+    socket.once('close', () => sockets.delete(socket))
+  }
   const server = net.createServer((source) => {
     const dest = net.connect(targetPort, '127.0.0.1')
-    const track = (socket: net.Socket) => {
-      sockets.add(socket)
-      socket.once('close', () => sockets.delete(socket))
-    }
     track(source)
     track(dest)
     const close = () => {
@@ -350,6 +350,7 @@ export async function waitFile(file: string, label: string, timeoutMs = 20_000):
     if (fs.existsSync(file) && fs.statSync(file).size > 0) return
     const wait = Promise.withResolvers<void>()
     setTimeout(wait.resolve, 50)
+    // oxlint-disable-next-line no-await-in-loop -- Poll for the node marker before the next wait.
     await wait.promise
   }
   throw new Error(`${label}: ${file} did not appear within ${timeoutMs} ms`)

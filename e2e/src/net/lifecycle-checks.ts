@@ -418,7 +418,7 @@ export function verifyLifecycle(input: LifecycleCheckInput): {
       ),
     `${childMarker.result} job=${childJob ?? 'missing'}`,
   )
-  const childJobList = rows.filter((row) => row.tool === 'job_ls').at(-1)
+  const childJobList = rows.findLast((row) => row.tool === 'job_ls')
   const childRef = JSON.stringify({ target: TARGET, id: childJob })
   const waited = rows.find(
     (row) => row.tool === 'wait' && row.result.includes(`job ${childRef} (completed)`),
@@ -435,7 +435,7 @@ export function verifyLifecycle(input: LifecycleCheckInput): {
   )
 
   const wsList = rows.find((row) => row.tool === 'ws_ls')
-  const reopen = rows.filter((row) => row.tool === 'ws_open').at(-1)
+  const reopen = rows.findLast((row) => row.tool === 'ws_open')
   record(
     checks,
     'agent-disposal.releases-workspace-lease',

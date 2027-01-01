@@ -1,3 +1,5 @@
+import { object } from '../harness/arguments.ts'
+
 import { check } from './assertions.ts'
 import {
   bootLocal,
@@ -15,7 +17,6 @@ import { assistantMessage, compactionItem, opacity } from './protocol.ts'
 import type { Check } from './assertions.ts'
 import type { SdkClient } from './dsh.ts'
 import type { LocalContext, LocalScenario } from './local-kit.ts'
-import type { JsonRecord } from './protocol.ts'
 import type { CapturedRequest, ProviderHandler } from './provider.ts'
 
 const PROVIDER = 'native-codex'
@@ -35,8 +36,8 @@ function lastInputType(request: CapturedRequest): string | undefined {
   const input = request.body['input']
   if (!Array.isArray(input) || input.length === 0) return undefined
   const last: unknown = input.at(-1)
-  if (last === null || typeof last !== 'object') return undefined
-  const type = (last as JsonRecord)['type']
+  if (!object(last)) return undefined
+  const type = last['type']
   return typeof type === 'string' ? type : undefined
 }
 

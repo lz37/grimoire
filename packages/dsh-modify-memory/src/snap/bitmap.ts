@@ -61,7 +61,7 @@ async function png(width: number, height: number, scanlines: Buffer): Promise<Bu
   ])
 }
 
-function* glyphs(text: string, font: Font): Generator<number> {
+function* textGlyphs(text: string, font: Font): Generator<number> {
   for (const char of text) {
     if (char === '\n') {
       yield 0
@@ -107,13 +107,14 @@ export async function renderPages(
   if (!text || bounds.maxPages < 1 || width < 64 || height < 48 || width % 8 !== 0)
     return { pages, complete: false }
   const font = await (loaded ??= loadFont())
-  const source = glyphs(text, font)
+  const source = textGlyphs(text, font)
   const stride = width / 8 + 1
   const left = margin / 8 + 1
   const right = stride - margin / 8
   let current = source.next()
   let bytesLeft = bounds.maxBytes
   while (!current.done && pages.length < bounds.maxPages) {
+    // oxlint-disable-next-line no-await-in-loop -- Yield between pages so cancellation can stop rasterization before the next page.
     await setImmediate(undefined, { signal }).catch((error: unknown) => {
       signal.throwIfAborted()
       throw error
@@ -145,6 +146,7 @@ export async function renderPages(
     }
     const usedHeight = y + glyphHeight + margin
     for (let row = 0; row < usedHeight; row++) raster[row * stride] = 0 // PNG filter None
+    // oxlint-disable-next-line no-await-in-loop -- The encoded size determines whether another page fits the byte budget.
     const data = await png(width, usedHeight, raster.subarray(0, stride * usedHeight))
     signal.throwIfAborted()
     if (data.byteLength > Math.min(bytesLeft, bounds.maxPageBytes))

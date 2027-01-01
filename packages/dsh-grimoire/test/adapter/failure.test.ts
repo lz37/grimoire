@@ -4,15 +4,14 @@ import { describe, expect, it } from 'vitest'
 
 import { toDshTool } from '#dsh-grimoire/adapter/tool'
 
-import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { ToolContext, ToolSpec } from 'arcanist'
+import { makeContext } from '../../../arcanist/test/support/context.js'
+import { toolExecution } from '../support/plugin.js'
+
+import type { ToolSpec } from 'arcanist'
 
 import type { ContextFor } from '#dsh-grimoire/adapter/tool'
 
-const exec = {
-  signal: new AbortController().signal,
-  agent: { id: 'agent-1' },
-} as unknown as ToolRunContext
+const exec = toolExecution({ id: 'agent-1' })
 
 /** A tool whose call always fails with the value under test. */
 function failing(error: unknown): ToolSpec {
@@ -27,20 +26,14 @@ function failing(error: unknown): ToolSpec {
 }
 
 /** A context with inert sources; failures are projected before any source runs. */
-function context(): ToolContext {
-  return {
-    agentId: 'agent-1',
-    signal: exec.signal,
-    log: () => {},
-  } as unknown as ToolContext
-}
+const contextFor: ContextFor = () =>
+  makeContext({ agentId: 'agent-1', signal: exec.signal, access: undefined })
 
 /** Run one failing call through the real adapter and return what it threw. */
 async function failureOf(
   thrown: unknown,
   options: { readonly args?: Record<string, string> } = {},
 ): Promise<unknown> {
-  const contextFor: ContextFor = () => context()
   const tool = toDshTool(failing(thrown), contextFor, () => {})
   return tool.execute(options.args ?? {}, exec).catch((error: unknown) => error)
 }

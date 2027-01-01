@@ -265,6 +265,7 @@ export async function coordinateWait(
       }
       const parked = Promise.withResolvers<void>()
       resume = parked.resolve
+      // oxlint-disable-next-line no-await-in-loop -- Each wake re-evaluates the current wait state before parking again.
       await parked.promise
     }
   } finally {

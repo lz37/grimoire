@@ -258,6 +258,7 @@ function cancelledBy(signal: AbortSignal | undefined): boolean {
 
 /** One value as lossless JSON, the shape every host-plane answer uses. */
 function jsonValue(value: unknown): Json {
+  // oxlint-disable-next-line no-unsafe-type-assertion -- A successful stringify/parse round trip produces only JSON values.
   return JSON.parse(JSON.stringify(value)) as Json
 }
 
@@ -446,9 +447,11 @@ class McpRuntime implements HostMcpRuntime {
       this.#slots.set(name, { kind: 'running', client })
       // A legacy stream identifies its POST endpoint. Reconnecting the stream
       // behind the client's back would not renegotiate that MCP session.
+      // oxlint-disable-next-line prefer-add-event-listener -- The MCP Client exposes an onerror callback, not EventTarget.
       client.onerror = (error) => {
         if (error instanceof SseError) void client.close()
       }
+      // oxlint-disable-next-line prefer-add-event-listener -- The MCP Client exposes an onclose callback, not EventTarget.
       client.onclose = () => {
         const current = this.#slots.get(name)
         if (current?.kind === 'running' && current.client === client) {
@@ -770,6 +773,7 @@ class McpRuntime implements HostMcpRuntime {
         | { readonly ok: true; readonly outcome: McpReloadOutcome }
         | { readonly ok: false; readonly error: unknown }
       try {
+        // oxlint-disable-next-line no-await-in-loop -- Finish this server's active restart before installing its pending definition.
         result = { ok: true, outcome: await this.#performReload(name, job.definition) }
       } catch (error) {
         result = { ok: false, error }

@@ -3,16 +3,9 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { fsSource } from '#arcanist/sources/fs'
 
-import type { RpcPort } from '#arcanist/ports/types'
+import { makeRpc } from './protocol-fixtures.js'
 
 const scope = { node: 'dev', workspace: 'proj', root: '/roots/dev/proj' }
-
-function makeRpc(handler: (node: string, method: string, params: unknown) => unknown) {
-  const request = vi.fn(async (node: string, method: string, params: unknown) =>
-    handler(node, method, params),
-  )
-  return { port: { request: request as unknown as RpcPort['request'] }, request }
-}
 
 /** One `fs.read` page, as the node answers it. */
 function page(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -89,8 +82,7 @@ describe('fs source', () => {
       workspace: 'proj',
       selector: ['1-2'],
     })
-    const params = request.mock.calls.at(-1)?.[2] as Record<string, unknown>
-    expect(params).not.toHaveProperty('max_bytes')
+    expect(request.mock.calls.at(-1)?.[2]).not.toHaveProperty('max_bytes')
   })
 
   it('renders a raw page exactly as the node folded it', async () => {
@@ -273,7 +265,7 @@ describe('fs source', () => {
       'search.grep',
       expect.objectContaining({ path: '.', workspace: 'proj', pattern: 'ok' }),
     )
-    const params = request.mock.calls.at(-1)?.[2] as Record<string, unknown>
+    const params: unknown = request.mock.calls.at(-1)?.[2]
     expect(params).not.toHaveProperty('max_results')
     expect(params).not.toHaveProperty('mode')
   })

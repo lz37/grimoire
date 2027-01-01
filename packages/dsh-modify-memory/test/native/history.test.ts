@@ -62,6 +62,10 @@ class FixtureData extends SessionDataService {
 }
 
 const data = new FixtureData(new Context())
+
+async function noGrantNeeded(): Promise<never> {
+  throw new Error('No native window needed authorization')
+}
 const route: Route = {
   protocol: 'codex',
   provider: 'fixture',
@@ -286,9 +290,6 @@ describe('native checkpoint branch ownership', () => {
     })
     const uncompressed = await fork(session, before, 'cold-uncompacted')
     const history = new History()
-    const noGrantNeeded = async (): Promise<never> => {
-      throw new Error('No native window needed authorization')
-    }
     expect(
       await history.inspectPlan(uncompressed, uncompressed.deriveMessages(), route, noGrantNeeded),
     ).toBeUndefined()
@@ -415,6 +416,7 @@ describe('native checkpoint branch ownership', () => {
       { ...route, model: 'another-model' },
       { ...route, endpoint: 'http://127.0.0.1:2/backend-api/codex/responses' },
     ]) {
+      // oxlint-disable-next-line no-await-in-loop -- Exercise successive routes against the same mutable History cache.
       const replay = await nextInput(history, session, changed)
       expect(replay).not.toContainEqual(opaque)
       expect(replay).not.toContainEqual(reasoning)

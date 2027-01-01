@@ -628,6 +628,7 @@ describe('ProgramBudget cancellation, timeout and accounting', () => {
         resolved = true
         return lease
       })
+      // oxlint-disable-next-line no-await-in-loop -- each microtask turn checks that no timer-backed waiter resolved
       for (let step = 0; step < 5; step += 1) await Promise.resolve()
       expect(resolved).toBe(false)
       expect(timerSpy).not.toHaveBeenCalled()

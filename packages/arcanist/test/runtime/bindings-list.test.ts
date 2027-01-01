@@ -1,8 +1,10 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import { Bindings, NodeChains, WorkspaceCatalog } from '#arcanist/runtime/bindings'
 
-import type { NodeRegistryPort, RpcPort } from '#arcanist/ports/types'
+import { rpcFixture } from '../support/rpc.js'
+
+import type { NodeRegistryPort } from '#arcanist/ports/types'
 
 describe('Bindings.list', () => {
   it('replaces the mirror from one complete listing', async () => {
@@ -12,21 +14,19 @@ describe('Bindings.list', () => {
       nodeId: () => 'node-d',
     }
     const requests: unknown[] = []
-    const rpc: RpcPort = {
-      request: vi.fn(async (_node, _method, params, options) => {
-        requests.push([params, options])
-        return {
-          workspaces: ['a', 'b', 'c'].map((name) => ({
-            name,
-            path: `/srv/${name}`,
-            status: 'running',
-            lsp: [],
-            mcp: [],
-            environment: { source: 'native', direnv: false, status: 'skipped' },
-          })),
-        }
-      }) as unknown as RpcPort['request'],
-    }
+    const rpc = rpcFixture((_node, _method, params, options) => {
+      requests.push([params, options])
+      return {
+        workspaces: ['a', 'b', 'c'].map((name) => ({
+          name,
+          path: `/srv/${name}`,
+          status: 'running',
+          lsp: [],
+          mcp: [],
+          environment: { source: 'native', direnv: false, status: 'skipped' },
+        })),
+      }
+    })
     const catalog = new WorkspaceCatalog()
     const bindings = new Bindings(registry, catalog, rpc, new NodeChains())
 

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { object } from '../harness/arguments.ts'
+
 import { SOURCE_FILES } from './fixtures.ts'
 import {
   BUDGET_FRESH,
@@ -237,15 +239,17 @@ await test('drift truth changes when one side changes and empty diff is explicit
   assert.notEqual(initial, changed)
   assert.equal(empty, '{"onlyLeft":[],"onlyRight":[],"changed":[]}\n')
   assert.deepEqual(JSON.parse(empty), { onlyLeft: [], onlyRight: [], changed: [] })
-  const first = JSON.parse(initial) as {
-    onlyLeft: string[]
-    onlyRight: string[]
-    changed: { name: string }[]
-  }
-  assert.deepEqual(first.onlyLeft, ['mid'])
-  assert.deepEqual(first.onlyRight, ['beta'])
+  const first: unknown = JSON.parse(initial)
+  assert(object(first))
+  assert.deepEqual(first['onlyLeft'], ['mid'])
+  assert.deepEqual(first['onlyRight'], ['beta'])
+  const changedRows = first['changed']
+  assert(Array.isArray(changedRows))
   assert.deepEqual(
-    first.changed.map((row) => row.name),
+    changedRows.map((row: unknown) => {
+      assert(object(row))
+      return row['name']
+    }),
     ['alpha'],
   )
 })

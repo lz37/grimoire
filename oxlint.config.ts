@@ -109,6 +109,19 @@ export default defineConfig({
   },
   overrides: [
     {
+      // These standalone JS programs have no checked parameter or host types. Implicit
+      // any there is not an assignment across a TypeScript boundary. Keep promise
+      // ownership and all other rules enabled, including in benchmark projects.
+      files: [
+        'scripts/{ci,portable}/**/*.mjs',
+        'benchmark/questions/repair/**/*.{js,mjs}',
+        'e2e/fixtures/**/*.{js,mjs}',
+        'e2e/src/semantic/fixtures/*.mjs',
+        'packages/{dsh-scribe,sending}/test/fixtures/**/*.mjs',
+      ],
+      rules: { 'typescript/no-unsafe-assignment': 'off' },
+    },
+    {
       files: ['packages/{arcanist,dsh-grimoire,legendlore}/src/**/*.ts'],
       rules: { 'typescript/no-explicit-any': 'error' },
     },

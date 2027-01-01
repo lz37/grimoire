@@ -38,7 +38,7 @@ async function buildHost(): Promise<void> {
     .filter(isRuntimeSource)
     .map((entry) => path.relative(PACKAGE_ROOT, path.join(entry.parentPath, entry.name)))
     .filter((entry) => entry !== bundledSource)
-    .sort()
+  entryPoints.sort()
   if (entryPoints.length === 0) throw new Error(`No runtime sources found in ${SRC_DIRECTORY}`)
 
   const hostOptions: BuildOptions = { ...options, format: 'esm', platform: 'node' }

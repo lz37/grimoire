@@ -26,7 +26,9 @@ export function isListening(port: number): Promise<boolean> {
 export async function waitPort(port: number, label: string, timeoutMs = 30_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
+    // oxlint-disable-next-line no-await-in-loop -- Poll the listener before the next backoff.
     if (await isListening(port)) return
+    // oxlint-disable-next-line no-await-in-loop -- Back off before the next listener probe.
     await sleep(100)
   }
   throw new Error(`${label} never listened on ${port}`)

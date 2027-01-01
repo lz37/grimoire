@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 
+import { object } from '../harness/arguments.ts'
 import { correlatedResults } from '../harness/scripted.ts'
 
 import { providerRequests } from './profile.ts'
@@ -163,8 +164,8 @@ export function assertRejected(row: ToolRow, field: string) {
 }
 
 export function inputOf(row: ToolRow): Record<string, unknown> {
-  assert(row.input && typeof row.input === 'object')
-  return row.input as Record<string, unknown>
+  assert(object(row.input))
+  return row.input
 }
 
 export function assertNoMarker(row: ToolRow, marker: string) {

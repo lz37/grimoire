@@ -6,18 +6,18 @@ import type { ParsedResourceSlash, ResourceKind } from '#arcanist/resources/type
 
 export const RESOURCE_TASK_MAX_BYTES = 2 * GLOBAL_BODY_MAX_BYTES
 
-function separator(char: string | undefined): boolean {
+function isSpace(char: string | undefined): boolean {
   return char !== undefined && /\s/u.test(char)
 }
 
 function skipSpace(text: string, at: number): number {
-  while (separator(text[at])) at++
+  while (isSpace(text[at])) at++
   return at
 }
 
 function plainWord(text: string, start: number): { text: string; end: number } {
   let end = start
-  while (end < text.length && !separator(text[end])) end++
+  while (end < text.length && !isSpace(text[end])) end++
   return { text: text.slice(start, end), end }
 }
 
@@ -39,14 +39,14 @@ function argument(text: string, start: number, literalPath = false): { text: str
   let end = start
   for (; end < text.length; end++) {
     const char = text.charAt(end)
-    if (quote === undefined && separator(char)) break
+    if (quote === undefined && isSpace(char)) break
     if (char === quote) {
       quote = undefined
     } else if (quote === undefined && (char === '"' || char === "'")) {
       quote = char
     } else if (!literalPath && char === '\\' && quote !== "'") {
       const next = text.charAt(end + 1)
-      if (next === '\\' || next === '"' || next === "'" || separator(next)) {
+      if (next === '\\' || next === '"' || next === "'" || isSpace(next)) {
         value += next
         end++
       } else {

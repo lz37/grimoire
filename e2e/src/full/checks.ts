@@ -1,5 +1,6 @@
 import { posix } from 'node:path'
 
+import { object } from '../harness/arguments.ts'
 import { terminalFinal, toolOutcomes } from '../harness/events.ts'
 import { isResultPath, parseResultReadHint } from '../harness/result-hints.ts'
 
@@ -81,10 +82,7 @@ const FAILURE_CODES: Readonly<Record<string, true>> = {
   result_too_large: true,
 }
 
-const recordOf = (value: unknown): Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {}
+const recordOf = (value: unknown): Record<string, unknown> => (object(value) ? value : {})
 
 const stringOf = (value: unknown): string | undefined =>
   typeof value === 'string' ? value : undefined

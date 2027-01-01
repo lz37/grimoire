@@ -1,3 +1,4 @@
+import { hasPlainPrototype, isJsonValue } from '@deepseek-ai/dsh-util-values'
 import {
   createArcanist,
   gatherPush,
@@ -14,8 +15,9 @@ import { toDshTool } from '#dsh-grimoire/adapter/tool'
 import { ContextPush } from '#dsh-grimoire/push/context-push'
 
 import { unusedWait } from '../host/wait-fixture.js'
+import { executeTool, toolExecution } from '../support/plugin.js'
 
-import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type {
   GatherInput,
@@ -30,6 +32,8 @@ import type { LinkRequestOptions, NodeIdentity, NodeMeta } from 'sigil'
 
 import type { PushDelivery } from '#dsh-grimoire/push/context-push'
 import type { RemoteLink } from '#dsh-grimoire/tools/link'
+
+import type { ToolResult } from '../support/plugin.js'
 
 const NODE = 'alpha'
 const NODE_ID = 'node-1'
@@ -75,8 +79,12 @@ class VirtualNode {
         params: unknown,
         _options: LinkRequestOptions,
       ): Promise<Result> => {
-        this.calls.push({ method, params: params as Record<string, unknown> })
-        return this.answer(method, params as Record<string, unknown>) as Result
+        if (!hasPlainPrototype(params) || Array.isArray(params)) {
+          throw new Error(`expected parameters for ${method}`)
+        }
+        this.calls.push({ method, params })
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the production link caller supplies Result for this scripted method
+        return this.answer(method, params) as Result
       },
     }
   }
@@ -355,11 +363,11 @@ describe('rules', () => {
   })
 })
 
-describe('skills', () => {
-  function skill(description: string): string {
-    return ['---', 'name: demo', `description: ${description}`, '---', '# body'].join('\n')
-  }
+function skill(description: string): string {
+  return ['---', 'name: demo', `description: ${description}`, '---', '# body'].join('\n')
+}
 
+describe('skills', () => {
   it('indexes skills from both roots, with their frontmatter descriptions', async () => {
     const node = new VirtualNode({
       [`${ROOT}/.agents/skills/release/SKILL.md`]: skill('cut a tag and generate a changelog'),
@@ -491,122 +499,116 @@ describe('failures', () => {
   })
 })
 
+/**
+ * One `workspace` tool over the stub node, composed exactly as the plugin does.
+ *
+ * The push is a projection of `workspace open`, so the honest way to test it is
+ * the production path: the adapter's runtime builds the workspace source, with
+ * its push and its fact sink, from the same ports the plugin passes in.
+ */
+function workspaceTool(
+  node: VirtualNode,
+  options: { readonly push?: PushDelivery; readonly agentsRoot?: string } = {},
+): ToolDefinition {
+  const base = registryWith(options.agentsRoot)
+  const project = (meta: NodeMeta): NodeInfo => ({
+    name: meta.name,
+    online: meta.status === 'online',
+    ...(meta.machine === '' ? {} : { machine: meta.machine }),
+    nodeId: meta.node_id,
+    description: base.description(meta.name),
+    ...(base.agentsRoot(meta.node_id) === undefined
+      ? {}
+      : { agentsRoot: base.agentsRoot(meta.node_id) }),
+    capabilities: [...meta.capabilities],
+  })
+  const registry: NodeRegistryPort = {
+    async list() {
+      return base.list().map((meta) => project(meta))
+    },
+    async info(name) {
+      const meta = base.findByName(name)
+      return meta === undefined ? undefined : project(meta)
+    },
+    nodeId(name) {
+      return base.findByName(name)?.node_id
+    },
+  }
+  const push: PushPort | undefined =
+    options.push === undefined
+      ? undefined
+      : {
+          async deliver(input) {
+            return options.push!.deliver({
+              ...pushInput(node),
+              ...(options.agentsRoot === undefined ? {} : { agentsRoot: options.agentsRoot }),
+              agentId: input.agentId,
+              node: input.node,
+              workspace: input.workspace,
+              ...(input.signal === undefined ? {} : { signal: input.signal }),
+            })
+          },
+        }
+  const access = new MemoryAgentAccessStore()
+  access.registerRoot(AGENT)
+  const arcanist = createArcanist({
+    access,
+    wait: unusedWait,
+    rpc: {
+      request: (nodeName, method, params, requestOptions) =>
+        node.link.request(method, params, {
+          deadlineMs: requestOptions?.deadlineMs ?? 10_000,
+          ...(requestOptions?.signal === undefined ? {} : { signal: requestOptions.signal }),
+          ...(requestOptions?.agent === undefined ? {} : { agent: requestOptions.agent }),
+        }),
+    },
+    registry,
+    global: {
+      list: async () => [],
+      read: async () => {
+        throw new SigilError('path_invalid', 'unused in this test')
+      },
+      write: async () => ({ updatedAt: 0 }),
+      delete: async () => {},
+    },
+    image: {
+      read: async () => {
+        throw new SigilError('path_invalid', 'unused in this test')
+      },
+    } satisfies ImagePort,
+    clock: { now: Date.now },
+    metrics: { observe: () => {} },
+    ...(push === undefined ? {} : { push }),
+  })
+  const spec = arcanist.toolSpecs.find((candidate) => candidate.name === 'ws_open')
+  if (spec === undefined) throw new Error('the core declared no ws_open tool')
+  return toDshTool(spec, arcanist.contextFor, () => {})
+}
+
+/** The push block one open appended, or the empty string when it appended none. */
+function pushBlock(opened: ToolResult<unknown>): string {
+  return opened.content
+    .slice(1)
+    .map((part) => part.text)
+    .join('\n')
+}
+
+function isCanonicalJson(value: unknown): value is JsonValue {
+  return isJsonValue(value)
+}
+
 describe('open', () => {
-  /** One open's canonical outcome, as the adapter returns it. */
-  interface Opened {
-    readonly value: { readonly node: string; readonly name: string }
-    readonly content: readonly { readonly type: 'text'; readonly text: string }[]
-    readonly isError: boolean
-  }
-
-  /**
-   * One `workspace` tool over the stub node, composed exactly as the plugin does.
-   *
-   * The push is a projection of `workspace open`, so the honest way to test it is
-   * the production path: the adapter's runtime builds the workspace source, with
-   * its push and its fact sink, from the same ports the plugin passes in.
-   */
-  function workspaceTool(
-    node: VirtualNode,
-    options: { readonly push?: PushDelivery; readonly agentsRoot?: string } = {},
-  ): ToolDefinition {
-    const base = registryWith(options.agentsRoot)
-    const project = (meta: NodeMeta): NodeInfo => ({
-      name: meta.name,
-      online: meta.status === 'online',
-      ...(meta.machine === '' ? {} : { machine: meta.machine }),
-      nodeId: meta.node_id,
-      description: base.description(meta.name),
-      ...(base.agentsRoot(meta.node_id) === undefined
-        ? {}
-        : { agentsRoot: base.agentsRoot(meta.node_id) }),
-      capabilities: [...meta.capabilities],
-    })
-    const registry: NodeRegistryPort = {
-      async list() {
-        return base.list().map((meta) => project(meta))
-      },
-      async info(name) {
-        const meta = base.findByName(name)
-        return meta === undefined ? undefined : project(meta)
-      },
-      nodeId(name) {
-        return base.findByName(name)?.node_id
-      },
-    }
-    const push: PushPort | undefined =
-      options.push === undefined
-        ? undefined
-        : {
-            async deliver(input) {
-              return options.push!.deliver({
-                ...pushInput(node),
-                ...(options.agentsRoot === undefined ? {} : { agentsRoot: options.agentsRoot }),
-                agentId: input.agentId,
-                node: input.node,
-                workspace: input.workspace,
-                ...(input.signal === undefined ? {} : { signal: input.signal }),
-              })
-            },
-          }
-    const access = new MemoryAgentAccessStore()
-    access.registerRoot(AGENT)
-    const arcanist = createArcanist({
-      access,
-      wait: unusedWait,
-      rpc: {
-        request: (nodeName, method, params, requestOptions) =>
-          node.link.request(method, params, {
-            deadlineMs: requestOptions?.deadlineMs ?? 10_000,
-            ...(requestOptions?.signal === undefined ? {} : { signal: requestOptions.signal }),
-            ...(requestOptions?.agent === undefined ? {} : { agent: requestOptions.agent }),
-          }),
-      },
-      registry,
-      global: {
-        list: async () => [],
-        read: async () => {
-          throw new SigilError('path_invalid', 'unused in this test')
-        },
-        write: async () => ({ updatedAt: 0 }),
-        delete: async () => {},
-      },
-      image: {
-        read: async () => {
-          throw new SigilError('path_invalid', 'unused in this test')
-        },
-      } satisfies ImagePort,
-      clock: { now: Date.now },
-      metrics: { observe: () => {} },
-      ...(push === undefined ? {} : { push }),
-    })
-    const spec = arcanist.toolSpecs.find((candidate) => candidate.name === 'ws_open')
-    if (spec === undefined) throw new Error('the core declared no ws_open tool')
-    return toDshTool(spec, arcanist.contextFor, () => {})
-  }
-
-  /** One execution that carries an agent, which is what the push keys on. */
-  const exec = (): ToolRunContext =>
-    ({
-      signal: new AbortController().signal,
-      agent: { id: AGENT },
-    }) as unknown as ToolRunContext
-
-  /** The push block one open appended, or the empty string when it appended none. */
-  function pushBlock(opened: Opened): string {
-    return opened.content
-      .slice(1)
-      .map((part) => part.text)
-      .join('\n')
-  }
-
   it('appends the block to the open result and stays successful when every source fails', async () => {
     const node = new VirtualNode()
     node.failing.add('fs.read')
     node.failing.add('search.glob')
     const tool = workspaceTool(node, { push: new ContextPush() })
 
-    const opened = (await tool.execute({ target: `node:${NODE}`, path: ROOT }, exec())) as Opened
+    const opened = await executeTool<unknown>(
+      tool,
+      { target: `node:${NODE}`, path: ROOT },
+      toolExecution({ id: AGENT }),
+    )
 
     expect(opened.isError).toBe(false)
     expect(opened.value).toMatchObject({ node: NODE, name: WS })
@@ -624,7 +626,11 @@ describe('open', () => {
     }
     const tool = workspaceTool(node, { push })
 
-    const opened = (await tool.execute({ target: `node:${NODE}`, path: ROOT }, exec())) as Opened
+    const opened = await executeTool<unknown>(
+      tool,
+      { target: `node:${NODE}`, path: ROOT },
+      toolExecution({ id: AGENT }),
+    )
 
     expect(opened.isError).toBe(false)
     expect(opened.value).toMatchObject({ node: NODE, name: WS })
@@ -634,9 +640,13 @@ describe('open', () => {
   it('renders the block as prose beside the workspace summary', async () => {
     const node = new VirtualNode({ [`${ROOT}/AGENTS.md`]: 'rule one' })
     const tool = workspaceTool(node, { push: new ContextPush() })
-    const opened = (await tool.execute({ target: `node:${NODE}`, path: ROOT }, exec())) as Opened
+    const opened = await tool.execute(
+      { target: `node:${NODE}`, path: ROOT },
+      toolExecution({ id: AGENT }),
+    )
+    if (!isCanonicalJson(opened)) throw new Error('expected lossless canonical JSON for rendering')
 
-    const content = tool.output?.render({}, opened as unknown as JsonValue) ?? []
+    const content = tool.output?.render({}, opened) ?? []
     const text = content.map((block) => (block.type === 'text' ? block.text : '')).join('\n')
     // The summary names the alias the model must reuse, and the block follows it
     // as prose rather than as an escaped JSON field.
@@ -652,12 +662,11 @@ describe('open', () => {
 
     // The flat contract decides every target from the caller's policy, and an
     // anonymous call has no policy row: it fails closed instead of borrowing one.
-    const opened = (await tool.execute({ target: `node:${NODE}`, path: ROOT }, {
-      signal: new AbortController().signal,
-    } as unknown as ToolRunContext)) as {
-      readonly value: Record<string, unknown>
-      readonly isError: boolean
-    }
+    const opened = await executeTool<unknown>(
+      tool,
+      { target: `node:${NODE}`, path: ROOT },
+      toolExecution(),
+    )
 
     expect(opened.isError).toBe(true)
     expect(opened.value).toMatchObject({

@@ -35,6 +35,7 @@ import { ANONYMOUS_AGENT_ID } from '#arcanist/tools/spec'
 
 import type { Json } from '#arcanist/domain/errors'
 import type { Scope } from '#arcanist/domain/scope'
+import type { ResolvedTarget } from '#arcanist/domain/target'
 import type { TransferInput } from '#arcanist/operations/arcanegate'
 import type { CodeModeInput } from '#arcanist/operations/code-mode'
 import type { ObservationStore, RpcPort } from '#arcanist/ports/types'
@@ -311,10 +312,12 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
   const fanout = options.fanout ?? DEFAULT_FANOUT
   const identity = (node: string): string => nodeIdentity(ports, node)
 
-  const contextFor: ContextFor = (input) => {
-    const overall = input.program?.budget?.signal ?? input.bridge?.budget.signal
+  const contextFor: ContextFor = (context) => {
+    const overall = context.program?.budget?.signal ?? context.bridge?.budget.signal
     const call =
-      overall === undefined ? input : { ...input, signal: AbortSignal.any([input.signal, overall]) }
+      overall === undefined
+        ? context
+        : { ...context, signal: AbortSignal.any([context.signal, overall]) }
     const dispatch = new Dispatch(ports, catalog, call, results, shells.capture(call))
     const versions =
       programFs(call)?.observations ??
@@ -387,10 +390,8 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
       }),
       controllerJobs: controller.owner(call),
       hostTools: ports.hostTools,
-      present: (
-        target: import('#arcanist/domain/target').ResolvedTarget | undefined,
-        files: Json | undefined,
-      ) => presentations.declare(call, dispatch, target, files),
+      present: (target: ResolvedTarget | undefined, files: Json | undefined) =>
+        presentations.declare(call, dispatch, target, files),
       codeMode:
         ports.codeMode &&
         ((input: CodeModeInput) => {

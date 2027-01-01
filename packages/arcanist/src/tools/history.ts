@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto'
 
+import { isRecord } from '#arcanist/domain/json'
+
 import type { Execution, ToolHistory } from '#arcanist/tools/outcome'
 import type { Produced } from '#arcanist/tools/produced'
 
@@ -19,9 +21,8 @@ export function resultReadContinuation(path: string, selector: readonly string[]
 }
 
 /** Keep only contract fields with bounded values; never persist an untrusted value object. */
-export function historyOf(input: unknown): ToolHistory | undefined {
-  if (input === null || typeof input !== 'object' || Array.isArray(input)) return undefined
-  const record = input as Record<string, unknown>
+export function historyOf(record: unknown): ToolHistory | undefined {
+  if (!isRecord(record)) return undefined
   const text = (name: string, max: number): string | undefined => {
     const value = record[name]
     return typeof value === 'string' && value.length > 0 && Buffer.byteLength(value) <= max

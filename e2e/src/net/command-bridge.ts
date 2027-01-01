@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from '../harness/arguments.ts'
 import { PACKAGE_ROOT } from '../harness/context.ts'
 import { readNdjson } from '../harness/events.ts'
 import { isResultPath, parseResultReadHint } from '../harness/result-hints.ts'
@@ -58,6 +59,66 @@ const negative = `expect_failure() {
 function argsWith(text: string) {
   return { ...rich, text }
 }
+
+type Listing = {
+  readonly name: string
+  readonly layer: string
+  readonly target: string
+  readonly ambiguous?: boolean
+}
+
+function isListing(value: unknown): value is Listing {
+  return (
+    object(value) &&
+    typeof value['name'] === 'string' &&
+    typeof value['layer'] === 'string' &&
+    typeof value['target'] === 'string' &&
+    (value['ambiguous'] === undefined || typeof value['ambiguous'] === 'boolean')
+  )
+}
+
+function readObject(file: string): Record<string, unknown> {
+  const value: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
+  if (!object(value)) throw new Error(`expected JSON object: ${file}`)
+  return value
+}
+
+function readListings(file: string): Listing[] {
+  const value: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
+  if (!Array.isArray(value)) throw new Error(`expected listing array: ${file}`)
+  const listings = value.filter(isListing)
+  if (listings.length !== value.length) throw new Error(`invalid listing entry: ${file}`)
+  return listings
+}
+
+function readHelp(file: string): {
+  readonly description: unknown
+  readonly schema: unknown
+  readonly arguments: Record<string, unknown>
+} {
+  const value = readObject(file)
+  const args = value['arguments']
+  if (!object(args)) throw new Error(`expected arguments object: ${file}`)
+  return { description: value['description'], schema: value['schema'], arguments: args }
+}
+
+function readOutputText(file: string): string {
+  const value = readObject(file)
+  const content = value['content']
+  if (!Array.isArray(content)) throw new Error(`expected content array: ${file}`)
+  const first: unknown = content[0]
+  if (!object(first) || typeof first['text'] !== 'string') {
+    throw new Error(`expected text content: ${file}`)
+  }
+  return first['text']
+}
+
+const shell = (target: string, command: string) => ({
+  target,
+  command: `set -eu\n${command}`,
+  shell: 'sh',
+  timeout_ms: 20000,
+})
 
 function asJson(value: unknown) {
   return shellQuote(JSON.stringify(value))
@@ -144,12 +205,6 @@ export async function commandBridge(test: Case) {
   const plan = script(test, { childTask })
   plan.open('proj')
   plan.open('other')
-  const shell = (target: string, command: string) => ({
-    target,
-    command: `set -eu\n${command}`,
-    shell: 'sh',
-    timeout_ms: 20000,
-  })
   const pipeFilter = shellQuote(`
     const result = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
     const data = JSON.parse(result.content[0].text);
@@ -421,29 +476,28 @@ mcp__bridge_echo --text fresh-after-lifetimes
   ]) {
     assert(restricted.content.includes(expected), `scoped child command missing: ${expected}`)
   }
-  const load = (file: string) => JSON.parse(fs.readFileSync(projectFile(file), 'utf8'))
-  type Listing = { name: string; layer: string; target: string; ambiguous?: boolean }
-  const catalog: Listing[] = load('bridge-catalog.json')
+  const load = (file: string): unknown => JSON.parse(fs.readFileSync(projectFile(file), 'utf8'))
+  const catalog = readListings(projectFile('bridge-catalog.json'))
   assert.equal(catalog.find(({ name }) => name === 'mcp__bridge_echo')?.target, workspace)
   assert.equal(catalog.find(({ name }) => name === 'mcp__ws__bridge_echo')?.ambiguous, true)
   assert(catalog.every(({ target }) => [workspace, nodeTarget, 'global'].includes(target)))
   assert(catalog.some(({ name, target }) => name === 'lsp_definition' && target === workspace))
-  const scoped: Listing[] = load('bridge-child-catalog.json')
+  const scoped = readListings(projectFile('bridge-child-catalog.json'))
   assert(scoped.every(({ target }) => target === workspace || target === 'global'))
   assert.equal(scoped.find(({ name }) => name === 'mcp__policy_echo')?.target, 'global')
 
   const entryHelp = fs.readFileSync(projectFile('bridge-entry-help-main.txt'), 'utf8')
   assert.match(entryHelp, /\b__targetcall\b/u)
   assert.match(entryHelp, /\btgtcl\b/u)
-  const help = load('bridge-help.json')
+  const help = readHelp(projectFile('bridge-help.json'))
   assert.equal(help.description, `${original.marker} inspect`)
   assert.deepEqual(help.schema, inspectInput)
-  const reloadedHelp = load('bridge-help-reloaded.json')
+  const reloadedHelp = readHelp(projectFile('bridge-help-reloaded.json'))
   assert.equal(reloadedHelp.description, `${replacement.marker} inspect`)
   assert(!Object.hasOwn(reloadedHelp.arguments, 'nested'), 'help kept the old active schema')
   for (const text of ['named', 'inline', 'file']) {
-    const output = load(`bridge-${text}.json`)
-    assert.deepEqual(JSON.parse(output.content[0].text), {
+    const output = readOutputText(projectFile(`bridge-${text}.json`))
+    assert.deepEqual(JSON.parse(output), {
       marker: original.marker,
       tool: 'inspect',
       arguments: argsWith(text),

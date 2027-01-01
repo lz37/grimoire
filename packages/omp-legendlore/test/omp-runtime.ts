@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { isRecord } from '#omp-legendlore/protocol'
+
 import type { LegendContext } from 'legendlore'
 
 import type { OmpLegendConfig } from '#omp-legendlore/config'
@@ -314,9 +316,7 @@ export async function runOmp(options: OmpRunOptions): Promise<OmpRunResult> {
       if (line.trim() === '') continue
       try {
         const parsed: unknown = JSON.parse(line)
-        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          events.push(parsed as Record<string, unknown>)
-        }
+        if (isRecord(parsed)) events.push(parsed)
       } catch {
         // Non-JSON diagnostic output stays available in stdout.
       }

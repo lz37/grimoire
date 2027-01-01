@@ -179,4 +179,5 @@ export const MASKED_TOOL_NAMES: readonly BuiltInToolName[] = Object.entries(BUIL
   // `run_code` is the reserved PTC transport: dsh refuses to restrict it, and a
   // native-registry Agent never generates it, so denying it would only throw.
   .filter(([name, policy]) => policy.mode !== 'inherit' && name !== 'run_code')
+  // oxlint-disable-next-line no-unsafe-type-assertion -- Own keys of this static policy literal are exactly BuiltInToolName.
   .map(([name]) => name as BuiltInToolName)

@@ -241,10 +241,10 @@ export function checkRequest(
   }
   const read = tools.get('read')
   const schema = read?.parameters ?? read?.input_schema
-  const field = remote ? 'path' : 'file_path'
+  const requiredField = remote ? 'path' : 'file_path'
   assert(
-    schema && schema.required?.includes(field) && schema.properties?.[field],
-    `read requires ${field}`,
+    schema && schema.required?.includes(requiredField) && schema.properties?.[requiredField],
+    `read requires ${requiredField}`,
   )
   assert.equal(schema.properties[remote ? 'file_path' : 'path'], undefined, 'mixed read schemas')
   assert.equal(Object.hasOwn(schema.properties, 'target'), remote, 'wrong read target schema')

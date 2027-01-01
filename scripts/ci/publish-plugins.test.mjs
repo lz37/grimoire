@@ -10,11 +10,14 @@ import { pluginTarget, publishedPackages } from '../portable/plugin-package.mjs'
 
 const version = '0.0.0-nightly.1793202123.g0123456789ab'
 const integrity = `sha512-${'a'.repeat(86)}==`
-const entries = publishedPackages.map((id) => ({
-  ...pluginTarget(id, 'npmjs'),
-  version,
-  integrity,
-}))
+function catalog(source) {
+  return publishedPackages.map((id) => {
+    const { name, file, registry } = pluginTarget(id, source)
+    return { name, file, registry, version, integrity }
+  })
+}
+const entries = catalog('npmjs')
+const packages = catalog('github')
 const spec = (entry) => `${entry.name}@${version}`
 const exact = (entry) => ({
   name: entry.name,
@@ -28,11 +31,6 @@ function publish(t, attempt, responses, target = 'npmjs') {
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const log = join(directory, 'npm-calls')
   writeFileSync(log, '')
-  const packages = publishedPackages.map((id) => ({
-    ...pluginTarget(id, 'github'),
-    version,
-    integrity,
-  }))
   writeFileSync(
     join(directory, 'manifest.json'),
     JSON.stringify({ version, npmjs: entries, packages }),

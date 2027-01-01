@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 
+import { object } from '../harness/arguments.ts'
+
 import {
   assertNoMarker,
   assertParentCorrelation,
@@ -111,9 +113,8 @@ export async function r1Overlap(test: Case) {
         (e) =>
           e.event === 'request' &&
           e.tool === 'gated' &&
-          typeof e.arguments === 'object' &&
-          e.arguments !== null &&
-          (e.arguments as Record<string, unknown>)['gate'] === 'host-A',
+          object(e.arguments) &&
+          e.arguments['gate'] === 'host-A',
         'host gated host-A',
       ),
       'host gated host-A',
@@ -124,9 +125,8 @@ export async function r1Overlap(test: Case) {
         (e) =>
           e.event === 'request' &&
           e.tool === 'gated' &&
-          typeof e.arguments === 'object' &&
-          e.arguments !== null &&
-          (e.arguments as Record<string, unknown>)['gate'] === 'child-start',
+          object(e.arguments) &&
+          e.arguments['gate'] === 'child-start',
         'workspace child-start',
       ),
       'workspace child-start',
@@ -147,9 +147,8 @@ export async function r1Overlap(test: Case) {
         (e) =>
           e.event === 'request' &&
           e.tool === 'gated' &&
-          typeof e.arguments === 'object' &&
-          e.arguments !== null &&
-          (e.arguments as Record<string, unknown>)['gate'] === 'node-B',
+          object(e.arguments) &&
+          e.arguments['gate'] === 'node-B',
         'node gated node-B',
       ),
       'node gated node-B',
@@ -181,9 +180,8 @@ export async function r1Overlap(test: Case) {
         (e) =>
           e.event === 'request' &&
           e.tool === 'gated' &&
-          typeof e.arguments === 'object' &&
-          e.arguments !== null &&
-          (e.arguments as Record<string, unknown>)['gate'] === 'node-C',
+          object(e.arguments) &&
+          e.arguments['gate'] === 'node-C',
         'node gated node-C',
       ),
       'node gated node-C',

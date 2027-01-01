@@ -21,6 +21,23 @@ const NODE_A = `node:${NODES.a.alias}`
 const NODE_B = `node:${NODES.b.alias}`
 const CLUSTERS = '\u754ce\u0301\u{1f469}\u200d\u{1f4bb}'
 
+function row(
+  tool: string,
+  result: string,
+  input: Record<string, unknown> = {},
+  callId = tool,
+): ToolRow {
+  return { callId, tool, input, status: 'completed', result }
+}
+
+function toolResult(content: string) {
+  return {
+    role: 'tool',
+    tool_call_id: 'read-node',
+    content,
+  }
+}
+
 function inputOf(rows: readonly ToolRow[], logDir: string): ScenarioInput {
   return {
     events: [],
@@ -34,13 +51,6 @@ function inputOf(rows: readonly ToolRow[], logDir: string): ScenarioInput {
 }
 
 function s2Rows(absoluteResult: string): ToolRow[] {
-  const row = (tool: string, result: string): ToolRow => ({
-    callId: tool,
-    tool,
-    input: {},
-    status: 'completed',
-    result,
-  })
   return [
     row('ws_open', `node=${NODES.a.alias} workspace=root`),
     row('get_default_target', 'default target not set'),
@@ -99,12 +109,6 @@ function s7Rows(setResult: string, getResult: string): ToolRow[] {
   const next = `job_ls { targets: ${JSON.stringify([NODE_A])}, selector: ${nextSelector} }`
   const mergedNext = `job_ls { targets: ${JSON.stringify([NODE_A, NODE_B])}, selector: ${nextSelector} }`
   const folded = `\u21b3${CLUSTERS.repeat(80)}\n\u21b3${CLUSTERS.repeat(6)}`
-  const row = (
-    tool: string,
-    result: string,
-    input: Record<string, unknown>,
-    callId = tool,
-  ): ToolRow => ({ callId, tool, input, status: 'completed', result })
   return [
     row('set_default_target', `default target: ${NODE_A}`, { target: NODE_A }),
     row('shell', '[exit 0]\nfg-ok', {}),
@@ -246,11 +250,6 @@ void test('s13 rejects conflicting duplicate child receipts instead of keeping t
         arguments: JSON.stringify({ target: NODE_A, path: path.join(ROOT_A, 'hello.txt') }),
       },
     }
-    const result = (content: string) => ({
-      role: 'tool',
-      tool_call_id: 'read-node',
-      content,
-    })
     const writeRequest = (toolCalls: unknown[], toolResults: unknown[]) => {
       fs.writeFileSync(
         path.join(logDir, 's13-delegation-request-0.json'),
@@ -264,12 +263,12 @@ void test('s13 rejects conflicting duplicate child receipts instead of keeping t
       )
     }
 
-    writeRequest([call], [result('hello from node a'), result('target_denied')])
+    writeRequest([call], [toolResult('hello from node a'), toolResult('target_denied')])
     assert.throws(() => s13Delegation.check(inputOf([], logDir)), /duplicate result/u)
 
     writeRequest(
       [call, { ...call, function: { ...call.function, name: 'write' } }],
-      [result('hello from node a')],
+      [toolResult('hello from node a')],
     )
     assert.throws(() => s13Delegation.check(inputOf([], logDir)), /duplicate tool call id/u)
   } finally {

@@ -79,7 +79,8 @@ const packages = publishedPackages.map((id) => {
     throw new Error(`Invalid manifest.json ${field} entry for ${plugin.file}`)
   }
   return {
-    ...plugin,
+    name: plugin.name,
+    registry: plugin.registry,
     path: resolve(directory, plugin.file),
     version: entry.version,
     integrity: entry.integrity,
@@ -96,7 +97,7 @@ if (github && !token) throw new Error('GitHub Packages requires NODE_AUTH_TOKEN'
 const cwd = mkdtempSync(join(tmpdir(), 'nightly-npm-'))
 try {
   const config = join(cwd, '.npmrc')
-  const { name, registry } = packages[0]
+  const { name: firstPackage, registry } = packages[0]
   const env = {
     PATH: process.env.PATH,
     HOME: cwd,
@@ -104,7 +105,7 @@ try {
     npm_config_globalconfig: '/dev/null',
   }
   if (github) {
-    const scope = name.split('/')[0]
+    const scope = firstPackage.split('/')[0]
     writeFileSync(
       config,
       `${scope}:registry=${registry}/\n//${new URL(registry).host}/:_authToken=\${NODE_AUTH_TOKEN}\n`,

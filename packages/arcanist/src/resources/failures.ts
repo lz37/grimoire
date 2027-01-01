@@ -57,6 +57,7 @@ export async function resourceBatches<Input, Output>(
 ): Promise<Output[]> {
   const answers: Output[] = []
   for (let at = 0; at < items.length; at += concurrency) {
+    // oxlint-disable-next-line no-await-in-loop -- Starting another batch early would exceed the concurrency cap.
     answers.push(...(await Promise.all(items.slice(at, at + concurrency).map(apply))))
   }
   return answers

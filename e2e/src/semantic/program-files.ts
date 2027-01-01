@@ -49,6 +49,7 @@ export async function runFilesExercise(input: FilesCallers): Promise<FilesExerci
   const lspBeforeReads = trace(traces.alphaLsp).length
   const lossless: LosslessObservation[] = []
   for (const relative of losslessPaths) {
+    // oxlint-disable-next-line no-await-in-loop -- Read reference files in sorted order and compare each with its disk bytes.
     const read = observed(await programCall('read', { target: 'ws:alpha', path: relative }))
     lossless.push({ path: relative, read, disk: diskText(roots.alpha, relative) })
   }
@@ -203,6 +204,7 @@ async function savedDocument(file: string, offset: number) {
     }
     if (Date.now() >= deadline)
       throw new Error(`missing didSave after guarded write; saw: ${[...saved].join(',')}`)
+    // oxlint-disable-next-line no-await-in-loop -- Poll the LSP trace before the next backoff.
     await sleep(10)
   }
 }

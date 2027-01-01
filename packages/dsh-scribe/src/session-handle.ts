@@ -245,6 +245,7 @@ export class ScribeSessionHandle implements SessionHandle {
         if (kind === 'flush' && this.closing !== undefined) return this.closing
         const batch = this.takeLive()
         if (checkpoint || batch !== undefined || this.retry !== undefined) {
+          // oxlint-disable-next-line no-await-in-loop -- Each drain round settles its captured live batch before rechecking the tail.
           await this.queue.run(async () => {
             await this.persistLive(batch, true)
             if (!checkpoint) return
@@ -261,6 +262,7 @@ export class ScribeSessionHandle implements SessionHandle {
         }
         // Both the captured writes and any events routed during them must settle.
         const tail = this.queue.drain()
+        // oxlint-disable-next-line no-await-in-loop -- The captured queue tail must settle before rechecking live and retry state.
         await tail
         if (kind === 'flush' && this.closing !== undefined) return this.closing
         if (tail === this.queue.drain() && this.live.length === 0 && this.retry === undefined) {

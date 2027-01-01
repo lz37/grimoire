@@ -42,6 +42,7 @@ export function webClient(
     if (!result.ok) throw new WebFailure(result.error.code, result.error.message)
     // Connection validates and correlates the envelope. This private endpoint's
     // server implements WebResults for the submitted discriminant.
+    // oxlint-disable-next-line no-unsafe-type-assertion -- Connection erases the success type owned by this endpoint.
     return result.value as WebResults[Request['op']]
   }
 }

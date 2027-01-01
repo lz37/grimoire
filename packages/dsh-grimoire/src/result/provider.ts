@@ -189,6 +189,7 @@ function wireFacts(facts: ResultFacts): Facts {
  */
 function asCoreError(thrown: unknown): CoreError {
   if (thrown instanceof ResultCoreError) {
+    // oxlint-disable-next-line no-unsafe-type-assertion -- The bundled Rust core projects its errors to the native protocol's failure codes.
     return new CoreError(thrown.code as FailureCode, thrown.message, thrown.data)
   }
   if (thrown instanceof CoreError) return thrown

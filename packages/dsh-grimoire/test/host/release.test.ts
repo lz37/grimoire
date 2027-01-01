@@ -56,6 +56,7 @@ function hubOf(
   const calls: Call[] = []
   /** One record in the shape the fan-out reads it. */
   const record = (row: NodeRow) => ({ node_id: row.nodeId, name: row.name, status: row.status })
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the hub double implements only the registry and request surface these tests read
   const hub = {
     registry: {
       list: () => rows.map(record),
@@ -80,6 +81,13 @@ function hubOf(
       const row = rows.find((candidate) => candidate.name === name)
       if (row !== undefined) row.status = status
     },
+  }
+}
+
+async function settleMicrotasks(turns: number): Promise<void> {
+  for (let index = 0; index < turns; index += 1) {
+    // oxlint-disable-next-line no-await-in-loop -- each microtask turn must settle before the next
+    await Promise.resolve()
   }
 }
 
@@ -1012,11 +1020,11 @@ describe('Durable release ordering and teardown', () => {
       })
       rows[0] = { nodeId: 'id-y', name: 'shared', status: 'online' }
       releaser.nodeOnline('id-y')
-      for (let index = 0; index < 20; index += 1) await Promise.resolve()
+      await settleMicrotasks(20)
       expect(fake.calls).toHaveLength(2)
 
       xDeleteGate.resolve()
-      for (let index = 0; index < 20; index += 1) await Promise.resolve()
+      await settleMicrotasks(20)
       expect(opened).toBe(false)
 
       await vi.advanceTimersByTimeAsync(WORKSPACE_RELEASE_RETRY_MIN_MS)
@@ -1032,6 +1040,7 @@ describe('Durable release ordering and teardown', () => {
   it('treats a wrong-agent or malformed answer as a final refusal, not deletion', async () => {
     const table = new TestReleaseTable()
     let response = 0
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a deliberately malformed node answer exercises the refusal path
     const malformed = {
       agent: 'agent-1',
       workspaces: [{ name: 'proj', outcome: 'bogus', holder_count: 0 }],
@@ -1129,7 +1138,7 @@ describe('Durable release replacement and no-storage paths', () => {
       expect(table.records.size).toBe(1)
 
       await vi.advanceTimersByTimeAsync(WORKSPACE_RELEASE_RETRY_MIN_MS)
-      for (let index = 0; index < 10; index += 1) await Promise.resolve()
+      await settleMicrotasks(10)
       expect(calls).toHaveLength(2)
       expect(table.records.size).toBe(0)
     } finally {

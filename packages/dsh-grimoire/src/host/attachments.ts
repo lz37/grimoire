@@ -14,6 +14,6 @@ export function dshImageStore(ctx: unknown): ImageAttachmentStore | undefined {
   if (!('get' in ctx)) return undefined
   const { get } = ctx
   if (typeof get !== 'function') return undefined
-  const lookup = get as (name: string) => unknown
-  return lookup.call(ctx, 'attachments') as ImageAttachmentStore | undefined
+  // oxlint-disable-next-line no-unsafe-type-assertion -- The optional Cordis service supplies the attachment store contract.
+  return Reflect.apply(get, ctx, ['attachments']) as ImageAttachmentStore | undefined
 }

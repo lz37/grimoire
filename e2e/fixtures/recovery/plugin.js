@@ -54,8 +54,10 @@ function report(key, facts) {
 async function until(label, probe) {
   const deadline = Date.now() + 25_000
   while (Date.now() < deadline) {
+    // oxlint-disable-next-line no-await-in-loop -- only one probe can observe a transition at a time
     const result = await probe()
     if (result) return result
+    // oxlint-disable-next-line no-await-in-loop -- back off after a missed observation
     await sleep(50)
   }
   throw new Error(`timed out waiting for ${label}`)
@@ -186,7 +188,7 @@ async function hostStep(agent, text) {
     'host pre-step was not accepted into a real step',
   )
   assert(
-    !grimoireNotices(events).some((text) => text.includes('[workspace reloaded]')),
+    !grimoireNotices(events).some((notice) => notice.includes('[workspace reloaded]')),
     'host step observed a workspace reload for an expired approval',
   )
   return kernelLossNotices(events)
@@ -200,6 +202,7 @@ function shellProbe(result) {
 }
 
 async function flush(ctx, agents) {
+  // oxlint-disable-next-line no-await-in-loop -- checkpoint the parent before its descendants
   for (const agent of agents) assert.equal(await ctx.sessions.flush(agent.session), true)
 }
 
@@ -429,10 +432,12 @@ async function replayChecks(ctx, owner, restored, shared) {
 async function checkRestored(ctx, rootAgent, shared) {
   const [child, branch] = await Promise.all([resume(ctx, shared.managed), resume(ctx, shared.fork)])
   const agents = [rootAgent, child, branch]
-  for (const [i, agent] of agents.entries()) {
-    const expected = shared.seedHistory[i]
-    assert.deepEqual(await history(agent, expected.events.length), expected)
-  }
+  await Promise.all(
+    agents.map(async (agent, i) => {
+      const expected = shared.seedHistory[i]
+      assert.deepEqual(await history(agent, expected.events.length), expected)
+    }),
+  )
   const grants = await storageTable(ctx, 'grimoire_agents', 'agents')
   assert.deepEqual(grants.get(shared.managed), {
     permissions: { allow: [nodeTarget], deny: [] },
@@ -461,7 +466,10 @@ async function exercise(ctx) {
     backend === 'scribe'
       ? await until('Scribe activation', () => ctx.get('scribeReady'))
       : undefined
-  if (boot === 'seed') return seed(ctx, scribe)
+  if (boot === 'seed') {
+    await seed(ctx, scribe)
+    return
+  }
 
   const shared = read('shared')
   const { a, b, managed, nodeId } = shared

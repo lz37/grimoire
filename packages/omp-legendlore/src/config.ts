@@ -372,9 +372,10 @@ export function loadConfig(path: string): OmpLegendConfig {
 
 /** Security and domain identity of the trusted config. Excludes credentials and timeout tuning. */
 export function configFingerprint(config: OmpLegendConfig): string {
-  const projects = config.spaces.projects
-    .map((entry) => [entry.path, entry.project, entry.confirmation ?? ''] as const)
-    .sort(([left], [right]) => left.localeCompare(right))
+  const projects = config.spaces.projects.map(
+    (entry) => [entry.path, entry.project, entry.confirmation ?? ''] as const,
+  )
+  projects.sort(([left], [right]) => left.localeCompare(right))
   const extra = [...config.spaces.extra].sort()
   return JSON.stringify([
     config.version,

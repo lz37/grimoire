@@ -56,6 +56,7 @@ async function until(label: string, probe: () => boolean): Promise<void> {
   const deadline = Date.now() + 40_000
   while (!probe()) {
     if (Date.now() >= deadline) throw new Error(`timeout before ${label}`)
+    // oxlint-disable-next-line no-await-in-loop -- Poll the probe before the next backoff.
     await sleep(50)
   }
 }
@@ -156,9 +157,9 @@ export async function runRecovery(backend: RecoveryBackend): Promise<number> {
     const hostPort = await freePort()
     const url = sigilUrl(relay.port)
     const state = stateOf(node)
-    const home = homeOf(node)
+    const nodeHome = homeOf(node)
     fs.mkdirSync(state, { recursive: true })
-    fs.mkdirSync(home, { recursive: true })
+    fs.mkdirSync(nodeHome, { recursive: true })
     // The shared identity helper inherits the caller's environment. The node
     // initializer must not receive the controller's Scribe credentials.
     const init = await runSync(
@@ -166,7 +167,7 @@ export async function runRecovery(backend: RecoveryBackend): Promise<number> {
       ['init', '--sigil', url, '--name', node.alias, '--state-dir', state],
       {
         cwd: runRoot,
-        env: { ...env, HOME: home },
+        env: { ...env, HOME: nodeHome },
         timeout: 30_000,
         killSignal: 'SIGKILL',
       },

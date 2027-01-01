@@ -383,6 +383,7 @@ export class DurableAgentAccessStore implements AgentAccessStore {
       permissions: root.permissions,
       ...(target === undefined ? {} : { defaultTarget: target }),
     })
+    return undefined
   }
 
   /**

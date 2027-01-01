@@ -13,8 +13,6 @@ import {
 import { parseTrustedKeys } from '#sigil/sigil/auth'
 import { connectFakeNode, keypair, recordingLogger, waitFor } from '#sigil/testing'
 
-import type { AddressInfo } from 'node:net'
-
 import type { SigilHubOptions } from '#sigil/hub/hub'
 import type { NodeReplacement } from '#sigil/sigil/registry'
 import type { FakeNode, FakeNodeOptions, KeyMaterial, LogLine } from '#sigil/testing'
@@ -32,7 +30,7 @@ async function serve(
   options: { readonly keys?: KeyMaterial | readonly KeyMaterial[] } = {},
 ): Promise<ServedHub> {
   const keys = options.keys ?? keypair()
-  const keyList = Array.isArray(keys) ? keys : [keys]
+  const keyList = 'publicKey' in keys ? [keys] : keys
   const trusted = parseTrustedKeys(
     keyList.map((key, index) => ({
       name: index === 0 ? 'alpha' : `alpha-${index}`,
@@ -51,7 +49,8 @@ async function serve(
   const listening = Promise.withResolvers<void>()
   server.listen(0, '127.0.0.1', listening.resolve)
   await listening.promise
-  const address = server.address() as AddressInfo
+  const address = server.address()
+  if (address === null || typeof address === 'string') throw new Error('expected a TCP address')
   return {
     hub,
     logs,

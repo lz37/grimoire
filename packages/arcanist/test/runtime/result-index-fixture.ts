@@ -2,14 +2,16 @@ import { CAPABILITY_SHELL_RESULT_RECOVERY } from 'sigil'
 import { expect, vi } from 'vitest'
 
 import { MemoryAgentAccessStore } from '#arcanist/domain/access'
+import { isRecord } from '#arcanist/domain/json'
 import { createArcanist } from '#arcanist/runtime/compose'
 
+import { rpcFixture } from '../support/rpc.js'
 import { unusedWait } from '../support/wait.js'
 
 import type { Facts, McpResult, ResultReadResult } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
-import type { HostMcpPort, HostResultPort, NodeRegistryPort, RpcPort } from '#arcanist/ports/types'
+import type { HostMcpPort, HostResultPort, NodeRegistryPort } from '#arcanist/ports/types'
 import type { ResultEntry, ResultIndexStore } from '#arcanist/runtime/result-index'
 import type { Arcanist, RuntimePorts, ShellLink } from '#arcanist/runtime/types'
 import type { Produced } from '#arcanist/tools/produced'
@@ -157,10 +159,11 @@ function hostProvider(read: HostResultPort['read'], list?: HostResultPort['list'
   }
 }
 
+async function unreachable(): Promise<never> {
+  throw new Error('unexpected host MCP call')
+}
+
 function hostMcpOf(call: HostMcpPort['call']): HostMcpPort {
-  const unreachable = async (): Promise<never> => {
-    throw new Error('unexpected host MCP call')
-  }
   return {
     list: unreachable,
     resources: unreachable,
@@ -187,7 +190,9 @@ function makeHarness(options: HarnessOptions = {}): Harness {
   const routes: Record<string, RouteHandler> = {
     'workspace.list': (node) => ({
       workspaces: (workspaces.get(node) ?? []).map((row) => ({
-        ...row,
+        name: row.name,
+        path: row.path,
+        registration: row.registration,
         status: 'running',
         lifecycle: 'open',
         holder_count: 1,
@@ -200,23 +205,13 @@ function makeHarness(options: HarnessOptions = {}): Harness {
       shellStarted(typeof params['command'] === 'string' ? params['command'] : 'job-1'),
     'result.read': () => readPage('1:page'),
   }
-  const rpc: RpcPort = {
-    async request<T>(
-      node: string,
-      method: string,
-      params: unknown,
-      requestOptions?: unknown,
-    ): Promise<T> {
-      const record = (typeof params === 'object' && params !== null ? params : {}) as Record<
-        string,
-        unknown
-      >
-      rpcCalls.push({ node, method, params: record, options: requestOptions })
-      const route = routes[method]
-      if (route === undefined) throw new Error(`unexpected rpc ${node} ${method}`)
-      return route(node, record, requestOptions) as T
-    },
-  }
+  const rpc = rpcFixture((node, method, params, requestOptions) => {
+    const record: Record<string, unknown> = isRecord(params) ? { ...params } : {}
+    rpcCalls.push({ node, method, params: record, options: requestOptions })
+    const route = routes[method]
+    if (route === undefined) throw new Error(`unexpected rpc ${node} ${method}`)
+    return route(node, record, requestOptions)
+  })
   const retention =
     options.retention ??
     (() => ({

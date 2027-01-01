@@ -21,6 +21,11 @@ import type { IncompleteSample } from './runner/report.ts'
 import type { BenchmarkEntry, PairedArm } from './runtime/config.ts'
 import type { CallMode } from './runtime/wire.ts'
 
+async function requireFreePorts() {
+  if (await isListening(RUN_PORT)) throw new Error(`Port in use: ${RUN_PORT}`)
+  if (await isListening(PROVIDER_PORT)) throw new Error(`Port in use: ${PROVIDER_PORT}`)
+}
+
 async function main() {
   const argv = process.argv.slice(2)
   const config = benchmarkConfig(process.env, process.argv)
@@ -129,8 +134,7 @@ async function main() {
     console.log(
       `${config.mode} memory · ${config.model} · ${out} · cases=${options.cases.join(',')} arms=${options.arms.join(',')} plannedDshTasks=${options.plannedDshTasks} limit=${options.taskLimit ?? 'none'}`,
     )
-    for (const n of [RUN_PORT, PROVIDER_PORT])
-      if (await isListening(n)) throw new Error(`Port in use: ${n}`)
+    await requireFreePorts()
     await runMemoryBenchmark({
       base: REPO_ROOT,
       runtime,
@@ -178,8 +182,7 @@ async function main() {
   fs.mkdirSync(dirname(out), { recursive: true, mode: 0o700 })
   fs.mkdirSync(out, { mode: 0o700 })
   console.log(`${entry === 'paired' ? 'paired' : config.mode} · ${config.model} · ${out}`)
-  for (const n of [RUN_PORT, PROVIDER_PORT])
-    if (await isListening(n)) throw new Error(`Port in use: ${n}`)
+  await requireFreePorts()
   const armSnapshots: Record<string, ArmSnapshot> = {}
   let provenance =
     baseline === undefined

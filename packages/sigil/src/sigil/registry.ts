@@ -323,12 +323,12 @@ export class NodeRegistry {
   shellFacts(nodeId: string) {
     const identity = this.#byId.get(nodeId)?.identity
     if (!identity) return undefined
+    const shells = Object.keys(identity.shells).filter((name) => identity.shells[name]?.available)
+    shells.sort()
     return {
       defaultWorkdir: identity.default_workdir,
       shellLimits: identity.shell_limits && { ...identity.shell_limits },
-      shells: Object.keys(identity.shells)
-        .filter((name) => identity.shells[name]?.available)
-        .sort(),
+      shells,
     }
   }
 
@@ -355,16 +355,17 @@ export class NodeRegistry {
    */
   list(glob?: string): NodeMeta[] {
     const matches = glob === undefined ? undefined : nodeNameMatcher(glob)
-    return [...this.#byName.values()]
-      .filter((record) => matches === undefined || matches(record.identity.name))
-      .sort((left, right) =>
-        left.identity.name < right.identity.name
-          ? -1
-          : left.identity.name > right.identity.name
-            ? 1
-            : 0,
-      )
-      .map((record) => snapshot(record))
+    const records = [...this.#byName.values()].filter(
+      (record) => matches === undefined || matches(record.identity.name),
+    )
+    records.sort((left, right) =>
+      left.identity.name < right.identity.name
+        ? -1
+        : left.identity.name > right.identity.name
+          ? 1
+          : 0,
+    )
+    return records.map((record) => snapshot(record))
   }
 
   /** Drop a record from both indexes. */

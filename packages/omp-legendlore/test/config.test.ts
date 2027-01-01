@@ -25,7 +25,7 @@ afterEach(() => {
   for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true })
 })
 
-function rawConfig(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+function rawConfig() {
   const workspace = tempDir()
   const state = join(workspace, 'state')
   return {
@@ -53,7 +53,6 @@ function rawConfig(overrides: Record<string, unknown> = {}): Record<string, unkn
       extra: [],
     },
     recall: { auto: true, limit: 4, timeoutMs: 750 },
-    ...overrides,
   }
 }
 
@@ -87,71 +86,62 @@ describe('trusted config', () => {
 
   it('rejects malformed, unknown, relative or ambiguous configuration', () => {
     const cases: Array<() => unknown> = [
-      () => parseConfig(rawConfig({ version: 2 })),
-      () => parseConfig(rawConfig({ unexpected: true })),
-      () => parseConfig(rawConfig({ stateDirectory: 'relative/state' })),
-      () => parseConfig(rawConfig({ delivery: 'publish' })),
+      () => parseConfig({ ...rawConfig(), version: 2 }),
+      () => parseConfig({ ...rawConfig(), unexpected: true }),
+      () => parseConfig({ ...rawConfig(), stateDirectory: 'relative/state' }),
+      () => parseConfig({ ...rawConfig(), delivery: 'publish' }),
+      () => {
+        const raw = rawConfig()
+        return parseConfig({
+          ...raw,
+          hindsight: { ...raw.hindsight, url: 'file:///tmp/hindsight' },
+        })
+      },
+      () => {
+        const raw = rawConfig()
+        return parseConfig({ ...raw, hindsight: { ...raw.hindsight, sourceKey: 'short' } })
+      },
+      () => {
+        const raw = rawConfig()
+        return parseConfig({
+          ...raw,
+          hindsight: {
+            ...raw.hindsight,
+            apiKey: 'same-credential-value-0001',
+            sourceKey: 'same-credential-value-0001',
+          },
+        })
+      },
       () =>
-        parseConfig(
-          rawConfig({
-            hindsight: {
-              ...(rawConfig().hindsight as Record<string, unknown>),
-              url: 'file:///tmp/hindsight',
-            },
-          }),
-        ),
+        parseConfig({
+          ...rawConfig(),
+          spaces: {
+            global: 'yes',
+            node: false,
+            projects: [],
+            extra: [],
+          },
+        }),
       () =>
-        parseConfig(
-          rawConfig({
-            hindsight: {
-              ...(rawConfig().hindsight as Record<string, unknown>),
-              sourceKey: 'short',
-            },
-          }),
-        ),
+        parseConfig({
+          ...rawConfig(),
+          spaces: {
+            global: false,
+            node: false,
+            projects: [],
+            extra: ['basename-only'],
+          },
+        }),
       () =>
-        parseConfig(
-          rawConfig({
-            hindsight: {
-              ...(rawConfig().hindsight as Record<string, unknown>),
-              apiKey: 'same-credential-value-0001',
-              sourceKey: 'same-credential-value-0001',
-            },
-          }),
-        ),
-      () =>
-        parseConfig(
-          rawConfig({
-            spaces: {
-              global: 'yes',
-              node: false,
-              projects: [],
-              extra: [],
-            },
-          }),
-        ),
-      () =>
-        parseConfig(
-          rawConfig({
-            spaces: {
-              global: false,
-              node: false,
-              projects: [],
-              extra: ['basename-only'],
-            },
-          }),
-        ),
-      () =>
-        parseConfig(
-          rawConfig({
-            spaces: {
-              global: false,
-              node: false,
-              projects: [],
-              extra: ['project:atlas', 'project:atlas'],
-            },
-          }),
-        ),
+        parseConfig({
+          ...rawConfig(),
+          spaces: {
+            global: false,
+            node: false,
+            projects: [],
+            extra: ['project:atlas', 'project:atlas'],
+          },
+        }),
     ]
     for (const build of cases) {
       expect(build).toThrow(ConfigError)
@@ -200,9 +190,10 @@ describe('trusted config', () => {
         extra: ['node:node-b', 'project:other'],
       },
     })
+    const binding: unknown = expect.any(String)
     expect(resolveSpace(config, workspace, { space: 'global' })).toEqual({
       space: 'global',
-      binding: expect.any(String),
+      binding,
     })
     expect(resolveSpace(config, workspace, { space: 'project:atlas' })).toMatchObject({
       space: 'project:atlas',
@@ -223,7 +214,7 @@ describe('trusted config', () => {
 
   it('fingerprints the remote domain and revocations but not credentials or tuning', () => {
     const raw = rawConfig()
-    const hindsight = raw.hindsight as Record<string, unknown>
+    const hindsight = raw.hindsight
     const base = parseConfig(raw)
     const same = parseConfig({
       ...raw,
@@ -297,7 +288,7 @@ describe('trusted config', () => {
 
   it('accepts and forwards an absolute trusted migration catalog path', () => {
     const raw = rawConfig()
-    const hindsight = raw.hindsight as Record<string, unknown>
+    const hindsight = raw.hindsight
     const catalog = join(tempDir(), 'catalog.json')
     const base = parseConfig(raw)
     const withCatalog = parseConfig({
@@ -327,7 +318,7 @@ describe('trusted config', () => {
 
   it('supports per-space provisioning only when the trusted config is the owner', () => {
     const raw = rawConfig()
-    const hindsight = raw.hindsight as Record<string, unknown>
+    const hindsight = raw.hindsight
     const owner = parseConfig({
       ...raw,
       hindsight: { ...hindsight, bankMode: 'per-space', provisionBanks: true },

@@ -123,6 +123,7 @@ async function collectAdvice(
       deadlineMs,
     }
     try {
+      // oxlint-disable-next-line no-await-in-loop -- Submit the next offer to the shared provider only after this offer settles or reaches its budget.
       collected.push(...(await withinBudget(provider.collect(input), deadlineMs)))
     } catch (error) {
       log(`arcanist: cannot collect advice for ${spec.name}: ${describeError(error)}`)
@@ -145,10 +146,14 @@ export function toDshTool(
     parameters: toDshParameters(spec.parameters),
     output: {
       schema: { type: 'json' },
-      render: (_args, value) => renderOutcome(value as unknown as CanonicalOutcome),
-      presentationMeta: (_args, value) => {
-        const history = (value as unknown as Partial<CanonicalOutcome>).history
-        return (history === undefined ? {} : { history }) as unknown as JsonValue
+      render: (_args, value) => {
+        // oxlint-disable-next-line no-unsafe-type-assertion -- dsh's JSON schema erases the canonical type produced by execute.
+        return renderOutcome(value as JsonValue & CanonicalOutcome)
+      },
+      presentationMeta: (_args, value): JsonValue => {
+        // oxlint-disable-next-line no-unsafe-type-assertion -- History is optional JSON metadata on the canonical result.
+        const { history } = value as { readonly history?: JsonValue }
+        return history === undefined ? {} : { history }
       },
     },
     async execute(args, exec) {
@@ -163,11 +168,13 @@ export function toDshTool(
         // `toCanonical` orders the advisories, so appending is the whole join:
         // the value and the content parts are untouched, and the call's own
         // suggestions keep their place ahead of the collected ones.
-        return toCanonical(
+        const canonical = toCanonical(
           advisories.length === 0
             ? outcome
             : { ...outcome, advisories: [...outcome.advisories, ...advisories] },
-        ) as unknown as JsonValue
+        )
+        // oxlint-disable-next-line no-unsafe-type-assertion -- dsh validates the JSON value; Arcanist exposes its arrays and metadata as readonly views.
+        return canonical as CanonicalOutcome & JsonValue
       } catch (error) {
         throw asHarnessError(error)
       } finally {
