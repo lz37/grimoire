@@ -4,7 +4,7 @@ import path from 'node:path'
 import { object } from '../../harness/arguments.ts'
 import { PACKAGE_ROOT } from '../../harness/context.ts'
 import { readNdjson } from '../../harness/events.ts'
-import { correlatedResults, messageText } from '../../harness/scripted.ts'
+import { correlatedResults, messageText, parseJsonObject } from '../../harness/scripted.ts'
 import { providerInputs, readProviderRequest } from '../../harness/surface.ts'
 import { NODES, ROOT_B } from '../config.ts'
 import {
@@ -14,7 +14,6 @@ import {
   memoryBlocks,
   recall,
   reference,
-  UNBOUND,
 } from '../memory-evidence.ts'
 import { COMPACTION_MODEL, COMPACTION_SUMMARY } from '../patch.ts'
 
@@ -40,14 +39,23 @@ const open = { tool: 'ws_open', args: { target: node, path: ROOT_B, name: target
 const getDefault = { tool: 'get_default_target' }
 const retain = (address: string, text: string) => ({
   tool: 'retain',
-  args: { target: address, text },
+  args: { targets: [address], text },
+})
+const multiTargets = ['global', node, target]
+const multiQuery = { targets: multiTargets, query: 'lattice', selector: ['raw'] }
+const multiDirect = 'lattice direct record 3604'
+const multiProgram = 'lattice program record 5926'
+const oneScope = 'lattice global only 2481'
+const updateDirect = (tool: 'memory_edit' | 'memory_delete', args: Record<string, unknown>) => ({
+  tool,
+  transform: 'withReference',
+  input: { from: 'recall', tool, args, text: multiDirect },
 })
 
 export const s18MemoryContext: Scenario = {
   id,
   task: 'Seed a few synthetic reference notes for this fixture.',
   nodes: ['b'],
-  memory: { projects: [{ node: NODES.b.alias, path: ROOT_B, project: 'memory-context' }] },
   transforms: path.join(PACKAGE_ROOT, 'src', 'mode', 'memory-transforms.ts'),
   turns: [
     { prompt: 'Hello', fresh: true },
@@ -79,12 +87,16 @@ return (await globalMemory.recall({query:'cedar',limit:100})).items.length;`),
     {
       tool: 'memory_edit',
       transform: 'withReference',
-      input: { from: 'recall', tool: 'memory_edit', args: { target: 'global', text: corrected } },
+      input: {
+        from: 'recall',
+        tool: 'memory_edit',
+        args: { targets: ['global'], text: corrected },
+      },
     },
     {
       tool: 'forget',
       transform: 'withReference',
-      input: { from: 'recall', tool: 'forget', args: { target: 'global' } },
+      input: { from: 'recall', tool: 'forget', args: { targets: ['global'] } },
     },
     recall('global', 'newseal9264'),
     { text: 'Cedar note corrected.' },
@@ -98,11 +110,11 @@ return (await globalMemory.recall({query:'cedar',limit:100})).items.length;`),
     recall(node, 'waxwing5703'),
     code(`const result = await target('${target}').recall({});
 return result.items.map(({id,revision,text}) => ({id,revision,starts:text.startsWith(${JSON.stringify(wsHead)}), ends:text.endsWith(${JSON.stringify(wsTail)})}));`),
-    { tool: 'recall', args: { target: 'global', limit: 100, selector: ['raw'] } },
+    { tool: 'recall', args: { targets: ['global'], limit: 100, selector: ['raw'] } },
     {
       tool: 'forget',
       transform: 'withReference',
-      input: { from: 'recall', text: lantern, tool: 'forget', args: { target: 'global' } },
+      input: { from: 'recall', text: lantern, tool: 'forget', args: { targets: ['global'] } },
     },
     recall('global', 'paperkite1358'),
     {
@@ -112,10 +124,35 @@ return result.items.map(({id,revision,text}) => ({id,revision,starts:text.starts
         from: 'recall',
         text: corrected,
         tool: 'memory_delete',
-        args: { target: 'global', scope: 'record' },
+        args: { targets: ['global'] },
       },
     },
     recall('global', 'newseal9264'),
+    retain('global', oneScope),
+    { tool: 'retain', args: { targets: multiTargets, text: multiDirect } },
+    code(`const selected = target('${target}');
+const targets = ${JSON.stringify(multiTargets.toReversed())};
+const direct = await recall({targets, match:'all', query:'lattice'});
+const saved = await retain({targets, text:${JSON.stringify(multiProgram)}});
+const single = await selected.recall({query:'lattice'});
+const remove = await selected.describe({name:'memory_delete'});
+let refused;
+try { await selected.recall({targets}); } catch (error) { refused = error.message; }
+return {direct:direct.items.map(({id,revision,text}) => ({id,revision,text})), saved,
+  single:single.items.map(({text}) => text).sort(), deleteFields:Object.keys(remove.parameters.properties).sort(), refused};`),
+    {
+      calls: [
+        { tool: 'recall', args: multiQuery },
+        {
+          tool: 'recall',
+          args: { ...multiQuery, targets: multiTargets.toReversed(), match: 'all' },
+        },
+      ],
+    },
+    updateDirect('memory_edit', { targets: ['global'], text: 'partial-ownership edit' }),
+    updateDirect('memory_delete', { targets: multiTargets, scope: 'record' }),
+    updateDirect('memory_delete', { targets: multiTargets.toReversed() }),
+    { tool: 'recall', args: { ...multiQuery, match: 'all' } },
     { text: 'Persisted memory audited.' },
     { phase: 'replacement-node', ...open },
     recall(target),
@@ -226,19 +263,17 @@ return result.items.map(({id,revision,text}) => ({id,revision,starts:text.starts
     assert.equal(localRecall(existing.content)[0].text, lantern)
     assert.deepEqual(localRecall(forgotten.content), [])
     assert.equal(localRecall(search('waxwing5703')[0].content)[0].text, nodeMemo)
-    const workspaceRecords: unknown = JSON.parse(
-      persisted.find(({ tool }) => tool === 'code_mode')!.content,
-    )
+    const [workspaceRead, program] = persisted.filter(({ tool }) => tool === 'code_mode')
+    const workspaceRecords: unknown = JSON.parse(workspaceRead.content)
     assert(Array.isArray(workspaceRecords), 'invalid Code Mode recall receipt')
     const large: unknown = workspaceRecords[0]
     assert(object(large), 'missing workspace memory record')
     const seededWorkspace = rows.find(
-      (row) =>
-        row.tool === 'retain' &&
-        typeof row.input === 'object' &&
-        row.input !== null &&
-        'target' in row.input &&
-        row.input.target === target,
+      ({ tool, input }) =>
+        tool === 'retain' &&
+        object(input) &&
+        Array.isArray(input.targets) &&
+        input.targets[0] === target,
     )
     assert(seededWorkspace)
     assert.deepEqual(reference(large), reference(JSON.parse(seededWorkspace.result)))
@@ -256,16 +291,60 @@ return result.items.map(({id,revision,text}) => ({id,revision,starts:text.starts
       [corrected, lantern, ...otherCedar].sort(),
       'compaction or dialogue caused an undeclared write',
     )
-    const [reopen, refused, isolated, file] = correlatedResults(
+    const direct = persisted.find(
+      ({ tool, args }) => tool === 'retain' && args.text === multiDirect,
+    )!
+    const directRef = reference(JSON.parse(direct.content))
+    const viaCode = parseJsonObject(program.content)
+    assert.deepEqual(viaCode.direct, [{ ...directRef, text: multiDirect }])
+    const programRef = reference(viaCode.saved)
+    assert.notEqual(programRef.id, directRef.id)
+    assert.deepEqual(viaCode.single, [multiDirect, multiProgram])
+    assert.deepEqual(viaCode.deleteFields, ['id', 'revision'], 'local Code Mode deletion schema')
+    assert(typeof viaCode.refused === 'string')
+    assert.match(viaCode.refused, /target/iu, 'receiver accepted an additional target list')
+
+    const lattice = search(multiQuery.query)
+    const union = lattice.find(({ args }) => args.match === undefined)!
+    const [intersection, cleaned] = lattice.filter(({ args }) => args.match === 'all')
+    assert.deepEqual(
+      localRecall(union.content)
+        .map(({ text }) => text)
+        .toSorted(),
+      [multiDirect, oneScope, multiProgram],
+    )
+    const intersected = localRecall(intersection.content)
+    assert.equal(intersected.length, 2)
+    assert.deepEqual(reference(intersected.find(({ text }) => text === multiDirect)), directRef)
+    assert.deepEqual(reference(intersected.find(({ text }) => text === multiProgram)), programRef)
+    const partialEdit = persisted.find(
+      ({ tool, args }) => tool === 'memory_edit' && args.text === 'partial-ownership edit',
+    )!
+    assert.match(partialEdit.content, /gone|not found/iu)
+    const [invalidScope, removed] = persisted.filter(
+      ({ tool, args }) =>
+        tool === 'memory_delete' &&
+        Array.isArray(args.targets) &&
+        args.targets.length === multiTargets.length,
+    )
+    assert.match(invalidScope.content, /scope/iu, 'local direct delete accepted an unused scope')
+    const deletion = parseJsonObject(removed.content)
+    assert.equal(deletion.status, 'deleted')
+    assert.equal(deletion.id, directRef.id)
+    assert.deepEqual(localRecall(cleaned.content).map(reference), [programRef])
+    for (const call of [direct, program, union, intersection, removed, cleaned])
+      assertSdk(rows, call)
+
+    const [reopen, separateProject, isolated, file] = correlatedResults(
       phase('replacement-node').at(-1)?.body.messages ?? [],
     )
     assert.match(reopen.content, /target=ws:memory-lab/u)
     for (const { body } of phase('replacement-node'))
       assert.deepEqual(memoryBlocks(body.messages), [])
-    assert.match(
-      refused.content,
-      UNBOUND,
-      'trusting a node alias was mistaken for approving this project identity',
+    assert.deepEqual(
+      localRecall(separateProject.content),
+      [],
+      'a replacement identity must not inherit a predecessor path-scoped project',
     )
     assert.deepEqual(
       localRecall(isolated.content),
@@ -279,6 +358,7 @@ return result.items.map(({id,revision,text}) => ({id,revision,starts:text.starts
     )
     return [
       [true, 'provider context budgets, compaction, durable state and node replacement audited'],
+      [true, 'direct and Code Mode multi-target writes, recall and deletion agree'],
     ]
   },
 }

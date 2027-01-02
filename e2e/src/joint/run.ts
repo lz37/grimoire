@@ -35,9 +35,11 @@ const wrongSpace = 'ws:unshared'
 const open = (dir: string, target = WORKSPACE) =>
   call('ws_open', { target: NODE, name: target.slice(3), path: dir })
 const recall = (query: string, target = WORKSPACE) =>
-  call('recall', { target, query, selector: ['raw'] })
-const status = (id: string) => call('recall', { target: WORKSPACE, receipt: id, selector: ['raw'] })
-const retain = (text: string) => call('retain', { target: WORKSPACE, text })
+  call('recall', { targets: [target], query, selector: ['raw'] })
+const sourceTargets = [WORKSPACE, NODE, 'global']
+const status = (id: string) =>
+  call('recall', { targets: sourceTargets, receipt: id, selector: ['raw'] })
+const retain = (text: string) => call('retain', { targets: sourceTargets, text })
 const shell = (script: string) =>
   call('shell', { target: WORKSPACE, command: script, timeout_ms: 10_000 })
 const readFile = call('read', { target: WORKSPACE, path: 'sample.txt', selector: ['raw'] })
@@ -138,12 +140,25 @@ async function run(mode: 'strict' | 'auto', root: string, logDir: string): Promi
     memory.complete(source)
     const ready = await model.turn(writer.sdk, aid, 'Check the completed quartz extraction.', [
       status(source),
-      recall('quartz'),
+      call('recall', { targets: sourceTargets, match: 'all', query: 'quartz', selector: ['raw'] }),
     ])
     assert.equal(receipt(ready.results[0], 'ready'), source)
     const original = reference(ready.results[1], OLD)
     assert.equal(memory.attempts.length, 1)
-    const [tag] = memory.attempts[0].fact.tags
+    const tag = 'project:/repo.invalid/Fixtures/Quartz'
+    const retainedTags = memory.attempts[0].fact.tags
+    const nodeTag = retainedTags.find((value) => value.startsWith('node:'))
+    assert(nodeTag, 'retaining a project and node lost the node tag')
+    assert.deepEqual(retainedTags.toSorted(), [
+      'global',
+      'harness:grimoire',
+      nodeTag,
+      tag,
+      'protocol:legendlore:v1',
+    ])
+    const query = asks('a').findLast((hit) => hit.query === 'quartz')
+    assert.deepEqual(query?.tags.toSorted(), ['global', nodeTag, tag])
+    assert.equal(query?.match, 'all_strict')
     report('explicit durable retain', {
       statuses: ['pending_sync', 'accepted', 'processing', 'ready'],
       submissions: 1,
@@ -343,7 +358,7 @@ async function run(mode: 'strict' | 'auto', root: string, logDir: string): Promi
     }
 
     const edit = await model.turn(writer.sdk, aid, 'Correct the quartz inventory fact.', [
-      call('memory_edit', { target: WORKSPACE, ...original, text: CORRECTED }),
+      call('memory_edit', { targets: sourceTargets, ...original, text: CORRECTED }),
       recall('quartz'),
     ])
     assert.equal(row(edit.results[0]).status, 'edited', edit.results[0])
@@ -392,12 +407,11 @@ async function run(mode: 'strict' | 'auto', root: string, logDir: string): Promi
     for (const request of after.requests)
       assert.deepEqual(memories(request), current, 'follow-up tool round redelivered memory')
     const liveCalls = asks('b', refresh)
-    assert.equal(
-      liveCalls.filter((hit) => hit.tags.includes(tag)).length,
-      1,
-      'exactly one re-query of the active authorized space',
+    assert.deepEqual(
+      liveCalls.map((hit) => hit.tags),
+      [['global']],
+      'successful Root compaction refreshes Global once without reopening workspace memory',
     )
-    assert.equal(liveCalls.length, 2, 'only the active workspace and Global were queried')
     assert.equal(memory.attempts.length, 1, 'compaction saved memory')
     report('one successful checkpoint and refresh', {
       event: events[1].seq,
@@ -500,7 +514,7 @@ async function run(mode: 'strict' | 'auto', root: string, logDir: string): Promi
     const independent = await model.turn(
       fresh.sdk,
       'session-joint-fresh',
-      'Check two independently mapped quartz locations.',
+      'Check the shared quartz repository and an unrelated fork.',
       [open(c.wrong, wrongSpace), recall('quartz', wrongSpace), open(c.ws), recall('quartz')],
     )
     assert.equal(row(independent.results[1]).source, 'hindsight')
@@ -521,6 +535,13 @@ async function run(mode: 'strict' | 'auto', root: string, logDir: string): Promi
     )
     assert.equal(new Set(memory.attempts.map(({ operation }) => operation)).size, 2)
     assert.equal(memory.hits.filter(({ method }) => method === 'PATCH').length, 1)
+    assert.deepEqual(
+      memory.hits
+        .filter(({ method }) => method === 'PUT')
+        .map(({ client: caller, route }) => [caller, route]),
+      [['a', '']],
+      'the first controller creates the Bank once and the others reuse it',
+    )
     assert.deepEqual(memory.failures, [])
     report('separate new controller, exact space isolation and no implicit writes', {
       writes: 2,

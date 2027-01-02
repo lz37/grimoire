@@ -243,7 +243,7 @@ export const s16CodeMode: Scenario = {
       shell: true,
       fs: true,
       session: false,
-      memory: [],
+      memory: ['recall'],
       catalog: true,
       fileParameters: ['path'],
       mcpName: 'code_mode',

@@ -27,7 +27,9 @@ export async function memoryFaults(test: Case) {
   const unavailable = 'availability fixture'
   const empty = 'no matching memory'
   const upstreamPrivate = 'UPSTREAM_PRIVATE_DIAGNOSTIC_6910'
-  const endpoint = '/v1/default/banks/legend-e2e/memories/recall'
+  const bank = 'legend-e2e'
+  const config = `/v1/default/banks/${bank}/config`
+  const endpoint = `/v1/default/banks/${bank}/memories/recall`
   const hits: Hit[] = []
   const peer = http.createServer((request, response) => {
     const hit: Hit = { path: request.url, method: request.method }
@@ -35,6 +37,10 @@ export async function memoryFaults(test: Case) {
     response.setHeader('content-type', 'application/json')
     if (request.method === 'GET' && request.url === '/version') {
       response.end('{"api_version":"1.4.1"}')
+      return
+    }
+    if (request.method === 'GET' && request.url === config) {
+      response.end(JSON.stringify({ bank_id: bank, config: {}, overrides: {} }))
       return
     }
     if (request.method !== 'POST' || request.url !== endpoint) {
@@ -75,7 +81,7 @@ export async function memoryFaults(test: Case) {
   const timeoutMs = 2000
   test.memory = {
     provider: 'hindsight',
-    options: { url: `http://127.0.0.1:${address.port}`, bank: 'legend-e2e', timeoutMs },
+    options: { url: `http://127.0.0.1:${address.port}`, bank, timeoutMs },
   }
   const plan = script(test)
   plan.step('get_default_target', {}, ['default target not set'])
@@ -84,7 +90,13 @@ export async function memoryFaults(test: Case) {
     [unavailable, /upstream_error|memory_unavailable|unavailable/iu],
     [empty, /"source":"hindsight"/u],
   ] as const) {
-    plan.step('recall', { target: 'global', query, selector: ['raw'] }, (row) => {
+    const args = {
+      targets: ['global'],
+      query,
+      selector: ['raw'],
+      ...(query === empty ? { match: 'all' } : {}),
+    }
+    plan.step('recall', args, (row) => {
       assert.match(row.result, expected)
       assert(!row.result.includes(upstreamPrivate), 'upstream diagnostic leaked')
       assert(!row.result.includes('"source":"local"'), 'external memory returned a local fallback')
@@ -101,8 +113,15 @@ export async function memoryFaults(test: Case) {
       }
     })
   }
-  plan.step('recall', { target: 'result', query: 'cannot reach provider' }, (row) => {
+  plan.step('recall', { targets: ['result'], query: 'cannot reach provider' }, (row) => {
     assert.match(row.result, /kind_not_allowed|target_invalid|execution target/iu)
+  })
+  plan.step('recall', { targets: [] }, (row) => {
+    assert.match(row.result, /targets/iu)
+    assert(!row.result.includes('"source":"hindsight"'), 'empty targets ran a provider search')
+  })
+  plan.step('memory_delete', { targets: ['global'], id: 'fixture', revision: 'fixture' }, (row) => {
+    assert.match(row.result, /scope/iu, 'source-capable deletion did not require a scope')
   })
   const logDir = path.join(logRoot, test.id)
   try {
@@ -113,10 +132,12 @@ export async function memoryFaults(test: Case) {
       assert(!JSON.stringify(body).includes(upstreamPrivate))
     }
     const calls = correlatedResults(requests.at(-1)?.body.messages ?? [])
-    for (const call of calls.filter(({ args }) => args.query === empty)) assertSdk(rows, call)
-    for (const call of calls.filter(
-      ({ args }) => args.query === denied || args.query === unavailable,
-    )) {
+    const healthy = calls.find(({ args }) => args.query === empty)
+    assert(healthy, 'missing healthy recall result on the wire')
+    assertSdk(rows, healthy)
+    const failed = calls.filter(({ args }) => args.query === denied || args.query === unavailable)
+    assert.equal(failed.length, 2, 'missing failed recall results on the wire')
+    for (const call of failed) {
       const row = rows.find(
         (candidate) => object(candidate.input) && candidate.input.query === call.args.query,
       )
@@ -134,24 +155,19 @@ export async function memoryFaults(test: Case) {
     const versionHits = hits.filter(
       ({ method, path: requestPath }) => method === 'GET' && requestPath === '/version',
     )
-    assert(versionHits.length <= queryHits.length, 'unexpected repeat capability probe')
+    assert(versionHits.length > 0 && versionHits.length <= queryHits.length)
+    const checks = hits.filter((hit) => hit.method === 'GET' && hit.path === config)
+    assert.equal(checks.length, 1, 'the existing Bank must be discovered once')
+    assert(hits.indexOf(checks[0]) < hits.indexOf(queryHits[0]), 'recall preceded Bank discovery')
     assert.equal(
       hits.length,
-      queryHits.length + versionHits.length,
+      queryHits.length + versionHits.length + checks.length,
       'unexpected upstream retry, list, write, or invalid-route request',
     )
-    for (const hit of queryHits) {
-      assert.deepEqual(hit.body?.types, ['world', 'experience'])
-      assert.equal(hit.body?.tags_match, 'any_strict')
-      const tags = hit.body?.tags
-      assert(
-        Array.isArray(tags) &&
-          tags.length === 1 &&
-          typeof tags[0] === 'string' &&
-          tags[0].length > 0 &&
-          !tags[0].includes('*'),
-      )
-      assert.deepEqual(tags, queryHits[0].body?.tags, 'same global target changed service scope')
+    for (const { body } of queryHits) {
+      assert.deepEqual(body?.types, ['world', 'experience'])
+      assert.equal(body?.tags_match, body?.query === empty ? 'all_strict' : 'any_strict')
+      assert.deepEqual(body?.tags, ['global'], 'recall must only select requested semantic tags')
     }
     const cancelled = queryHits[0].cancelledMs
     assert(

@@ -51,6 +51,19 @@ export function client(root: string, logDir: string, name: Client): Layout {
   const node = { alias: 'fixture', dir: path.join(home, 'node') }
   for (const dir of [cwd, ws, wrong, tmp, stateOf(node), logDir])
     fs.mkdirSync(dir, { recursive: true })
+  const origin =
+    name === 'b'
+      ? 'git@repo.invalid:Fixtures/Quartz.git'
+      : 'https://repo.invalid/Fixtures/Quartz.git'
+  for (const [checkout, url] of [
+    [ws, origin],
+    [wrong, 'https://repo.invalid/Forks/Quartz.git'],
+  ]) {
+    const git = path.join(checkout, '.git')
+    fs.mkdirSync(git)
+    fs.writeFileSync(path.join(git, 'HEAD'), 'ref: refs/heads/main\n')
+    fs.writeFileSync(path.join(git, 'config'), `[remote "origin"]\n\turl = ${url}\n`)
+  }
   fs.writeFileSync(path.join(ws, 'AGENTS.md'), `${RULE}: keep fixture outputs local.\n`)
   fs.writeFileSync(
     path.join(ws, 'sample.txt'),
@@ -108,7 +121,7 @@ export async function boot(
   memory: string,
   sourceKey: string,
 ) {
-  const { name, dshHome, cwd, ws, wrong, node, env, logDir } = layout
+  const { name, dshHome, cwd, ws, node, env, logDir } = layout
   const identity = path.join(stateOf(node), 'identity.toml')
   if (!fs.existsSync(identity)) {
     const init = await runSync(
@@ -207,10 +220,6 @@ export async function boot(
               apiKey: name,
               timeoutMs: 3000,
             },
-            projects: [
-              { node: node.alias, path: ws, project: 'quartz' },
-              { node: node.alias, path: wrong, project: 'different-space' },
-            ],
           },
         },
       },

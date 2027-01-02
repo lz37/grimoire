@@ -75,7 +75,10 @@ export function memoryBlocks(messages: readonly RawMessage[] = []): string[] {
 }
 
 export function recall(target?: string, query?: string): Step {
-  return { tool: 'recall', args: { target, query, selector: ['raw'] } }
+  return {
+    tool: 'recall',
+    args: { targets: target === undefined ? undefined : [target], query, selector: ['raw'] },
+  }
 }
 
 export function code(source: string): Step {

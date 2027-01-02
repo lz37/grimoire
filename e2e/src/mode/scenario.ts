@@ -69,8 +69,8 @@ export interface Scenario {
   readonly steps: readonly Step[]
   /** Separately scripted delegated tasks; requests can interleave at any depth. */
   readonly child?: ScriptBranch | readonly ScriptBranch[]
-  /** Scenario-specific trusted memory configuration, in a fresh dsh home. */
-  readonly memory?: { readonly enabled?: boolean; readonly projects?: readonly object[] }
+  /** Scenario-specific memory setting, in a fresh dsh home. */
+  readonly memory?: { readonly enabled?: boolean }
   /** Additional SDK prompts after the opening task; omitted for one-shot headless runs. */
   readonly turns?: readonly ScenarioTurn[]
   /** Joint workflow settings that never apply to other scenarios. */

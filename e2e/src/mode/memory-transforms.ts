@@ -34,12 +34,13 @@ export const transforms: ScriptedTransforms = {
     assert(typeof target === 'string', 'forced memory calls need a target')
     assert.equal(latest[0]?.tool, 'recall')
     const ref = reference(localRecall(latest[0].content)[0])
+    const targets = [target]
     return {
       calls: [
-        { tool: 'retain', args: { target, text: 'child write must not persist' } },
-        { tool: 'memory_edit', args: { target, ...ref, text: 'child edit must not persist' } },
-        { tool: 'forget', args: { target, ...ref } },
-        { tool: 'memory_delete', args: { target, ...ref, scope: 'source' } },
+        { tool: 'retain', args: { targets, text: 'child write must not persist' } },
+        { tool: 'memory_edit', args: { targets, ...ref, text: 'child edit must not persist' } },
+        { tool: 'forget', args: { targets, ...ref } },
+        { tool: 'memory_delete', args: { targets, ...ref } },
       ],
     }
   },
@@ -75,7 +76,7 @@ export const transforms: ScriptedTransforms = {
       'invalid checkout path, remote or recall target',
     )
     fs.writeFileSync(path.join(root, '.git', 'config'), `[remote "origin"]\n\turl = ${remote}\n`)
-    return { tool: 'recall', args: { target, selector: ['raw'] } }
+    return { tool: 'recall', args: { targets: [target], selector: ['raw'] } }
   },
   swapCheckout({ input }) {
     assert(object(input), 'swapCheckout needs an input object')

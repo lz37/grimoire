@@ -30,11 +30,11 @@ const left = 'ws:memory-left'
 const right = 'ws:memory-right'
 const fork = 'ws:memory-fork'
 const manual = 'ws:memory-manual'
-const lookalike = 'ws:memory-lookalike'
+const unlinked = 'ws:memory-unlinked'
 const conflict = 'ws:memory-conflict'
 const forkRoot = path.join(CONTEXT.runRoot, 'forks', 'atlas')
 const manualRoot = path.join(CONTEXT.runRoot, 'manual')
-const lookalikeRoot = path.join(CONTEXT.runRoot, 'unconfirmed', 'atlas')
+const unlinkedRoot = path.join(CONTEXT.runRoot, 'unlinked', 'atlas')
 const conflictRoot = path.join(CONTEXT.runRoot, 'ambiguous', 'atlas')
 const replacement = path.join(CONTEXT.runRoot, 'replacement', 'atlas')
 const sharedRemote = 'repo.invalid/Orbit/Atlas'
@@ -47,6 +47,9 @@ const privateFork = 'lighthouse fork 3591'
 const nodeOnly = 'lighthouse node 7024'
 const globalOnly = 'lighthouse global 5167'
 const manualOnly = 'lighthouse manual 6308'
+const unlinkedOnly = 'lighthouse checkout before upstream 6644'
+const failedWrite = 'lighthouse cannot save without every selected project'
+const replacementOnly = 'lighthouse replacement without upstream 8015'
 const picked = 'lighthouse result: amber was verified'
 const rejected = 'lighthouse result: copper was verified'
 const fullTask = 'Full lighthouse audit'
@@ -64,7 +67,10 @@ const open = (node: string, root: string, target: string): Step => ({
   tool: 'ws_open',
   args: { target: node, path: root, name: target.slice(3) },
 })
-const retain = (target: string, text: string): Step => ({ tool: 'retain', args: { target, text } })
+const retain = (target: string, text: string): Step => ({
+  tool: 'retain',
+  args: { targets: [target], text },
+})
 const delegate = (prompt: string, permissions: object, default_target?: string) => ({
   tool: 'subagent',
   args: { description: prompt, prompt, permissions, default_target },
@@ -95,7 +101,7 @@ const result = await receiver.recall({query: 'lighthouse'});
 const { id, revision } = result.items[0];
 const methods = (await receiver.tools()).builtin.map(tool => tool.name);
 const description = await receiver.describe({name: 'recall'});
-const args = [{text:'blocked'}, {id,revision,text:'blocked'}, {id,revision}, {id,revision,scope:'source'}];
+const args = [{text:'blocked'}, {id,revision,text:'blocked'}, {id,revision}, {id,revision}];
 const writes = ${JSON.stringify(WRITES)};
 return { result, recall: methods.includes('recall'), writers: writes.filter(name => methods.includes(name)),
   arguments: Object.keys(description.parameters.properties).sort(),
@@ -110,29 +116,15 @@ export const s17MemoryAccess: Scenario = {
   nodes: ['a', 'b'],
   // SDK projection records each real session and its parent, including grandchildren.
   turns: [],
-  memory: {
-    projects: [
-      { node: NODES.a.alias, path: ROOT_A, project: 'lighthouse-shared', remote: sharedRemote },
-      { node: NODES.b.alias, path: ROOT_B, project: 'lighthouse-shared', remote: sharedRemote },
-      { node: NODES.a.alias, path: forkRoot, project: 'lighthouse-fork', remote: forkRemote },
-      { node: NODES.b.alias, path: manualRoot, project: 'lighthouse-manual' },
-      {
-        node: NODES.b.alias,
-        path: conflictRoot,
-        project: 'lighthouse-shared',
-        remote: sharedRemote,
-      },
-    ],
-  },
   transforms: path.join(PACKAGE_ROOT, 'src', 'mode', 'memory-transforms.ts'),
   prepare() {
     repository(ROOT_A, https)
     repository(ROOT_B, ssh)
     repository(forkRoot, `https://${forkRemote}.git`)
-    repository(lookalikeRoot, ssh)
+    put(path.join(unlinkedRoot, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    put(path.join(unlinkedRoot, '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n')
     repository(conflictRoot, ssh, `[remote "mirror"]\n\turl = https://${forkRemote}.git\n`)
     put(path.join(manualRoot, 'hello.txt'), 'manual worktree\n')
-    repository(replacement, ssh)
     put(path.join(replacement, 'hello.txt'), 'replacement checkout\n')
   },
   steps: [
@@ -140,7 +132,7 @@ export const s17MemoryAccess: Scenario = {
     open(b, ROOT_B, right),
     open(a, forkRoot, fork),
     open(b, manualRoot, manual),
-    open(b, lookalikeRoot, lookalike),
+    open(b, unlinkedRoot, unlinked),
     open(b, conflictRoot, conflict),
     retain('global', globalOnly),
     retain(a, nodeOnly),
@@ -148,12 +140,25 @@ export const s17MemoryAccess: Scenario = {
     retain(fork, privateFork),
     code(`const saved = target('${manual}'); const visible = (await saved.tools()).builtin.map(m => m.name);
 return { visible: ${JSON.stringify(WRITES)}.filter(name => visible.includes(name)), receipt: await saved.retain({text:${JSON.stringify(manualOnly)}}) };`),
+    retain(unlinked, unlinkedOnly),
     recall(right),
     recall(manual),
-    recall(lookalike),
+    recall(unlinked),
+    {
+      tool: 'recall',
+      transform: 'driftRemote',
+      input: { root: unlinkedRoot, remote: ssh, target: unlinked },
+    },
     recall(conflict),
-    code(`const catalog = (await target('${lookalike}').tools()).builtin.map(m => m.name);
-return { recall: catalog.includes('recall'), error: await (${fault})(() => target('${lookalike}').recall({})) };`),
+    code(`const catalog = (await target('${conflict}').tools()).builtin.map(m => m.name);
+return { recall: catalog.includes('recall'), error: await (${fault})(() => target('${conflict}').recall({})) };`),
+    { tool: 'retain', args: { targets: [left, conflict], text: failedWrite } },
+    {
+      calls: [
+        { tool: 'recall', args: { targets: [left, conflict], selector: ['raw'] } },
+        { tool: 'recall', args: { targets: [left, conflict], match: 'all', selector: ['raw'] } },
+      ],
+    },
     recall(left),
     {
       tool: 'memory_edit',
@@ -161,7 +166,7 @@ return { recall: catalog.includes('recall'), error: await (${fault})(() => targe
       input: {
         from: 'recall',
         tool: 'memory_edit',
-        args: { target: fork, text: 'crossed into another memory space' },
+        args: { targets: [fork], text: 'crossed into another memory space' },
       },
     },
     { calls: [delegate(fullTask, {}), delegate(scopedTask, { allow: [left, right] }, right)] },
@@ -186,7 +191,7 @@ return { recall: catalog.includes('recall'), error: await (${fault})(() => targe
     code(`const duringDrift = target('${left}');
 return {
   recall: (await duringDrift.tools()).builtin.some(tool => tool.name === 'recall'),
-  fresh: await (${fault})(() => duringDrift.recall({})),
+  fresh: (await duringDrift.recall({})).items.map(item => ({id:item.id,revision:item.revision,text:item.text})),
   held: await (${fault})(() => pinned.recall({}))
 };`),
     recall(right),
@@ -210,7 +215,8 @@ return {
       input: { root: ROOT_A, replacement, node: a, name: left.slice(3) },
     },
     recall(left),
-    retain(left, 'replacement must not write to the shared space'),
+    retain(left, replacementOnly),
+    recall(left),
     { tool: 'read', args: { target: left, path: 'hello.txt' } },
     recall(right),
     { text: 'Memory access audited.' },
@@ -236,6 +242,7 @@ return {
         recall('global'),
         recall(a),
         recall(fork),
+        { tool: 'recall', args: { targets: [right, 'global'], match: 'all', selector: ['raw'] } },
         readOnly(right),
         { transform: 'reportAfterGate', input: { gate, report: picked } },
       ],
@@ -262,12 +269,19 @@ return {
   ],
   check({ logDir, rows }) {
     const requests = providerInputs(logDir, id)
+    assert(!requests.some(({ body }) => JSON.stringify(body).includes(fakeLogin)))
     const branches = (branch?: number) => requests.filter((entry) => entry.branch === branch)
     const calls = (branch?: number) =>
       correlatedResults(branches(branch).at(-1)?.body.messages ?? [])
     const root = calls()
     const find = (tool: string, target: string) =>
-      root.filter((call) => call.tool === tool && call.args.target === target)
+      root.filter(({ tool: name, args }) => {
+        if (name !== tool) return false
+        if (name === 'read') return args.target === target
+        return (
+          Array.isArray(args.targets) && args.targets.length === 1 && args.targets[0] === target
+        )
+      })
     const receipt = (target: string) => reference(JSON.parse(find('retain', target)[0].content))
     const [rightRead, afterDrift, afterReplacement] = find('recall', right)
     const sharedRef = receipt(left)
@@ -283,8 +297,22 @@ return {
       localRecall(find('recall', manual)[0].content).map(({ text }) => text),
       [manualOnly],
     )
-    for (const target of [lookalike, conflict])
-      assert.match(find('recall', target)[0].content, UNBOUND)
+    const [beforeUpstream, afterUpstream] = find('recall', unlinked)
+    const initialCheckout = localRecall(beforeUpstream.content)
+    assert.deepEqual(initialCheckout.map(reference), [receipt(unlinked)])
+    assert.equal(initialCheckout[0].text, unlinkedOnly)
+    assert.deepEqual(localRecall(afterUpstream.content).map(reference), [sharedRef])
+    assert.match(find('recall', conflict)[0].content, UNBOUND)
+    const refused = root.find(({ tool, args }) => tool === 'retain' && args.text === failedWrite)!
+    assert.match(refused.content, UNBOUND)
+    const multi = root.filter(
+      ({ tool, args }) =>
+        tool === 'recall' && Array.isArray(args.targets) && args.targets.length === 2,
+    )
+    const [partial, intersection] = multi
+    assert.match(partial.content, /"status":"partial"/u)
+    assert.deepEqual(localRecall(partial.content).map(reference), [sharedRef])
+    assert.match(intersection.content, UNBOUND)
     assert.match(find('memory_edit', fork)[0].content, /gone|not found/iu)
     assert.equal(localRecall(find('recall', fork).at(-1)!.content)[0].text, privateFork)
     const [before, after] = find('recall', 'global')
@@ -299,14 +327,23 @@ return {
     assert.deepEqual(reference(localRecall(after.content)[1]), receipt('global'))
     assert.equal(localRecall(find('recall', a).at(-1)!.content)[0].text, nodeOnly)
     assert.deepEqual(reference(localRecall(find('recall', a).at(-1)!.content)[0]), receipt(a))
-    const [original, afterWorkers, drift, restored, reopened, replaced] = find('recall', left)
+    const [original, afterWorkers, drift, restored, reopened, replaced, replacementRead] = find(
+      'recall',
+      left,
+    )
     for (const call of [original, afterWorkers, restored, reopened]) {
-      assert.deepEqual(reference(localRecall(call.content)[0]), sharedRef)
+      assert.deepEqual(localRecall(call.content).map(reference), [sharedRef])
     }
-    for (const call of [drift, replaced, find('retain', left).at(-1)!]) {
-      assert.match(call.content, UNBOUND)
-      assert(!call.content.includes(shared))
-    }
+    const forkRef = receipt(fork)
+    assert.deepEqual(localRecall(drift.content).map(reference), [forkRef])
+    assert.deepEqual(localRecall(replaced.content), [])
+    const replacementWrite = find('retain', left).at(-1)!
+    assertSdk(rows, replacementWrite)
+    const replacementItems = localRecall(replacementRead.content)
+    assert.deepEqual(replacementItems.map(reference), [
+      reference(JSON.parse(replacementWrite.content)),
+    ])
+    assert.equal(replacementItems[0].text, replacementOnly)
     assert.match(find('read', left)[0].content, /replacement checkout/u)
     const [manualWrite, unbound, pinned, stale, restoredCode, reopenedCode] = root.filter(
       ({ tool }) => tool === 'code_mode',
@@ -323,10 +360,10 @@ return {
     assertMissingMethod(undiscoverable.error)
     assert.deepEqual(JSON.parse(pinned.content), [shared])
     for (const call of [stale, restoredCode, reopenedCode]) assertSdk(rows, call)
-    const rejectedReceiver = parseJsonObject(stale.content)
-    assert.equal(rejectedReceiver.recall, false)
-    assertMissingMethod(rejectedReceiver.fresh)
-    assertStaleReceiver(rejectedReceiver.held)
+    const drifted = parseJsonObject(stale.content)
+    assert.equal(drifted.recall, true)
+    assert.deepEqual(drifted.fresh, [{ ...forkRef, text: privateFork }])
+    assertStaleReceiver(drifted.held)
     const repaired = parseJsonObject(restoredCode.content)
     assert.deepEqual(repaired.fresh, [{ ...sharedRef, text: shared }])
     assertStaleReceiver(repaired.held)
@@ -358,7 +395,7 @@ return {
           }),
           [[[globalOnly, shared, nodeOnly][branch], []]],
         )
-        assert.deepEqual(evidence.arguments, ['limit', 'query', 'receipt'])
+        assert.deepEqual(evidence.arguments, ['limit', 'match', 'query', 'receipt'])
         assert.equal(evidence.recall, true)
         assert.deepEqual(evidence.writers, [])
         assert(object(hidden), 'missing hidden method refusal')
@@ -379,7 +416,6 @@ return {
         branch === 0 || branch === 2 ? WRITES : [],
       )
       for (const call of forced) assert.match(call.content, NO_WRITE)
-      assert(!entries.some(({ body }) => JSON.stringify(body).includes(fakeLogin)))
       return sessionOf(onWire.callId)
     })
     assert.equal(new Set(sessions).size, 4)
@@ -404,6 +440,7 @@ return {
       /target_missing|default target/u,
     )
     const scoped = calls(1).filter(({ tool }) => tool === 'recall')
+    assert.equal(scoped.length, 6)
     assert.deepEqual(reference(localRecall(scoped[0].content)[0]), sharedRef)
     assert.deepEqual(reference(localRecall(scoped[1].content)[0]), sharedRef)
     for (const call of scoped.slice(2)) assert.match(call.content, TARGET_DENIED)

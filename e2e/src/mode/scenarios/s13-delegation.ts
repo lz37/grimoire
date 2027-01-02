@@ -108,7 +108,9 @@ export const s13Delegation: Scenario = {
     const readNodeResult = child.calls.find(
       (call) => call.tool === 'read' && call.args.target === node,
     )
-    const deniedMemory = child.callsOf('recall').find(({ args }) => args.target === node)
+    const deniedMemory = child
+      .callsOf('recall')
+      .find(({ args }) => Array.isArray(args.targets) && args.targets[0] === node)
     const barrier = startedId(parent.callsOf('shell')[0])
     const shells = child.callsOf('shell')
     const guard = startedId(shells[0])

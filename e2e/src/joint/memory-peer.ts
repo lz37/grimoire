@@ -15,7 +15,7 @@ const prefix = `/v1/default/banks/${BANK}`
 interface Fact {
   readonly id: string
   readonly document_id: string
-  readonly tags: [string]
+  readonly tags: string[]
   readonly metadata: Record<string, unknown>
   readonly fact_type: 'world'
   readonly state: 'valid'
@@ -30,6 +30,7 @@ interface Hit {
   readonly route: string
   readonly query: string | undefined
   readonly tags: string[]
+  readonly match: string | undefined
 }
 
 /** The external protocol only: new facts and operation IDs come from real retain requests. */
@@ -39,6 +40,7 @@ export async function startMemoryPeer(log: string) {
   const ready = new Set<string>()
   const unavailable = new Set<string>()
   const failures: unknown[] = []
+  let bankExists = false
   const server = createServer(async (req, res) => {
     const reply = (data: unknown) =>
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data))
@@ -47,7 +49,12 @@ export async function startMemoryPeer(log: string) {
       assert(['a', 'b', 'c'].includes(client), 'unexpected memory client')
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       const route = url.pathname === '/version' ? '/version' : url.pathname.slice(prefix.length)
-      assert(url.pathname === '/version' || url.pathname.startsWith(`${prefix}/`))
+      assert(
+        url.pathname === '/version' ||
+          url.pathname === prefix ||
+          url.pathname.startsWith(`${prefix}/`),
+        'all memory requests must use the configured Bank',
+      )
       const chunks: Buffer[] = []
       for await (const chunk of req) {
         assert(Buffer.isBuffer(chunk))
@@ -64,30 +71,51 @@ export async function startMemoryPeer(log: string) {
       }
       const query = typeof body.query === 'string' ? body.query : undefined
       const method = req.method
-      const hit = { client, route, method, query, tags }
+      const tagsMatch = body.tags_match ?? url.searchParams.get('tags_match')
+      const match = typeof tagsMatch === 'string' ? tagsMatch : undefined
+      const hit = { client, route, method, query, tags, match }
       hits.push(hit)
       appendFileSync(log, `${JSON.stringify(hit)}\n`)
       if (method === 'GET' && route === '/version') {
         if (unavailable.has(client)) res.writeHead(503).end()
         else reply({ api_version: '1.3.0', features: { observations: false } })
       } else if (method === 'GET' && route === '/config') {
-        reply({ bank_id: BANK, config: { store_document_text: false }, overrides: {} })
+        if (bankExists)
+          reply({ bank_id: BANK, config: { store_document_text: false }, overrides: {} })
+        else res.writeHead(404).end('{}')
+      } else if (method === 'PUT' && route === '') {
+        assert(!bankExists, 'an existing shared Bank must not be overwritten')
+        assert.deepEqual(body, {})
+        bankExists = true
+        reply({ bank_id: BANK, name: BANK })
+      } else if (!bankExists) {
+        throw new Error('Memory operation preceded Bank setup')
       } else if (method === 'POST' && route === '/memories') {
         const operation = body.operation_id
         assert(typeof operation === 'string' && body.async === true)
         assert(Array.isArray(body.items) && body.items.length === 1)
         const item: unknown = body.items[0]
         assert(object(item))
-        const { document_id, content, metadata } = item
-        const tag: unknown = Array.isArray(item.tags) && item.tags.length === 1 && item.tags[0]
+        const { document_id, content, metadata, tags: itemTags } = item
         assert(typeof document_id === 'string' && typeof content === 'string' && object(metadata))
-        assert(typeof tag === 'string' && tag.length)
-        assert.deepEqual(item.observation_scopes, [[tag]])
+        assert(Array.isArray(itemTags) && itemTags.every((tag: unknown) => typeof tag === 'string'))
+        const semantic = itemTags.filter(
+          (tag) => tag === 'global' || tag.startsWith('node:') || tag.startsWith('project:'),
+        )
+        assert(semantic.length > 0, 'retained source requires a semantic tag')
+        assert.deepEqual(
+          itemTags.toSorted(),
+          [...new Set([...semantic, 'harness:grimoire', 'protocol:legendlore:v1'])].toSorted(),
+        )
+        assert.deepEqual(
+          item.observation_scopes,
+          semantic.map((tag) => [tag]),
+        )
         assert.equal(metadata.grimoire_legend_writer, client)
         const fact: Fact = {
           id: randomUUID(),
           document_id,
-          tags: [tag],
+          tags: itemTags,
           metadata,
           text: content,
           fact_type: 'world',
@@ -95,7 +123,10 @@ export async function startMemoryPeer(log: string) {
           updated_at: '2026-12-20T00:00:00Z',
         }
         attempts.push({ operation, fact, client })
-        appendFileSync(log, `${JSON.stringify({ client, operation, document_id, tag })}\n`)
+        appendFileSync(
+          log,
+          `${JSON.stringify({ client, operation, document_id, tags: itemTags })}\n`,
+        )
         if (content === UNCERTAIN) res.destroy()
         else
           reply({
@@ -126,23 +157,25 @@ export async function startMemoryPeer(log: string) {
         (method === 'POST' && route === '/memories/recall') ||
         (method === 'GET' && ['/memories/list', '/documents'].includes(route))
       ) {
-        const tagsMatch = body.tags_match ?? url.searchParams.get('tags_match')
-        const tag = tags[0]
-        assert.equal(tags.length, 1)
         assert(
-          typeof tag === 'string' && tag.trim() !== '' && !tag.includes('*'),
-          'explicit nonempty tag is required',
+          tags.length > 0 && tags.every((tag) => tag.trim() !== '' && !tag.includes('*')),
+          'explicit nonempty tags are required',
         )
-        assert(tagsMatch === 'exact' || tagsMatch === 'any_strict', 'unsupported tag scope')
-        if (route === '/memories/recall') assert.equal(tagsMatch, 'any_strict')
-        if (route === '/documents' || url.searchParams.get('document_id') !== null)
-          assert.equal(tagsMatch, 'exact')
+        assert(match === 'any_strict' || match === 'all_strict', 'unsupported tag scope')
+        if (route === '/memories/recall') {
+          assert(
+            tags.every(
+              (tag) => tag === 'global' || tag.startsWith('node:') || tag.startsWith('project:'),
+            ),
+            'recall must not filter by protocol or harness tags',
+          )
+        }
         const doc = url.searchParams.get('document_id') ?? url.searchParams.get('q')
         const facts = attempts.flatMap(({ operation, fact }) => {
           const scoped =
-            tagsMatch === 'exact'
-              ? fact.tags.length === 1 && fact.tags[0] === tag
-              : fact.tags.includes(tag)
+            match === 'all_strict'
+              ? tags.every((tag) => fact.tags.includes(tag))
+              : tags.some((tag) => fact.tags.includes(tag))
           return ready.has(operation) && scoped && (doc === null || fact.document_id === doc)
             ? [fact]
             : []

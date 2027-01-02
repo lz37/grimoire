@@ -44,7 +44,7 @@ export interface Case {
   child?: { task: string; steps: Step[] }
   host: Record<string, unknown>
   task?: string
-  memory?: object
+  memory?: { enabled?: boolean; provider?: string; options?: object }
   endpoints: Endpoint[]
   node?: Record<string, object>
   idleMs?: number
@@ -293,6 +293,10 @@ export async function execute(test: Case): Promise<ToolRow[]> {
       false,
       steps.length + 1,
       test.child === undefined ? 0 : test.child.steps.length,
+      {
+        memoryEnabled: test.memory?.enabled !== false,
+        sourceDelete: test.memory?.provider === 'hindsight',
+      },
     )
     fs.writeFileSync(
       path.join(dir, 'tool-calls.jsonl'),

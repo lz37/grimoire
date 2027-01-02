@@ -153,6 +153,7 @@ export function checkRequest(
   mode: 'standard' | 'grimoire' | 'ptc',
   memory: 'root' | 'child' | 'disabled' = 'root',
   presentation = false,
+  sourceDelete = false,
 ): void {
   const system = [
     text(body.system),
@@ -208,6 +209,8 @@ export function checkRequest(
     !tools.has('mcp_reload') && !tools.has('lsp_reload'),
     `${mode}: retired reload tools must not be exposed`,
   )
+  if (!memoryEnabled)
+    for (const name of memoryTools) assert(!tools.has(name), `${mode}: unexpected memory ${name}`)
   if (!remote) {
     assert(!tools.has('code_mode'), `${mode}: unexpected Grimoire executor`)
     for (const name of names) {
@@ -330,24 +333,44 @@ export function checkRequest(
     'mcp_tool_call requires server and tool',
   )
   if (memoryEnabled) {
-    const fieldsOf = (name: string) => {
+    const checkMemoryTool = (name: string, fields: readonly string[], required = fields) => {
       const tool = tools.get(name)
+      const properties = (tool?.parameters ?? tool?.input_schema)?.properties
+      assert(properties, `missing ${name} schema`)
       // oxlint-disable-next-line unicorn/no-array-sort -- Sort the fresh property keys in place.
-      return Object.keys((tool?.parameters ?? tool?.input_schema)?.properties ?? {}).sort()
+      assert.deepEqual(Object.keys(properties).sort(), fields, `${name} fields`)
+      assert.deepEqual(requiredOf(name).toSorted(), required, `${name} required fields`)
+      const { targets } = properties
+      assert(object(targets) && object(targets.items), `${name} targets schema`)
+      assert.equal(targets.type, 'array', `${name} targets type`)
+      assert.equal(targets.items.type, 'string', `${name} target item type`)
+      // dsh's schema dialect carries the non-empty rule in model-facing text.
+      assert(typeof targets.description === 'string', `${name} targets guidance`)
+      assert.match(targets.description, /non-empty/iu)
+      return properties
     }
-    assert.deepEqual(fieldsOf('recall'), ['limit', 'query', 'receipt', 'selector', 'target'])
-    assert.deepEqual(requiredOf('recall'), [])
-    if (memory === 'root') {
-      assert.deepEqual(requiredOf('retain').toSorted(), ['target', 'text'])
-      assert.deepEqual(fieldsOf('retain'), ['target', 'text'])
-      assert.deepEqual(requiredOf('memory_edit').toSorted(), ['id', 'revision', 'target', 'text'])
-      assert.deepEqual(requiredOf('forget').toSorted(), ['id', 'revision', 'target'])
-      assert.deepEqual(requiredOf('memory_delete').toSorted(), [
-        'id',
-        'revision',
-        'scope',
-        'target',
-      ])
+    const { match } = checkMemoryTool(
+      'recall',
+      ['limit', 'match', 'query', 'receipt', 'selector', 'targets'],
+      [],
+    )
+    assert(object(match))
+    assert.equal(match.type, 'string')
+    assert(Array.isArray(match.enum))
+    assert.deepEqual(new Set(match.enum), new Set(['all', 'any']))
+    if (writer) {
+      checkMemoryTool('retain', ['targets', 'text'])
+      checkMemoryTool('memory_edit', ['id', 'revision', 'targets', 'text'])
+      checkMemoryTool('forget', ['id', 'revision', 'targets'])
+      const { scope } = checkMemoryTool(
+        'memory_delete',
+        sourceDelete ? ['id', 'revision', 'scope', 'targets'] : ['id', 'revision', 'targets'],
+      )
+      if (sourceDelete) {
+        assert(object(scope) && Array.isArray(scope.enum))
+        assert.equal(scope.type, 'string')
+        assert.deepEqual(new Set(scope.enum), new Set(['record', 'source']))
+      }
     }
   }
   const getter = tools.get('get_default_target')
@@ -391,8 +414,7 @@ export function auditProviderSurface(
   standard: boolean,
   expectedParent: number,
   expectedChild: number,
-  memoryEnabled = true,
-  presentation = false,
+  { memoryEnabled = true, presentation = false, sourceDelete = false } = {},
 ): void {
   const rows = requests(logDir, runId)
   const child = rows.filter(({ delegated }) => delegated).length
@@ -410,7 +432,7 @@ export function auditProviderSurface(
     const file = requestFile(logDir, runId, index)
     try {
       const memory = memoryEnabled ? (delegated ? 'child' : 'root') : 'disabled'
-      checkRequest(readProviderRequest(file), mode, memory, presentation)
+      checkRequest(readProviderRequest(file), mode, memory, presentation, sourceDelete)
     } catch (error) {
       throw new Error(`${file}: ${String(error)}`, { cause: error })
     }

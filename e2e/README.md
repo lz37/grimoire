@@ -85,9 +85,10 @@ readable again after reconnect, without repeating the upstream call.
 `command-bridge` checks real `targetcall`, its `__targetcall` and `tgtcl`
 entries, PATH precedence, multi-call aliases, their permissions, argument
 formats, and a background job's use of the reloaded MCP server.
-`memory-faults` records tagged requests to a loopback HTTP fault fixture and
-checks auto-recall cancellation, authentication denial, fallback, and healthy
-zero hits. It is not Hindsight ingestion or inference acceptance.
+`memory-faults` records requests to a loopback HTTP fault fixture and checks
+shared Bank discovery, semantic tag filters, auto-recall cancellation,
+authentication denial, and healthy zero hits without local fallback. It is not
+Hindsight ingestion or inference acceptance.
 Run these separately from the mode suite: they share ports. Receipts are under
 `e2e/.artifacts/mode/<run>/net/`.
 
@@ -303,4 +304,7 @@ permission-filtered notices, separately from the status tools' pending changes.
 `s16-code-mode` gives a child Agent exactly two workspace grants across two
 `weaved` nodes, proves out-of-order completion and both upstream endpoints,
 and checks raw filesystem operations, version conflicts, stale handles, and
-stored aggregate ownership.
+stored aggregate ownership. `s17-memory-access` checks automatic project identity,
+including unlinked checkouts, shared upstreams, and drift. `s18-memory-context`
+checks that simple target receivers and explicit multi-target direct and
+Code Mode calls see the same records, and that local deletion has no `scope`.

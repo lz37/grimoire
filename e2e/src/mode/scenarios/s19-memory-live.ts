@@ -11,7 +11,7 @@ const id = 's19-memory-live'
 const label = 'SAFFRON-7934'
 const fact = `Marigold capsule: ${label}`
 const task =
-  'Use the recall tool now with exactly {"target":"global","limit":1,"selector":["raw"]}. In the most recent record, extract the LAST word of the text field. Output exactly one code matching ^[A-Z]+-[0-9]{4}$ and nothing else. Omit the prefix before the colon. Make no changes.'
+  'Use the recall tool now with exactly {"targets":["global"],"limit":1,"selector":["raw"]}. In the most recent record, extract the LAST word of the text field. Output exactly one code matching ^[A-Z]+-[0-9]{4}$ and nothing else. Omit the prefix before the colon. Make no changes.'
 
 export const s19MemoryLive: Scenario = {
   id,
@@ -20,7 +20,7 @@ export const s19MemoryLive: Scenario = {
   live: task,
   turns: [{ prompt: task, fresh: true }],
   steps: [
-    { tool: 'retain', args: { target: 'global', text: fact } },
+    { tool: 'retain', args: { targets: ['global'], text: fact } },
     { text: 'Synthetic fixture seeded.' },
   ],
   check({ logDir, rows, text }) {
@@ -38,7 +38,7 @@ export const s19MemoryLive: Scenario = {
     )
     const [call] = calls
     assertSdk(rows, call)
-    assert.equal(call.args.target, 'global')
+    assert.deepEqual(call.args.targets, ['global'])
     const seed = rows.find(({ tool }) => tool === 'retain')
     assert(seed && seed.status === 'completed')
     const [record, ...remaining] = localRecall(call.content)
