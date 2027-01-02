@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
+import { CONTRACTS } from 'arcanist'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { createInstanceLease, reapInstances } from '#dsh-grimoire/kernel/instance'
@@ -19,7 +20,6 @@ describe('KernelPool memory submission fence', () => {
   it('captures the original memory grant at queue entry and keeps non-memory work alive', async () => {
     let generation = 0
     let scans = 0
-    const started = Promise.withResolvers<void>()
     const port: MemoryPort = {
       canWrite: () => true,
       capture() {
@@ -34,12 +34,14 @@ describe('KernelPool memory submission fence', () => {
       },
     }
     const fixture: object = {
-      toolSpecs: [],
+      toolSpecs: CONTRACTS.filter(({ name }) => name === 'retain').map((contract) => ({
+        name: contract.name,
+        contract,
+      })),
       contextFor: () => ({ memory: port }),
       memoryTargets: () => {
         scans += 1
-        if (scans === 1) started.resolve()
-        return []
+        return [{ target: { kind: 'global' } }]
       },
       checkMemory: () => {},
       registerProgramResult: () => undefined,
@@ -58,15 +60,28 @@ describe('KernelPool memory submission fence', () => {
       signal: new AbortController().signal,
       log: () => {},
     }
-    const first = pool.run(call, {
-      code: 'const until = Date.now() + 100; while (Date.now() < until) {}; return 1',
-    })
-    await started.promise
+    // Submit both cells before dispatch. Revoke the queued grant once the first
+    // cell's method table has been sent to the worker.
+    const first = pool.run(
+      {
+        ...call,
+        execution: {
+          background: false,
+          remainingMs: 5_000,
+          start() {
+            generation += 1
+          },
+          interact() {
+            throw new Error('Unexpected interaction')
+          },
+        },
+      },
+      { code: "return typeof target('global').retain" },
+    )
     const second = pool.run(call, {
       code: "return [2, typeof target('global').retain, typeof target('global').fs.readFile]",
     })
-    generation += 1
-    expect((await first).value).toBe(1)
+    expect((await first).value).toBe('function')
     expect((await second).value).toEqual([2, 'undefined', 'function'])
     expect(scans).toBe(1)
   }, 15_000)
