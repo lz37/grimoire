@@ -17,7 +17,7 @@ available to the new controllers without copying the old ledger or rerunning ext
    `legend-*.sqlite` with the SQLite backup facility while the old writer is stopped. Do not copy
    a hot main database without its WAL. The command opens only a standalone copy without WAL,
    shared-memory or rollback-journal sidecars. Keep all copies frozen during a run.
-3. For OMP, save the complete, non-estimated Hindsight 1.3.0 document-list pages for the old Bank.
+3. For OMP, save the complete, non-estimated Hindsight document-list pages for the old Bank.
    The input is the JSON body of its [list documents API][documents], with `items`, `total`,
    `limit`, `offset`, and the original `bank_id`, `id`, `tags`, `document_metadata`, and `updated_at`
    fields for each selected row. Use contiguous pages starting at offset zero. Export a separate
@@ -84,8 +84,9 @@ The values are examples, not discovery rules.
   needed. Secret values are not written into the configuration or passed as command-line arguments.
   `MEMORY_SOURCE_KEY` must be the independent shared-domain key of the replacement controllers.
   Keep the old credentials with the recovery materials; no controller needs to import them.
-- Use the same service API version as ordinary Hindsight reads. Remove `target.singleTagGuard`
-  and `target.rawlessBankGuard` from old configurations. The [Bank layout](memory.md#choose-a-bank-layout)
+- A server upgrade does not invalidate the catalog by itself. Live document and fact revisions
+  must still match. Remove `target.singleTagGuard` and `target.rawlessBankGuard` from old
+  configurations. The [Bank layout](memory.md#choose-a-bank-layout)
   does not loosen historical source matching: the catalog admits explicitly mapped facts only.
   If the old Bank cannot be safely accessed with the new credential, leave it under the old
   isolated profile rather than broadening the replacement profile's access.

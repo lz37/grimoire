@@ -145,7 +145,7 @@ export function configureHindsight(
   }
   const baseUrl = url.origin + url.pathname.replace(/\/+$/u, '')
 
-  // A scope owns its SDK hooks and one deadline across version, proof pages and mutation.
+  // A scope owns its SDK hooks and one deadline across discovery, proof pages and mutation.
   return async (scope: RemoteScope) => {
     scope.signal.throwIfAborted()
     if (!literalTag(scope.key)) {
@@ -220,7 +220,7 @@ export function configureHindsight(
       const mutation = request.fetch === write.fetch
       if (!mutation) scope.signal.throwIfAborted()
       if (request.fetch === probe.fetch && response.status === 404) {
-        throw new ProviderError('not_found', 'Hindsight bank was not found')
+        throw new ProviderError('not_found', 'Hindsight resource was not found')
       }
       throw httpFailure(response.status, mutation)
     })
@@ -236,13 +236,15 @@ export function configureHindsight(
         ? new ProviderError('contract', 'Hindsight returned invalid JSON')
         : error
     })
-    const { data: version } = await sdk.getVersion(read)
-    if (version?.api_version !== '1.3.0') {
-      throw new ProviderError('contract', 'Hindsight API version 1.3.0 is required')
-    }
-    const observations = version.features?.observations
-    if (typeof observations !== 'boolean') {
-      throw new ProviderError('contract', 'Hindsight did not advertise its observation setting')
+    // A missing capability endpoint means facts only. Auth and availability failures still
+    // stop the call before any memory body is sent.
+    let observations = false
+    try {
+      const { data } = await sdk.getVersion(probe)
+      const advertised: unknown = data?.features?.observations
+      observations = advertised === true
+    } catch (error) {
+      if (!(error instanceof ProviderError) || error.kind !== 'not_found') throw error
     }
     return {
       read,

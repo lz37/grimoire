@@ -244,6 +244,21 @@ it.each([
 })
 
 it.each([
+  ['reflect', reflect],
+  ['mental-models', models],
+] as const)('keeps ordinary facts when %s is not supported', async (route, request) => {
+  const { remote, store, reader, base } = await grounded('shared')
+  remote.controls.before = ({ url }, res) => {
+    if (url.pathname !== `${base}/${route}`) return false
+    reply(res, {}, 404)
+    return true
+  }
+  const result = await store.execute(reader, request)
+  expect(result.items?.map(({ text }) => text)).toEqual([factText])
+  expect(result.context).toBeUndefined()
+})
+
+it.each([
   ['reflect', reflect, 401],
   ['mental-models', models, 403],
 ] as const)(

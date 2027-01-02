@@ -23,7 +23,7 @@ export const FEATURES = {
 /** The production SDK dispatches real HTTP to this private listener. */
 export async function loopback(
   handle: Handler,
-  version: () => unknown = () => '1.3.0',
+  version: (() => unknown) | null = () => '1.3.0',
   features: () => unknown = () => FEATURES,
 ) {
   const requests: Request[] = []
@@ -42,7 +42,7 @@ export async function loopback(
       const body: unknown = data === '' ? undefined : JSON.parse(data)
       const request = { url, method: req.method, body, authorization: req.headers.authorization }
       requests.push(request)
-      if (url.pathname === '/version' && request.method === 'GET') {
+      if (url.pathname === '/version' && request.method === 'GET' && version !== null) {
         reply(res, { api_version: version(), features: features() })
       } else handle(request, res)
     })

@@ -155,7 +155,7 @@ export function reportMemory(summary: MemorySummary, out: string, realConfigured
   const realMissing = realSamples.filter((sample) => sample.status === 'not-executed')
   if (realSamples.length === 0 || (!realConfigured && realMissing.length === realSamples.length)) {
     lines.push(
-      'intelligent-result (real local Hindsight): NOT EXECUTED — provide explicit loopback --hindsight=<url> --bank=<bank> with a ready isolated local Hindsight 1.3.0 deployment; offline fixture evidence is not counted as an intelligent result.',
+      'intelligent-result (real local Hindsight): NOT EXECUTED — provide explicit loopback --hindsight=<url> --bank=<bank> for a healthy isolated local Hindsight service; offline fixture evidence is not counted as an intelligent result.',
     )
   } else if (realExecuted.length === 0) {
     lines.push(

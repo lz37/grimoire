@@ -41,7 +41,7 @@ afterEach(async () => {
   await Promise.all(stops.splice(0).map((stop) => stop()))
 })
 
-async function listen(handle: Handler, version?: () => unknown, features?: () => unknown) {
+async function listen(handle: Handler, version?: (() => unknown) | null, features?: () => unknown) {
   const fixture = await loopback(handle, version, features)
   stops.push(fixture.close)
   const client = (timeoutMs?: number) =>
@@ -212,96 +212,83 @@ describe('configured memory service', () => {
   })
 })
 
-describe('Hindsight 1.3.0 HTTP adapter', () => {
-  it('pins the release before every call and does not access bank data after a version change', async () => {
-    let version = '1.3.0'
-    const fixture = await listen(
-      (req, res) => list(req, res, []),
-      () => version,
-    )
-    const client = fixture.client()
-    expect(await client.recall(scope(), undefined, 5)).toEqual([])
-    for (const other of ['1.3.1', '1.3.0-rc.1', '1.30.0']) {
-      version = other
-      // oxlint-disable-next-line no-await-in-loop -- Each call must see the current version reply.
-      await expect(client.retain(scope(), SOURCE, 'never sent', uuid(100))).rejects.toMatchObject({
-        kind: 'contract',
-      })
-    }
-    expect(fixture.requests.map(({ url }) => url.pathname)).toEqual([
-      '/version',
-      `${API}/memories/list`,
-      '/version',
-      '/version',
-      '/version',
-    ])
-    expect(fixture.requests.every(({ authorization }) => authorization === `Bearer ${AUTH}`)).toBe(
-      true,
-    )
-  })
+describe('Hindsight HTTP adapter', () => {
+  it.each(['1.2.0', '1.3.1', '1.4.1', 'custom-build', undefined])(
+    'uses verified facts and observations regardless of the advertised release (%s)',
+    async (version) => {
+      const source = fact(1, SOURCE, 'current fact')
+      const derived = observation(2, 'supported summary', [source.id])
+      const foreign = { ...fact(3, SECOND, 'foreign fact'), tags: [OTHER] }
+      const fixture = await listen(
+        (req, res) => list(req, res, [derived, foreign, source]),
+        () => version,
+      )
+      const records = await fixture.client().recall(scope(), undefined, 3)
+      expect(records.map(({ id }) => id)).toEqual([derived.id, source.id])
+      expect(
+        fixture.requests.every(({ authorization }) => authorization === `Bearer ${AUTH}`),
+      ).toBe(true)
+    },
+  )
 
-  it('accepts observations on normal deployments but requires a known feature setting', async () => {
-    let features: unknown = FEATURES
-    const fixture = await listen(
-      (req, res) => list(req, res, []),
-      undefined,
-      () => features,
-    )
-    const client = fixture.client()
-    expect(await client.recall(scope(), undefined, 3)).toEqual([])
-    for (const invalid of [undefined, {}, { ...FEATURES, observations: 'false' }]) {
-      features = invalid
-      // oxlint-disable-next-line no-await-in-loop -- Keep the fixture features fixed for this call.
-      await expect(client.recall(scope(), 'do not send', 3)).rejects.toMatchObject({
-        kind: 'contract',
-      })
-    }
-    expect(fixture.requests.map(({ url }) => url.pathname)).toEqual([
-      '/version',
-      `${API}/memories/list`,
-      '/version',
-      '/version',
-      '/version',
-    ])
-  })
-
-  it('uses facts only when observations are disabled even if the provider returns a stray observation', async () => {
-    const sourceFact = fact(15, SOURCE, 'live fact')
-    const stray = observation(16, 'must not be returned', [sourceFact.id])
-    const fixture = await listen(
-      (req, res) => {
-        if (req.method === 'POST' && req.url.pathname === `${API}/memories/recall`) {
-          reply(res, {
-            results: [
-              { id: stray.id, text: stray.text, type: 'observation', tags: [TAG] },
-              {
-                id: sourceFact.id,
-                text: sourceFact.text,
-                type: 'world',
-                tags: [TAG],
-                document_id: SOURCE.id,
-                metadata: sourceFact.metadata,
-              },
-            ],
-          })
-        } else if (req.method === 'GET' && req.url.pathname === `${API}/memories/list`) {
-          list(req, res, [stray, sourceFact])
-        } else unavailableRoute(req, res)
-      },
-      undefined,
-      () => ({ ...FEATURES, observations: false }),
-    )
-    const client = new HindsightClient({ url: fixture.url, bank: 'test-bank' })
-    const recent = await client.recall(scope(), undefined, 2)
-    expect(recent.map(({ id }) => id)).toEqual([sourceFact.id])
-    const ranked = await client.recall(scope(), 'facts only', 2)
-    expect(ranked.map(({ id }) => id)).toEqual([sourceFact.id])
-    expect(fixture.requests.find(({ method }) => method === 'POST')?.body).toMatchObject({
-      types: ['world', 'experience'],
-      tags: [TAG],
-      tags_match: 'any_strict',
+  it.each([401, 403, 503])('stops before sending a memory on discovery HTTP %i', async (status) => {
+    const fixture = await listen((_req, res) => reply(res, {}, status), null)
+    await expect(
+      fixture.client().retain(scope(), SOURCE, 'private text', uuid(100)),
+    ).rejects.toMatchObject({
+      kind: status === 503 ? 'unavailable' : 'rejected',
     })
+    expect(fixture.requests.map(({ method, url }) => [method, url.pathname])).toEqual([
+      ['GET', '/version'],
+    ])
   })
+
+  it.each([
+    ['disabled', { ...FEATURES, observations: false }],
+    ['missing features', undefined],
+    ['missing flag', {}],
+    ['non-boolean flag', { observations: 'true' }],
+    ['missing endpoint', null],
+  ] as const)(
+    'returns only facts with %s even if a stray observation is returned',
+    async (_, features) => {
+      const sourceFact = fact(15, SOURCE, 'live fact')
+      const stray = observation(16, 'must not be returned', [sourceFact.id])
+      const fixture = await listen(
+        (req, res) => {
+          if (req.method === 'POST' && req.url.pathname === `${API}/memories/recall`) {
+            reply(res, {
+              results: [
+                { id: stray.id, text: stray.text, type: 'observation', tags: [TAG] },
+                {
+                  id: sourceFact.id,
+                  text: sourceFact.text,
+                  type: 'world',
+                  tags: [TAG],
+                  document_id: SOURCE.id,
+                  metadata: sourceFact.metadata,
+                },
+              ],
+            })
+          } else if (req.method === 'GET' && req.url.pathname === `${API}/memories/list`) {
+            list(req, res, [stray, sourceFact])
+          } else unavailableRoute(req, res)
+        },
+        features === null ? null : undefined,
+        () => features,
+      )
+      const client = new HindsightClient({ url: fixture.url, bank: 'test-bank' })
+      const recent = await client.recall(scope(), undefined, 2)
+      expect(recent.map(({ id }) => id)).toEqual([sourceFact.id])
+      const ranked = await client.recall(scope(), 'facts only', 2)
+      expect(ranked.map(({ id }) => id)).toEqual([sourceFact.id])
+      expect(fixture.requests.find(({ method }) => method === 'POST')?.body).toMatchObject({
+        types: ['world', 'experience'],
+        tags: [TAG],
+        tags_match: 'any_strict',
+      })
+    },
+  )
 
   it.each(['', '   ', '*'])('does not turn scope %j into a remote query', async (tag) => {
     const fixture = await listen(unavailableRoute)

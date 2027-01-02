@@ -55,12 +55,15 @@ not put real credentials in the example.
 | `clientId`, `nodeId`, `writer`                       | Stable logical client, machine, and source writer. `nodeId` is a logical machine, never a filesystem path or hostname.                                                                                                                                               |
 | `stateDirectory`                                     | Absolute per-client private directory for the ledger, workspace physical identity pins (`workspace-pins.sqlite`), and optional PGlite queue. Use a distinct directory for every OMP client/profile.                                                                  |
 | `delivery`                                           | `direct` (default) or opt-in `durable`. Durable uses `openSending({ deployment: "memory", backend: { kind: "pglite" } })` under `<stateDirectory>/sending`, opened only when a write needs it.                                                                       |
-| `hindsight.url`, `bank`, `bankMode`                  | Loopback or hosted Hindsight 1.3.0 endpoint and Bank layout: `shared` (default) or `per-space`; `null`/other values fail. Tags stay required; shared allows same-Bank synthesis.                                                                                     |
+| `hindsight.url`, `bank`, `bankMode`                  | Loopback or hosted Hindsight endpoint and Bank layout: `shared` (default) or `per-space`; `null`/other values fail. Tags stay required; shared allows same-Bank synthesis.                                                                                           |
 | `hindsight.namespace`, `sourceKey`, `provisionBanks` | Trusted shared source domain. Only the configured owner may set `provisionBanks: true`.                                                                                                                                                                              |
 | `hindsight.migrationCatalog`                         | Optional absolute path to a signed catalog published by the migration flow. Forwarded to LegendLore so only catalogued historical facts become visible; omit unless migrating. Signature, namespace, source key, Bank and Bank mode are checked by LegendLore.       |
 | `spaces.projects`                                    | Entries `{ path, project, confirmation? }`: absolute workspace path and logical project id. The logical space is `project:<project>`; nothing is inferred from a basename, directory name, or Git remote. Two confirmed checkouts may map to the same project space. |
 | `spaces.global`, `spaces.node`, `spaces.extra`       | Explicit grants for `global`, the current `node:<nodeId>`, and explicitly listed other logical spaces. Absent grants fail closed.                                                                                                                                    |
 | `recall`                                             | Automatic first-prompt recall switch, item limit (1-100), and deadline in milliseconds. Automatic recall is best effort and never blocks the task.                                                                                                                   |
+
+The server release number is not a compatibility gate. Without an explicit
+`features.observations: true` from `/version`, recall returns only verified facts.
 
 Credentials and rotation do not change the data-domain identity. Changing the
 namespace, source key, writer, node, Bank, mapping, catalog, confirmation, or
@@ -90,8 +93,8 @@ the bridge. Unknown roles never receive write authority.
 - `forget(id, revision, space?, scope?)` — invalidate one fact so it leaves
   recall for every client.
 - `memory_delete(id, revision, scope: "record" | "source", space?)` — request a
-  single-record hard delete (Hindsight 1.3.0 reports `partial` because only the
-  local view can remove it) or delete a whole retained source.
+  single-record hard delete (the Hindsight adapter reports `partial` because it
+  removes the fact only from local recall) or delete a whole retained source.
 - `memory_status(id, revision?, space?)` — inspect a receipt; with durable
   delivery, a root receipt resumes an unsent task at most once.
 - `learn(memory, context?, scope?, space?, skill?)` — explicitly retain a lesson

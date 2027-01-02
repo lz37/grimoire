@@ -335,7 +335,7 @@ it('previews frozen raw ledgers and OMP exports without writes or private diagno
   }
 })
 
-it('authenticates the catalog and refuses stale, mixed or non-authorized remote evidence', async () => {
+it('authenticates the catalog and refuses stale, mixed, unsupported or non-authorized remote evidence', async () => {
   const fx = await migrationFixture()
   try {
     const doc = fx.add(OMP_BANK, 'legacy', [OLD_OMP_TAG], null, [
@@ -359,6 +359,11 @@ it('authenticates the catalog and refuses stale, mixed or non-authorized remote 
     expect(output(await cli(config, 'apply', '--stopped').done)).toMatchObject({
       adoptedSources: 1,
     })
+    expect(output(await cli(config, 'verify').done)).toEqual({ current: 1, stale: 0 })
+    // The service update changes the Hindsight API version, not the catalog's
+    // authored source revisions or the evidence it must prove.
+    fx.controls.version = '1.4.1'
+    fx.controls.observations = true
     expect(output(await cli(config, 'verify').done)).toEqual({ current: 1, stale: 0 })
     const path = join(fx.root, 'state/catalog.json')
     const domain = parseSourceDomain({ namespace: NAMESPACE, writer: 'rotated', sourceKey: KEY })
@@ -394,7 +399,12 @@ it('authenticates the catalog and refuses stale, mixed or non-authorized remote 
     first.text = 'version-bound words'
     fx.controls.mixFacts = true
     expect(await catalog.recall(SPACE, undefined, 2, abort, provider)).toEqual([])
+    expect(output(await cli(config, 'verify').done)).toEqual({ current: 0, stale: 1 })
     fx.controls.mixFacts = false
+    first.fact_type = 'observation'
+    expect(await catalog.recall(SPACE, undefined, 2, abort, provider)).toEqual([])
+    expect(output(await cli(config, 'verify').done)).toEqual({ current: 0, stale: 1 })
+    first.fact_type = 'world'
     fx.controls.estimated = true
     expect(output(await cli(config, 'verify').done)).toEqual({ current: 1, stale: 0 })
     fx.controls.failFor = 'legacy'
@@ -402,11 +412,6 @@ it('authenticates the catalog and refuses stale, mixed or non-authorized remote 
     expect(failure.stderr).toBe('Provider proof failed (unavailable)\n')
     expect(failure.stdout).toBe('')
     fx.controls.failFor = ''
-    fx.controls.version = '1.4.0'
-    expect((await cli(config, 'verify').done).stderr).toContain('(contract)')
-    fx.controls.version = '1.3.0'
-    fx.controls.observations = true
-    expect(output(await cli(config, 'verify').done)).toEqual({ current: 1, stale: 0 })
   } finally {
     await fx.close()
   }

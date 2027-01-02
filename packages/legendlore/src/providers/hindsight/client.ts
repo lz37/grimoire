@@ -483,7 +483,7 @@ export class HindsightClient implements RemoteMemory {
           types: call.observations ? undefined : ['world', 'experience'],
           ...filter,
           prefer_observations: false,
-          // 1.3.0 hydrates source_facts by bank/id. Prove them via the tagged list instead.
+          // Prove source facts via the tagged list, not a bank-wide lookup by ID.
           include: { entities: null, chunks: null, source_facts: null },
         },
       })
@@ -654,10 +654,9 @@ export class HindsightClient implements RemoteMemory {
   async deleteRecord(scope: RemoteScope, _item: RemoteReference): Promise<void> {
     scope.signal.throwIfAborted()
     scope.check()
-    // The only hard-delete scopes in the public API are documents or the whole bank.
     throw new ProviderError(
       'rejected',
-      'Hindsight 1.3.0 cannot delete one fact; the remote fact remains',
+      'The Hindsight adapter cannot delete one fact; the remote fact remains',
     )
   }
 

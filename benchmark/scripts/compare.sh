@@ -25,10 +25,10 @@ pnpm benchmark [code|cli|computer|repair|drift|impact|memory] [options]
     and the host's durable queue to prove a pending_sync receipt without a local copy.
     The contract arm is loopback CONTRACT EVIDENCE ONLY and is never reported as an
     intelligent result. Scripted arms never count as autonomous model behavior.
-    Real intelligent-result arm requires explicit isolated local Hindsight 1.3.0:
+    Real intelligent-result arm requires an explicit isolated local Hindsight service:
       --hindsight=http://127.0.0.1:<port> --bank=<bank>
       (optional BENCH_MEMORY_HINDSIGHT_API_KEY, BENCH_MEMORY_READY_TIMEOUT_MS);
-      health/version readiness and seeded retrieval are polled before any measured task.
+      service health and seeded retrieval through the SDK are verified before any measured task.
     Each measured case x arm is one independent dsh task (scripted seed/probe/readback
     sessions are excluded). --task-limit=N is a per-invocation hard guard on planned measured
     dsh tasks (default 10 for live). The shared real acceptance ledger is external to

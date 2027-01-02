@@ -34,7 +34,7 @@ export async function memoryFaults(test: Case) {
     hits.push(hit)
     response.setHeader('content-type', 'application/json')
     if (request.method === 'GET' && request.url === '/version') {
-      response.end('{"api_version":"1.3.0","features":{"observations":false}}')
+      response.end('{"api_version":"1.4.1"}')
       return
     }
     if (request.method !== 'POST' || request.url !== endpoint) {
@@ -133,13 +133,14 @@ export async function memoryFaults(test: Case) {
     const versionHits = hits.filter(
       ({ method, path: requestPath }) => method === 'GET' && requestPath === '/version',
     )
-    assert.equal(versionHits.length, 4, 'each provider open checked the API version once')
+    assert(versionHits.length <= queryHits.length, 'unexpected repeat capability probe')
     assert.equal(
       hits.length,
       queryHits.length + versionHits.length,
       'unexpected upstream retry, list, write, or invalid-route request',
     )
     for (const hit of queryHits) {
+      assert.deepEqual(hit.body?.types, ['world', 'experience'])
       assert.equal(hit.body?.tags_match, 'any_strict')
       const tags = hit.body?.tags
       assert(

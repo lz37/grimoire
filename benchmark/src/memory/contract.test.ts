@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import http from 'node:http'
 import test from 'node:test'
 
 import { object } from 'e2e/harness/arguments'
@@ -7,6 +9,7 @@ import { memoryConfigFor } from './arms.ts'
 import { memoryCase } from './cases.ts'
 import { probeRecallMatches, validateSeedReceipts } from './evidence.ts'
 import { closedLoopbackEndpoint, startHindsightFixture } from './hindsight-fixture.ts'
+import { waitForHindsight } from './hindsight-ready.ts'
 import { jsonLines } from './json-lines.ts'
 import { forgottenReadback, isolationReadback } from './readback.ts'
 
@@ -286,8 +289,64 @@ await test('loopback fixture preserves source metadata and invalidation for the 
   }
 })
 
+await test('real Hindsight readiness needs healthy authenticated HTTP, not version evidence', async () => {
+  const requests: string[] = []
+  const server = http.createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`)
+    if (req.headers.authorization !== 'Bearer readiness-test-key') {
+      res.writeHead(401).end('synthetic auth rejection')
+    } else if (req.url === '/health/ready' || req.url === '/unversioned/health/ready') {
+      res.writeHead(200).end('ready')
+    } else if (req.url === '/version') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end('{"api_version":"1.4.1"}')
+    } else if (req.url === '/starting/health/ready') {
+      res.writeHead(503).end('synthetic availability outage')
+    } else if (req.url === '/redirect/health/ready') {
+      res.writeHead(307, { location: '/health/ready' }).end()
+    } else {
+      res.writeHead(404).end()
+    }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  try {
+    const address = server.address()
+    assert(address !== null && typeof address !== 'string')
+    const url = `http://127.0.0.1:${address.port}`
+    const config = { url, bank: 'bench', apiKey: 'readiness-test-key', timeoutMs: 1000 }
+    const ready = { ready: true, detail: 'ready' }
+    assert.deepEqual(await waitForHindsight(config, 1000), ready)
+    assert.deepEqual(await waitForHindsight({ ...config, url: `${url}/unversioned` }, 1000), ready)
+    assert.deepEqual(requests, ['GET /health/ready', 'GET /unversioned/health/ready'])
+
+    assert.deepEqual(await waitForHindsight({ ...config, apiKey: 'wrong-test-key' }, 25), {
+      ready: false,
+      detail: 'health HTTP 401',
+    })
+    assert.deepEqual(await waitForHindsight({ ...config, url: `${url}/starting` }, 25), {
+      ready: false,
+      detail: 'health HTTP 503',
+    })
+    requests.length = 0
+    assert.deepEqual(await waitForHindsight({ ...config, url: `${url}/redirect` }, 25), {
+      ready: false,
+      detail: 'health HTTP 307',
+    })
+    assert(!requests.includes('GET /health/ready'))
+  } finally {
+    const closed = once(server, 'close')
+    server.closeAllConnections()
+    server.close()
+    await closed
+  }
+})
+
 await test('closed loopback endpoint refuses connections without listening', async () => {
   const endpoint = await closedLoopbackEndpoint('pending-bank')
   assert.match(endpoint.url, /^http:\/\/127\.0\.0\.1:\d+$/u)
   await assert.rejects(fetch(`${endpoint.url}/version`))
+  assert.deepEqual(await waitForHindsight({ ...endpoint, timeoutMs: 1000 }, 25), {
+    ready: false,
+    detail: 'health endpoint unreachable',
+  })
 })
