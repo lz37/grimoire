@@ -70,17 +70,20 @@ pass alone does not establish structured extraction, consolidation, or real rera
 
 This lab owns its entire `memory_lab` PostgreSQL database. Before the API binds or the worker
 starts, the launcher runs the pinned Hindsight migrations, then installs and validates the
-[lab SQL][single-tag-guard] and runs a rolled-back synthetic rejection and cleanup corpus. On
-`start` and `restore hindsight`, it revalidates all existing live rows and their sources. An unsafe
-old row or a failed corpus prevents the API from starting; see `/lab/logs/single-tag-guard.log`.
-The constraints do not silently repair or delete existing data. Use a fresh lab root if you do not
-want to keep the old runtime state.
+[lab SQL][scope-guard] and runs a rolled-back synthetic rejection and cleanup corpus. On `start`
+and `restore hindsight`, it revalidates all existing live rows and their sources. An unsafe old
+row or a failed corpus prevents the API from starting; see `/lab/logs/scope-guard.log`. The
+constraints do not silently repair or delete existing data. Old synthetic rows with incompatible
+scopes require a fresh lab root or explicit cleanup.
 
-Each live memory has one nonempty, immutable tag and cannot change banks. An observation must
-have live fact sources from its exact bank and tag. A transaction can remove the observation and
-its sources together; it cannot leave dangling evidence behind. These constraints are enforced
-only by this lab's SQL and do not depend on a product configuration option or an operator
-attestation; do not assume them for an arbitrary bank or shared Hindsight deployment.
+Source documents and chunks cannot store raw text. Facts may carry several semantic tags (`global`,
+`node:…`, `project:…`) plus labels such as `harness:grimoire` and `protocol:legendlore:v1`. Explicit
+consolidation scopes must list each semantic tag separately, never the harness or protocol label.
+An observation carries only semantic tags, and each source must be a live fact in the same bank
+that carries all of those tags. Facts can carry additional tags, and tag order does not change a
+row's scope. Banks and tag membership are immutable. A transaction can remove an observation and
+its sources together; it cannot leave dangling evidence behind. These checks are specific to the
+lab database; do not assume them for an arbitrary or shared Hindsight bank.
 
 ## Inference evidence and faults
 
@@ -163,5 +166,5 @@ private and report only redacted evidence.
 
 [hindsight-lock]: https://github.com/hindsightai/hindsight/blob/937886199e0e3443f41f4d8180a16b12cc95c547/uv.lock
 [model-lock]: ../../scripts/memory-lab/models.toml
-[single-tag-guard]: ../../scripts/memory-lab/single-tag-guard.sql
+[scope-guard]: ../../scripts/memory-lab/scope-guard.sql
 [build-guide]: testing.md#cross-process-changes

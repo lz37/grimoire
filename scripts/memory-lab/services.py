@@ -227,12 +227,12 @@ class Services:
                 raise LabError(f"postgres: database/pgvector setup failed; see {self.logs / 'postgres.log'}") from error
 
     def guard_database(self):
-        path = self.logs / "single-tag-guard.log"
+        path = self.logs / "scope-guard.log"
         steps = (
             ("Hindsight migration", [ASSETS / PYTHON, "-I", "-B", "/lab-code/migrate.py"], 60),
-            ("single-tag guard", [
+            ("scope guard", [
                 "psql", *PG_ARGS, "-d", DB, "-Xqw", "-v", "ON_ERROR_STOP=1", "--single-transaction",
-                "-f", "/lab-code/single-tag-guard.sql", "-f", "/lab-code/single-tag-guard-corpus.sql",
+                "-f", "/lab-code/scope-guard.sql", "-f", "/lab-code/scope-guard-corpus.sql",
             ], 20),
         )
         with path.open("ab") as log:
@@ -291,7 +291,7 @@ class Services:
             raise LabError("model: loopback health or pinned model identity check failed")
         if not hindsight_ready():
             raise LabError("hindsight: database readiness or API version check failed")
-        return f"PostgreSQL/pgvector (single-tag guard), CUDA {MODEL} and Hindsight {VERSION} ready"
+        return f"PostgreSQL/pgvector (scope guard), CUDA {MODEL} and Hindsight {VERSION} ready"
 
     def start(self):
         if self.children:
