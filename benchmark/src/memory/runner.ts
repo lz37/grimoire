@@ -785,7 +785,6 @@ export async function runMemoryBenchmark(input: MemoryRunInput): Promise<MemoryS
     notExecutedArms: input.options.notExecutedArms,
     scriptedSessions: samples.reduce((sum, sample) => sum + sample.scriptedSessions, 0),
     realHindsightConfigured: input.options.real !== undefined,
-    singleTagGuard: input.options.real?.singleTagGuard === true,
     fixtureEvidenceOnly: arms.some((arm) => armDescriptor(arm).fixture),
     armSummaries,
     comparisons,

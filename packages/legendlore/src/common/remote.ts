@@ -1,5 +1,17 @@
 import type { MemoryContextItem, MemoryEnhancement } from '#legendlore/common/memory'
 
+function submillis(value: string): string {
+  return (value.match(/\.\d{3}(\d+)/u)?.[1] ?? '').padEnd(3, '0')
+}
+
+/** Remote timestamps can retain microseconds that Date.parse truncates. */
+export function newer(left: string, right: string): boolean {
+  if (left === right) return false
+  const delta = Date.parse(left) - Date.parse(right)
+  if (delta !== 0) return delta > 0
+  return submillis(left) > submillis(right)
+}
+
 export interface RemoteScope {
   key: string
   /** Opaque logical space token used for authenticated source proofs (shared domain). */
@@ -38,6 +50,8 @@ export interface RemoteRecord {
   sources: SourceVersion[]
   /** Current, exact-scope source facts; carried only for observations. */
   proof?: SourceVersion[]
+  /** Opaque references outside the scoped proof, never usable as facts or source credentials. */
+  unresolvedFactIds?: readonly string[]
 }
 export type RemoteReference = Pick<RemoteRecord, 'id' | 'revision' | 'kind' | 'sources'>
 

@@ -79,8 +79,6 @@ export function writeClientConfig(path: string, options: FixtureClientConfig): v
       namespace: options.namespace,
       sourceKey: options.sourceKey,
       provisionBanks: options.provisionBanks ?? false,
-      singleTagGuard: true,
-      rawlessBankGuard: options.bankMode === 'per-space',
       ...(options.apiKey === undefined ? {} : { apiKey: options.apiKey }),
       ...(options.migrationCatalog === undefined
         ? {}

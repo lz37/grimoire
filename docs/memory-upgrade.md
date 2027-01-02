@@ -84,11 +84,11 @@ The values are examples, not discovery rules.
   needed. Secret values are not written into the configuration or passed as command-line arguments.
   `MEMORY_SOURCE_KEY` must be the independent shared-domain key of the replacement controllers.
   Keep the old credentials with the recovery materials; no controller needs to import them.
-- The same version and observation guard as ordinary Hindsight reads is required. Only set
-  `target.singleTagGuard: true` when the deployment actually enforces the single-tag guard; do not
-  weaken it for old data. If the old Bank cannot be safely accessed with the new credential, keep
-  it under the old isolated profile and do not broaden the replacement profile's access to make
-  migration pass.
+- Use the same service API version as ordinary Hindsight reads. Remove `target.singleTagGuard`
+  and `target.rawlessBankGuard` from old configurations. The [Bank layout](memory.md#choose-a-bank-layout)
+  does not loosen historical source matching: the catalog admits explicitly mapped facts only.
+  If the old Bank cannot be safely accessed with the new credential, leave it under the old
+  isolated profile rather than broadening the replacement profile's access.
 
 ## Preview, apply, and read back
 

@@ -1,12 +1,12 @@
 import { sdk } from '@vectorize-io/hindsight-client'
 
-import { ProviderError } from '#legendlore/common/remote'
+import { ProviderError, newer } from '#legendlore/common/remote'
 import { pathSegment } from '#legendlore/providers/hindsight/config'
+import { tagScope } from '#legendlore/providers/hindsight/policy'
 import {
   count,
   exactTag,
   listedMemory,
-  newer,
   page,
   sameProvenance,
   sameSource,
@@ -24,14 +24,16 @@ import type {
 } from '#legendlore/common/remote'
 import type { SourceDomain } from '#legendlore/common/source-domain'
 import type { BankSession } from '#legendlore/providers/hindsight/bank'
+import type { TagScope } from '#legendlore/providers/hindsight/policy'
 import type { ListedMemory } from '#legendlore/providers/hindsight/provenance'
 
 type Raw = Record<string, unknown>
 type Fact = Extract<ListedMemory, { kind: 'fact' }> & { edited: boolean }
 type Grounding = Map<string, Fact>
-type ExactScope = { tags: [string]; tags_match: 'exact' }
+type ExactScope = TagScope<'exact'>
 interface Authority {
   verify(): Promise<void>
+  observeFacts: (facts: ReadonlyMap<string, Fact>) => void
   hasSource(source: SourceVersion, facts: readonly Fact[]): Promise<boolean>
 }
 
@@ -61,7 +63,11 @@ function factRecord(row: Fact): RemoteRecord {
   }
 }
 
-async function liveFacts(call: BankSession, scope: ExactScope): Promise<Grounding | undefined> {
+async function liveFacts(
+  call: BankSession,
+  scope: ExactScope,
+  observe: Authority['observeFacts'],
+): Promise<Grounding | undefined> {
   const { data } = await sdk.listMemories({
     ...call.read,
     path: call.path,
@@ -73,10 +79,11 @@ async function liveFacts(call: BankSession, scope: ExactScope): Promise<Groundin
   for (const item of items) {
     if (!exactTag(item?.tags, call.tag) || item.state !== 'valid') return undefined
     if (item.fact_type === 'observation') continue
-    const row = listedMemory(item, call.tag, false, call.domain, call.space)
+    const row = listedMemory(item, scope, call)
     if (row?.kind !== 'fact' || facts.has(row.id)) return undefined
     facts.set(row.id, { ...row, edited: item.edited_at != null })
   }
+  observe(facts)
   return facts
 }
 
@@ -115,14 +122,12 @@ function background(
   }
 }
 
-async function synthesisConfigured(call: BankSession): Promise<boolean> {
+async function reflectConfigured(call: BankSession): Promise<boolean> {
   const { data } = await sdk.getBankConfig({ ...call.read, path: call.path })
   const config = data?.config
   if (
     data?.bank_id !== call.path.bank_id ||
     !object(config) ||
-    // Disables expand and raw chunks in 1.3.0; a corrected fact is not a correction to its original chunk.
-    config.store_document_text !== false ||
     (config.knowledge_banks != null &&
       !(Array.isArray(config.knowledge_banks) && config.knowledge_banks.length === 0)) ||
     (config.reflect_mission != null && config.reflect_mission !== '')
@@ -210,8 +215,8 @@ async function reflect(
   accept: RecallWithContext['accept'],
   authority: Authority,
 ): Promise<RemoteContext[]> {
-  if (!(await synthesisConfigured(call))) return []
-  const before = await liveFacts(call, scope)
+  if (!(await reflectConfigured(call))) return []
+  const before = await liveFacts(call, scope, authority.observeFacts)
   const eligible = (facts: Grounding) => {
     // A text-only edit can preserve obsolete entity names in Reflect's model input.
     for (const fact of facts.values()) {
@@ -250,7 +255,7 @@ async function reflect(
   if (!text(response?.text)) return []
   const grounds = reflectFacts(response, before, call.tag, call.domain, call.space)
   if (grounds === undefined) return []
-  const after = await liveFacts(call, scope)
+  const after = await liveFacts(call, scope, authority.observeFacts)
   if (after === undefined) return []
   for (const fact of grounds.values()) {
     const fresh = after.get(fact.id)
@@ -260,6 +265,7 @@ async function reflect(
       fresh.revision !== fact.revision ||
       fresh.text !== fact.text ||
       !sameSource(fresh.source, fact.source) ||
+      !sameProvenance(fresh.source, fact.source) ||
       !accept(factRecord(fresh))
     )
       return []
@@ -347,9 +353,6 @@ async function mentalModels(
   request: RecallWithContext,
   authority: Authority,
 ): Promise<RemoteContext[]> {
-  // Current trigger settings cannot prove raw chunks were absent at generation.
-  // Require an independently enforced invariant covering the Bank's whole history.
-  if (!call.rawlessBankGuard || !(await synthesisConfigured(call))) return []
   const limit = Math.min(MAX_MODELS, request.limit)
   const { data } = await sdk.listMentalModels({
     ...call.read,
@@ -382,7 +385,7 @@ async function mentalModels(
     candidates.push(full)
   }
   if (candidates.length === 0) return []
-  const facts = await liveFacts(call, scope)
+  const facts = await liveFacts(call, scope, authority.observeFacts)
   if (facts === undefined) return []
   const results: RemoteContext[] = []
   for (const full of candidates) {
@@ -405,7 +408,8 @@ export async function synthesizeContext(
   request: RecallWithContext,
   authority: Authority,
 ): Promise<RemoteContext[]> {
-  const scope: ExactScope = { tags: [call.tag], tags_match: 'exact' }
+  // Unlike derived recall, synthesis is grounded only in exact-scope facts.
+  const scope = tagScope(call.tag, 'exact')
   if (request.enhance === 'reflect' && request.query !== undefined) {
     return reflect(call, scope, request.query, request.accept, authority)
   }

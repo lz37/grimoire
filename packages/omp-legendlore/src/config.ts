@@ -31,8 +31,6 @@ export interface HindsightConfig {
   readonly namespace: string
   readonly sourceKey: string
   readonly provisionBanks: boolean
-  readonly singleTagGuard?: boolean
-  readonly rawlessBankGuard?: boolean
   readonly apiKey?: string
   readonly timeoutMs: number
   /** Trusted signed migration catalog path; omitted unless historical facts are admitted. */
@@ -77,8 +75,8 @@ export class ConfigError extends Error {
   /** True when a trusted mapping or physical workspace identity is no longer confirmed. */
   readonly denied: boolean
 
-  constructor(field: string, denied = false) {
-    super(`Invalid omp-legendlore configuration (${field})`)
+  constructor(field: string, denied = false, message?: string) {
+    super(message ?? `Invalid omp-legendlore configuration (${field})`)
     this.name = 'ConfigError'
     this.field = field
     this.denied = denied
@@ -103,8 +101,6 @@ const HINDSIGHT_KEYS = [
   'namespace',
   'sourceKey',
   'provisionBanks',
-  'singleTagGuard',
-  'rawlessBankGuard',
   'apiKey',
   'timeoutMs',
   'migrationCatalog',
@@ -189,6 +185,20 @@ function logicalSpace(value: unknown, field: string): string {
 
 function hindsightConfig(value: unknown): HindsightConfig {
   if (!isRecord(value)) throw new ConfigError('hindsight')
+  for (const [key, guidance] of [
+    [
+      'singleTagGuard',
+      'Delete hindsight.singleTagGuard from the trusted configuration; this option was removed and no guard attestation is used. Use bankMode "per-space" when separate Banks are required.',
+    ],
+    [
+      'rawlessBankGuard',
+      'Delete hindsight.rawlessBankGuard from the trusted configuration; this option was removed and no guard attestation is used.',
+    ],
+  ] as const) {
+    if (Object.hasOwn(value, key)) {
+      throw new ConfigError(`hindsight.${key}`, false, `hindsight.${key}: ${guidance}`)
+    }
+  }
   assertKeys(value, HINDSIGHT_KEYS, 'hindsight')
   const { url, bank, bankMode, namespace, sourceKey, apiKey, migrationCatalog } = value
   if (typeof url !== 'string' || url.length > 2048 || url.includes('\0')) {
@@ -218,7 +228,8 @@ function hindsightConfig(value: unknown): HindsightConfig {
   ) {
     throw new ConfigError('hindsight.bank')
   }
-  if (bankMode !== 'shared' && bankMode !== 'per-space') throw new ConfigError('hindsight.bankMode')
+  const mode = bankMode === undefined ? 'shared' : bankMode
+  if (mode !== 'shared' && mode !== 'per-space') throw new ConfigError('hindsight.bankMode')
   if (typeof namespace !== 'string' || !ENTITY_NAME.test(namespace)) {
     throw new ConfigError('hindsight.namespace')
   }
@@ -240,35 +251,22 @@ function hindsightConfig(value: unknown): HindsightConfig {
   ) {
     throw new ConfigError('hindsight.migrationCatalog')
   }
-  let config: HindsightConfig = {
+  const config: HindsightConfig = {
     url,
     bank,
-    bankMode,
+    bankMode: mode,
     namespace,
     sourceKey,
     provisionBanks: boolean(value.provisionBanks, 'hindsight.provisionBanks', false),
     timeoutMs: positiveInteger(value.timeoutMs, 'hindsight.timeoutMs', 5000, 2_147_483_647),
   }
-  if (typeof apiKey === 'string') config = { ...config, apiKey }
-  if (typeof migrationCatalog === 'string') {
-    config = { ...config, migrationCatalog: resolve(migrationCatalog) }
+  return {
+    ...config,
+    ...(typeof apiKey === 'string' ? { apiKey } : {}),
+    ...(typeof migrationCatalog === 'string'
+      ? { migrationCatalog: resolve(migrationCatalog) }
+      : {}),
   }
-  return hindsightFlags(value, config)
-}
-
-function hindsightFlags(value: Record<string, unknown>, config: HindsightConfig): HindsightConfig {
-  let result = config
-  if (value.singleTagGuard !== undefined) {
-    if (typeof value.singleTagGuard !== 'boolean') throw new ConfigError('hindsight.singleTagGuard')
-    result = { ...result, singleTagGuard: value.singleTagGuard }
-  }
-  if (value.rawlessBankGuard !== undefined) {
-    if (typeof value.rawlessBankGuard !== 'boolean') {
-      throw new ConfigError('hindsight.rawlessBankGuard')
-    }
-    result = { ...result, rawlessBankGuard: value.rawlessBankGuard }
-  }
-  return result
 }
 
 function spacesConfig(value: unknown): SpaceGrants {
@@ -390,8 +388,6 @@ export function configFingerprint(config: OmpLegendConfig): string {
     config.hindsight.namespace,
     config.hindsight.sourceKey,
     config.hindsight.provisionBanks,
-    config.hindsight.singleTagGuard ?? false,
-    config.hindsight.rawlessBankGuard ?? false,
     config.hindsight.migrationCatalog ?? null,
     config.spaces.global,
     config.spaces.node,
@@ -526,9 +522,6 @@ export function memoryOptions(config: OmpLegendConfig): MemoryOptions {
     provisionBanks: hindsight.provisionBanks,
     timeoutMs: hindsight.timeoutMs,
   }
-  if (hindsight.singleTagGuard !== undefined) options.singleTagGuard = hindsight.singleTagGuard
-  if (hindsight.rawlessBankGuard !== undefined)
-    options.rawlessBankGuard = hindsight.rawlessBankGuard
   if (hindsight.apiKey !== undefined) options.apiKey = hindsight.apiKey
   if (hindsight.migrationCatalog !== undefined) {
     options.migrationCatalog = hindsight.migrationCatalog

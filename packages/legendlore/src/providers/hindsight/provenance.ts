@@ -7,6 +7,7 @@ import {
   verifySourceMetadata,
 } from '#legendlore/common/source-domain'
 import { pathSegment } from '#legendlore/providers/hindsight/config'
+import { literalTag } from '#legendlore/providers/hindsight/policy'
 
 import type {
   ListDocumentsResponse,
@@ -16,12 +17,23 @@ import type {
 
 import type { SourceVersion } from '#legendlore/common/remote'
 import type { SourceDomain } from '#legendlore/common/source-domain'
+import type { TagScope } from '#legendlore/providers/hindsight/policy'
 
 export { ORIGIN_KEY, PROOF_KEY, REVISION_KEY, WRITER_KEY }
 export const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu
 
 export function exactTag(tags: unknown, tag: string): boolean {
   return Array.isArray(tags) && tags.length === 1 && tags[0] === tag
+}
+
+function observationTags(tags: unknown, scope: TagScope): tags is string[] {
+  if (scope.tags_match === 'exact') return exactTag(tags, scope.tags[0])
+  return (
+    Array.isArray(tags) &&
+    tags.every(literalTag) &&
+    tags.includes(scope.tags[0]) &&
+    new Set(tags).size === tags.length
+  )
 }
 
 export function sourceRevision(metadata: unknown): string | undefined {
@@ -102,18 +114,6 @@ export function timestamp(value: unknown): value is string {
   )
 }
 
-function submillis(value: string): string {
-  return (value.match(/\.\d{3}(\d+)/u)?.[1] ?? '').padEnd(3, '0')
-}
-
-/** Dates in the 1.3.0 list serialize PostgreSQL's sub-millisecond precision. */
-export function newer(left: string, right: string): boolean {
-  if (left === right) return false
-  const delta = Date.parse(left) - Date.parse(right)
-  if (delta !== 0) return delta > 0
-  return submillis(left) > submillis(right)
-}
-
 type FactType = 'world' | 'experience' | 'observation'
 
 type Candidate = {
@@ -122,12 +122,14 @@ type Candidate = {
   type: FactType
 }
 
-export type RankedMemory = Candidate & { source?: SourceVersion }
+export type RankedMemory = Candidate & { source?: SourceVersion; tags?: string[] }
 
 export type ListedMemory = Candidate & { revision: string; time: string } & (
     | { kind: 'fact'; source: SourceVersion }
-    | { kind: 'observation'; proof: string[] }
+    | { kind: 'observation'; tags: string[]; proof: string[] }
   )
+
+type ReadEvidence = { observations?: boolean; domain?: SourceDomain; space?: string }
 
 function candidate(row: object, type: unknown): Candidate | undefined {
   if (type !== 'world' && type !== 'experience' && type !== 'observation') return undefined
@@ -141,10 +143,8 @@ function candidate(row: object, type: unknown): Candidate | undefined {
 
 export function rankedMemories(
   value: RecallResponse,
-  tag: string,
-  observations: boolean,
-  domain?: SourceDomain,
-  space?: string,
+  scope: TagScope,
+  { observations, domain, space }: ReadEvidence,
 ): Map<string, RankedMemory> {
   if (value === null || typeof value !== 'object' || Array.isArray(value))
     throw new ProviderError('contract', 'Hindsight returned an invalid object')
@@ -155,11 +155,14 @@ export function rankedMemories(
   for (const entry of results) {
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry))
       throw new ProviderError('contract', 'Hindsight returned an invalid object')
-    if (!exactTag(entry.tags, tag) || (!observations && entry.type === 'observation')) continue
+    const derived = entry.type === 'observation'
+    const tags =
+      derived && observations && observationTags(entry.tags, scope) ? entry.tags : undefined
+    if (derived ? tags === undefined : !exactTag(entry.tags, scope.tags[0])) continue
     const memory = candidate(entry, entry.type)
     if (memory === undefined || ranked.has(memory.id)) continue
-    if (memory.type === 'observation') {
-      ranked.set(memory.id, memory)
+    if (tags !== undefined) {
+      ranked.set(memory.id, { ...memory, tags })
     } else {
       const source = sourceOf(entry, domain, space)
       if (source !== undefined) ranked.set(memory.id, { ...memory, source })
@@ -170,27 +173,30 @@ export function rankedMemories(
 
 export function listedMemory(
   value: ListMemoryUnitsResponse['items'][number],
-  tag: string,
-  observations = false,
-  domain?: SourceDomain,
-  space?: string,
+  scope: TagScope,
+  { observations, domain, space }: ReadEvidence = {},
 ): ListedMemory | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value))
     throw new ProviderError('contract', 'Hindsight returned an invalid object')
-  if (
-    !exactTag(value.tags, tag) ||
-    value.state !== 'valid' ||
-    (!observations && value.fact_type === 'observation')
-  )
-    return undefined
+  if (value.state !== 'valid') return undefined
+  const derived = value.fact_type === 'observation'
+  const tags =
+    derived && observations && observationTags(value.tags, scope) ? value.tags : undefined
+  if (derived ? tags === undefined : !exactTag(value.tags, scope.tags[0])) return undefined
   const memory = candidate(value, value.fact_type)
   const updated = value.updated_at
   if (memory === undefined || !timestamp(updated)) return undefined
   const time = timestamp(value.mentioned_at) ? value.mentioned_at : updated
-  if (memory.type === 'observation') {
+  if (tags !== undefined) {
     const proof = value.source_memory_ids
-    if (!Array.isArray(proof) || proof.length === 0 || !proof.every(pathSegment)) return undefined
-    return { ...memory, kind: 'observation', revision: updated, time, proof }
+    if (
+      !Array.isArray(proof) ||
+      proof.length === 0 ||
+      !proof.every(pathSegment) ||
+      new Set(proof).size !== proof.length
+    )
+      return undefined
+    return { ...memory, kind: 'observation', revision: updated, time, tags, proof }
   }
   const source = sourceOf(value, domain, space)
   if (source !== undefined) return { ...memory, kind: 'fact', revision: updated, time, source }
@@ -198,12 +204,18 @@ export function listedMemory(
 }
 
 export function matchesRank(row: ListedMemory, rank: RankedMemory): boolean {
+  if (row.type !== rank.type || row.text !== rank.text) return false
+  if (row.kind === 'observation') {
+    const tags = rank.tags
+    return (
+      tags !== undefined &&
+      row.tags.length === tags.length &&
+      row.tags.every((tag) => tags.includes(tag))
+    )
+  }
   return (
-    row.type === rank.type &&
-    row.text === rank.text &&
-    (row.kind === 'observation' ||
-      (rank.source !== undefined &&
-        sameSource(row.source, rank.source) &&
-        sameProvenance(row.source, rank.source)))
+    rank.source !== undefined &&
+    sameSource(row.source, rank.source) &&
+    sameProvenance(row.source, rank.source)
   )
 }

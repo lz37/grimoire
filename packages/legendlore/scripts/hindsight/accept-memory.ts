@@ -21,7 +21,7 @@ const directory = mkdtempSync('/lab/accept-')
 const bank = `lab-${randomUUID()}`
 const config = {
   provider: 'hindsight',
-  options: { url, bank, timeoutMs: 20000, singleTagGuard: true },
+  options: { url, bank, timeoutMs: 20000 },
 }
 const signal = AbortSignal.timeout(480_000)
 const ctx: LegendContext = {

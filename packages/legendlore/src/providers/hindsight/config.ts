@@ -8,10 +8,6 @@ export interface HindsightConnection {
   bankMode?: 'shared' | 'per-space'
   apiKey?: string
   timeoutMs?: number
-  /** Operator attests database-enforced singleton tags and same-tag observation proof. */
-  singleTagGuard?: boolean
-  /** Operator attests raw document and chunk storage was prohibited since Bank creation. */
-  rawlessBankGuard?: boolean
   /** Trusted cross-client domain: all three identity fields or none at all. */
   namespace?: string
   writer?: string
@@ -33,14 +29,19 @@ export function pathSegment(value: unknown): value is string {
 }
 
 export function connection(options: Record<string, unknown> = {}): HindsightConnection {
+  const removed = ['singleTagGuard', 'rawlessBankGuard'].filter((key) => key in options)
+  if (removed.length > 0) {
+    throw new MemoryError(
+      'scope_invalid',
+      `Remove ${removed.map((key) => `memory.options.${key}`).join(' and ')}; the options were removed. Use bankMode: per-space for separate Banks.`,
+    )
+  }
   const {
     url,
     bank,
     bankMode,
     apiKey,
     timeoutMs,
-    singleTagGuard,
-    rawlessBankGuard,
     namespace,
     writer,
     sourceKey,
@@ -54,8 +55,6 @@ export function connection(options: Record<string, unknown> = {}): HindsightConn
     (bankMode !== undefined && bankMode !== 'shared' && bankMode !== 'per-space') ||
     (apiKey !== undefined && typeof apiKey !== 'string') ||
     (timeoutMs !== undefined && typeof timeoutMs !== 'number') ||
-    (singleTagGuard !== undefined && typeof singleTagGuard !== 'boolean') ||
-    (rawlessBankGuard !== undefined && typeof rawlessBankGuard !== 'boolean') ||
     (namespace !== undefined && typeof namespace !== 'string') ||
     (writer !== undefined && typeof writer !== 'string') ||
     (sourceKey !== undefined && typeof sourceKey !== 'string') ||
@@ -66,7 +65,7 @@ export function connection(options: Record<string, unknown> = {}): HindsightConn
   ) {
     throw new MemoryError(
       'scope_invalid',
-      'Invalid Hindsight options: expected url, bank and optional bankMode, apiKey, timeoutMs, singleTagGuard, rawlessBankGuard, namespace, writer, sourceKey, provisionBanks',
+      'Invalid Hindsight options: expected url, bank and optional bankMode, apiKey, timeoutMs, namespace, writer, sourceKey, provisionBanks, migrationCatalog',
     )
   }
   try {
@@ -81,8 +80,6 @@ export function connection(options: Record<string, unknown> = {}): HindsightConn
     bankMode,
     apiKey,
     timeoutMs,
-    singleTagGuard,
-    rawlessBankGuard,
     namespace,
     writer,
     sourceKey,

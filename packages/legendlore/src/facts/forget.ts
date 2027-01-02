@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto'
 
 import { MemoryError } from '#legendlore/common/errors'
-import { claimFact, factClaimHeld, releaseFactClaim } from '#legendlore/ledger/fact-claims'
+import {
+  assertCompleteObservationProof,
+  claimFact,
+  factClaimHeld,
+  releaseFactClaim,
+} from '#legendlore/ledger/fact-claims'
 import {
   assertWrite,
   queueRemoteOp,
@@ -48,6 +53,7 @@ export async function forget(
     if (isItemInvalid(db, ctx.space, current.id, current.revision, currentSources)) {
       throw new MemoryError('gone', 'memory record is no longer valid', { reason: 'not_found' })
     }
+    assertCompleteObservationProof(db, current)
     if (
       !claimFact(
         db,

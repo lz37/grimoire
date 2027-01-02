@@ -126,16 +126,27 @@ export async function startMemoryPeer(log: string) {
         (method === 'POST' && route === '/memories/recall') ||
         (method === 'GET' && ['/memories/list', '/documents'].includes(route))
       ) {
+        const tagsMatch = body.tags_match ?? url.searchParams.get('tags_match')
+        const tag = tags[0]
         assert.equal(tags.length, 1)
-        assert.equal(body.tags_match ?? url.searchParams.get('tags_match'), 'exact')
-        const doc = url.searchParams.get('document_id') ?? url.searchParams.get('q')
-        const facts = attempts.flatMap(({ operation, fact }) =>
-          ready.has(operation) &&
-          fact.tags[0] === tags[0] &&
-          (doc === null || fact.document_id === doc)
-            ? [fact]
-            : [],
+        assert(
+          typeof tag === 'string' && tag.trim() !== '' && !tag.includes('*'),
+          'explicit nonempty tag is required',
         )
+        assert(tagsMatch === 'exact' || tagsMatch === 'any_strict', 'unsupported tag scope')
+        if (route === '/memories/recall') assert.equal(tagsMatch, 'any_strict')
+        if (route === '/documents' || url.searchParams.get('document_id') !== null)
+          assert.equal(tagsMatch, 'exact')
+        const doc = url.searchParams.get('document_id') ?? url.searchParams.get('q')
+        const facts = attempts.flatMap(({ operation, fact }) => {
+          const scoped =
+            tagsMatch === 'exact'
+              ? fact.tags.length === 1 && fact.tags[0] === tag
+              : fact.tags.includes(tag)
+          return ready.has(operation) && scoped && (doc === null || fact.document_id === doc)
+            ? [fact]
+            : []
+        })
         if (route === '/memories/recall') {
           assert(typeof query === 'string')
           const lower = query.toLowerCase()

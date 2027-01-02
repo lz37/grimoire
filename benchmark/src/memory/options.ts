@@ -19,7 +19,6 @@ export interface MemorySelectionInput {
   readonly taskLimitArg?: string
   readonly hindsightArg?: string
   readonly bankArg?: string
-  readonly singleTagGuard?: boolean
   readonly env?: Readonly<Record<string, string | undefined>>
 }
 
@@ -71,10 +70,6 @@ export function resolveMemoryOptions(input: MemorySelectionInput): ResolvedMemor
     throw new Error('Real Hindsight requires both --hindsight/URL and --bank')
   if (rawBank !== undefined && (rawBank.trim().length === 0 || /[/\\?#*]/u.test(rawBank)))
     throw new Error('--bank must be a single non-empty path segment without wildcards')
-  if (input.singleTagGuard === true && (rawUrl === undefined || rawBank === undefined))
-    throw new Error(
-      '--single-tag-guard requires explicit --hindsight and --bank for the guarded lab',
-    )
   const apiKey = env.BENCH_MEMORY_HINDSIGHT_API_KEY
   const real: RealHindsightConfig | undefined =
     rawUrl === undefined || rawBank === undefined
@@ -90,7 +85,6 @@ export function resolveMemoryOptions(input: MemorySelectionInput): ResolvedMemor
               throw new Error('BENCH_MEMORY_HINDSIGHT_TIMEOUT_MS must be a positive safe integer')
             return Number(raw)
           })(),
-          singleTagGuard: input.singleTagGuard === true,
         }
 
   const cases: readonly MemoryCaseId[] =

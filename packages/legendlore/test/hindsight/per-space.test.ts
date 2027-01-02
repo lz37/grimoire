@@ -13,7 +13,7 @@ afterEach(() => {
 })
 
 it('creates one Bank for concurrent writes to a shared project, not for readers or new bindings', async () => {
-  const remote = await fixture()
+  const remote = await fixture({ bankMode: 'per-space' })
   const path = directory()
   const left = remote.open(path)
   const right = remote.open(path)
@@ -67,7 +67,7 @@ it('creates one Bank for concurrent writes to a shared project, not for readers 
 })
 
 it('does not claim an occupied ID, follow an alias, or re-provision an established location', async () => {
-  const remote = await fixture()
+  const remote = await fixture({ bankMode: 'per-space' })
   const path = directory()
   const store = remote.open(path)
   const target = context()
@@ -114,7 +114,7 @@ it('does not claim an occupied ID, follow an alias, or re-provision an establish
 })
 
 it('reconciles lost Bank creation acknowledgements in the original tenant without a second PUT', async () => {
-  const remote = await fixture()
+  const remote = await fixture({ bankMode: 'per-space' })
   const path = directory()
   const origin = remote.open(path, { apiKey: 'original-tenant' })
   const target = context()
@@ -157,7 +157,7 @@ it('reconciles lost Bank creation acknowledgements in the original tenant withou
 })
 
 it('fences first provisioning on current authorization', async () => {
-  const remote = await fixture()
+  const remote = await fixture({ bankMode: 'per-space' })
   const store = remote.open(directory())
   let denied = false
   const target = context({
@@ -179,7 +179,7 @@ it('fences first provisioning on current authorization', async () => {
 })
 
 it('does not provision a Bank during manual recall after an unprovisioned write', async () => {
-  const remote = await fixture()
+  const remote = await fixture({ bankMode: 'per-space' })
   const store = remote.open(directory())
   const target = context()
   remote.controls.before = ({ url }, res) => {
@@ -199,7 +199,7 @@ it('does not provision a Bank during manual recall after an unprovisioned write'
 it('does not move ambiguous submissions or pending deletions when switching Bank mode', async () => {
   // Cleanup is explicitly retried only after restoring the original namespace.
   vi.spyOn(Date, 'now').mockReturnValue(Date.now())
-  const remote = await fixture()
+  const remote = await fixture({ bankMode: 'per-space' })
   const path = directory()
   const target = context()
   const legacy = remote.open(path, { bankMode: 'shared' })

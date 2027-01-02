@@ -168,7 +168,6 @@ def config_profile():
       options:
         url: http://{HOST}:{PORTS["hindsight"]}
         bank: legend-lab
-        singleTagGuard: true
 - id: llm-pi-ai
   config:
     providers:

@@ -1,7 +1,7 @@
 import { sdk } from '@vectorize-io/hindsight-client'
 
 import { MemoryError } from '#legendlore/common/errors'
-import { ProviderError } from '#legendlore/common/remote'
+import { ProviderError, newer } from '#legendlore/common/remote'
 import {
   parseSourceDomain,
   sourceMetadata,
@@ -12,13 +12,17 @@ import { configureBank } from '#legendlore/providers/hindsight/bank'
 import { pathSegment } from '#legendlore/providers/hindsight/config'
 import { synthesizeContext } from '#legendlore/providers/hindsight/context'
 import {
+  HindsightAuthorizationError,
+  literalTag,
+  tagScope,
+} from '#legendlore/providers/hindsight/policy'
+import {
   REVISION_KEY,
   UUID,
   count,
   exactTag,
   listedMemory,
   matchesRank,
-  newer,
   page,
   rankedMemories,
   sameProvenance,
@@ -43,6 +47,7 @@ import type { SourceDomain } from '#legendlore/common/source-domain'
 import type { RemoteMemory } from '#legendlore/common/types'
 import type { BankContinuity, BankSession, OpenBank } from '#legendlore/providers/hindsight/bank'
 import type { HindsightConnection } from '#legendlore/providers/hindsight/config'
+import type { TagScope } from '#legendlore/providers/hindsight/policy'
 import type { ListedMemory, RankedMemory } from '#legendlore/providers/hindsight/provenance'
 
 type Status = 'processing' | 'ready' | 'no_facts' | 'failed' | 'unknown'
@@ -50,29 +55,55 @@ type VerifiedDocument = {
   rows: ListedMemory[]
   provenance: SourceProvenance
 }
+type ListedFact = Extract<ListedMemory, { kind: 'fact' }>
+type RecallRow = ListedMemory | { kind: 'unusable'; otherTag?: string }
 type RecordVerifier = (
   record: RemoteRecord,
-  rows: ReadonlyMap<string, ListedMemory>,
-) => Promise<RemoteRecord | undefined>
+  rows: ReadonlyMap<string, RecallRow>,
+) => Promise<boolean>
 const PAGE_SIZE = 100
+const UNUSABLE_PROOF = { kind: 'unusable' } as const
 
-function supportsFact(
-  document: VerifiedDocument,
-  fact: { id: string; revision: string; text: string },
+function matchesFact(
+  current: ListedMemory | undefined,
+  fact: { revision: string; text: string },
   source: SourceVersion,
 ): boolean {
-  const match = document.rows.find((row) => row.id === fact.id)
+  if (current?.kind !== 'fact') return false
   return (
-    match?.kind === 'fact' &&
-    match.revision === fact.revision &&
-    match.text === fact.text &&
-    sameSource(match.source, source) &&
-    sameProvenance(match.source, source)
+    current.revision === fact.revision &&
+    current.text === fact.text &&
+    sameSource(current.source, source) &&
+    sameProvenance(current.source, source)
   )
 }
 
-function scopedQuery(call: BankSession, limit: number, offset: number) {
-  return { tags: [call.tag], tags_match: 'exact' as const, limit, offset }
+function supportsFact(
+  rows: readonly ListedMemory[],
+  fact: { id: string; revision: string; text: string },
+  source: SourceVersion,
+): boolean {
+  return matchesFact(
+    rows.find((row) => row.id === fact.id),
+    fact,
+    source,
+  )
+}
+
+function unavailableProof(entry: ListMemoryUnitsResponse['items'][number], tag: string): RecallRow {
+  const tags = entry.tags
+  if (
+    entry.state === 'valid' &&
+    (entry.fact_type === 'world' || entry.fact_type === 'experience') &&
+    Array.isArray(tags) &&
+    tags.length === 1 &&
+    literalTag(tags[0]) &&
+    tags[0] !== tag
+  ) {
+    // A response can ignore our filter. Keep only the foreign tag, never its fact or metadata.
+    return { kind: 'unusable', otherTag: tags[0] }
+  }
+  return UNUSABLE_PROOF
 }
 
 function materialize(
@@ -94,10 +125,11 @@ function materialize(
 
 async function collect(
   ids: Iterable<string>,
-  rows: ReadonlyMap<string, ListedMemory>,
+  rows: ReadonlyMap<string, RecallRow>,
   ranks: ReadonlyMap<string, RankedMemory> | undefined,
   limit: number,
   accept: ((record: RemoteRecord) => boolean) | undefined,
+  complete: boolean,
   verify?: RecordVerifier,
 ): Promise<{ items: RemoteRecord[]; unresolved: boolean }> {
   const items: RemoteRecord[] = []
@@ -108,6 +140,7 @@ async function collect(
       unresolved = true
       continue
     }
+    if (row.kind === 'unusable') continue
     const rank = ranks?.get(id)
     if (rank !== undefined && !matchesRank(row, rank)) continue
     let item: RemoteRecord
@@ -116,12 +149,23 @@ async function collect(
     } else {
       const sources = new Map<string, SourceVersion>()
       const proof: NonNullable<RemoteRecord['proof']> = []
-      let missing = false
+      let missing: string[] | undefined
       let unsafe = false
       for (const sourceId of row.proof) {
         const fact = rows.get(sourceId)
-        if (fact === undefined) {
-          missing = true
+        if (
+          fact === undefined ||
+          (fact.kind === 'unusable' &&
+            fact.otherTag !== undefined &&
+            row.tags.includes(fact.otherTag))
+        ) {
+          // A ranked in-scope row cannot become opaque foreign support.
+          if (ranks?.has(sourceId) && (complete || fact !== undefined)) {
+            unsafe = true
+            break
+          }
+          missing ??= []
+          missing.push(sourceId)
           continue
         }
         if (fact.kind !== 'fact' || newer(fact.revision, row.revision)) {
@@ -129,7 +173,10 @@ async function collect(
           break
         }
         const previous = sources.get(fact.source.id)
-        if (previous !== undefined && !sameSource(previous, fact.source)) {
+        if (
+          previous !== undefined &&
+          (!sameSource(previous, fact.source) || !sameProvenance(previous, fact.source))
+        ) {
           unsafe = true
           break
         }
@@ -137,19 +184,18 @@ async function collect(
         proof.push({ id: fact.id, revision: fact.revision })
       }
       if (unsafe) continue
-      if (missing) {
-        unresolved = true
-        continue
+      if (missing !== undefined) {
+        if (!complete) unresolved = true
+        // Only a mixed-tag observation with current in-scope grounding can
+        // depend on facts absent from a complete, strictly scoped listing.
+        if (!complete || row.tags.length === 1 || proof.length === 0) continue
       }
       item = materialize(row, [...sources.values()], proof)
+      if (missing !== undefined) item.unresolvedFactIds = missing
     }
     if (accept !== undefined && !accept(item)) continue
-    if (verify !== undefined) {
-      // oxlint-disable-next-line no-await-in-loop -- Current remote proof must settle before consuming the caller's result limit.
-      const verified = await verify(item, rows)
-      if (verified === undefined) continue
-      item = verified
-    }
+    // oxlint-disable-next-line no-await-in-loop -- Current remote proof must settle before consuming the caller's result limit.
+    if (verify !== undefined && !(await verify(item, rows))) continue
     items.push(item)
     if (items.length === limit) break
   }
@@ -306,9 +352,13 @@ export class HindsightClient implements RemoteMemory {
         if (facts === undefined) return 'unknown'
         if (facts === 0) return 'no_facts'
         // The document count is not filtered by fact tags or source revision.
-        for await (const entries of this.#memoryPages(call, PAGE_SIZE, source.id)) {
-          for (const entry of entries) {
-            const row = listedMemory(entry, scope.key)
+        const filter = tagScope(call.tag, 'exact')
+        for await (const { items } of this.#memoryPages(call, PAGE_SIZE, {
+          filter,
+          documentId: source.id,
+        })) {
+          for (const entry of items) {
+            const row = listedMemory(entry, filter)
             if (row?.kind === 'fact' && sameSource(row.source, source)) return 'ready'
           }
         }
@@ -333,13 +383,15 @@ export class HindsightClient implements RemoteMemory {
     request: RecallWithContext,
   ): Promise<{ records: RemoteRecord[]; context?: RemoteContext[] }> {
     const call = await this.#open(scope)
-    const records = await this.#recall(call, request.query, request.limit, request.accept)
-    if (!call.isolated || !call.exists) return { records }
+    if (!call.exists) return { records: [] }
     const signal =
       scope.enhancementSignal === undefined
         ? call.signal
         : AbortSignal.any([call.signal, scope.enhancementSignal])
-    if (signal.aborted) return { records }
+    // Observations can cite facts that did not make the ordinary result limit.
+    const evidence = signal.aborted ? undefined : new Map<string, ListedFact>()
+    const records = await this.#recall(call, request.query, request.limit, request.accept, evidence)
+    if (evidence === undefined || signal.aborted) return { records }
     const enhancement = {
       ...call,
       read: { ...call.read, signal },
@@ -347,33 +399,68 @@ export class HindsightClient implements RemoteMemory {
     }
     const domain = this.#domain
     const space = call.space
+    const disproved = new Set<string>()
+    let context: RemoteContext[] | undefined
     try {
       await scope.verify(signal)
       signal.throwIfAborted()
       scope.check()
-      const context = await synthesizeContext(enhancement, request, {
+      const synthesized = await synthesizeContext(enhancement, request, {
         verify: () => scope.verify(signal),
+        observeFacts: (current) => {
+          for (const fact of evidence.values()) {
+            if (!matchesFact(current.get(fact.id), fact, fact.source)) disproved.add(fact.id)
+          }
+        },
         hasSource: async (source, facts) => {
           if (domain === undefined)
             return (await this.#findDocument(enhancement, source)) !== undefined
           if (space === undefined) return false
-          const document = await this.#verifiedDocument(enhancement, domain, space, source)
+          const document = await this.#verifyDocument(
+            enhancement,
+            domain,
+            space,
+            source,
+            (rows) => {
+              for (const fact of evidence.values()) {
+                if (
+                  sameSource(fact.source, source) &&
+                  sameProvenance(fact.source, source) &&
+                  !supportsFact(rows, fact, source)
+                )
+                  disproved.add(fact.id)
+              }
+            },
+          )
           return (
-            document !== undefined && facts.every((fact) => supportsFact(document, fact, source))
+            document !== undefined &&
+            facts.every((fact) => supportsFact(document.rows, fact, source))
           )
         },
       })
       signal.throwIfAborted()
-      if (context.length > 0) return { records, context }
+      context = synthesized
     } catch (error) {
       scope.signal.throwIfAborted()
       scope.check()
       const timedOut =
         signal.aborted &&
         (error === signal.reason || (error instanceof MemoryError && error.code === 'cancelled'))
-      if (!(error instanceof ProviderError) && !timedOut) throw error
+      if (
+        error instanceof HindsightAuthorizationError ||
+        (!(error instanceof ProviderError) && !timedOut)
+      ) {
+        throw error
+      }
     }
-    return { records }
+    const current =
+      disproved.size === 0
+        ? records
+        : records.filter(
+            (record) =>
+              !disproved.has(record.id) && !record.proof?.some(({ id }) => disproved.has(id)),
+          )
+    return context?.length ? { records: current, context } : { records: current }
   }
 
   async #recall(
@@ -381,12 +468,11 @@ export class HindsightClient implements RemoteMemory {
     query: string | undefined,
     limit: number,
     accept: ((record: RemoteRecord) => boolean) | undefined,
+    evidence?: Map<string, ListedFact>,
   ): Promise<RemoteRecord[]> {
     if (!call.exists) return []
-    const domain = this.#domain
-    const space = call.space
-    if (domain !== undefined && space === undefined)
-      throw new ProviderError('rejected', 'Hindsight shared domain requires a logical space')
+    const { domain, space } = call
+    const filter = tagScope(call.tag, call.isolated ? 'exact' : 'any_strict')
     let ranks: Map<string, RankedMemory> | undefined
     if (query !== undefined) {
       const { data } = await sdk.recallMemories({
@@ -395,14 +481,13 @@ export class HindsightClient implements RemoteMemory {
         body: {
           query,
           types: call.observations ? undefined : ['world', 'experience'],
-          tags: [call.tag],
-          tags_match: 'exact',
+          ...filter,
           prefer_observations: false,
           // 1.3.0 hydrates source_facts by bank/id. Prove them via the tagged list instead.
           include: { entities: null, chunks: null, source_facts: null },
         },
       })
-      ranks = rankedMemories(data, call.tag, call.observations, domain, space)
+      ranks = rankedMemories(data, filter, call)
       if (ranks.size === 0) return []
     }
     let needsObservationProof = call.observations && ranks === undefined
@@ -413,10 +498,12 @@ export class HindsightClient implements RemoteMemory {
         break
       }
     }
-    const rows = new Map<string, ListedMemory>()
+    const rows = new Map<string, RecallRow>()
     const recent: string[] = []
     let items: RemoteRecord[] = []
     let needsProofs = false
+    let consistent = true
+    let expectedTotal: number | undefined
     const verified = new Map<string, Promise<VerifiedDocument | undefined>>()
     const verify: RecordVerifier | undefined =
       domain === undefined || space === undefined
@@ -426,19 +513,53 @@ export class HindsightClient implements RemoteMemory {
       ranks === undefined
         ? (offset: number) => (offset > 0 && needsProofs ? Math.max(limit, PAGE_SIZE) : limit)
         : PAGE_SIZE
-    for await (const entries of this.#memoryPages(call, pageLimit)) {
+    for await (const { items: entries, offset, total } of this.#memoryPages(call, pageLimit, {
+      filter,
+    })) {
+      expectedTotal ??= total
+      consistent &&= total === expectedTotal
       for (const entry of entries) {
-        const row = listedMemory(entry, call.tag, call.observations, domain, space)
-        if (row === undefined || rows.has(row.id)) continue
-        if (ranks === undefined) recent.push(row.id)
-        else if (!ranks.has(row.id) && (row.kind === 'observation' || !needsObservationProof))
+        const row = listedMemory(entry, filter, call)
+        if (row === undefined) {
+          if (needsObservationProof && pathSegment(entry.id) && !rows.has(entry.id)) {
+            rows.set(entry.id, unavailableProof(entry, call.tag))
+          }
           continue
+        }
+        if (rows.has(row.id)) continue
+        if (ranks === undefined) recent.push(row.id)
+        else if (!ranks.has(row.id)) {
+          if (!needsObservationProof) continue
+          if (row.kind === 'observation') {
+            rows.set(row.id, UNUSABLE_PROOF)
+            continue
+          }
+        }
         rows.set(row.id, row)
       }
-      const selected = await collect(ranks?.keys() ?? recent, rows, ranks, limit, accept, verify)
+      const complete = consistent && offset + entries.length === total
+      const selected = await collect(
+        ranks?.keys() ?? recent,
+        rows,
+        ranks,
+        limit,
+        accept,
+        complete,
+        verify,
+      )
       items = selected.items
       needsProofs = selected.unresolved
       if (!selected.unresolved && (ranks !== undefined || items.length === limit)) break
+    }
+    if (evidence !== undefined) {
+      const remember = (id: string) => {
+        const row = rows.get(id)
+        if (row?.kind === 'fact') evidence.set(id, row)
+      }
+      for (const record of items) {
+        if (record.kind === 'fact') remember(record.id)
+        else for (const proof of record.proof ?? []) remember(proof.id)
+      }
     }
     return items
   }
@@ -448,42 +569,22 @@ export class HindsightClient implements RemoteMemory {
     domain: SourceDomain,
     space: string,
     record: RemoteRecord,
-    rows: ReadonlyMap<string, ListedMemory>,
+    rows: ReadonlyMap<string, RecallRow>,
     cache: Map<string, Promise<VerifiedDocument | undefined>>,
-  ): Promise<RemoteRecord | undefined> {
+  ): Promise<boolean> {
     if (record.kind === 'fact') {
       const source = record.sources[0]
-      if (source === undefined) return undefined
       const document = await this.#verifiedDocument(call, domain, space, source, cache)
-      if (document === undefined) return undefined
-      return supportsFact(document, record, source) ? record : undefined
+      return document !== undefined && supportsFact(document.rows, record, source)
     }
-    if (record.kind !== 'observation' || record.proof === undefined || record.proof.length === 0)
-      return undefined
-    const expected = new Map<string, SourceVersion>()
-    for (const proof of record.proof) {
+    for (const proof of record.proof ?? []) {
       const fact = rows.get(proof.id)
-      if (fact?.kind !== 'fact' || fact.revision !== proof.revision) return undefined
-      // oxlint-disable-next-line no-await-in-loop -- Each supporting fact's current document must verify before admission.
+      if (fact?.kind !== 'fact' || fact.revision !== proof.revision) return false
+      // oxlint-disable-next-line no-await-in-loop -- Each in-scope fact must still match its document before admission.
       const document = await this.#verifiedDocument(call, domain, space, fact.source, cache)
-      if (document === undefined) return undefined
-      if (!supportsFact(document, fact, fact.source)) return undefined
-      const previous = expected.get(fact.source.id)
-      if (
-        previous !== undefined &&
-        (!sameSource(previous, fact.source) || !sameProvenance(previous, fact.source))
-      )
-        return undefined
-      expected.set(fact.source.id, fact.source)
+      if (document === undefined || !supportsFact(document.rows, fact, fact.source)) return false
     }
-    if (record.sources.length !== expected.size) return undefined
-    for (const source of record.sources) {
-      const expectedSource = expected.get(source.id)
-      if (expectedSource === undefined) return undefined
-      if (!sameSource(expectedSource, source) || !sameProvenance(expectedSource, source))
-        return undefined
-    }
-    return record
+    return true
   }
 
   async edit(scope: RemoteScope, item: RemoteReference, text: string): Promise<void> {
@@ -502,8 +603,11 @@ export class HindsightClient implements RemoteMemory {
     if (shared === undefined) {
       if ((await this.#findDocument(call, source)) === undefined) return false
       // Invalidation moves the live revision to the archive and stamps invalidated_at.
-      for await (const entries of this.#memoryPages(call, PAGE_SIZE, source.id, 'invalidated')) {
-        for (const row of entries) {
+      for await (const { items } of this.#memoryPages(call, PAGE_SIZE, {
+        documentId: source.id,
+        state: 'invalidated',
+      })) {
+        for (const row of items) {
           if (row?.id !== item.id) continue
           const archivedSource = sourceOf(row)
           return (
@@ -522,8 +626,11 @@ export class HindsightClient implements RemoteMemory {
     }
     const document = await this.#verifiedDocument(call, shared.domain, shared.space, source)
     if (document === undefined) return false
-    for await (const entries of this.#memoryPages(call, PAGE_SIZE, source.id, 'invalidated')) {
-      for (const row of entries) {
+    for await (const { items } of this.#memoryPages(call, PAGE_SIZE, {
+      documentId: source.id,
+      state: 'invalidated',
+    })) {
+      for (const row of items) {
         if (row?.id !== item.id) continue
         const archivedSource = sourceOf(row, shared.domain, shared.space)
         return (
@@ -599,10 +706,14 @@ export class HindsightClient implements RemoteMemory {
     let provenance: SourceProvenance | undefined
     if (shared === undefined) {
       await this.#requireDocument(call, source)
-      for await (const entries of this.#memoryPages(call, PAGE_SIZE, source.id)) {
-        const match = entries.find((entry) => entry?.id === item.id)
+      const filter = tagScope(call.tag, 'exact')
+      for await (const { items } of this.#memoryPages(call, PAGE_SIZE, {
+        filter,
+        documentId: source.id,
+      })) {
+        const match = items.find((entry) => entry?.id === item.id)
         if (match === undefined) continue
-        current = listedMemory(match, scope.key)
+        current = listedMemory(match, filter)
         break
       }
     } else {
@@ -688,6 +799,7 @@ export class HindsightClient implements RemoteMemory {
     q: string | undefined,
   ): Promise<{ items: ListDocumentsResponse['items']; estimated: boolean } | undefined> {
     const items: ListDocumentsResponse['items'] = []
+    const filter = tagScope(call.tag, 'exact')
     let offset = 0
     let total: number | undefined
     let estimated = false
@@ -697,7 +809,9 @@ export class HindsightClient implements RemoteMemory {
         ...call.read,
         path: call.path,
         query: {
-          ...scopedQuery(call, PAGE_SIZE, offset),
+          ...filter,
+          limit: PAGE_SIZE,
+          offset,
           ...(q === undefined ? {} : { q }),
         },
       })
@@ -708,36 +822,6 @@ export class HindsightClient implements RemoteMemory {
       items.push(...parsed.items)
       offset += parsed.items.length
       if (offset >= total) return offset === total ? { items, estimated } : undefined
-      if (parsed.items.length === 0) return undefined
-    }
-  }
-
-  async #completeMemories(
-    call: BankSession,
-    documentId: string,
-    state: 'valid' | 'invalidated',
-  ): Promise<ListMemoryUnitsResponse['items'] | undefined> {
-    const items: ListMemoryUnitsResponse['items'] = []
-    let offset = 0
-    let total: number | undefined
-    for (;;) {
-      // oxlint-disable-next-line no-await-in-loop -- The exact listing must be complete before admission.
-      const { data } = await sdk.listMemories({
-        ...call.read,
-        path: call.path,
-        query: {
-          ...scopedQuery(call, PAGE_SIZE, offset),
-          state,
-          time_field: 'created_at',
-          document_id: documentId,
-        },
-      })
-      const parsed = page(data, PAGE_SIZE, offset)
-      if (total === undefined) total = parsed.total
-      else if (parsed.total !== total) return undefined
-      items.push(...parsed.items)
-      offset += parsed.items.length
-      if (offset >= total) return offset === total ? items : undefined
       if (parsed.items.length === 0) return undefined
     }
   }
@@ -770,6 +854,7 @@ export class HindsightClient implements RemoteMemory {
     domain: SourceDomain,
     space: string,
     source: SourceVersion,
+    observe?: (rows: readonly ListedMemory[]) => void,
   ): Promise<VerifiedDocument | undefined> {
     if (
       !pathSegment(source.id) ||
@@ -785,17 +870,22 @@ export class HindsightClient implements RemoteMemory {
     const documents = await this.#documentsFor(call, source.id)
     if (documents === undefined) return undefined
     let found: { count: number; provenance: SourceProvenance } | undefined
+    // An unverified row for this ID makes absence of the expected version inconclusive.
+    let absent = true
     for (const row of documents) {
-      if (
-        row?.id !== source.id ||
-        row.bank_id !== call.path.bank_id ||
-        !exactTag(row.tags, call.tag)
-      )
+      if (row?.id !== source.id) continue
+      if (row.bank_id !== call.path.bank_id || !exactTag(row.tags, call.tag)) {
+        absent = false
         continue
+      }
       if (!count(row.memory_unit_count))
         throw new ProviderError('contract', 'Hindsight returned an invalid document count')
       const verified = verifySourceMetadata(domain, space, source.id, row.document_metadata)
-      if (verified === undefined || verified.revision !== source.revision) continue
+      if (verified === undefined) {
+        absent = false
+        continue
+      }
+      if (verified.revision !== source.revision) continue
       if (
         (source.origin !== undefined && verified.origin !== source.origin) ||
         (source.writer !== undefined && verified.writer !== source.writer) ||
@@ -808,7 +898,10 @@ export class HindsightClient implements RemoteMemory {
         provenance: { origin: verified.origin, writer: verified.writer, proof: verified.proof },
       }
     }
-    if (found === undefined) return undefined
+    if (found === undefined) {
+      if (absent) observe?.([])
+      return undefined
+    }
     const rows = await this.#documentFacts(
       call,
       domain,
@@ -817,8 +910,11 @@ export class HindsightClient implements RemoteMemory {
       source.revision,
       found.provenance,
     )
-    if (rows === undefined || rows.length !== found.count) return undefined
-    return { rows, provenance: found.provenance }
+    if (rows === undefined) return undefined
+    // A complete valid-fact listing can disprove a revision even if the earlier
+    // document count predates a concurrent invalidation.
+    observe?.(rows)
+    return rows.length === found.count ? { rows, provenance: found.provenance } : undefined
   }
 
   async #documentFacts(
@@ -829,33 +925,47 @@ export class HindsightClient implements RemoteMemory {
     revision: string,
     provenance: SourceProvenance,
   ): Promise<ListedMemory[] | undefined> {
-    const entries = await this.#completeMemories(call, id, 'valid')
-    if (entries === undefined) return undefined
     const rows: ListedMemory[] = []
     const seen = new Set<string>()
-    for (const entry of entries) {
-      const row = listedMemory(entry, call.tag, false, domain, space)
-      if (row?.kind !== 'fact') return undefined
-      if (!sameSource(row.source, { id, revision })) return undefined
-      if (
-        row.source.origin !== provenance.origin ||
-        row.source.writer !== provenance.writer ||
-        row.source.proof !== provenance.proof
-      )
-        return undefined
-      if (seen.has(row.id)) return undefined
-      seen.add(row.id)
-      rows.push(row)
+    const source = { id, revision, ...provenance }
+    const filter = tagScope(call.tag, 'exact')
+    const evidence = { domain, space }
+    let expectedTotal: number | undefined
+    for await (const { items, total } of this.#memoryPages(call, PAGE_SIZE, {
+      filter,
+      documentId: id,
+    })) {
+      expectedTotal ??= total
+      if (total !== expectedTotal) return undefined
+      for (const entry of items) {
+        const row = listedMemory(entry, filter, evidence)
+        if (
+          row?.kind !== 'fact' ||
+          !sameSource(row.source, source) ||
+          !sameProvenance(row.source, source) ||
+          seen.has(row.id)
+        )
+          return undefined
+        seen.add(row.id)
+        rows.push(row)
+      }
     }
-    return rows
+    return rows.length === expectedTotal ? rows : undefined
   }
 
   async *#memoryPages(
     call: BankSession,
     limit: number | ((offset: number) => number),
-    documentId?: string,
-    state: 'valid' | 'invalidated' = 'valid',
-  ): AsyncGenerator<ListMemoryUnitsResponse['items']> {
+    {
+      filter = tagScope(call.tag, 'exact'),
+      documentId,
+      state = 'valid',
+    }: {
+      filter?: TagScope
+      documentId?: string
+      state?: 'valid' | 'invalidated'
+    } = {},
+  ): AsyncGenerator<ListMemoryUnitsResponse> {
     for (let offset = 0; ;) {
       const size = typeof limit === 'function' ? limit(offset) : limit
       // oxlint-disable-next-line no-await-in-loop -- The returned page length determines the next offset and budget.
@@ -863,16 +973,18 @@ export class HindsightClient implements RemoteMemory {
         ...call.read,
         path: call.path,
         query: {
-          ...scopedQuery(call, size, offset),
+          ...filter,
+          limit: size,
+          offset,
           state,
           time_field: 'created_at',
           document_id: documentId,
         },
       })
-      const { items, total } = page(data, size, offset)
-      yield items
-      offset += items.length
-      if (items.length === 0 || offset >= total) return
+      const parsed = page(data, size, offset)
+      yield parsed
+      offset += parsed.items.length
+      if (parsed.items.length === 0 || offset >= parsed.total) return
     }
   }
 
@@ -902,13 +1014,14 @@ export class HindsightClient implements RemoteMemory {
       return undefined
     }
     // The by-id document route returns its original text and cannot be tag-filtered.
+    const filter = tagScope(call.tag, 'exact')
     let estimated = false
     for (let offset = 0; ;) {
       // oxlint-disable-next-line no-await-in-loop -- Stop on a match; advance by the number of documents returned.
       const { data } = await sdk.listDocuments({
         ...call.read,
         path: call.path,
-        query: { ...scopedQuery(call, PAGE_SIZE, offset), q: source.id },
+        query: { ...filter, limit: PAGE_SIZE, offset, q: source.id },
       })
       const { items, total } = page(data, PAGE_SIZE, offset)
       const found = match(items)
@@ -924,7 +1037,7 @@ export class HindsightClient implements RemoteMemory {
       const { data } = await sdk.listDocuments({
         ...call.read,
         path: call.path,
-        query: scopedQuery(call, PAGE_SIZE, offset),
+        query: { ...filter, limit: PAGE_SIZE, offset },
       })
       const { items, total } = page(data, PAGE_SIZE, offset)
       const found = match(items)

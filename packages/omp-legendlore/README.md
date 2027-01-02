@@ -55,9 +55,8 @@ not put real credentials in the example.
 | `clientId`, `nodeId`, `writer`                       | Stable logical client, machine, and source writer. `nodeId` is a logical machine, never a filesystem path or hostname.                                                                                                                                               |
 | `stateDirectory`                                     | Absolute per-client private directory for the ledger, workspace physical identity pins (`workspace-pins.sqlite`), and optional PGlite queue. Use a distinct directory for every OMP client/profile.                                                                  |
 | `delivery`                                           | `direct` (default) or opt-in `durable`. Durable uses `openSending({ deployment: "memory", backend: { kind: "pglite" } })` under `<stateDirectory>/sending`, opened only when a write needs it.                                                                       |
-| `hindsight.url`, `bank`, `bankMode`                  | Loopback or hosted Hindsight 1.3.0 endpoint and shared/per-space Bank selection.                                                                                                                                                                                     |
+| `hindsight.url`, `bank`, `bankMode`                  | Loopback or hosted Hindsight 1.3.0 endpoint and Bank layout: `shared` (default) or `per-space`; `null`/other values fail. Tags stay required; shared allows same-Bank synthesis.                                                                                     |
 | `hindsight.namespace`, `sourceKey`, `provisionBanks` | Trusted shared source domain. Only the configured owner may set `provisionBanks: true`.                                                                                                                                                                              |
-| `hindsight.singleTagGuard`, `rawlessBankGuard`       | Operator attestations passed through to LegendLore.                                                                                                                                                                                                                  |
 | `hindsight.migrationCatalog`                         | Optional absolute path to a signed catalog published by the migration flow. Forwarded to LegendLore so only catalogued historical facts become visible; omit unless migrating. Signature, namespace, source key, Bank and Bank mode are checked by LegendLore.       |
 | `spaces.projects`                                    | Entries `{ path, project, confirmation? }`: absolute workspace path and logical project id. The logical space is `project:<project>`; nothing is inferred from a basename, directory name, or Git remote. Two confirmed checkouts may map to the same project space. |
 | `spaces.global`, `spaces.node`, `spaces.extra`       | Explicit grants for `global`, the current `node:<nodeId>`, and explicitly listed other logical spaces. Absent grants fail closed.                                                                                                                                    |
@@ -67,6 +66,12 @@ Credentials and rotation do not change the data-domain identity. Changing the
 namespace, source key, writer, node, Bank, mapping, catalog, confirmation, or
 state directory requires a fresh session; in-flight work re-reads the trusted
 file before dispatch and stops if its mapping or authorization changed.
+
+The retired `hindsight.singleTagGuard` and `hindsight.rawlessBankGuard` fields
+are rejected rather than ignored. Delete them from existing configuration files;
+LegendLore no longer takes operator guard attestations. Shared Tag mode does not
+require a single-tag database constraint, and for strict per-space isolation
+select `bankMode: "per-space"`.
 
 ## Memory tools
 
@@ -129,6 +134,12 @@ Multiple OMP processes must not share one PGlite directory. Each config should
 name its own `stateDirectory`; a second process opening the same durable queue
 fails closed with a pending/unconfirmed receipt instead of opening the database
 twice or sending through a fallback.
+
+`bankMode: shared` is the default when the field is omitted. Its tags classify
+logical spaces within one trusted Bank and do not promise secrecy between
+projects in that Bank; the service may return tagged derived knowledge that
+combines authorized spaces. `bankMode: per-space` uses a separate Bank per
+logical space and never borrows results from another Bank.
 
 ## Verification entry
 

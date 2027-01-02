@@ -42,7 +42,14 @@ function networkFault(error: unknown): 'unsent' | 'lost' | undefined {
   }
 }
 
+export class HindsightAuthorizationError extends ProviderError {
+  constructor(status: 401 | 403) {
+    super('rejected', `Hindsight request failed (HTTP ${status})`)
+  }
+}
+
 function httpFailure(status: number, write: boolean): ProviderError {
+  if (status === 401 || status === 403) return new HindsightAuthorizationError(status)
   // Redirects are never followed; on a write the mutation may already have committed.
   const redirect = status >= 300 && status < 400
   if (write && (status === 408 || status >= 500 || redirect)) {
@@ -66,6 +73,22 @@ function unavailable(): ProviderError {
   )
 }
 
+export function literalTag(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '' && !value.includes('*')
+}
+
+export type TagScope<Match extends 'exact' | 'any_strict' = 'exact' | 'any_strict'> = {
+  tags: [string]
+  tags_match: Match
+}
+
+export function tagScope<Match extends TagScope['tags_match']>(
+  tag: string,
+  match: Match,
+): TagScope<Match> {
+  return { tags: [tag], tags_match: match }
+}
+
 type SdkCall = { client: Client; throwOnError: true; fetch: typeof fetch }
 type CheckedCall = SdkCall & { signal?: AbortSignal; responseValidator: () => Promise<void> }
 interface ProvisionFence {
@@ -80,7 +103,6 @@ export type HindsightSession = {
   signal: AbortSignal
   tag: string
   observations: boolean
-  rawlessBankGuard: boolean
   /** Trusted cross-client domain; absent in standalone mode. */
   domain?: SourceDomain
   /** Opaque logical space token for authenticated proofs. */
@@ -122,12 +144,11 @@ export function configureHindsight(
     }
   }
   const baseUrl = url.origin + url.pathname.replace(/\/+$/u, '')
-  const guarded = options.singleTagGuard === true
 
   // A scope owns its SDK hooks and one deadline across version, proof pages and mutation.
   return async (scope: RemoteScope) => {
     scope.signal.throwIfAborted()
-    if (!scope.key.trim() || scope.key.includes('*')) {
+    if (!literalTag(scope.key)) {
       throw new ProviderError('rejected', 'Hindsight requires a nonempty, literal scope tag')
     }
     if (domain !== undefined && (typeof scope.space !== 'string' || scope.space.length === 0)) {
@@ -223,12 +244,6 @@ export function configureHindsight(
     if (typeof observations !== 'boolean') {
       throw new ProviderError('contract', 'Hindsight did not advertise its observation setting')
     }
-    if (observations && !guarded) {
-      throw new ProviderError(
-        'rejected',
-        'Hindsight observations require the deployment single-tag guard or must be disabled',
-      )
-    }
     return {
       read,
       write,
@@ -237,7 +252,6 @@ export function configureHindsight(
       signal,
       tag: scope.key,
       observations,
-      rawlessBankGuard: options.rawlessBankGuard === true,
       ...(domain === undefined ? {} : { domain }),
       ...(scope.space === undefined ? {} : { space: scope.space }),
       origin: scope.origin ?? '',

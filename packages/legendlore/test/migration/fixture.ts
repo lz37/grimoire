@@ -122,8 +122,12 @@ export async function migrationFixture() {
         })
       }
       const tag = url.searchParams.get('tags')
+      // Only ordinary recall in the destination Bank can use shared matching.
+      const current =
+        bank === TARGET_BANK && route === 'memories' && !url.searchParams.has('document_id')
       if (
-        url.searchParams.get('tags_match') !== 'exact' ||
+        url.searchParams.get('tags_match') !== (current ? 'any_strict' : 'exact') ||
+        !tag ||
         url.searchParams.getAll('tags').length !== 1
       )
         return reply(response, { diagnostic: 'unscoped history request' }, 400)

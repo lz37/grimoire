@@ -135,10 +135,6 @@ function emptyBank(name: string): FixtureBank {
   return { name, facts: new Map(), operations: new Set() }
 }
 
-function exactTag(fact: FixtureFact, tags: string[]): boolean {
-  return fact.tags.length === 1 && tags.length === 1 && fact.tags[0] === tags[0]
-}
-
 export async function hindsightFixture(bankName = 'test-bank'): Promise<HindsightFixture> {
   const banks = new Map<string, FixtureBank>()
   banks.set(bankName, emptyBank(bankName))
@@ -298,7 +294,36 @@ export async function hindsightFixture(bankName = 'test-bank'): Promise<Hindsigh
         ...request.query.getAll('tags'),
         ...(Array.isArray(bodyTags) ? bodyTags : []).filter((tag) => typeof tag === 'string'),
       ]
-      const scoped = [...bank.facts.values()].filter((fact) => exactTag(fact, tags))
+      const taggedRoute =
+        (request.method === 'POST' && route === '/memories/recall') ||
+        (request.method === 'GET' && (route === '/memories/list' || route === '/documents'))
+      let scoped: FixtureFact[] = []
+      if (taggedRoute) {
+        const [tag] = tags
+        const match = field(body, 'tags_match') ?? request.query.get('tags_match')
+        if (
+          tags.length !== 1 ||
+          tag === undefined ||
+          tag.trim() === '' ||
+          tag.includes('*') ||
+          (match !== 'exact' && match !== 'any_strict')
+        ) {
+          reply(res, { error: 'explicit tag scope is required' }, 400)
+          return
+        }
+        if (
+          match !== 'exact' &&
+          (route === '/documents' || request.query.get('document_id') !== null)
+        ) {
+          reply(res, { error: 'document proof requires exact tag scope' }, 400)
+          return
+        }
+        scoped = [...bank.facts.values()].filter((fact) =>
+          match === 'exact'
+            ? fact.tags.length === 1 && fact.tags[0] === tag
+            : fact.tags.includes(tag),
+        )
+      }
       if (request.method === 'POST' && route === '/memories/recall') {
         reply(res, {
           results: scoped.filter((fact) => fact.state === 'valid').map((fact) => factPayload(fact)),
@@ -440,8 +465,6 @@ export async function hindsightFixture(bankName = 'test-bank'): Promise<Hindsigh
           bank: config.hindsight.bank,
           bankMode: config.hindsight.bankMode,
           apiKey: config.hindsight.apiKey,
-          singleTagGuard: config.hindsight.singleTagGuard,
-          rawlessBankGuard: config.hindsight.rawlessBankGuard,
           timeoutMs: config.hindsight.timeoutMs,
           namespace: config.hindsight.namespace,
           writer: config.writer,

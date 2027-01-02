@@ -29,9 +29,6 @@ pnpm benchmark [code|cli|computer|repair|drift|impact|memory] [options]
       --hindsight=http://127.0.0.1:<port> --bank=<bank>
       (optional BENCH_MEMORY_HINDSIGHT_API_KEY, BENCH_MEMORY_READY_TIMEOUT_MS);
       health/version readiness and seeded retrieval are polled before any measured task.
-    --single-tag-guard opts into the dedicated guarded lab only: it sets
-    memory.options.singleTagGuard=true for the real arm and is never assumed
-    for arbitrary banks. Omit it for an unguarded bank; no guard is claimed.
     Each measured case x arm is one independent dsh task (scripted seed/probe/readback
     sessions are excluded). --task-limit=N is a per-invocation hard guard on planned measured
     dsh tasks (default 10 for live). The shared real acceptance ledger is external to
@@ -65,7 +62,7 @@ EOF
 }
 usage() {
   echo 'usage: pnpm benchmark [code|cli|computer|repair|drift|impact|memory] [--entry=baseline|paired|memory] [--calls=serial|multi|both] [--seed=N] ...' >&2
-  echo '       memory: [--cases=a,b] [--arms=off,text,...] [--task-limit=N] [--hindsight=URL --bank=NAME] [--single-tag-guard]' >&2
+  echo '       memory: [--cases=a,b] [--arms=off,text,...] [--task-limit=N] [--hindsight=URL --bank=NAME]' >&2
   echo '       pnpm benchmark:live [code|cli|computer|repair|drift|impact|memory] ...' >&2
 }
 live=0
@@ -78,7 +75,6 @@ arms_arg=
 task_limit_arg=
 hindsight_arg=
 bank_arg=
-single_tag_guard=0
 tasks_selected=()
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
@@ -118,7 +114,6 @@ for ((i = 0; i < ${#args[@]}; i++)); do
     --bank)
       (( i + 1 < ${#args[@]} )) || { echo '--bank requires a value' >&2; exit 2; }
       i=$((i + 1)); bank_arg=${args[$i]} ;;
-    --single-tag-guard) single_tag_guard=1 ;;
     code|cli|computer|repair|drift|impact|memory) tasks_selected+=("$arg") ;;
     *) echo "invalid argument: $arg" >&2; usage; exit 2 ;;
   esac
@@ -130,8 +125,8 @@ if [[ $entry != baseline && $entry != paired && $entry != memory ]]; then
   echo '--entry must be baseline, paired or memory' >&2
   exit 2
 fi
-if [[ -n $cases_arg || -n $arms_arg || -n $task_limit_arg || -n $hindsight_arg || -n $bank_arg || $single_tag_guard -eq 1 ]]; then
-  [[ $entry == memory ]] || { echo '--cases/--arms/--task-limit/--hindsight/--bank/--single-tag-guard require the memory entry' >&2; exit 2; }
+if [[ -n $cases_arg || -n $arms_arg || -n $task_limit_arg || -n $hindsight_arg || -n $bank_arg ]]; then
+  [[ $entry == memory ]] || { echo '--cases/--arms/--task-limit/--hindsight/--bank require the memory entry' >&2; exit 2; }
 fi
 if [[ $entry == memory ]]; then
   if (( ${#tasks_selected[@]} > 0 )); then

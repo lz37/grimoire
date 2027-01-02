@@ -5,6 +5,8 @@ import { MemoryError } from '#legendlore/index'
 import { BANKS, REFRESHED, REVISION, context, directory, fixture } from './bank-fixture.js'
 import { list, reply } from './http-fixture.js'
 
+import type { TestFact } from './bank-fixture.js'
+
 const query = 'How should the synthetic orchard be watered?'
 const factText = 'The synthetic orchard is watered only on Wednesdays.'
 const synthetic = 'Use Wednesday for the orchard, subject to verification.'
@@ -12,9 +14,9 @@ const reflect = { action: 'recall', automatic: true, enhance: 'reflect', query, 
 const models = { action: 'recall', automatic: true, enhance: 'mental_models', limit: 3 } as const
 
 async function grounded(bankMode: 'per-space' | 'shared' = 'per-space') {
-  const remote = await fixture()
+  const remote = await fixture({ observations: bankMode === 'shared' })
   const path = directory()
-  const store = remote.open(path, { bankMode, rawlessBankGuard: true })
+  const store = remote.open(path, { bankMode })
   const root = context()
   await store.execute(root, { action: 'retain', text: factText })
   const sent = remote.retained[0]
@@ -28,112 +30,12 @@ async function grounded(bankMode: 'per-space' | 'shared' = 'per-space') {
   return { remote, path, store, root, reader, fact, evidence, base }
 }
 
-it('preserves ordinary recall and gives only automatic Reflect a separate read-only context', async () => {
-  const { remote, store, reader, fact, evidence, base } = await grounded()
-  remote.controls.before = ({ url }, res) => {
-    if (url.pathname !== `${base}/reflect`) return false
-    reply(res, {
-      text: synthetic,
-      based_on: {
-        memories: [{ ...fact, type: fact.fact_type }],
-        mental_models: [],
-        directives: [],
-      },
-      trace: { tool_calls: [{ tool: 'recall', output: { memories: [fact], chunks: {} } }] },
-    })
-    return true
-  }
-  const manual = await store.execute(reader, { ...reflect, automatic: false })
-  expect(manual.context).toBeUndefined()
-  expect(remote.requests.some(({ url }) => url.pathname === `${base}/reflect`)).toBe(false)
-
-  const result = await store.execute(reader, reflect)
-  expect(result.items?.map(({ text }) => text)).toEqual([factText])
-  expect(result.context).toEqual([{ kind: 'reflect', text: synthetic, evidence: [evidence] }])
-  const item = result.context?.[0]
-  assert(item)
-  expect(store.currentContext(reader.space, item)).toBe(true)
-  expect(store.currentContext('other-space', item)).toBe(false)
-  expect(store.currentContext(reader.space, { ...item })).toBe(false)
-  const calls = remote.requests.filter(({ url }) => url.pathname === `${base}/reflect`)
-  expect(calls).toHaveLength(1)
-  expect(calls[0]).toMatchObject({
-    method: 'POST',
-    body: {
-      query,
-      tags: fact.tags,
-      tags_match: 'exact',
-      fact_types: ['world', 'experience'],
-      exclude_mental_models: true,
-      apply_all_directives: false,
-      include: { facts: {}, tool_calls: { output: true } },
-    },
-  })
-  expect(remote.retained).toHaveLength(1)
-})
-
-it.each(['unattributed tool input', 'stale revision', 'enhancement unavailable'] as const)(
-  'keeps the qualified normal result on %s',
-  async (fault) => {
-    const { remote, store, reader, fact, base } = await grounded()
+it.each(['shared', 'per-space'] as const)(
+  'gives only automatic Reflect a separate scoped context in %s',
+  async (bankMode) => {
+    const { remote, store, reader, fact, evidence, base } = await grounded(bankMode)
     remote.controls.before = ({ url }, res) => {
       if (url.pathname !== `${base}/reflect`) return false
-      if (fault === 'enhancement unavailable') {
-        reply(res, { detail: 'do not leak optional failure diagnostics' }, 503)
-        return true
-      }
-      const memories = [{ ...fact }]
-      if (fault === 'unattributed tool input') {
-        // The selected citation is fine, but the LLM saw this unproven memory as well.
-        memories.push({
-          ...fact,
-          id: 'foreign-fact',
-          tags: ['wrong-space'],
-          text: 'cross-scope lure',
-        })
-      }
-      if (fault === 'stale revision') fact.updated_at = REFRESHED
-      reply(res, {
-        text: synthetic,
-        based_on: {
-          memories: [{ ...fact, type: fact.fact_type }],
-          mental_models: [],
-          directives: [],
-        },
-        trace: { tool_calls: [{ tool: 'recall', output: { memories } }] },
-      })
-      return true
-    }
-    const result = await store.execute(reader, reflect)
-    expect(result.source).toBe('hindsight')
-    expect(result.items?.map(({ text }) => text)).toEqual([factText])
-    expect(result.context).toBeUndefined()
-    expect(remote.requests.filter(({ url }) => url.pathname === `${base}/reflect`)).toHaveLength(1)
-  },
-)
-
-it('drops a synthesis when a shared fact changes during final document verification', async () => {
-  const remote = await fixture()
-  const options = {
-    namespace: 'shared-enhancement',
-    sourceKey: 'fixture-proof-key',
-    bankMode: 'per-space',
-    rawlessBankGuard: true,
-  } as const
-  const writer = remote.open(directory(), { ...options, writer: 'writer', provisionBanks: true })
-  await writer.execute(context(), { action: 'retain', text: factText })
-  const sent = remote.retained[0]
-  assert(sent)
-  const bank = remote.banks.get(sent.bankId)
-  const fact = bank?.facts.values().next().value
-  assert(fact)
-  const reader = remote.open(directory(), { ...options, writer: 'other' })
-  const ctx = context({ canWrite: false })
-  let synthesis = false
-  let change = false
-  remote.controls.before = ({ url }, res) => {
-    if (url.pathname.endsWith('/reflect')) {
-      synthesis = true
       reply(res, {
         text: synthetic,
         based_on: {
@@ -145,26 +47,221 @@ it('drops a synthesis when a shared fact changes during final document verificat
       })
       return true
     }
-    if (synthesis && change && url.pathname.endsWith('/documents')) {
+    const manual = await store.execute(reader, { ...reflect, automatic: false })
+    expect(manual.context).toBeUndefined()
+    expect(remote.requests.some(({ url }) => url.pathname === `${base}/reflect`)).toBe(false)
+
+    const result = await store.execute(reader, reflect)
+    expect(result.items?.map(({ text }) => text)).toEqual([factText])
+    expect(result.context).toEqual([{ kind: 'reflect', text: synthetic, evidence: [evidence] }])
+    const item = result.context?.[0]
+    assert(item)
+    expect(store.currentContext(reader.space, item)).toBe(true)
+    expect(store.currentContext('other-space', item)).toBe(false)
+    expect(store.currentContext(reader.space, { ...item })).toBe(false)
+    const calls = remote.requests.filter(({ url }) => url.pathname === `${base}/reflect`)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({
+      method: 'POST',
+      body: {
+        query,
+        tags: fact.tags,
+        tags_match: 'exact',
+        fact_types: ['world', 'experience'],
+        exclude_mental_models: true,
+        apply_all_directives: false,
+        include: { facts: {}, tool_calls: { output: true } },
+      },
+    })
+    expect(remote.retained).toHaveLength(1)
+  },
+)
+
+it.each([
+  'unattributed tool input',
+  'raw chunk input',
+  'stale revision',
+  'enhancement unavailable',
+] as const)('discards unproven context on %s without returning a stale fact', async (fault) => {
+  const { remote, store, reader, fact, base } = await grounded()
+  remote.controls.before = ({ url }, res) => {
+    if (url.pathname !== `${base}/reflect`) return false
+    if (fault === 'enhancement unavailable') {
+      reply(res, { detail: 'do not leak optional failure diagnostics' }, 503)
+      return true
+    }
+    const memories = [{ ...fact }]
+    if (fault === 'unattributed tool input') {
+      // The selected citation is fine, but the LLM saw this unproven memory as well.
+      memories.push({
+        ...fact,
+        id: 'foreign-fact',
+        tags: ['wrong-space'],
+        text: 'cross-scope lure',
+      })
+    }
+    if (fault === 'stale revision') fact.updated_at = REFRESHED
+    reply(res, {
+      text: synthetic,
+      based_on: {
+        memories: [{ ...fact, type: fact.fact_type }],
+        mental_models: [],
+        directives: [],
+      },
+      trace: {
+        tool_calls: [
+          {
+            tool: 'recall',
+            output: {
+              memories,
+              ...(fault === 'raw chunk input'
+                ? { chunks: { unproven: { text: 'unproven source text' } } }
+                : {}),
+            },
+          },
+        ],
+      },
+    })
+    return true
+  }
+  const result = await store.execute(reader, reflect)
+  expect(result.source).toBe('hindsight')
+  expect(result.items?.map(({ text }) => text)).toEqual(
+    fault === 'stale revision' ? [] : [factText],
+  )
+  expect(result.context).toBeUndefined()
+  expect(remote.requests.filter(({ url }) => url.pathname === `${base}/reflect`)).toHaveLength(1)
+})
+
+it.each([
+  'a corrected fact',
+  'forgotten support',
+  'an invalidation during document proof',
+  'a deleted source',
+  'an incomplete document lookup',
+] as const)('keeps unrelated ordinary recall when Reflect encounters %s', async (change) => {
+  const remote = await fixture()
+  const options = {
+    namespace: 'shared-enhancement',
+    sourceKey: 'fixture-proof-key',
+    bankMode: 'shared',
+  } as const
+  const writer = remote.open(directory(), { ...options, writer: 'writer', provisionBanks: true })
+  const independentText = 'The neighbouring plot needs no watering.'
+  await writer.execute(context(), { action: 'retain', text: factText })
+  await writer.execute(context(), { action: 'retain', text: independentText })
+  const sent = remote.retained[0]
+  assert(sent)
+  const bank = remote.banks.get(sent.bankId)
+  assert(bank)
+  const [fact, independent] = bank.facts.values()
+  assert(fact && independent)
+  const sibling = { ...fact, id: 'unchanged-sibling', text: 'The orchard has a fence.' }
+  const derived: TestFact = {
+    id: 'dependent-observation',
+    fact_type: 'observation',
+    text: 'The orchard has a weekly watering routine.',
+    tags: fact.tags,
+    state: 'valid',
+    updated_at: REVISION,
+    source_memory_ids: [fact.id],
+  }
+  bank.facts.set(sibling.id, sibling)
+  bank.facts.set(derived.id, derived)
+  const reader = remote.open(directory(), { ...options, writer: 'other' })
+  const ctx = context({ canWrite: false })
+  const request = { ...reflect, limit: 4 }
+  let synthesis = false
+  let pending = false
+  remote.controls.before = ({ url }, res) => {
+    if (change === 'forgotten support' && url.pathname.endsWith('/memories/recall')) {
+      const ranked = [independent, sibling, derived]
+      reply(res, { results: Array.from(ranked, (row) => ({ ...row, type: row.fact_type })) })
+      return true
+    }
+    if (url.pathname.endsWith('/reflect')) {
+      synthesis = true
+      reply(res, {
+        text: synthetic,
+        based_on: {
+          memories: [{ ...fact, type: fact.fact_type }],
+          mental_models: [],
+          directives: [],
+        },
+        trace: { tool_calls: [{ tool: 'recall', output: { memories: [fact], chunks: {} } }] },
+      })
+      if (pending && change === 'forgotten support') {
+        fact.state = 'invalidated'
+        pending = false
+      }
+      return true
+    }
+    if (!synthesis || !pending) return false
+    if (change === 'an invalidation during document proof') {
+      if (url.searchParams.get('document_id') === sent.sourceId) {
+        fact.state = 'invalidated'
+        pending = false
+      }
+      return false
+    }
+    if (!url.pathname.endsWith('/documents') || url.searchParams.get('q') !== sent.sourceId)
+      return false
+    pending = false
+    if (change === 'an incomplete document lookup') {
+      reply(res, {
+        items: [],
+        total: 1,
+        limit: Number(url.searchParams.get('limit')),
+        offset: 0,
+      })
+      return true
+    }
+    if (change === 'a deleted source') {
+      bank.facts.delete(fact.id)
+      bank.facts.delete(sibling.id)
+    } else if (change === 'a corrected fact') {
       fact.text = 'Corrected between listing and document lookup'
       fact.updated_at = REFRESHED
-      change = false
     }
     return false
   }
-  expect((await reader.execute(ctx, reflect)).context?.[0]?.text).toBe(synthetic)
+  const all = [independentText, sibling.text, derived.text]
+  if (change !== 'forgotten support') all.unshift(factText)
+  const before = await reader.execute(ctx, request)
+  expect(before.items?.map(({ text }) => text)).toEqual(all)
+  expect(before.context?.[0]?.text).toBe(synthetic)
+
   synthesis = false
-  change = true
-  expect((await reader.execute(ctx, reflect)).context).toBeUndefined()
-  expect(change).toBe(false)
-})
-it('does not send Reflect in a shared Bank even if normal fact retrieval succeeds', async () => {
-  const { remote, store, reader } = await grounded('shared')
-  const result = await store.execute(reader, reflect)
-  expect(result.items?.map(({ text }) => text)).toEqual([factText])
+  pending = true
+  const result = await reader.execute(ctx, request)
   expect(result.context).toBeUndefined()
-  expect(remote.requests.some(({ url }) => url.pathname.endsWith('/reflect'))).toBe(false)
+  expect(pending).toBe(false)
+  const surviving = [independentText]
+  if (change !== 'a deleted source') surviving.push(sibling.text)
+  expect(result.items?.map(({ text }) => text)).toEqual(
+    change === 'an incomplete document lookup' ? all : surviving,
+  )
 })
+
+it.each([
+  ['reflect', reflect, 401],
+  ['mental-models', models, 403],
+] as const)(
+  'does not turn an authorization error on %s into successful recall',
+  async (route, request, status) => {
+    const { remote, store, reader, base } = await grounded('shared')
+    remote.controls.before = ({ url }, res) => {
+      if (url.pathname !== `${base}/${route}`) return false
+      reply(res, { detail: 'fixture authentication failure' }, status)
+      return true
+    }
+    await expect(store.execute(reader, request)).rejects.toMatchObject({
+      code: 'upstream_error',
+      data: { reason: 'rejected' },
+    })
+    expect(remote.requests.filter(({ url }) => url.pathname === `${base}/${route}`)).toHaveLength(1)
+  },
+)
 
 it('keeps ordinary recall when the earlier enhancement deadline interrupts a Reflect body', async () => {
   const { remote, store, reader, base } = await grounded()
@@ -238,128 +335,133 @@ it.each(['cancel', 'revoke'] as const)(
   },
 )
 
-it('reads only a fully attributable existing model, and never replays its context after correction or forgetting', async () => {
-  const { remote, path, store, root, reader, fact, evidence, base } = await grounded()
-  const modelPath = `${base}/mental-models`
-  const model = {
-    id: 'existing-model',
-    bank_id: base.slice(`${BANKS}/`.length),
-    tags: fact.tags,
-    last_refreshed_at: REFRESHED,
-    last_full_refreshed_at: REFRESHED,
-    last_refresh_failed_at: null,
-    last_memory_seen_at: REVISION,
-    is_page: false,
-    is_stale: false,
-    content: synthetic,
-    trigger: {
-      mode: 'full',
-      tags_match: 'exact',
-      fact_types: ['world', 'experience'],
-      exclude_mental_models: true,
-      include_chunks: false,
-    },
-    reflect_response: {
-      text: synthetic,
-      outcome: 'content_written',
-      based_on: { world: [{ id: fact.id, text: fact.text, type: fact.fact_type }] },
-      trace: { effective_mode: 'full', tool_calls: [{ tool: 'recall', result_count: 1 }] },
-    },
-  }
-  let sourceSetComplete = true
-  let stale = false
-  let appendOnDetail = false
-  const bank = remote.banks.get(model.bank_id)
-  assert(bank)
-  const unseen = {
-    ...fact,
-    id: 'uncited-new-fact',
-    text: 'A new fact arrived.',
-    updated_at: REFRESHED,
-  }
-  remote.controls.before = (req, res) => {
-    if (req.url.pathname === modelPath) {
-      // A plausible decoy appears in a filtered list, but must not be dereferenced.
-      list(req, res, [
-        { ...model, id: 'foreign', bank_id: 'other-bank' },
-        { ...model, is_stale: stale },
-      ])
+it.each(['shared', 'per-space'] as const)(
+  'reads an existing, attributable %s model only until its evidence changes',
+  async (bankMode) => {
+    const { remote, path, store, root, reader, fact, evidence, base } = await grounded(bankMode)
+    const modelPath = `${base}/mental-models`
+    const manual = await store.execute(reader, { ...models, automatic: false })
+    expect(manual.items?.map(({ text }) => text)).toEqual([factText])
+    expect(manual.context).toBeUndefined()
+    expect(remote.requests.some(({ url }) => url.pathname === modelPath)).toBe(false)
+    const missing = await store.execute(reader, models)
+    expect(missing.items?.map(({ text }) => text)).toEqual([factText])
+    expect(missing.context).toBeUndefined()
+    const model = {
+      id: 'existing-model',
+      bank_id: base.slice(`${BANKS}/`.length),
+      tags: fact.tags,
+      last_refreshed_at: REFRESHED,
+      last_full_refreshed_at: REFRESHED,
+      last_refresh_failed_at: null,
+      last_memory_seen_at: REVISION,
+      is_page: false,
+      is_stale: false,
+      content: synthetic,
+      trigger: {
+        mode: 'full',
+        tags_match: 'exact',
+        fact_types: ['world', 'experience'],
+        exclude_mental_models: true,
+        include_chunks: false,
+      },
+      reflect_response: {
+        text: synthetic,
+        outcome: 'content_written',
+        based_on: { world: [{ id: fact.id, text: fact.text, type: fact.fact_type }] },
+        trace: { effective_mode: 'full', tool_calls: [{ tool: 'recall', result_count: 1 }] },
+      },
+    }
+    let sourceSetComplete = true
+    let stale = false
+    let appendOnDetail = false
+    const bank = remote.banks.get(model.bank_id)
+    assert(bank)
+    const unseen = {
+      ...fact,
+      id: 'uncited-new-fact',
+      text: 'A new fact arrived.',
+      updated_at: REFRESHED,
+    }
+    remote.controls.before = (req, res) => {
+      if (req.url.pathname === modelPath) {
+        // A plausible decoy appears in a filtered list, but must not be dereferenced.
+        list(req, res, [
+          { ...model, id: 'foreign', bank_id: 'other-bank' },
+          { ...model, is_stale: stale },
+        ])
+        return true
+      }
+      if (req.url.pathname !== `${modelPath}/${model.id}`) return false
+      if (appendOnDetail) bank.facts.set(unseen.id, unseen)
+      const extra = sourceSetComplete
+        ? {}
+        : {
+            trace: { effective_mode: 'full', tool_calls: [{ tool: 'recall', result_count: 2 }] },
+          }
+      reply(res, { ...model, reflect_response: { ...model.reflect_response, ...extra } })
       return true
     }
-    if (req.url.pathname !== `${modelPath}/${model.id}`) return false
-    if (appendOnDetail) bank.facts.set(unseen.id, unseen)
-    const extra = sourceSetComplete
-      ? {}
-      : {
-          trace: { effective_mode: 'full', tool_calls: [{ tool: 'recall', result_count: 2 }] },
-        }
-    reply(res, { ...model, reflect_response: { ...model.reflect_response, ...extra } })
-    return true
-  }
-  const proof = (await store.execute(reader, models)).context?.[0]
-  assert(proof)
-  expect(proof).toEqual({ kind: 'mental_model', text: synthetic, evidence: [evidence] })
-  expect(
-    remote.requests.find(({ url }) => url.pathname === modelPath)?.url.searchParams.getAll('tags'),
-  ).toEqual(fact.tags)
-  expect(remote.requests.some(({ url }) => url.pathname === `${modelPath}/foreign`)).toBe(false)
+    const proof = (await store.execute(reader, models)).context?.[0]
+    assert(proof)
+    expect(proof).toEqual({ kind: 'mental_model', text: synthetic, evidence: [evidence] })
+    expect(
+      remote.requests
+        .find(({ url }) => url.pathname === modelPath)
+        ?.url.searchParams.getAll('tags'),
+    ).toEqual(fact.tags)
+    expect(remote.requests.some(({ url }) => url.pathname === `${modelPath}/foreign`)).toBe(false)
 
-  model.content = `${synthetic}\n`
-  expect((await store.execute(reader, models)).context?.[0]?.text.trimEnd()).toBe(synthetic)
-  model.content = `${synthetic}\nAnother claim.`
-  expect((await store.execute(reader, models)).context).toBeUndefined()
-  model.content = synthetic
+    model.content = `${synthetic}\n`
+    expect((await store.execute(reader, models)).context?.[0]?.text.trimEnd()).toBe(synthetic)
+    model.content = `${synthetic}\nAnother claim.`
+    expect((await store.execute(reader, models)).context).toBeUndefined()
+    model.content = synthetic
 
-  // A flag on the current trigger does not establish how this model was generated.
-  const unguarded = remote.open(path)
-  const unguardedRead = await unguarded.execute(reader, models)
-  expect(unguardedRead.items?.map(({ text }) => text)).toEqual([factText])
-  expect(unguardedRead.context).toBeUndefined()
-  unguarded.close()
+    // The detail view still says current, but its refresh missed a newer matching fact.
+    appendOnDetail = true
+    const updatedScope = await store.execute(reader, models)
+    expect(updatedScope.items?.map(({ text }) => text)).toEqual([factText])
+    expect(updatedScope.context).toBeUndefined()
+    appendOnDetail = false
+    bank.facts.delete(unseen.id)
 
-  // The detail view still says current, but its refresh missed a newer matching fact.
-  appendOnDetail = true
-  const updatedScope = await store.execute(reader, models)
-  expect(updatedScope.items?.map(({ text }) => text)).toEqual([factText])
-  expect(updatedScope.context).toBeUndefined()
-  appendOnDetail = false
-  bank.facts.delete(unseen.id)
+    sourceSetComplete = false
+    expect((await store.execute(reader, models)).context).toBeUndefined()
+    sourceSetComplete = true
+    stale = true
+    expect((await store.execute(reader, models)).context).toBeUndefined()
+    stale = false
+    store.close()
+    const reopened = remote.open(path, { bankMode })
+    expect(reopened.currentContext(reader.space, proof)).toBe(false)
+    const fresh = (await reopened.execute(reader, models)).context?.[0]
+    assert(fresh)
+    expect(reopened.currentContext(reader.space, fresh)).toBe(true)
 
-  sourceSetComplete = false
-  expect((await store.execute(reader, models)).context).toBeUndefined()
-  sourceSetComplete = true
-  stale = true
-  expect((await store.execute(reader, models)).context).toBeUndefined()
-  stale = false
-  store.close()
-  const reopened = remote.open(path, { rawlessBankGuard: true })
-  expect(reopened.currentContext(reader.space, proof)).toBe(false)
-  const fresh = (await reopened.execute(reader, models)).context?.[0]
-  assert(fresh)
-  expect(reopened.currentContext(reader.space, fresh)).toBe(true)
-
-  expect(
-    (
-      await reopened.execute(root, {
-        action: 'memory_edit',
-        ...evidence,
-        text: 'The orchard is watered on Thursdays.',
-      })
-    ).status,
-  ).toBe('edited')
-  expect(reopened.currentContext(reader.space, fresh)).toBe(false)
-  const corrected = await reopened.execute(reader, models)
-  expect(corrected.context).toBeUndefined()
-  const next = corrected.items?.[0]
-  assert(next)
-  await reopened.execute(root, { action: 'forget', id: next.id, revision: next.revision })
-  const forgotten = await reopened.execute(reader, models)
-  expect(forgotten.items).toEqual([])
-  expect(forgotten.context).toBeUndefined()
-  expect(remote.requests.some(({ url }) => url.pathname.endsWith('/reflect'))).toBe(false)
-  expect(
-    remote.requests
-      .filter(({ url }) => url.pathname.includes('/mental-models'))
-      .every(({ method }) => method === 'GET'),
-  ).toBe(true)
-})
+    expect(
+      (
+        await reopened.execute(root, {
+          action: 'memory_edit',
+          ...evidence,
+          text: 'The orchard is watered on Thursdays.',
+        })
+      ).status,
+    ).toBe('edited')
+    expect(reopened.currentContext(reader.space, fresh)).toBe(false)
+    const corrected = await reopened.execute(reader, models)
+    expect(corrected.context).toBeUndefined()
+    const next = corrected.items?.[0]
+    assert(next)
+    await reopened.execute(root, { action: 'forget', id: next.id, revision: next.revision })
+    const forgotten = await reopened.execute(reader, models)
+    expect(forgotten.items).toEqual([])
+    expect(forgotten.context).toBeUndefined()
+    expect(remote.requests.some(({ url }) => url.pathname.endsWith('/reflect'))).toBe(false)
+    expect(
+      remote.requests
+        .filter(({ url }) => url.pathname.includes('/mental-models'))
+        .every(({ method }) => method === 'GET'),
+    ).toBe(true)
+  },
+)

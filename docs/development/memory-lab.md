@@ -66,21 +66,21 @@ failures and GPU offload details. For accepted live runs, capture repeated `devi
 model's `/metrics` inside the lab; a single free-memory reading is not peak VRAM evidence. A readiness
 pass alone does not establish structured extraction, consolidation, or real reranking.
 
-## Single-tag guard
+## Lab storage constraints
 
 This lab owns its entire `memory_lab` PostgreSQL database. Before the API binds or the worker
 starts, the launcher runs the pinned Hindsight migrations, then installs and validates the
-[SQL guard][single-tag-guard] and runs a rolled-back synthetic rejection and cleanup corpus. On
+[lab SQL][single-tag-guard] and runs a rolled-back synthetic rejection and cleanup corpus. On
 `start` and `restore hindsight`, it revalidates all existing live rows and their sources. An unsafe
 old row or a failed corpus prevents the API from starting; see `/lab/logs/single-tag-guard.log`.
-The guard does not silently repair or delete existing data. Use a fresh lab root if you do not
+The constraints do not silently repair or delete existing data. Use a fresh lab root if you do not
 want to keep the old runtime state.
 
 Each live memory has one nonempty, immutable tag and cannot change banks. An observation must
 have live fact sources from its exact bank and tag. A transaction can remove the observation and
-its sources together; it cannot leave dangling evidence behind. The generated profile's
-`singleTagGuard: true` applies only to this dedicated guarded lab. Do not use it to assert isolation
-for an arbitrary bank or shared Hindsight deployment.
+its sources together; it cannot leave dangling evidence behind. These constraints are enforced
+only by this lab's SQL and do not depend on a product configuration option or an operator
+attestation; do not assume them for an arbitrary bank or shared Hindsight deployment.
 
 ## Inference evidence and faults
 
@@ -123,7 +123,7 @@ node /checkout/e2e/src/bin/mode.ts s1-fs-cycle    # Example focused scripted-pro
 ```
 
 `memory-lab dsh -- ...` selects the private `memory-lab` profile in `/lab/dsh-home`. It uses the
-`legend-lab` Hindsight bank, `singleTagGuard: true`, and the local model only; external memory has no
+`legend-lab` Hindsight bank and the local model only; external memory has no
 local fallback. Except for `--dump-config`, the launcher
 requires the lab-owned listeners to be healthy before starting dsh. A prompt can invoke real
 inference; only do so within the current acceptance authorization. The reference URLs available to
@@ -138,7 +138,7 @@ nix develop --offline --impure .#memory -c memory-lab enter --checkout --bench-r
 memory-lab start
 cd /checkout
 node benchmark/src/run.ts memory --cases=explore --arms=off,text,hindsight-real \
-  --hindsight="$GRIMOIRE_MEMORY_URL" --bank=grimoire-bench --single-tag-guard
+  --hindsight="$GRIMOIRE_MEMORY_URL" --bank=grimoire-bench
 ```
 
 The launcher sets `BENCH_RUNTIME` and supplies the exact closure required by the nested node

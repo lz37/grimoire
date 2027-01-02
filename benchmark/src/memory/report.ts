@@ -138,7 +138,6 @@ export function reportMemory(summary: MemorySummary, out: string, realConfigured
     `Cases: ${summary.cases.join(', ')}; arms: ${summary.arms.join(', ')}`,
     `Independent dsh tasks (measured): planned=${summary.plannedDshTasks} executed=${summary.executedDshTasks} limit=${summary.taskLimit ?? 'none'}; scripted seed/probe/readback sessions=${summary.scriptedSessions} (no model inference, not counted as live acceptance tasks)`,
     `Evidence classes: off=no memory; text=built-in local text provider; hindsight-contract=loopback fixture CONTRACT EVIDENCE ONLY; hindsight-fault=explicit failure without fallback; hindsight-durable=pending durable delivery without a local copy; hindsight-real=real isolated local Hindsight only (explicit config + readiness/retrieval polling); offline fixtures and scripted arms are never an intelligent result.`,
-    `Real Hindsight singleTagGuard opt-in: ${summary.singleTagGuard ? 'true (dedicated guarded lab explicitly selected)' : 'false (unguarded; no guard claim made for this bank)'}.`,
     `Provenance identicalBuild=${summary.provenance.identicalBuild} baseline=${summary.provenance.baseline.revision ?? 'none'} candidate=${summary.provenance.candidate.revision ?? 'unknown'} dirty=${summary.provenance.candidate.dirty.length}`,
     `Tokens/cache: '-' or 'unknown' means unmeasured (scripted provider emits no usage); unknown is never treated as zero. Review phase is not run for memory samples.`,
     'Exploration counts top-level attempts including failures. Each shell or code_mode call counts once; nested operations are not inferred.',
@@ -156,7 +155,7 @@ export function reportMemory(summary: MemorySummary, out: string, realConfigured
   const realMissing = realSamples.filter((sample) => sample.status === 'not-executed')
   if (realSamples.length === 0 || (!realConfigured && realMissing.length === realSamples.length)) {
     lines.push(
-      'intelligent-result (real local Hindsight): NOT EXECUTED — provide explicit loopback --hindsight=<url> --bank=<bank> (and --single-tag-guard only for the dedicated guarded lab) with a ready isolated local Hindsight 1.3.0 deployment; offline fixture evidence is not counted as an intelligent result.',
+      'intelligent-result (real local Hindsight): NOT EXECUTED — provide explicit loopback --hindsight=<url> --bank=<bank> with a ready isolated local Hindsight 1.3.0 deployment; offline fixture evidence is not counted as an intelligent result.',
     )
   } else if (realExecuted.length === 0) {
     lines.push(
@@ -164,7 +163,7 @@ export function reportMemory(summary: MemorySummary, out: string, realConfigured
     )
   } else {
     lines.push(
-      `intelligent-result (real local Hindsight): executed=${realExecuted.length} pass=${realExecuted.filter((sample) => sample.status === 'pass').length} blocked=${realSamples.filter((sample) => sample.status === 'blocked').length} singleTagGuard=${summary.singleTagGuard}; verified through real retrieval/readiness polling only.`,
+      `intelligent-result (real local Hindsight): executed=${realExecuted.length} pass=${realExecuted.filter((sample) => sample.status === 'pass').length} blocked=${realSamples.filter((sample) => sample.status === 'blocked').length}; verified through real retrieval/readiness polling only.`,
     )
   }
   const fixtureSamples = summary.samples.filter((sample) => sample.fixtureContract)

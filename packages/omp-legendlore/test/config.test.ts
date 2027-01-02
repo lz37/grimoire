@@ -42,8 +42,6 @@ function rawConfig() {
       namespace: 'atlas-team',
       sourceKey: 'synthetic-source-key-0001',
       provisionBanks: false,
-      singleTagGuard: true,
-      rawlessBankGuard: true,
       timeoutMs: 2500,
     },
     spaces: {
@@ -64,8 +62,6 @@ describe('trusted config', () => {
       bankMode: 'shared',
       namespace: 'atlas-team',
       provisionBanks: false,
-      singleTagGuard: true,
-      rawlessBankGuard: true,
     })
     expect(memoryOptions(config)).toEqual({
       provider: 'hindsight',
@@ -78,10 +74,35 @@ describe('trusted config', () => {
         sourceKey: 'synthetic-source-key-0001',
         provisionBanks: false,
         timeoutMs: 2500,
-        singleTagGuard: true,
-        rawlessBankGuard: true,
       },
     })
+  })
+
+  it('defaults bankMode to shared and rejects null or retired guard options with removal guidance', () => {
+    const raw = rawConfig()
+    const withoutMode: Record<string, unknown> = { ...raw.hindsight }
+    delete withoutMode.bankMode
+    const defaulted = parseConfig({ ...raw, hindsight: withoutMode })
+    expect(defaulted.hindsight.bankMode).toBe('shared')
+    expect(memoryOptions(defaulted).options).toMatchObject({ bankMode: 'shared' })
+
+    expect(() => parseConfig({ ...raw, hindsight: { ...raw.hindsight, bankMode: null } })).toThrow(
+      ConfigError,
+    )
+    for (const key of ['singleTagGuard', 'rawlessBankGuard'] as const) {
+      let failure: unknown
+      try {
+        parseConfig({ ...raw, hindsight: { ...raw.hindsight, [key]: true } })
+      } catch (error) {
+        failure = error
+      }
+      expect(failure).toBeInstanceOf(ConfigError)
+      expect(failure).toHaveProperty('field', `hindsight.${key}`)
+      expect(failure).toHaveProperty(
+        'message',
+        expect.stringMatching(new RegExp(`delete hindsight\\.${key}`, 'iu')),
+      )
+    }
   })
 
   it('rejects malformed, unknown, relative or ambiguous configuration', () => {

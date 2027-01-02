@@ -1,6 +1,7 @@
 import { MemoryError } from '#legendlore/common/errors'
 import { resumeDelivery, retainDurably } from '#legendlore/facts/delivery'
 import { remoteRecordEligible } from '#legendlore/facts/recall'
+import { isCachedObservationProofInvalid } from '#legendlore/ledger/fact-claims'
 import { assertWrite, requireText } from '#legendlore/ledger/mutation'
 import { readReceipt } from '#legendlore/ledger/receipts'
 import {
@@ -74,7 +75,7 @@ export class LegendLore implements MemoryService {
     const sources = decodeSources(row.sources)
     if (sources.length === 0) return false
     if (sources.some((source) => isSourceInvalid(this.#ledger.db, space, source.id))) return false
-    return true
+    return row.kind !== 'observation' || !isCachedObservationProofInvalid(this.#ledger.db, row)
   }
 
   currentContext(space: string, item: MemoryContextItem): boolean {

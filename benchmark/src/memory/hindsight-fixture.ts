@@ -74,6 +74,15 @@ function exactTags(value: unknown) {
     : undefined
 }
 
+type TagScope = { tag: string; match: 'exact' | 'any_strict' }
+
+function tagScope(tagsValue: unknown, matchValue: unknown): TagScope | undefined {
+  const tag = exactTags(tagsValue)
+  return tag !== undefined && (matchValue === 'exact' || matchValue === 'any_strict')
+    ? { tag, match: matchValue }
+    : undefined
+}
+
 function revisionOf(metadata: unknown): string | undefined {
   if (!object(metadata)) return undefined
   const revision = metadata.grimoire_legend_revision
@@ -125,7 +134,8 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
     }
   }
 
-  function bankItems(tag: string) {
+  // This fixture stores one tag per document, so exact and any_strict coincide.
+  function bankItems({ tag }: TagScope) {
     return [...documents.values()]
       .filter((document) => document.tag === tag)
       .flatMap((document) => document.items.map((item) => ({ item, document })))
@@ -227,15 +237,15 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
 
     if (req.method === 'POST' && route === '/memories/recall') {
       const payload = await body(req)
-      const tag = exactTags(payload?.tags)
-      if (tag === undefined || payload?.tags_match !== 'exact') {
+      const scope = tagScope(payload?.tags, payload?.tags_match)
+      if (scope === undefined) {
         stats.unscoped += 1
-        send(res, 400, { detail: 'exact scope tag is required' })
+        send(res, 400, { detail: 'explicit tag scope is required' })
         return
       }
-      const query = typeof payload.query === 'string' ? payload.query.trim().toLowerCase() : ''
+      const query = typeof payload?.query === 'string' ? payload.query.trim().toLowerCase() : ''
       const tokens = query.split(/[^\p{L}\p{N}_.-]+/u).filter((token) => token.length >= 2)
-      const ranked = bankItems(tag)
+      const ranked = bankItems(scope)
         .filter(({ item }) => item.state === 'valid')
         .map(({ item, document }) => {
           const text = item.text.toLowerCase()
@@ -264,10 +274,10 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
     }
 
     if (req.method === 'GET' && route === '/memories/list') {
-      const tag = exactTags(url.searchParams.getAll('tags'))
-      if (tag === undefined || url.searchParams.get('tags_match') !== 'exact') {
+      const scope = tagScope(url.searchParams.getAll('tags'), url.searchParams.get('tags_match'))
+      if (scope === undefined) {
         stats.unscoped += 1
-        send(res, 400, { detail: 'exact scope tag is required' })
+        send(res, 400, { detail: 'explicit tag scope is required' })
         return
       }
       const limit = Number(url.searchParams.get('limit') ?? '100')
@@ -278,7 +288,12 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
       }
       const state = url.searchParams.get('state')
       const documentId = url.searchParams.get('document_id')
-      const rows = bankItems(tag).filter(
+      if (documentId !== null && scope.match !== 'exact') {
+        stats.unscoped += 1
+        send(res, 400, { detail: 'exact document-fact proof scope is required' })
+        return
+      }
+      const rows = bankItems(scope).filter(
         ({ item }) =>
           (state === null || item.state === state) &&
           (documentId === null || item.documentId === documentId),
@@ -296,10 +311,10 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
     }
 
     if (req.method === 'GET' && route === '/documents') {
-      const tag = exactTags(url.searchParams.getAll('tags'))
-      if (tag === undefined || url.searchParams.get('tags_match') !== 'exact') {
+      const scope = tagScope(url.searchParams.getAll('tags'), url.searchParams.get('tags_match'))
+      if (scope === undefined || scope.match !== 'exact') {
         stats.unscoped += 1
-        send(res, 400, { detail: 'exact scope tag is required' })
+        send(res, 400, { detail: 'exact document-proof scope is required' })
         return
       }
       const limit = Number(url.searchParams.get('limit') ?? '100')
@@ -310,7 +325,7 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
         return
       }
       const rows = [...documents.values()].filter(
-        (document) => document.tag === tag && (q === null || document.id.includes(q)),
+        (document) => document.tag === scope.tag && (q === null || document.id.includes(q)),
       )
       send(res, 200, {
         items: rows.slice(offset, offset + limit).map(documentRow),

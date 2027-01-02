@@ -224,6 +224,25 @@ await test('loopback fixture preserves source metadata and invalidation for the 
     const listedItem: unknown = items[0]
     assert(object(listedItem))
     assert.deepEqual(listedItem.metadata, metadata)
+    const recalled = await fetch(`${fixture.url}/v1/default/banks/contract-bank/memories/recall`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        query: 'contract fact 4317',
+        tags: [tag],
+        tags_match: 'any_strict',
+      }),
+    })
+    assert.equal(recalled.status, 200)
+    const recallBody: unknown = await recalled.json()
+    assert(object(recallBody))
+    assert(Array.isArray(recallBody.results) && recallBody.results.length === 1)
+    const unscoped = await fetch(`${fixture.url}/v1/default/banks/contract-bank/memories/recall`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'contract fact 4317', tags: [tag], tags_match: 'any' }),
+    })
+    assert.equal(unscoped.status, 400)
     const documents = await fetch(
       `${fixture.url}/v1/default/banks/contract-bank/documents?tags=${encodeURIComponent(tag)}&tags_match=exact&q=doc-1&limit=100&offset=0`,
     )

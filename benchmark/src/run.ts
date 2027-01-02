@@ -43,15 +43,10 @@ async function main() {
   let taskLimitArg: string | undefined
   let hindsightArg: string | undefined
   let bankArg: string | undefined
-  let singleTagGuard = false
   const selected: string[] = []
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]
     if (arg === '--live') continue
-    if (arg === '--single-tag-guard') {
-      singleTagGuard = true
-      continue
-    }
     if (
       arg === '--calls' ||
       arg === '--seed' ||
@@ -99,11 +94,10 @@ async function main() {
     armsArg !== undefined ||
     taskLimitArg !== undefined ||
     hindsightArg !== undefined ||
-    bankArg !== undefined ||
-    singleTagGuard
+    bankArg !== undefined
   if (memoryOnlyOption && entry !== 'memory')
     throw new Error(
-      '--cases, --arms, --task-limit, --hindsight, --bank and --single-tag-guard require the memory entry',
+      '--cases, --arms, --task-limit, --hindsight and --bank require the memory entry',
     )
   if (entry === 'memory') {
     if (selected.some((name) => name !== 'memory'))
@@ -122,7 +116,6 @@ async function main() {
       taskLimitArg,
       hindsightArg,
       bankArg,
-      singleTagGuard,
       env: process.env,
     })
     const { runId, logRoot: out } = artifactPaths(

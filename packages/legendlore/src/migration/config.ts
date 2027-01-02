@@ -149,24 +149,21 @@ export function readMigrationConfig(
     )
   )
     invalid()
-  const {
-    url,
-    bank,
-    bankMode,
-    namespace,
-    writer,
-    timeoutMs,
-    apiKeyEnv,
-    sourceKeyEnv,
-    singleTagGuard,
-  } = input.target
+  for (const key of ['singleTagGuard', 'rawlessBankGuard'] as const) {
+    if (Object.hasOwn(input.target, key)) {
+      throw new MigrationError(
+        `Remove target.${key} from the migration configuration; this option was removed and no guard attestation is used`,
+      )
+    }
+  }
+  const { url, bank, bankMode, namespace, writer, timeoutMs, apiKeyEnv, sourceKeyEnv } =
+    input.target
   if (
     !field(url) ||
     !segment(bank) ||
     (bankMode !== undefined && bankMode !== 'shared' && bankMode !== 'per-space') ||
     !field(namespace) ||
     !field(writer) ||
-    (singleTagGuard !== undefined && typeof singleTagGuard !== 'boolean') ||
     (timeoutMs !== undefined &&
       (typeof timeoutMs !== 'number' ||
         !Number.isSafeInteger(timeoutMs) ||
@@ -183,11 +180,11 @@ export function readMigrationConfig(
           'timeoutMs',
           'apiKeyEnv',
           'sourceKeyEnv',
-          'singleTagGuard',
         ].includes(key),
     )
   )
     invalid()
+  const mode = bankMode === undefined ? 'shared' : bankMode
   const apiKey = apiKeyEnv === undefined ? undefined : environment(apiKeyEnv, env)
   const sourceKey = environment(sourceKeyEnv, env)
   const domain = parseSourceDomain({ namespace, writer, sourceKey, apiKey })
@@ -206,14 +203,13 @@ export function readMigrationConfig(
     throw new MigrationError('Migration exceeds the offline artifact limit')
   return {
     domain,
-    target: { bank, bankMode },
+    target: { bank, bankMode: mode },
     providerOptions: {
       url,
       bank,
-      bankMode,
+      bankMode: mode,
       apiKey,
       timeoutMs,
-      singleTagGuard,
       namespace,
       writer,
       sourceKey,

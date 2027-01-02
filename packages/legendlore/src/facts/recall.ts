@@ -3,7 +3,10 @@ import {
   saveSourceProvenance,
   verifySourceVersion,
 } from '#legendlore/common/source-domain'
-import { saveObservationProof } from '#legendlore/ledger/fact-claims'
+import {
+  isUnresolvedObservationFactInvalid,
+  saveObservationProof,
+} from '#legendlore/ledger/fact-claims'
 import {
   bumpGeneration,
   findSource,
@@ -93,6 +96,7 @@ function acceptRemoteRecall(
     row: RemoteItemRow
     sources: SourceVersion[]
     proof: SourceVersion[]
+    unresolved: readonly string[]
     text: string
   }[] = []
   const seen = new Set<string>()
@@ -121,6 +125,7 @@ function acceptRemoteRecall(
       },
       sources,
       proof: recordProofs(record),
+      unresolved: record.unresolvedFactIds ?? [],
       text: record.text,
     })
   }
@@ -137,8 +142,8 @@ function acceptRemoteRecall(
   const limited = accepted.slice(0, limit)
   rememberResults(ledger, ctx.space, limited)
 
-  return limited.map(({ row, sources, text }) => {
-    const single = sources.length === 1 ? sources[0] : undefined
+  return limited.map(({ row, sources, unresolved, text }) => {
+    const single = sources.length === 1 && unresolved.length === 0 ? sources[0] : undefined
     const item: MemoryItem = {
       id: row.id,
       revision: row.revision,
@@ -154,7 +159,7 @@ function acceptRemoteRecall(
             ? ['memory_edit', 'forget']
             : ['memory_edit', 'forget', 'memory_delete'],
     }
-    if (!ledger.canMutate(ctx, sources)) item.actions = []
+    if (unresolved.length > 0 || !ledger.canMutate(ctx, sources)) item.actions = []
     if (single !== undefined) {
       item.sourceId = single.id
       item.sourceRevision = single.revision
@@ -187,14 +192,17 @@ function acceptRemoteRecall(
 export function remoteRecordEligible(
   ledger: Ledger,
   space: string,
-  record: RemoteReference & Pick<RemoteRecord, 'proof'>,
+  record: RemoteReference & Pick<RemoteRecord, 'proof' | 'unresolvedFactIds'>,
 ): boolean {
   if (record.kind !== 'fact' && record.kind !== 'observation') return false
   if (record.sources.length === 0) return false
   if (isItemInvalid(ledger.db, space, record.id, record.revision, record.sources)) return false
   if (
     record.kind === 'observation' &&
-    record.proof?.some((proof) => isItemInvalid(ledger.db, space, proof.id, proof.revision, []))
+    (record.proof?.some((proof) => isItemInvalid(ledger.db, space, proof.id, proof.revision, [])) ||
+      record.unresolvedFactIds?.some((id) =>
+        isUnresolvedObservationFactInvalid(ledger.db, space, id, record.revision),
+      ))
   ) {
     return false
   }
@@ -234,16 +242,20 @@ function rememberResults(
     row: RemoteItemRow
     sources: SourceVersion[]
     proof: SourceVersion[]
+    unresolved: readonly string[]
     text: string
   }[],
 ): void {
   if (items.length === 0) return
   ledger.write((db) => {
-    const changed = rememberRemoteItems(db, space, items)
-    for (const item of items) {
-      for (const source of item.sources) saveSourceProvenance(db, space, source)
-      if (item.row.kind === 'observation') {
-        saveObservationProof(db, space, item.row.id, item.row.revision, item.proof)
+    let changed = rememberRemoteItems(db, space, items)
+    for (const { row, sources, proof, unresolved } of items) {
+      for (const source of sources) saveSourceProvenance(db, space, source)
+      if (
+        row.kind === 'observation' &&
+        saveObservationProof(db, space, row.id, row.revision, proof, unresolved)
+      ) {
+        changed = true
       }
     }
     if (changed) bumpGeneration(db)

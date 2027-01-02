@@ -140,13 +140,14 @@ export async function memoryFaults(test: Case) {
       'unexpected upstream retry, list, write, or invalid-route request',
     )
     for (const hit of queryHits) {
-      assert.equal(hit.body?.tags_match, 'exact')
+      assert.equal(hit.body?.tags_match, 'any_strict')
       const tags = hit.body?.tags
       assert(
         Array.isArray(tags) &&
           tags.length === 1 &&
           typeof tags[0] === 'string' &&
-          tags[0].length > 0,
+          tags[0].length > 0 &&
+          !tags[0].includes('*'),
       )
       assert.deepEqual(tags, queryHits[0].body?.tags, 'same global target changed service scope')
     }

@@ -119,7 +119,6 @@ export interface MemorySummary {
   readonly notExecutedArms: readonly MemoryArmId[]
   readonly scriptedSessions: number
   readonly realHindsightConfigured: boolean
-  readonly singleTagGuard: boolean
   readonly fixtureEvidenceOnly: boolean
   readonly armSummaries: readonly MemoryArmSummary[]
   readonly comparisons: readonly MemoryComparison[]

@@ -137,8 +137,6 @@ export interface RealHindsightConfig {
   readonly bank: string
   readonly apiKey?: string
   readonly timeoutMs: number
-  /** Explicit opt-in for the dedicated guarded lab (Δ06 single-tag guard). */
-  readonly singleTagGuard: boolean
 }
 
 export interface FixtureEndpoint {
@@ -173,7 +171,6 @@ export interface MemoryConfigSpec {
     readonly bank: string
     readonly apiKey?: string
     readonly timeoutMs?: number
-    readonly singleTagGuard?: boolean
     readonly namespace?: string
     readonly writer?: string
     readonly sourceKey?: string
@@ -254,7 +251,6 @@ export function memoryConfigFor(
       bank: endpoints.real.bank,
       ...(endpoints.real.apiKey === undefined ? {} : { apiKey: endpoints.real.apiKey }),
       timeoutMs: endpoints.real.timeoutMs,
-      ...(endpoints.real.singleTagGuard ? { singleTagGuard: true } : {}),
     },
     autoRecall: true,
   }

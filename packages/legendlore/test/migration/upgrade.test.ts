@@ -406,7 +406,7 @@ it('authenticates the catalog and refuses stale, mixed or non-authorized remote 
     expect((await cli(config, 'verify').done).stderr).toContain('(contract)')
     fx.controls.version = '1.3.0'
     fx.controls.observations = true
-    expect((await cli(config, 'verify').done).stderr).toContain('(rejected)')
+    expect(output(await cli(config, 'verify').done)).toEqual({ current: 1, stale: 0 })
   } finally {
     await fx.close()
   }

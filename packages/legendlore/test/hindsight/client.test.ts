@@ -50,7 +50,6 @@ async function listen(handle: Handler, version?: () => unknown, features?: () =>
       bank: 'test-bank',
       apiKey: AUTH,
       timeoutMs,
-      singleTagGuard: true,
     })
   return { ...fixture, client }
 }
@@ -113,9 +112,8 @@ describe('configured memory service', () => {
         { options },
         { provider: 'hindsight' },
         { provider: 'hindsight', options: { ...options, bank: '../invalid' } },
-        { provider: 'hindsight', options: { ...options, bankMode: 'unknown' } },
-        { provider: 'hindsight', options: { ...options, singleTagGuard: 'false' } },
-        { provider: 'hindsight', options: { ...options, rawlessBankGuard: 'true' } },
+        { provider: 'hindsight', options: { ...options, bankMode: 'tag' } },
+        { provider: 'hindsight', options: { ...options, bankMode: 'bank' } },
         { provider: 'hindsight', options: { ...options, fallback: false } },
       ]) {
         expect(() => createMemoryService(directory, config)).toThrow(MemoryError)
@@ -124,6 +122,23 @@ describe('configured memory service', () => {
       rmSync(directory, { recursive: true, force: true })
     }
   })
+
+  it.each(['singleTagGuard', 'rawlessBankGuard'])(
+    'tells operators to remove even a disabled %s',
+    (field) => {
+      const directory = mkdtempSync(join(tmpdir(), 'legend-retired-option-'))
+      try {
+        expect(() =>
+          createMemoryService(directory, {
+            provider: 'hindsight',
+            options: { url: 'http://127.0.0.1:9', bank: 'test-bank', [field]: false },
+          }),
+        ).toThrow(`Remove memory.options.${field}`)
+      } finally {
+        rmSync(directory, { recursive: true, force: true })
+      }
+    },
+  )
 
   it('keeps one external data domain across credentials and never falls back to a local store', async () => {
     let code = 503
@@ -149,7 +164,7 @@ describe('configured memory service', () => {
     const directory = mkdtempSync(join(tmpdir(), 'legend-options-'))
     const config = {
       provider: 'hindsight',
-      options: { url: fixture.url, bank: 'test-bank', singleTagGuard: true },
+      options: { url: fixture.url, bank: 'test-bank' },
     }
     const ctx = {
       space: 'project',
@@ -225,26 +240,29 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
     )
   })
 
-  it('rejects unguarded observations or an unknown feature setting before any bank request', async () => {
+  it('accepts observations on normal deployments but requires a known feature setting', async () => {
     let features: unknown = FEATURES
-    const fixture = await listen(unavailableRoute, undefined, () => features)
-    const unguarded = new HindsightClient({ url: fixture.url, bank: 'test-bank' })
-    const message: unknown = expect.stringContaining('single-tag guard')
-    await expect(unguarded.retain(scope(), SOURCE, 'do not ingest', uuid(8))).rejects.toMatchObject(
-      {
-        kind: 'rejected',
-        message,
-      },
+    const fixture = await listen(
+      (req, res) => list(req, res, []),
+      undefined,
+      () => features,
     )
-    const guarded = fixture.client()
+    const client = fixture.client()
+    expect(await client.recall(scope(), undefined, 3)).toEqual([])
     for (const invalid of [undefined, {}, { ...FEATURES, observations: 'false' }]) {
       features = invalid
       // oxlint-disable-next-line no-await-in-loop -- Keep the fixture features fixed for this call.
-      await expect(guarded.recall(scope(), 'do not send', 3)).rejects.toMatchObject({
+      await expect(client.recall(scope(), 'do not send', 3)).rejects.toMatchObject({
         kind: 'contract',
       })
     }
-    expect(fixture.requests.map(({ url }) => url.pathname)).toEqual(Array(4).fill('/version'))
+    expect(fixture.requests.map(({ url }) => url.pathname)).toEqual([
+      '/version',
+      `${API}/memories/list`,
+      '/version',
+      '/version',
+      '/version',
+    ])
   })
 
   it('uses facts only when observations are disabled even if the provider returns a stray observation', async () => {
@@ -281,7 +299,7 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
     expect(fixture.requests.find(({ method }) => method === 'POST')?.body).toMatchObject({
       types: ['world', 'experience'],
       tags: [TAG],
-      tags_match: 'exact',
+      tags_match: 'any_strict',
     })
   })
 
@@ -294,7 +312,7 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
     expect(fixture.requests).toEqual([])
   })
 
-  it('keeps exact scope, revisions, and full live provenance in ranked and recent results', async () => {
+  it('keeps exact fact provenance in ranked and recent Tag results', async () => {
     const owned = fact(1, SOURCE, 'one fact')
     const second = fact(2, SECOND, 'another fact', AFTER)
     const foreign = { ...fact(3, SECOND, 'foreign signal'), tags: [OTHER] }
@@ -403,7 +421,7 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
     expect(search?.body).toEqual({
       query: 'search fixture',
       tags: [TAG],
-      tags_match: 'exact',
+      tags_match: 'any_strict',
       prefer_observations: false,
       include: { entities: null, chunks: null, source_facts: null },
     })
@@ -411,7 +429,7 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
     for (const req of lists) {
       expect(params(req)).toMatchObject({
         tags: TAG,
-        tags_match: 'exact',
+        tags_match: 'any_strict',
         state: 'valid',
         time_field: 'created_at',
       })
@@ -426,6 +444,39 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
         ),
     ).toBe(true)
   })
+
+  it.each(['missing ranked fact', 'unranked observation'] as const)(
+    'does not treat a %s as foreign support for a ranked observation',
+    async (dependency) => {
+      const supporting = fact(14, SOURCE, 'current support')
+      const missing = fact(15, SECOND, 'invalidated between rank and list')
+      const nested = observation(16, 'inner observation', [supporting.id])
+      const foreignId = uuid(17)
+      const lostFact = dependency === 'missing ranked fact'
+      const stale = {
+        ...observation(18, 'unsupported synthesis', [
+          supporting.id,
+          lostFact ? missing.id : nested.id,
+          foreignId,
+        ]),
+        tags: [TAG, OTHER],
+      }
+      const valid = {
+        ...observation(19, 'supported mixed synthesis', [supporting.id, foreignId]),
+        tags: [TAG, OTHER],
+      }
+      const fixture = await listen((req, res) => {
+        if (req.url.pathname === `${API}/memories/recall`) {
+          const ranked = lostFact ? [stale, valid, missing] : [stale, valid]
+          reply(res, { results: Array.from(ranked, (row) => ({ ...row, type: row.fact_type })) })
+        } else if (req.url.pathname === `${API}/memories/list`) {
+          list(req, res, lostFact ? [stale, valid, supporting] : [stale, valid, supporting, nested])
+        } else unavailableRoute(req, res)
+      })
+      const result = await fixture.client().recall(scope(), 'scoped synthesis', 1)
+      expect(result.map(({ text }) => text)).toEqual([valid.text])
+    },
+  )
 
   it('backfills ranked and recent results past a locally suppressed fact', async () => {
     const suppressed = fact(71, SOURCE, 'quarantined fact')
@@ -502,7 +553,7 @@ describe('Hindsight 1.3.0 HTTP adapter', () => {
     ])
     for (const { url } of listed) {
       expect(url.searchParams.get('tags')).toBe(TAG)
-      expect(url.searchParams.get('tags_match')).toBe('exact')
+      expect(url.searchParams.get('tags_match')).toBe('any_strict')
     }
   })
 
@@ -1034,7 +1085,7 @@ describe('Hindsight provider faults', () => {
     try {
       service = createMemoryService(directory, {
         provider: 'hindsight',
-        options: { url: fixture.url, bank: 'test-bank', apiKey: AUTH, singleTagGuard: true },
+        options: { url: fixture.url, bank: 'test-bank', apiKey: AUTH },
       })
       const ctx = {
         space: 'project',

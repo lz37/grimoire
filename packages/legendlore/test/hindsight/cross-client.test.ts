@@ -361,7 +361,7 @@ it('never admits same-tag metadata spoofs, missing documents, or mismatched docu
   ])
 })
 
-it('admits current verified observations only and rejects mixed, unknown, stale, or unbacked support', async () => {
+it('checks all in-scope observation support for current fact and document evidence', async () => {
   const remote = await fixture()
   const writer = shared(remote, 'writer-a', 'shared', { provisionBanks: true })
   const ctx = context({ space: SPACE, binding: 'a-binding', nodeId: 'node-a' })
@@ -427,7 +427,7 @@ it('admits current verified observations only and rejects mixed, unknown, stale,
   bank.facts.set(observationId, observation({ tags: [sourceTag(domain, SPACE), 'other-tag'] }))
   expect(
     (await writer.execute(reader, recall)).items?.some(({ kind }) => kind === 'observation'),
-  ).toBe(false)
+  ).toBe(true)
   bank.facts.set(observationId, observation({ updated_at: '2026-06-04T10:01:00.000000+00:00' }))
   expect(
     (await writer.execute(reader, recall)).items?.some(({ kind }) => kind === 'observation'),
@@ -437,8 +437,15 @@ it('admits current verified observations only and rejects mixed, unknown, stale,
     (await writer.execute(reader, recall)).items?.some(({ kind }) => kind === 'observation'),
   ).toBe(false)
 
-  // Mixed support also fails when one supporting fact's document cannot be verified.
-  bank.facts.set(observationId, observation())
+  // Losing a previously verified scoped fact does not turn it into an opaque foreign reference.
+  bank.facts.set(observationId, observation({ tags: [sourceTag(domain, SPACE), 'other-tag'] }))
+  bank.facts.delete(secondId)
+  expect(
+    (await writer.execute(reader, recall)).items?.some(({ kind }) => kind === 'observation'),
+  ).toBe(false)
+  bank.facts.set(secondId, secondRow)
+
+  // Matching derived knowledge still fails when one in-scope document cannot verify.
   remote.controls.before = (req, res) => {
     if (req.url.pathname !== `${BANKS}/${LEGACY_BANK}/documents`) return false
     const q = req.url.searchParams.get('q')
@@ -563,7 +570,6 @@ it('fences side-effecting provider calls by trusted writer and scope', async () 
     namespace: NAMESPACE,
     writer: 'writer-a',
     sourceKey: SOURCE_KEY,
-    singleTagGuard: true,
   })
   const signal = new AbortController().signal
   const wrongWriter = {

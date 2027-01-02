@@ -129,23 +129,8 @@ await test('real Hindsight config requires explicit loopback URL and bank', () =
   assert.equal(configured.real?.url, 'http://127.0.0.1:4567')
   assert.equal(configured.real?.bank, 'bench-bank')
   assert.equal(configured.real?.apiKey, 'secret-value')
-  assert.equal(configured.real?.singleTagGuard, false)
+  assert.equal('singleTagGuard' in (configured.real ?? {}), false)
   assert.equal(configured.plannedDshTasks, 2)
-
-  const guarded = resolveMemoryOptions({
-    live: false,
-    armsArg: 'hindsight-real',
-    casesArg: 'explore',
-    hindsightArg: 'http://127.0.0.1:4567',
-    bankArg: 'bench-bank',
-    singleTagGuard: true,
-    env: {},
-  })
-  assert.equal(guarded.real?.singleTagGuard, true)
-  assert.throws(
-    () => resolveMemoryOptions({ live: false, singleTagGuard: true, env: {} }),
-    /requires explicit --hindsight and --bank/u,
-  )
 
   const missing = resolveMemoryOptions({
     live: false,
@@ -189,27 +174,15 @@ await test('real Hindsight config requires explicit loopback URL and bank', () =
         url: 'http://127.0.0.1:4567',
         bank: 'bench-bank',
         timeoutMs: 5000,
-        singleTagGuard: true,
       },
     },
     'measure',
   )
   assert.equal(real.provider, 'hindsight')
-  assert.equal(real.options?.singleTagGuard, true)
-  const unguarded = memoryConfigFor(
-    'hindsight-real',
-    selectedCase,
-    {
-      real: {
-        url: 'http://127.0.0.1:4567',
-        bank: 'bench-bank',
-        timeoutMs: 5000,
-        singleTagGuard: false,
-      },
-    },
-    'measure',
-  )
-  assert.equal('singleTagGuard' in (unguarded.options ?? {}), false)
+  assert.equal(real.options?.url, 'http://127.0.0.1:4567')
+  assert.equal(real.options?.bank, 'bench-bank')
+  assert.equal('singleTagGuard' in (real.options ?? {}), false)
+  assert.equal('rawlessBankGuard' in (real.options ?? {}), false)
 })
 
 await test('audit keeps only scalar memory observations and detects sentinels', () => {
