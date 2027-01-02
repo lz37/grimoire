@@ -3,10 +3,8 @@ import { createHmac } from 'node:crypto'
 import { parseSourceDomain } from '#legendlore/common/source-domain'
 import { FactProvider } from '#legendlore/facts/provider'
 import { Ledger } from '#legendlore/ledger/ledger'
-import { loadMigrationCatalog } from '#legendlore/migration/catalog'
 import { HindsightClient } from '#legendlore/providers/hindsight/client'
 import { connection } from '#legendlore/providers/hindsight/config'
-import { openHindsightMigration } from '#legendlore/providers/hindsight/migration'
 
 import type { MemoryOptions } from '#legendlore/common/config'
 import type { BankContinuity } from '#legendlore/providers/hindsight/bank'
@@ -62,14 +60,6 @@ function openLedger(directory: string, options: HindsightConnection): Ledger {
         createHmac('sha256', domain.sourceKey)
           .update(JSON.stringify(['ledger-domain-v1', domain.namespace, domain.writer]))
           .digest('hex')
-  const catalog =
-    options.migrationCatalog && domain
-      ? loadMigrationCatalog(options.migrationCatalog, domain, {
-          bank: options.bank,
-          bankMode: options.bankMode,
-        })
-      : undefined
-  const archive = catalog && openHindsightMigration({ ...options })
   const ledger: Ledger = new Ledger(directory, {
     name: HindsightProvider.id,
     // Keep the standalone domain byte-for-byte; shared identity adds the trusted namespace and writer.
@@ -77,23 +67,6 @@ function openLedger(directory: string, options: HindsightConnection): Ledger {
       ? `${options.url}\0${options.bank}\0per-space${shared}`
       : `${options.url}\0${options.bank}${shared}`,
     client: new HindsightClient(options, continuity),
-    archive:
-      catalog && archive
-        ? {
-            allows: (space, record) => catalog.allows(space, record),
-            recall: (ctx, query, limit) =>
-              catalog.recall(ctx.space, query, limit, ctx.signal, {
-                ...archive,
-                async readDocument(ref, signal) {
-                  await ctx.verify(signal)
-                  ctx.check()
-                  const proof = await archive.readDocument(ref, signal)
-                  ctx.check()
-                  return proof
-                },
-              }),
-          }
-        : undefined,
     ...(domain === undefined ? {} : { domain }),
   })
   return ledger

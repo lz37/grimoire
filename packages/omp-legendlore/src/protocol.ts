@@ -1,5 +1,17 @@
 import type { MemoryResult } from 'legendlore'
 
+// Node timers treat delays above this bound as 1 ms.
+export const MAX_TIMER_DELAY_MS = 2_147_483_647
+export const DEFAULT_AUTO_RECALL_MS = 900
+
+export function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+export function isTimerDelay(value: unknown): value is number {
+  return isPositiveSafeInteger(value) && value <= MAX_TIMER_DELAY_MS
+}
+
 export type BridgeOp = 'recall' | 'retain' | 'memory_edit' | 'forget' | 'memory_delete' | 'status'
 
 export interface BridgeRequestBase {
@@ -10,7 +22,7 @@ export interface BridgeRequestBase {
   readonly root: boolean
   readonly space?: string
   readonly scope?: 'project' | 'global'
-  /** Per-call deadline in milliseconds. Automatic recall has a configured small bound. */
+  /** Per-call deadline in milliseconds; automatic recall uses the trusted config instead. */
   readonly timeoutMs?: number
 }
 

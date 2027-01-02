@@ -447,7 +447,9 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       readBackRequests.push(request)
       if (request.index === 0) {
         return {
-          toolCalls: [{ name: 'recall', arguments: { query: 'Grimoire', scope: 'project' } }],
+          toolCalls: [
+            { name: 'recall', arguments: { query: 'Grimoire', limit: 101, scope: 'project' } },
+          ],
         }
       }
       return { text: 'Read back complete.' }
@@ -473,9 +475,7 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       prompt: 'Read synthetic memories.',
     })
     expect(readResult.status, `${readResult.stderr}\n${readResult.stdout}`).toBe(0)
-    const recallToolText = readBackRequests
-      .map((request) => lastToolResultText(request))
-      .find((text) => text.includes('Grimoire B fact'))
+    const recallToolText = readBackRequests.map(lastToolResultText).join('\n')
     expect(recallToolText).toContain('Grimoire A fact')
     expect(recallToolText).toContain('Grimoire B fact')
     expect(recallToolText).toContain('Grimoire C fact')

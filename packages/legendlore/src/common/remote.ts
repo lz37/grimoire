@@ -36,6 +36,8 @@ export interface SourceProvenance {
 export type SourceVersion = {
   id: string
   revision: string
+  /** Native facts use the unit's own ID and revision, not a managed document revision. */
+  externalDocument?: string
   /** Verified shared-domain provenance; absent in standalone mode and on unverified sources. */
   origin?: string
   writer?: string

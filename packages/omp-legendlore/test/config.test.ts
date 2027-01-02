@@ -105,12 +105,24 @@ describe('trusted config', () => {
     }
   })
 
+  it('defaults delivery to direct and accepts a short independent source key', () => {
+    const raw = rawConfig()
+    const config = parseConfig({
+      ...raw,
+      delivery: undefined,
+      hindsight: { ...raw.hindsight, sourceKey: 'short', apiKey: 'credential' },
+    })
+    expect(config.delivery).toBe('direct')
+    expect(memoryOptions(config).options).toMatchObject({ sourceKey: 'short' })
+  })
+
   it('rejects malformed, unknown, relative or ambiguous configuration', () => {
     const cases: Array<() => unknown> = [
       () => parseConfig({ ...rawConfig(), version: 2 }),
       () => parseConfig({ ...rawConfig(), unexpected: true }),
       () => parseConfig({ ...rawConfig(), stateDirectory: 'relative/state' }),
       () => parseConfig({ ...rawConfig(), delivery: 'publish' }),
+      () => parseConfig({ ...rawConfig(), delivery: null }),
       () => {
         const raw = rawConfig()
         return parseConfig({
@@ -120,7 +132,7 @@ describe('trusted config', () => {
       },
       () => {
         const raw = rawConfig()
-        return parseConfig({ ...raw, hindsight: { ...raw.hindsight, sourceKey: 'short' } })
+        return parseConfig({ ...raw, hindsight: { ...raw.hindsight, sourceKey: '' } })
       },
       () => {
         const raw = rawConfig()
@@ -163,6 +175,12 @@ describe('trusted config', () => {
             extra: ['project:atlas', 'project:atlas'],
           },
         }),
+      () => parseConfig({ ...rawConfig(), spaces: { global: false, extra: ['global'] } }),
+      () =>
+        parseConfig({
+          ...rawConfig(),
+          spaces: { projects: [{ path: tempDir(), project: 'atlas', confirmation: '   ' }] },
+        }),
     ]
     for (const build of cases) {
       expect(build).toThrow(ConfigError)
@@ -200,15 +218,32 @@ describe('trusted config', () => {
     expect(spaceAuthorized(config, workspace, 'project:other')).toBe(false)
   })
 
-  it('uses explicit extra grants and keeps nodeId logical', () => {
+  it('resolves the same long logical project and namespace as the controller', () => {
+    const raw = rawConfig()
+    const path = raw.spaces.projects[0].path
+    const project = `org/${'long-name-'.repeat(12)}app`
+    const namespace = 'shared/'.repeat(90)
+    const url = `${raw.hindsight.url}/${'path/'.repeat(420)}`
+    const config = parseConfig({
+      ...raw,
+      hindsight: { ...raw.hindsight, namespace, url },
+      spaces: { projects: [{ path, project, confirmation: 'check-'.repeat(100) }] },
+    })
+    expect(resolveSpace(config, path, {}).space).toBe(`project:${project}`)
+    expect(memoryOptions(config).options).toMatchObject({ namespace, url })
+  })
+
+  it('resolves configured node IDs consistently and honors explicit extra grants', () => {
     const workspace = tempDir()
+    const nodeId = `node-a:+@${'x'.repeat(160)}`
     const config = parseConfig({
       ...rawConfig(),
+      nodeId,
       spaces: {
         global: true,
         node: true,
         projects: [{ path: workspace, project: 'atlas' }],
-        extra: ['node:node-b', 'project:other'],
+        extra: ['node:node-b@other', 'project:other'],
       },
     })
     const binding: unknown = expect.any(String)
@@ -216,17 +251,20 @@ describe('trusted config', () => {
       space: 'global',
       binding,
     })
+    const ownNode = resolveSpace(config, workspace, { space: 'node' })
+    expect(ownNode).toMatchObject({ space: `node:${nodeId}`, nodeId })
+    expect(resolveSpace(config, workspace, { space: `node:${nodeId}` })).toEqual(ownNode)
     expect(resolveSpace(config, workspace, { space: 'project:atlas' })).toMatchObject({
       space: 'project:atlas',
-      nodeId: 'node-a',
+      nodeId,
     })
     expect(resolveSpace(config, workspace, { space: 'project:other' })).toMatchObject({
       space: 'project:other',
-      nodeId: 'node-a',
+      nodeId,
     })
-    expect(resolveSpace(config, workspace, { space: 'node:node-b' })).toMatchObject({
-      space: 'node:node-b',
-      nodeId: 'node-a',
+    expect(resolveSpace(config, workspace, { space: 'node:node-b@other' })).toMatchObject({
+      space: 'node:node-b@other',
+      nodeId,
     })
     expect(() => resolveSpace(config, workspace, { space: 'global', scope: 'global' })).toThrow(
       ConfigError,
@@ -307,34 +345,16 @@ describe('trusted config', () => {
     expect(replacement.binding).not.toBe(original.binding)
   })
 
-  it('accepts and forwards an absolute trusted migration catalog path', () => {
+  it('accepts safe recall limits and rejects deadlines that overflow the timer', () => {
     const raw = rawConfig()
-    const hindsight = raw.hindsight
-    const catalog = join(tempDir(), 'catalog.json')
-    const base = parseConfig(raw)
-    const withCatalog = parseConfig({
-      ...raw,
-      hindsight: { ...hindsight, migrationCatalog: catalog },
-    })
-    expect(memoryOptions(withCatalog).options).toMatchObject({ migrationCatalog: catalog })
-    expect(configFingerprint(withCatalog)).not.toBe(configFingerprint(base))
+    const recall = { ...raw.recall, limit: Number.MAX_SAFE_INTEGER, timeoutMs: 2_147_483_647 }
+    expect(parseConfig({ ...raw, recall }).recall).toEqual(recall)
     expect(() =>
-      parseConfig({
-        ...raw,
-        hindsight: { ...hindsight, migrationCatalog: 'relative/catalog.json' },
-      }),
-    ).toThrow(ConfigError)
-    expect(() =>
-      parseConfig({
-        ...raw,
-        spaces: {
-          global: false,
-          node: false,
-          projects: [{ path: tempDir(), project: 'atlas', confirmation: '   ' }],
-          extra: [],
-        },
-      }),
-    ).toThrow(ConfigError)
+      parseConfig({ ...raw, recall: { ...recall, limit: Number.MAX_SAFE_INTEGER + 1 } }),
+    ).toThrow('recall.limit')
+    expect(() => parseConfig({ ...raw, recall: { ...recall, timeoutMs: 2_147_483_648 } })).toThrow(
+      'recall.timeoutMs',
+    )
   })
 
   it('supports per-space provisioning only when the trusted config is the owner', () => {

@@ -1,7 +1,7 @@
 import { resolve } from 'node:path'
 
 import { BridgeClient, BridgeClientError } from '#omp-legendlore/client'
-import { isRecord } from '#omp-legendlore/protocol'
+import { isPositiveSafeInteger, isRecord } from '#omp-legendlore/protocol'
 import { createAutomaticRecall } from '#omp-legendlore/recall'
 
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent'
@@ -85,10 +85,9 @@ function optionalNonBlank(params: Record<string, unknown>, field: string): strin
 
 function optionalLimit(params: Record<string, unknown>): number | undefined {
   const value = params.limit
-  if (value === undefined || value === null) return undefined
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 100) {
-    throw new ToolInputError('limit must be an integer between 1 and 100')
-  }
+  if (value === undefined) return undefined
+  if (!isPositiveSafeInteger(value))
+    throw new ToolInputError('limit must be a positive safe integer')
   return value
 }
 
@@ -258,7 +257,7 @@ export default function ompLegendLore(pi: ExtensionAPI): void {
       'Search shared LegendLore long-term memory in one confirmed space. Returns item ids and revisions for correction.',
     parameters: z.object({
       query: z.string().describe('Search query; omit for recent items').optional(),
-      limit: z.number().describe('Maximum items (1-100, default 10)').optional(),
+      limit: z.number().int().min(1).describe('Maximum items to return (default 10)').optional(),
       space: spaceParam,
       scope: scopeParam,
     }),

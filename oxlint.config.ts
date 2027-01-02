@@ -97,7 +97,7 @@ export default defineConfig({
     typeCheck: true,
     reportUnusedDisableDirectives: 'warn',
   },
-  ignorePatterns: ['**/lib/**', '**/node_modules/**'],
+  ignorePatterns: ['**/lib/**', '**/node_modules/**', 'packages/omp-legendlore/examples/retag.mjs'],
   jsPlugins: [{ name: 'deps', specifier: '@omnicajs/eslint-plugin-dependencies' }],
   rules: {
     'deps/separate-type-imports': 'error',

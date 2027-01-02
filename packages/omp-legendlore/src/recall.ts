@@ -1,11 +1,13 @@
 import { readFileSync } from 'node:fs'
 
-import { isRecord } from '#omp-legendlore/protocol'
+import {
+  DEFAULT_AUTO_RECALL_MS,
+  isRecord,
+  isTimerDelay,
+  MAX_TIMER_DELAY_MS,
+} from '#omp-legendlore/protocol'
 
 import type { BridgeCallRequest, BridgeResult } from '#omp-legendlore/protocol'
-
-const MAX_AUTO_RECALL_MS = 5000
-const DEFAULT_AUTO_RECALL_MS = 900
 
 export interface RecallBridge {
   call(request: BridgeCallRequest, deadlineMs?: number, signal?: AbortSignal): Promise<BridgeResult>
@@ -40,15 +42,11 @@ function formatAutomaticRecall(space: string, result: BridgeResult): string | un
   return lines.join('\n')
 }
 
-function autoRecallDeadline(configPath: string | undefined): number {
-  if (configPath === undefined) return DEFAULT_AUTO_RECALL_MS
+function autoRecallBudget(configPath: string): number {
   try {
     const parsed: unknown = JSON.parse(readFileSync(configPath, 'utf8'))
-    if (isRecord(parsed) && isRecord(parsed.recall)) {
-      const timeout = parsed.recall.timeoutMs
-      if (typeof timeout === 'number' && Number.isFinite(timeout)) {
-        return Math.min(Math.max(Math.trunc(timeout), 50), MAX_AUTO_RECALL_MS)
-      }
+    if (isRecord(parsed) && isRecord(parsed.recall) && isTimerDelay(parsed.recall.timeoutMs)) {
+      return parsed.recall.timeoutMs
     }
   } catch {
     // The bridge reports configuration errors for explicit tool calls.
@@ -71,7 +69,7 @@ export function createAutomaticRecall(
       preparedPrompt = prompt
       const path = configPath()
       if (path === undefined) return undefined
-      const budget = autoRecallDeadline(path)
+      const budget = autoRecallBudget(path)
       try {
         const result = await bridge.call(
           {
@@ -81,7 +79,8 @@ export function createAutomaticRecall(
             query: prompt,
             automatic: true,
           },
-          budget + 500,
+          // Leave time for IPC without exceeding the runtime timer bound.
+          Math.min(budget + 500, MAX_TIMER_DELAY_MS),
         )
         if (result.skipped === true) return undefined
         return formatAutomaticRecall(result.space, result)

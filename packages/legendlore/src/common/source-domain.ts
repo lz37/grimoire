@@ -40,9 +40,7 @@ export interface VerifiedSourceMetadata extends SourceProvenance {
 }
 
 function field(value: unknown): value is string {
-  return (
-    typeof value === 'string' && value.trim() !== '' && value.length <= 512 && !value.includes('\0')
-  )
+  return typeof value === 'string' && value.trim() !== '' && !value.includes('\0')
 }
 
 /**
@@ -160,10 +158,7 @@ export function readSourceMetadata(metadata: unknown): VerifiedSourceMetadata | 
   return { revision, origin, writer, proof }
 }
 
-/**
- * Verify an authenticated source metadata record. This is the migration proof
- * entry point: records without a valid proof under the trusted domain fail.
- */
+/** Verify the writer and revision of a managed source in this space. */
 export function verifySourceMetadata(
   domain: SourceDomain,
   space: string,

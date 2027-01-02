@@ -2,6 +2,11 @@ import { readFileSync, realpathSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 
 import { directoryIdentity, matchWorkspacePin } from '#omp-legendlore/pins'
+import {
+  DEFAULT_AUTO_RECALL_MS,
+  isPositiveSafeInteger,
+  isTimerDelay,
+} from '#omp-legendlore/protocol'
 
 import type { MemoryOptions } from 'legendlore'
 
@@ -33,8 +38,6 @@ export interface HindsightConfig {
   readonly provisionBanks: boolean
   readonly apiKey?: string
   readonly timeoutMs: number
-  /** Trusted signed migration catalog path; omitted unless historical facts are admitted. */
-  readonly migrationCatalog?: string
 }
 
 export interface RecallConfig {
@@ -103,16 +106,13 @@ const HINDSIGHT_KEYS = [
   'provisionBanks',
   'apiKey',
   'timeoutMs',
-  'migrationCatalog',
 ] as const
 const SPACE_KEYS = ['global', 'node', 'projects', 'extra'] as const
 const PROJECT_KEYS = ['path', 'project', 'confirmation'] as const
 const RECALL_KEYS = ['auto', 'limit', 'timeoutMs'] as const
 
-const NODE_SPACE = /^node:[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
-const PROJECT_SPACE = /^project:[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
-const PROJECT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
-const ENTITY_NAME = /^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$/u
+const NODE_PREFIX = 'node:'
+const PROJECT_PREFIX = 'project:'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -128,13 +128,9 @@ function assertKeys(
   }
 }
 
-function entityName(value: unknown, field: string): string {
-  if (typeof value !== 'string' || !ENTITY_NAME.test(value)) throw new ConfigError(field)
-  return value
-}
-
-function projectName(value: unknown, field: string): string {
-  if (typeof value !== 'string' || !PROJECT_NAME.test(value)) throw new ConfigError(field)
+function nonempty(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !value.trim() || value.includes('\0'))
+    throw new ConfigError(field)
   return value
 }
 
@@ -150,37 +146,24 @@ function absolutePath(value: unknown, field: string): string {
   return resolve(value)
 }
 
-function confirmationField(value: unknown, field: string): string {
-  if (
-    typeof value !== 'string' ||
-    value.trim() === '' ||
-    value.length > 512 ||
-    value.includes('\0')
-  ) {
-    throw new ConfigError(field)
-  }
-  return value
-}
-
 function boolean(value: unknown, field: string, fallback?: boolean): boolean {
   if (value === undefined && fallback !== undefined) return fallback
   if (typeof value !== 'boolean') throw new ConfigError(field)
   return value
 }
 
-function positiveInteger(value: unknown, field: string, fallback: number, max: number): number {
+function timerDelay(value: unknown, field: string, fallback: number): number {
   const parsed = value === undefined ? fallback : value
-  if (typeof parsed !== 'number' || !Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) {
-    throw new ConfigError(field)
-  }
+  if (!isTimerDelay(parsed)) throw new ConfigError(field)
   return parsed
 }
 
-function logicalSpace(value: unknown, field: string): string {
-  if (value === 'global') return value
+function extraSpace(value: unknown, field: string): string {
   if (typeof value !== 'string') throw new ConfigError(field)
-  if (NODE_SPACE.test(value) || PROJECT_SPACE.test(value)) return value
-  throw new ConfigError(field)
+  if (value.startsWith(NODE_PREFIX)) nonempty(value.slice(NODE_PREFIX.length), field)
+  else if (value.startsWith(PROJECT_PREFIX)) nonempty(value.slice(PROJECT_PREFIX.length), field)
+  else throw new ConfigError(field)
+  return value
 }
 
 function hindsightConfig(value: unknown): HindsightConfig {
@@ -200,8 +183,8 @@ function hindsightConfig(value: unknown): HindsightConfig {
     }
   }
   assertKeys(value, HINDSIGHT_KEYS, 'hindsight')
-  const { url, bank, bankMode, namespace, sourceKey, apiKey, migrationCatalog } = value
-  if (typeof url !== 'string' || url.length > 2048 || url.includes('\0')) {
+  const { url, bank, bankMode, sourceKey, apiKey } = value
+  if (typeof url !== 'string' || url.includes('\0')) {
     throw new ConfigError('hindsight.url')
   }
   let parsed: URL
@@ -230,42 +213,23 @@ function hindsightConfig(value: unknown): HindsightConfig {
   }
   const mode = bankMode === undefined ? 'shared' : bankMode
   if (mode !== 'shared' && mode !== 'per-space') throw new ConfigError('hindsight.bankMode')
-  if (typeof namespace !== 'string' || !ENTITY_NAME.test(namespace)) {
-    throw new ConfigError('hindsight.namespace')
-  }
-  if (typeof sourceKey !== 'string' || sourceKey.length < 16 || sourceKey.includes('\0')) {
+  const namespace = nonempty(value.namespace, 'hindsight.namespace')
+  if (typeof sourceKey !== 'string' || sourceKey.length === 0 || sourceKey.includes('\0')) {
     throw new ConfigError('hindsight.sourceKey')
   }
   if (apiKey !== undefined && (typeof apiKey !== 'string' || apiKey.trim() === '')) {
     throw new ConfigError('hindsight.apiKey')
   }
-  if (typeof apiKey === 'string' && apiKey === sourceKey) {
-    throw new ConfigError('hindsight.sourceKey')
-  }
-  if (
-    migrationCatalog !== undefined &&
-    (typeof migrationCatalog !== 'string' ||
-      migrationCatalog.trim() === '' ||
-      migrationCatalog.includes('\0') ||
-      !isAbsolute(migrationCatalog))
-  ) {
-    throw new ConfigError('hindsight.migrationCatalog')
-  }
-  const config: HindsightConfig = {
+  if (apiKey === sourceKey) throw new ConfigError('hindsight.sourceKey')
+  return {
     url,
     bank,
     bankMode: mode,
     namespace,
     sourceKey,
     provisionBanks: boolean(value.provisionBanks, 'hindsight.provisionBanks', false),
-    timeoutMs: positiveInteger(value.timeoutMs, 'hindsight.timeoutMs', 5000, 2_147_483_647),
-  }
-  return {
-    ...config,
-    ...(typeof apiKey === 'string' ? { apiKey } : {}),
-    ...(typeof migrationCatalog === 'string'
-      ? { migrationCatalog: resolve(migrationCatalog) }
-      : {}),
+    timeoutMs: timerDelay(value.timeoutMs, 'hindsight.timeoutMs', 5000),
+    ...(apiKey === undefined ? {} : { apiKey }),
   }
 }
 
@@ -284,11 +248,11 @@ function spacesConfig(value: unknown): SpaceGrants {
       if (!isRecord(entry)) throw new ConfigError(field)
       assertKeys(entry, PROJECT_KEYS, field)
       const path = absolutePath(entry.path, `${field}.path`)
-      const project = projectName(entry.project, `${field}.project`)
+      const project = nonempty(entry.project, `${field}.project`)
       const confirmation =
         entry.confirmation === undefined
           ? undefined
-          : confirmationField(entry.confirmation, `${field}.confirmation`)
+          : nonempty(entry.confirmation, `${field}.confirmation`)
       if (paths.has(path)) throw new ConfigError(`${field}.path`)
       paths.add(path)
       projects.push({
@@ -303,7 +267,7 @@ function spacesConfig(value: unknown): SpaceGrants {
     if (!Array.isArray(value.extra)) throw new ConfigError('spaces.extra')
     const seen = new Set<string>()
     for (const [index, entry] of value.extra.entries()) {
-      const space = logicalSpace(entry, `spaces.extra[${index}]`)
+      const space = extraSpace(entry, `spaces.extra[${index}]`)
       if (seen.has(space)) throw new ConfigError(`spaces.extra[${index}]`)
       seen.add(space)
       extra.push(space)
@@ -313,13 +277,15 @@ function spacesConfig(value: unknown): SpaceGrants {
 }
 
 function recallConfig(value: unknown): RecallConfig {
-  if (value === undefined) return { auto: true, limit: 5, timeoutMs: 900 }
+  if (value === undefined) return { auto: true, limit: 5, timeoutMs: DEFAULT_AUTO_RECALL_MS }
   if (!isRecord(value)) throw new ConfigError('recall')
   assertKeys(value, RECALL_KEYS, 'recall')
+  const limit = value.limit === undefined ? 5 : value.limit
+  if (!isPositiveSafeInteger(limit)) throw new ConfigError('recall.limit')
   return {
     auto: boolean(value.auto, 'recall.auto', true),
-    limit: positiveInteger(value.limit, 'recall.limit', 5, 100),
-    timeoutMs: positiveInteger(value.timeoutMs, 'recall.timeoutMs', 900, 60_000),
+    limit,
+    timeoutMs: timerDelay(value.timeoutMs, 'recall.timeoutMs', DEFAULT_AUTO_RECALL_MS),
   }
 }
 
@@ -327,23 +293,20 @@ export function parseConfig(value: unknown): OmpLegendConfig {
   if (!isRecord(value)) throw new ConfigError('root')
   assertKeys(value, TOP_KEYS, 'root')
   if (value.version !== 1) throw new ConfigError('version')
-  const clientId = entityName(value.clientId, 'clientId')
-  const nodeId = entityName(value.nodeId, 'nodeId')
-  const writer = entityName(value.writer, 'writer')
+  const clientId = nonempty(value.clientId, 'clientId')
+  const nodeId = nonempty(value.nodeId, 'nodeId')
+  const writer = nonempty(value.writer, 'writer')
   const stateDirectory = absolutePath(value.stateDirectory, 'stateDirectory')
-  if (value.delivery !== 'direct' && value.delivery !== 'durable') {
-    throw new ConfigError('delivery')
-  }
-  const hindsight = hindsightConfig(value.hindsight)
-  if (hindsight.sourceKey === hindsight.apiKey) throw new ConfigError('hindsight.sourceKey')
+  const delivery = value.delivery === undefined ? 'direct' : value.delivery
+  if (delivery !== 'direct' && delivery !== 'durable') throw new ConfigError('delivery')
   return {
     version: 1,
     clientId,
     nodeId,
     writer,
     stateDirectory,
-    delivery: value.delivery,
-    hindsight,
+    delivery,
+    hindsight: hindsightConfig(value.hindsight),
     spaces: spacesConfig(value.spaces),
     recall: recallConfig(value.recall),
   }
@@ -388,7 +351,6 @@ export function configFingerprint(config: OmpLegendConfig): string {
     config.hindsight.namespace,
     config.hindsight.sourceKey,
     config.hindsight.provisionBanks,
-    config.hindsight.migrationCatalog ?? null,
     config.spaces.global,
     config.spaces.node,
     projects,
@@ -450,12 +412,13 @@ function workspaceIdentity(config: OmpLegendConfig, grant: ProjectGrant, cwd: st
 
 export function spaceAuthorized(config: OmpLegendConfig, cwd: string, space: string): boolean {
   if (space === 'global') return config.spaces.global
-  if (NODE_SPACE.test(space)) {
-    const node = space.slice('node:'.length)
-    if (node === config.nodeId && config.spaces.node) return true
-    return config.spaces.extra.includes(space)
+  if (space.startsWith(NODE_PREFIX)) {
+    return (
+      (config.spaces.node && space === `${NODE_PREFIX}${config.nodeId}`) ||
+      config.spaces.extra.includes(space)
+    )
   }
-  if (PROJECT_SPACE.test(space)) {
+  if (space.startsWith(PROJECT_PREFIX)) {
     const project = currentProject(config, cwd)
     if (project === space) return true
     return config.spaces.extra.includes(space)
@@ -486,7 +449,7 @@ export function resolveSpace(
   } else if (selector.space === undefined || selector.space === 'project') {
     space = currentProject(config, cwd)
   } else if (selector.space === 'node') {
-    space = `node:${config.nodeId}`
+    space = `${NODE_PREFIX}${config.nodeId}`
   } else if (selector.space === 'global') {
     space = 'global'
   } else {
@@ -523,8 +486,5 @@ export function memoryOptions(config: OmpLegendConfig): MemoryOptions {
     timeoutMs: hindsight.timeoutMs,
   }
   if (hindsight.apiKey !== undefined) options.apiKey = hindsight.apiKey
-  if (hindsight.migrationCatalog !== undefined) {
-    options.migrationCatalog = hindsight.migrationCatalog
-  }
   return { provider: 'hindsight', options }
 }

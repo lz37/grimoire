@@ -206,11 +206,11 @@ describe('memory contract calls', () => {
     ['recall', { receipt: 'saved-id', query: 'note' }, 'bad_frame'],
     ['recall', { receipt: 'saved-id', limit: 1 }, 'bad_frame'],
     ['recall', { limit: 0 }, 'bad_frame'],
-    ['recall', { limit: 101 }, 'bad_frame'],
+    ['recall', { limit: 1.5 }, 'bad_frame'],
+    ['recall', { limit: Number.MAX_SAFE_INTEGER + 1 }, 'bad_frame'],
     ['recall', { selector: ['raw', 'folded:1-2'] }, 'bad_frame'],
     ['recall', { target: 'result' }, 'target_invalid'],
     ['retain', { text: '\n\t ' }, 'bad_frame'],
-    ['retain', { text: '\u754c'.repeat(21_846) }, 'bad_frame'],
     ['forget', { id: 'first-id', revision: '' }, 'bad_frame'],
     ['memory_delete', { id: 'first-id', revision: 'first-rev', scope: 'project' }, 'bad_frame'],
   ] as const)('rejects malformed %s arguments before the provider', async (name, args, code) => {
@@ -221,6 +221,36 @@ describe('memory contract calls', () => {
       value: { code },
     })
     expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('forwards recall limits above 100 and memory bodies above 64 KiB', async () => {
+    const { access, memory, execute } = setup()
+    const { call } = composedRuntime(access, { memory })
+    await expect(call('recall', { target: 'global', limit: 101 }, 'root')).resolves.toMatchObject({
+      value: recallResult,
+    })
+    expect(execute).toHaveBeenLastCalledWith(expect.anything(), { action: 'recall', limit: 101 })
+
+    const text = '\u754c'.repeat(21_846)
+    await expect(call('retain', { target: 'global', text }, 'root')).resolves.toMatchObject({
+      value: { source: 'local', id: 'receipt-id', revision: 'receipt-rev' },
+    })
+    expect(execute).toHaveBeenLastCalledWith(expect.anything(), { action: 'retain', text })
+    await expect(
+      call(
+        'memory_edit',
+        { target: 'global', id: 'first-id', revision: 'first-rev', text },
+        'root',
+      ),
+    ).resolves.toMatchObject({
+      value: { source: 'local', id: 'receipt-id', revision: 'receipt-rev' },
+    })
+    expect(execute).toHaveBeenLastCalledWith(expect.anything(), {
+      action: 'memory_edit',
+      id: 'first-id',
+      revision: 'first-rev',
+      text,
+    })
   })
 
   it('refuses memory when the host does not mount a provider', async () => {

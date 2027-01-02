@@ -66,6 +66,23 @@ it('creates one Bank for concurrent writes to a shared project, not for readers 
   expect(remote.requests.at(-1)?.authorization).toBe('Bearer rotated-fixture-key')
 })
 
+it('finds the exact Bank and checks later aliases across pages of substring matches', async () => {
+  const remote = await fixture({ bankMode: 'per-space' })
+  const store = remote.open(directory())
+  const target = context()
+  await store.execute(target, recall)
+  const id = remote.requests.find(({ url }) => url.pathname === BANKS)?.url.searchParams.get('q')
+  assert(id)
+  for (let i = 0; i < 101; i++) remote.banks.set(`${id}-${i}`, remote.bank(`near match ${i}`))
+  await store.execute(target, { action: 'retain', text: 'only the exact Bank' })
+  expect((await store.execute(target, recall)).items?.map(({ text }) => text)).toEqual([
+    'only the exact Bank',
+  ])
+  remote.banks.set('other', remote.bank('alias on the final page'))
+  remote.aliases.set(id, 'other')
+  await expect(store.execute(target, recall)).rejects.toMatchObject(rejected)
+})
+
 it('does not claim an occupied ID, follow an alias, or re-provision an established location', async () => {
   const remote = await fixture({ bankMode: 'per-space' })
   const path = directory()

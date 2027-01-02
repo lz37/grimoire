@@ -71,9 +71,8 @@ function terms(query: string): string[] {
       }
       if (!segmented) add(raw)
     }
-    if (result.length >= 32) break
   }
-  return result.slice(0, 32)
+  return result
 }
 
 function boundedAt(

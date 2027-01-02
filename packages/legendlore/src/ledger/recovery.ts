@@ -22,7 +22,6 @@ import type { RemoteOpClaim, RemoteOpRetry, RemoteOpRow } from '#legendlore/ledg
 export interface ReplayHost {
   readonly db: DatabaseSync
   readonly activeSends: Set<string>
-  readonly maxAttempts: number
   write<T>(work: (db: DatabaseSync) => T): T
   remote(): RemoteMemory
   remoteScope(ctx: LegendContext): RemoteScope
@@ -35,15 +34,15 @@ type CleanupResult = {
   note: string
 }
 
-export function cleanupStatus(state: CleanupState, stopped = false): CleanupResult['status'] {
+export function cleanupStatus(state: CleanupState): CleanupResult['status'] {
   if (state === 'deleted') return 'deleted'
-  if (state === 'failed' || stopped) return 'partial'
+  if (state === 'failed') return 'partial'
   return state === 'pending' ? 'pending_delete' : 'pending_verify'
 }
 
-function cleanupResult(state: CleanupState, detail: string, stopped = false): CleanupResult {
+function cleanupResult(state: CleanupState, detail: string): CleanupResult {
   return {
-    status: cleanupStatus(state, stopped),
+    status: cleanupStatus(state),
     note: `已禁止再次投递并从召回中排除；外部来源删除未确认（${detail}）`,
   }
 }
@@ -62,25 +61,16 @@ export class LegendReplay {
     ctx.check()
     if (!ctx.canWrite || ctx.signal.aborted) return
     const now = Date.now()
-    const { db, maxAttempts, activeSends } = this.#host
+    const { db, activeSends } = this.#host
     const remote = this.#host.remote()
-    const work = nextRecoveryWork(db, ctx.space, ctx.binding, now, maxAttempts, activeSends)
+    const work = nextRecoveryWork(db, ctx.space, ctx.binding, now, activeSends)
     if (work === undefined) return
     const { kind, id, revision } = work
 
     switch (kind) {
       case 'verify_source': {
         const receipt = this.#host.write((inner) =>
-          reserveReceiptCheck(
-            inner,
-            ctx.space,
-            ctx.binding,
-            id,
-            revision,
-            now,
-            maxAttempts,
-            backoffMs,
-          ),
+          reserveReceiptCheck(inner, ctx.space, ctx.binding, id, revision, now, backoffMs),
         )
         if (receipt === undefined) return
         const status = await remote.status(
@@ -100,7 +90,7 @@ export class LegendReplay {
         const claim = this.#host.write((inner) => {
           const op = findRemoteOp(inner, ctx.space, kind, id)
           if (op?.binding !== ctx.binding || op.target_revision !== revision) return undefined
-          return claimRemoteOp(inner, op, now, maxAttempts)
+          return claimRemoteOp(inner, op, now)
         })
         if (claim !== undefined) await this.#runCleanup(ctx, claim)
       }
@@ -130,7 +120,7 @@ export class LegendReplay {
       }
       return {
         state: op.state,
-        claim: claimRemoteOp(db, op, Date.now(), this.#host.maxAttempts, true),
+        claim: claimRemoteOp(db, op, Date.now(), true),
       }
     })
     if (state === 'deleted') return { status: 'deleted', note: '外部输入来源已删除' }
@@ -144,7 +134,6 @@ export class LegendReplay {
   }
 
   async #runCleanup(ctx: LegendContext, claim: RemoteOpClaim): Promise<CleanupResult> {
-    const { maxAttempts } = this.#host
     const metadata = decodeRemoteOpMetadata(claim.metadata)
     const uncertain = claim.kind === 'delete_source' ? 'verify' : 'unknown'
     const verify = claim.state === 'verify' || claim.state === 'unknown'
@@ -162,12 +151,12 @@ export class LegendReplay {
       },
     }
 
-    const retry = (state: CleanupState, detail: string, stop = false): CleanupResult => {
-      const attempts = stop ? maxAttempts : state === uncertain && !verify ? 1 : claim.attempts
+    const retry = (state: CleanupState, detail: string): CleanupResult => {
+      const attempts = state === uncertain && !verify ? 1 : claim.attempts
       return this.#settleCleanup(
         claim,
         { state, attempts, nextMs: Date.now() + backoffMs(attempts) },
-        cleanupResult(state, detail, attempts >= maxAttempts),
+        cleanupResult(state, detail),
       )
     }
     try {
@@ -194,7 +183,7 @@ export class LegendReplay {
         checking = false
         await remote.deleteSource(effectScope, source)
       } else {
-        if (reference === undefined) return retry(initial, '缺少外部记录引用', true)
+        if (reference === undefined) return retry('failed', '缺少外部记录引用')
         if (verify) {
           if (!(await remote.isForgotten(effectScope, reference))) {
             return retry('unknown', '外部遗忘结果未知')
@@ -206,17 +195,21 @@ export class LegendReplay {
       }
     } catch (error) {
       const kind = errorKindOf(error)
-      if (checking)
-        return retry(uncertain, kind ?? 'unknown', kind === 'rejected' || kind === 'contract')
+      if (checking) {
+        const state = kind === 'rejected' || kind === 'contract' ? 'failed' : uncertain
+        return retry(state, kind ?? 'unknown')
+      }
       if (!dispatched && (error instanceof MemoryError || signal.aborted) && kind !== 'unknown') {
         return retry(initial, kind ?? 'cancelled')
       }
       const outcome = classifyMutationError(error, dispatched && signal.aborted)
-      return retry(
-        outcome.state === 'verify' || verify ? uncertain : outcome.state,
-        outcome.kind,
-        outcome.state === 'failed',
-      )
+      const state =
+        outcome.state === 'failed'
+          ? 'failed'
+          : outcome.state === 'verify' || verify
+            ? uncertain
+            : outcome.state
+      return retry(state, outcome.kind)
     }
     return this.#settleCleanup(claim, null, {
       status: 'deleted',

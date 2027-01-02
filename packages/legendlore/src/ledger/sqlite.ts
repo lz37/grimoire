@@ -99,7 +99,6 @@ export interface RememberedRemoteItem {
   text: string
 }
 
-// Keep the version-one records layout readable by the offline legacy migration.
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -304,6 +303,8 @@ function sourceList(value: unknown): SourceVersion[] {
     if (!('id' in entry) || typeof entry.id !== 'string') continue
     if (!('revision' in entry) || typeof entry.revision !== 'string') continue
     const source: SourceVersion = { id: entry.id, revision: entry.revision }
+    if ('externalDocument' in entry && typeof entry.externalDocument === 'string')
+      source.externalDocument = entry.externalDocument
     if ('origin' in entry && typeof entry.origin === 'string') source.origin = entry.origin
     if ('writer' in entry && typeof entry.writer === 'string') source.writer = entry.writer
     if ('proof' in entry && typeof entry.proof === 'string') source.proof = entry.proof
@@ -495,7 +496,10 @@ export function isItemInvalid(
        LIMIT 1`,
     )
     .get({ $space: space, $id: id, $revision: revision })
-  return invalid !== undefined || sources.some((source) => isSourceInvalid(db, space, source.id))
+  return (
+    invalid !== undefined ||
+    sources.some((source) => isSourceInvalid(db, space, source.externalDocument ?? source.id))
+  )
 }
 
 const ACTIVE_LOCAL_RECORDS = `SELECT id, revision, text, time, time_ms, seq, node_id
@@ -558,7 +562,6 @@ export function nextRecoveryWork(
   space: string,
   binding: string,
   now: number,
-  maxAttempts: number,
   activeSends: ReadonlySet<string>,
 ): RecoveryWork | undefined {
   // A retry takes its place at the time it becomes due, not at its original age.
@@ -567,16 +570,16 @@ export function nextRecoveryWork(
       `SELECT kind, id, revision FROM (
        SELECT 'verify_source' AS kind, id, revision, time_ms AS created_ms, next_ms FROM sources
        WHERE space = $space AND binding = $binding AND next_ms <= $now
-         AND status IN ${UNSETTLED_RECEIPT_STATES} AND verify_attempts < $maxAttempts
+         AND status IN ${UNSETTLED_RECEIPT_STATES}
        UNION ALL
        SELECT kind, target_id, target_revision, created_ms, next_ms FROM remote_ops
        WHERE space = $space AND binding = $binding AND next_ms <= $now
-         AND claim_until_ms <= $now AND attempts < $maxAttempts
+         AND claim_until_ms <= $now
          AND state IN ('pending', 'verify', 'unknown')
          AND json_extract(metadata, '$.delivery') IS NULL
      ) ORDER BY COALESCE(NULLIF(next_ms, 0), created_ms), created_ms, kind, id`,
     )
-    .iterate({ $space: space, $binding: binding, $now: now, $maxAttempts: maxAttempts })
+    .iterate({ $space: space, $binding: binding, $now: now })
   for (const row of rows) {
     const kind = asString(row, 'kind')
     if (kind !== 'verify_source' && !isRemoteOpKind(kind)) {
@@ -611,16 +614,15 @@ export function reserveReceiptCheck(
   id: string,
   revision: string,
   now: number,
-  maxAttempts: number,
   backoffMs: (attempt: number) => number,
 ): ReceiptCheck | undefined {
   const row = db
     .prepare(
       `SELECT operation_id, verify_attempts FROM sources
        WHERE space = ? AND binding = ? AND id = ? AND revision = ?
-         AND status IN ${UNSETTLED_RECEIPT_STATES} AND next_ms <= ? AND verify_attempts < ?`,
+         AND status IN ${UNSETTLED_RECEIPT_STATES} AND next_ms <= ?`,
     )
-    .get(space, binding, id, revision, now, maxAttempts)
+    .get(space, binding, id, revision, now)
   if (row === undefined) return undefined
   const attempt = asNumber(row, 'verify_attempts') + 1
   db.prepare('UPDATE sources SET verify_attempts = ?, next_ms = ? WHERE space = ? AND id = ?').run(
@@ -710,19 +712,16 @@ export function claimRemoteOp(
   db: DatabaseSync,
   op: RemoteOpRow,
   now: number,
-  maxAttempts: number,
   explicit = false,
 ): RemoteOpClaim | undefined {
   if (op.state === 'deleted' || decodeRemoteOpMetadata(op.metadata).delivery !== undefined) {
     return undefined
   }
-  if (!explicit && (op.state === 'failed' || op.attempts >= maxAttempts || op.next_ms > now)) {
-    return undefined
-  }
+  if (!explicit && (op.state === 'failed' || op.next_ms > now)) return undefined
   const token = randomUUID()
   // A verified explicit retry re-arms terminal work, even if it crashes before dispatch.
   const state = op.state === 'failed' ? 'pending' : op.state
-  const attempts = op.attempts >= maxAttempts || op.state === 'failed' ? 1 : op.attempts + 1
+  const attempts = op.state === 'failed' ? 1 : op.attempts + 1
   const result = db
     .prepare(
       `UPDATE remote_ops SET state = ?, attempts = ?, claim_token = ?, claim_until_ms = ?

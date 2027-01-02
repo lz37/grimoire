@@ -14,7 +14,6 @@ export interface HindsightConnection {
   sourceKey?: string
   /** Only the explicit configured owner may provision per-space Banks in a shared domain. */
   provisionBanks?: boolean
-  migrationCatalog?: string
 }
 
 // Neither a path delimiter nor a dot segment can be literal in a Hindsight route.
@@ -46,7 +45,6 @@ export function connection(options: Record<string, unknown> = {}): HindsightConn
     writer,
     sourceKey,
     provisionBanks,
-    migrationCatalog,
     ...unknown
   } = options
   if (
@@ -59,13 +57,11 @@ export function connection(options: Record<string, unknown> = {}): HindsightConn
     (writer !== undefined && typeof writer !== 'string') ||
     (sourceKey !== undefined && typeof sourceKey !== 'string') ||
     (provisionBanks !== undefined && typeof provisionBanks !== 'boolean') ||
-    (migrationCatalog !== undefined &&
-      (typeof migrationCatalog !== 'string' || !migrationCatalog.trim() || !namespace)) ||
     Object.keys(unknown).length
   ) {
     throw new MemoryError(
       'scope_invalid',
-      'Invalid Hindsight options: expected url, bank and optional bankMode, apiKey, timeoutMs, namespace, writer, sourceKey, provisionBanks, migrationCatalog',
+      'Invalid Hindsight options: expected url, bank and optional bankMode, apiKey, timeoutMs, namespace, writer, sourceKey, provisionBanks',
     )
   }
   try {
@@ -84,6 +80,5 @@ export function connection(options: Record<string, unknown> = {}): HindsightConn
     writer,
     sourceKey,
     provisionBanks,
-    migrationCatalog,
   }
 }

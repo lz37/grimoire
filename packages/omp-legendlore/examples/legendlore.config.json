@@ -12,7 +12,6 @@
     "namespace": "team-memory",
     "sourceKey": "replace-with-a-long-independent-hmac-key",
     "provisionBanks": false,
-    "migrationCatalog": "/var/lib/omp-legendlore/migration-catalog.json",
     "timeoutMs": 5000
   },
   "spaces": {

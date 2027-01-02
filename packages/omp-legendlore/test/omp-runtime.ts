@@ -25,7 +25,6 @@ export interface FixtureClientConfig {
   readonly workspace?: string
   readonly project?: string
   readonly confirmation?: string
-  readonly migrationCatalog?: string
   readonly global?: boolean
   readonly node?: boolean
   readonly extraSpaces?: readonly string[]
@@ -80,9 +79,6 @@ export function writeClientConfig(path: string, options: FixtureClientConfig): v
       sourceKey: options.sourceKey,
       provisionBanks: options.provisionBanks ?? false,
       ...(options.apiKey === undefined ? {} : { apiKey: options.apiKey }),
-      ...(options.migrationCatalog === undefined
-        ? {}
-        : { migrationCatalog: options.migrationCatalog }),
       timeoutMs: options.timeoutMs ?? 3000,
     },
     spaces: {

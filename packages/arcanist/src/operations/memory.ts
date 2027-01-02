@@ -19,26 +19,12 @@ import type { OperationContext, ValidatedArgs } from '#arcanist/tools/pipeline'
 import type { Produced } from '#arcanist/tools/produced'
 import type { OperationTable } from '#arcanist/tools/registry'
 
-const MAX_TEXT_BYTES = 64 * 1024
-
 function nonBlank(value: string, field: string): string {
   if (/\S/u.test(value)) return value
   throw new CoreError('bad_frame', `${field} must not be blank`, {
     reason: 'invalid_arguments',
     field,
   })
-}
-
-function textOf(args: ValidatedArgs): string {
-  const text = requiredString(args, 'text')
-  if (Buffer.byteLength(text) > MAX_TEXT_BYTES) {
-    throw new CoreError('bad_frame', 'text exceeds 64 KiB of UTF-8', {
-      reason: 'invalid_arguments',
-      field: 'text',
-      max_bytes: MAX_TEXT_BYTES,
-    })
-  }
-  return nonBlank(text, 'text')
 }
 
 function reference(args: ValidatedArgs): { id: string; revision: string } {
@@ -104,9 +90,14 @@ export const memoryOperations: OperationTable = {
       selector,
     )
   },
-  'memory.retain': (args, ctx) => execute(ctx, { action: 'retain', text: textOf(args) }),
+  'memory.retain': (args, ctx) =>
+    execute(ctx, { action: 'retain', text: nonBlank(requiredString(args, 'text'), 'text') }),
   'memory.edit': (args, ctx) =>
-    execute(ctx, { action: 'memory_edit', ...reference(args), text: textOf(args) }),
+    execute(ctx, {
+      action: 'memory_edit',
+      ...reference(args),
+      text: nonBlank(requiredString(args, 'text'), 'text'),
+    }),
   'memory.forget': (args, ctx) => execute(ctx, { action: 'forget', ...reference(args) }),
   'memory.delete': (args, ctx) => {
     const scope = requiredString(args, 'scope')

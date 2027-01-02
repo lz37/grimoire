@@ -241,6 +241,74 @@ it('separates namespaces, credential rotation and unverified source keys', async
   ).rejects.toMatchObject({ code: 'target_denied' })
 })
 
+it('recalls native facts by their current tag across pages without assigning a writer', async () => {
+  const remote = await fixture()
+  const store = shared(remote, 'reader', 'shared')
+  const ctx = context({ space: SPACE, nodeId: 'laptop' })
+  const bank = remote.banks.get(LEGACY_BANK)
+  assert(bank)
+  const tag = sourceTag(domainFor(), SPACE)
+  const other = sourceTag(domainFor(), 'node:laptop')
+  const native: TestFact = {
+    id: randomUUID(),
+    text: 'release branch is stable',
+    fact_type: 'world',
+    document_id: 'notes/old-app',
+    metadata: { project: 'old-app' },
+    tags: [tag],
+    state: 'valid',
+    updated_at: REFRESHED,
+  }
+  for (let index = 0; index < 1024; index++) {
+    const id = randomUUID()
+    bank.facts.set(id, { ...native, id, text: `prior note ${index}` })
+  }
+  bank.facts.set(native.id, native)
+  const page = await store.execute(ctx, { ...recall, limit: 1025 })
+  expect(page.items).toHaveLength(1025)
+  const item = page.items?.find(({ id }) => id === native.id)
+  assert(item)
+  expect(item.text).toBe(native.text)
+  expect(item.actions).toEqual([])
+  expect(item.sourceId).toBeUndefined()
+  expect(item.differentEnvironment).toBeUndefined()
+  expect(store.current(SPACE, item)).toBe(true)
+  await expect(
+    store.execute(ctx, { action: 'forget', id: item.id, revision: item.revision }),
+  ).rejects.toMatchObject({ code: 'precondition_failed', data: { reason: 'not_owner' } })
+
+  // Ranked hits have no current revision. The scoped listing supplies it, not the ranking.
+  remote.controls.before = (req, res) => {
+    if (!req.url.pathname.endsWith('/memories/recall')) return false
+    reply(res, {
+      results: [
+        {
+          id: native.id,
+          text: native.text,
+          type: 'world',
+          document_id: native.document_id,
+          tags: [tag],
+        },
+      ],
+    })
+    return true
+  }
+  const query = { ...recall, query: 'release branch' }
+  expect((await store.execute(ctx, query)).items).toEqual([item])
+  native.tags = [other]
+  expect((await store.execute(ctx, query)).items).toEqual([])
+  const node = context({ space: 'node:laptop' })
+  expect((await store.execute(node, recall)).items?.map(({ id }) => id)).toEqual([native.id])
+  native.tags = [tag, other]
+  expect((await store.execute(node, recall)).items).toEqual([])
+  native.tags = [other]
+  native.state = 'invalidated'
+  expect((await store.execute(node, recall)).items).toEqual([])
+  expect(remote.requests.some(({ method }) => method === 'PATCH' || method === 'DELETE')).toBe(
+    false,
+  )
+})
+
 it('never admits same-tag metadata spoofs, missing documents, or mismatched document versions', async () => {
   const remote = await fixture()
   const writer = shared(remote, 'writer-a', 'shared', { provisionBanks: true })
@@ -632,7 +700,7 @@ it('fences side-effecting provider calls by trusted writer and scope', async () 
   ])
 })
 
-it('exposes the migration proof API with all-or-none trusted sharing configuration', () => {
+it('binds managed sources to an explicitly configured sharing domain', () => {
   const base = { namespace: NAMESPACE, writer: 'writer-a', sourceKey: SOURCE_KEY }
   expect(parseSourceDomain({})).toBeUndefined()
   expect(() => parseSourceDomain({ namespace: NAMESPACE })).toThrow()

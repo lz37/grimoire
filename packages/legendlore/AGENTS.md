@@ -15,9 +15,8 @@ request and result types and safe errors, never a provider or database handle.
   [delivery port](src/common/delivery.ts) can retain an unsent body, not a searchable copy.
   [The coordinator](src/store.ts) owns admission, dispatch and receipt semantics. A queue lease
   alone is not a grant. A dispatched but unconfirmed mutation needs reconciliation, not resubmission.
-- Shared clients must verify the current source and all cited revisions. Historical catalogs
-  grant read access only under the caller's current space and authorization. Keep migration
-  separate from the request path; never revive a legacy writer during a read.
+- Do not require a client-specific importer, local catalog or extra query path to read tagged
+  facts. Never derive mutation ownership from a tag or downgrade invalid provenance to a native fact.
 - Keep durable identity and replay in [the ledger](src/ledger/). Preserve the storage
   namespace across connection-setting changes that do not change the data domain. Treat
   credentials as ephemeral; never put them in receipts, diagnostics or namespace keys.

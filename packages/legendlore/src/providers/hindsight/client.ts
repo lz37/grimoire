@@ -413,6 +413,7 @@ export class HindsightClient implements RemoteMemory {
           }
         },
         hasSource: async (source, facts) => {
+          if (source.externalDocument !== undefined) return true
           if (domain === undefined)
             return (await this.#findDocument(enhancement, source)) !== undefined
           if (space === undefined) return false
@@ -511,7 +512,7 @@ export class HindsightClient implements RemoteMemory {
         : (record, facts) => this.#verifyRecord(call, domain, space, record, facts, verified)
     const pageLimit =
       ranks === undefined
-        ? (offset: number) => (offset > 0 && needsProofs ? Math.max(limit, PAGE_SIZE) : limit)
+        ? (offset: number) => (offset > 0 && needsProofs ? PAGE_SIZE : Math.min(limit, PAGE_SIZE))
         : PAGE_SIZE
     for await (const { items: entries, offset, total } of this.#memoryPages(call, pageLimit, {
       filter,
@@ -538,6 +539,7 @@ export class HindsightClient implements RemoteMemory {
         rows.set(row.id, row)
       }
       const complete = consistent && offset + entries.length === total
+      if (!ranks && offset + entries.length < total && recent.length < limit) continue
       const selected = await collect(
         ranks?.keys() ?? recent,
         rows,
@@ -574,12 +576,15 @@ export class HindsightClient implements RemoteMemory {
   ): Promise<boolean> {
     if (record.kind === 'fact') {
       const source = record.sources[0]
+      // Native facts are current, exact-tag memory units, not managed document claims.
+      if (source.externalDocument !== undefined) return true
       const document = await this.#verifiedDocument(call, domain, space, source, cache)
       return document !== undefined && supportsFact(document.rows, record, source)
     }
     for (const proof of record.proof ?? []) {
       const fact = rows.get(proof.id)
       if (fact?.kind !== 'fact' || fact.revision !== proof.revision) return false
+      if (fact.source.externalDocument !== undefined) continue
       // oxlint-disable-next-line no-await-in-loop -- Each in-scope fact must still match its document before admission.
       const document = await this.#verifiedDocument(call, domain, space, fact.source, cache)
       if (document === undefined || !supportsFact(document.rows, fact, fact.source)) return false
@@ -821,7 +826,6 @@ export class HindsightClient implements RemoteMemory {
       items.push(...parsed.items)
       offset += parsed.items.length
       if (offset >= total) return offset === total ? { items, estimated } : undefined
-      if (parsed.items.length === 0) return undefined
     }
   }
 
@@ -983,7 +987,7 @@ export class HindsightClient implements RemoteMemory {
       const parsed = page(data, size, offset)
       yield parsed
       offset += parsed.items.length
-      if (parsed.items.length === 0 || offset >= parsed.total) return
+      if (offset >= parsed.total) return
     }
   }
 
@@ -1027,7 +1031,7 @@ export class HindsightClient implements RemoteMemory {
       if (found !== undefined) return found
       estimated ||= data.total_is_estimate === true
       offset += items.length
-      if (items.length === 0 || offset >= total) break
+      if (offset >= total) break
     }
     if (!estimated) return undefined
     // `q` also searches text and is capped, so an estimated search cannot prove absence.
@@ -1042,7 +1046,7 @@ export class HindsightClient implements RemoteMemory {
       const found = match(items)
       if (found !== undefined) return found
       offset += items.length
-      if (items.length === 0 || offset >= total) return undefined
+      if (offset >= total) return undefined
     }
   }
 }

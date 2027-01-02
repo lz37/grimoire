@@ -385,11 +385,21 @@ describe('local LegendLore', () => {
     await expectCode(store.execute(other, { action: 'retain', text: '' }), 'scope_invalid')
     await expectCode(store.execute(ctx, { action: 'recall', query: '   ' }), 'scope_invalid')
     await expectCode(store.execute(ctx, { action: 'recall', limit: 0 }), 'scope_invalid')
-    await expectCode(store.execute(ctx, { action: 'recall', limit: 101 }), 'scope_invalid')
+    await expectCode(store.execute(ctx, { action: 'recall', limit: 1.5 }), 'scope_invalid')
     const current = await store.execute(ctx, { action: 'recall', query: 'v2' })
     expect(current.items?.map((item) => item.id)).toEqual([id])
     const otherItems = await store.execute(other, { action: 'recall' })
     expect(otherItems.items).toEqual([])
+  })
+
+  it('matches terms after a long query prefix', async () => {
+    const store = open(tempDirectory())
+    const ctx = context()
+    const text = 'violet orchard'
+    await store.execute(ctx, { action: 'retain', text })
+    const prefix = Array.from({ length: 40 }, (_, index) => `term${index}`).join(' ')
+    const found = await store.execute(ctx, { action: 'recall', query: `${prefix} ${text}` })
+    expect(found.items?.map((item) => item.text)).toEqual([text])
   })
 
   it('forget hides records, delete clears content, and current() tracks delivery validity', async () => {
@@ -480,13 +490,10 @@ describe('local LegendLore', () => {
     }
   })
 
-  it.each([true, false])(
-    'rejects retired fallback settings (%s) with migration guidance',
-    (fallback) => {
-      const settings = { provider: 'local', fallback }
-      expect(() => createMemoryService(tempDirectory(), settings)).toThrow(/fallback.*migration/)
-    },
-  )
+  it.each([true, false])('rejects retired fallback settings (%s)', (fallback) => {
+    const settings = { provider: 'local', fallback }
+    expect(() => createMemoryService(tempDirectory(), settings)).toThrow(/fallback/)
+  })
 
   it('requires canWrite for every mutation and still allows verified reads', async () => {
     const directory = tempDirectory()

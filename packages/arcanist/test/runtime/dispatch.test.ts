@@ -1634,6 +1634,11 @@ describe('program memory surface', () => {
       revision: 'rev-1',
       status: 'saved',
     })
+    await expect(root.run('recall', { limit: 101 })).resolves.toMatchObject({ source: 'local' })
+    expect(mem.executed.at(-1)).toMatchObject({ request: { action: 'recall', limit: 101 } })
+    const text = '\u754c'.repeat(21_846)
+    await expect(root.run('retain', { text })).resolves.toMatchObject({ status: 'saved' })
+    expect(mem.executed.at(-1)).toMatchObject({ request: { action: 'retain', text } })
   })
 })
 

@@ -50,6 +50,7 @@ interface PreparedCall {
   readonly canWrite: boolean
   readonly store: MemoryService
   readonly ctx: LegendContext
+  readonly close?: () => void
 }
 
 /** Keep preflight failures distinct from provider failures without losing the core failure. */
@@ -381,33 +382,21 @@ export class MemoryRuntime implements MemoryPort {
     }
     const active = this.capture(agentId)
     let timeoutMs = 900
-    if (plan.enhance !== undefined) {
-      try {
-        const store = (this.#store ??= createMemoryService(
-          this.#directory,
-          this.#options,
-          this.#host.delivery,
-        ))
-        const configured = store.requestTimeoutMs
-        if (typeof configured === 'number' && Number.isSafeInteger(configured) && configured > 0) {
-          timeoutMs = Math.min(configured, 2_147_483_647)
-        }
-      } catch {
-        // Automatic recall remains best effort; the worker reports provider failures.
+    try {
+      const store = (this.#store ??= createMemoryService(
+        this.#directory,
+        this.#options,
+        this.#host.delivery,
+      ))
+      const configured = store.requestTimeoutMs
+      if (typeof configured === 'number' && Number.isSafeInteger(configured) && configured > 0) {
+        timeoutMs = Math.min(configured, 2_147_483_647)
       }
+    } catch {
+      // Automatic recall remains best effort; the worker reports provider failures.
     }
-    const budget = new AbortController()
-    const signal = AbortSignal.any([parent, budget.signal, this.#shutdown.signal])
-    const timer = setTimeout(() => budget.abort(), timeoutMs)
-    const enhancementBudget = plan.enhance === undefined ? undefined : new AbortController()
-    const enhancementSignal =
-      enhancementBudget === undefined
-        ? undefined
-        : AbortSignal.any([signal, enhancementBudget.signal])
-    const enhancementTimer =
-      enhancementBudget === undefined
-        ? undefined
-        : setTimeout(() => enhancementBudget.abort(), enhancementDeadlineMs(timeoutMs))
+    const signal = AbortSignal.any([parent, this.#shutdown.signal])
+    const cleanups: (() => void)[] = []
     const request: MemoryRequest = {
       action: 'recall',
       automatic: true,
@@ -426,17 +415,39 @@ export class MemoryRuntime implements MemoryPort {
         const position = routeIndex++
         const route = plan.routes[position]
         if (!this.#bindings.candidate(route)) continue
+        const routeBudget = new AbortController()
+        const routeSignal = AbortSignal.any([signal, routeBudget.signal])
+        const timer = setTimeout(() => routeBudget.abort(), timeoutMs)
+        let enhancementSignal: AbortSignal | undefined
+        let enhancementTimer: NodeJS.Timeout | undefined
+        if (plan.enhance !== undefined) {
+          const enhancementBudget = new AbortController()
+          enhancementSignal = AbortSignal.any([routeSignal, enhancementBudget.signal])
+          enhancementTimer = setTimeout(
+            () => enhancementBudget.abort(),
+            enhancementDeadlineMs(timeoutMs),
+          )
+        }
+        let closed = false
+        const close = () => {
+          if (closed) return
+          closed = true
+          clearTimeout(timer)
+          clearTimeout(enhancementTimer)
+        }
+        cleanups.push(close)
         try {
           // oxlint-disable-next-line no-await-in-loop -- Each of the four workers owns one in-flight binding resolution.
           const value = await this.#track(
             this.#resolveCall(
-              { ...route, agentId, signal, check: active },
+              { ...route, agentId, signal: routeSignal, check: active },
               request,
               enhancementSignal,
             ),
           )
-          resolved[position] = value
+          resolved[position] = { ...value, close }
         } catch {
+          close()
           // One unavailable scope must neither fail the step nor widen the search.
         }
       }
@@ -464,6 +475,8 @@ export class MemoryRuntime implements MemoryPort {
             if (value.result.items?.length || value.result.context?.length) selections.push(value)
           } catch {
             // One unavailable scope must neither fail the step nor widen the search.
+          } finally {
+            prepared.close?.()
           }
         }
       }
@@ -486,8 +499,7 @@ export class MemoryRuntime implements MemoryPort {
       for (const selection of selections) this.#filterCurrent(selection)
       return context.render(selections, plan.limit, plan.bytes)
     } finally {
-      clearTimeout(timer)
-      clearTimeout(enhancementTimer)
+      for (const close of cleanups) close()
       if (parent.aborted) plan.retry()
       else if (this.#sessions.get(agentId) === context) plan.admit()
     }

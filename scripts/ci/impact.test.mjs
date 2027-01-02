@@ -76,6 +76,7 @@ void test('C-T1 docs, tests and unshipped notes do not select products', () => {
       'packages/legendlore/test/store.test.ts',
       'packages/dsh-grimoire/client/reference-draft.test.ts',
       'packages/omp-legendlore/AGENTS.md',
+      'packages/omp-legendlore/examples/retag.mjs',
       'packages/sending/README.md',
       'crates/weaved/src/run/tests/fs.rs',
       'crates/weaved/src/fs/path/tests.rs',
@@ -93,7 +94,7 @@ void test('C-T1 root README belongs to dsh-grimoire without rebuilding controlle
   assertImpact(impacted(['packages/omp-legendlore/README.md']), { packages: ['omp-legendlore'] })
 })
 
-void test('C-T2 an OMP extension or example change selects only its package', () => {
+void test('C-T2 an OMP extension or shipped example selects only its package', () => {
   assertImpact(impacted(['packages/omp-legendlore/src/index.ts']), {
     packages: ['omp-legendlore'],
   })

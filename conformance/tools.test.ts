@@ -402,7 +402,7 @@ void test('memory parameters cannot name host roles, providers, or automatic rec
   const limit = getContract('recall').parameters.limit
   assert.equal(limit.type, 'integer')
   assert.equal(limit.minimum, 1)
-  assert.equal(limit.maximum, 100)
+  assert.equal(limit.maximum ?? null, null)
   assert.equal(limit.default ?? null, null)
   assert.equal(getContract('recall').parameters.receipt.type, 'string')
   assert.deepEqual(getContract('memory_delete').parameters.scope.enum, ['record', 'source'])

@@ -50,18 +50,6 @@ export interface HindsightFixture {
   }>
   readonly deleted: string[]
   readonly control: { offline: boolean }
-  seedLegacyDocument(
-    bankId: string,
-    document: {
-      readonly id: string
-      readonly tag: string
-      readonly facts: readonly {
-        readonly id: string
-        readonly text: string
-        readonly updatedAt: string
-      }[]
-    },
-  ): void
   close(): Promise<void>
   open(directory: string, config: OmpLegendConfig): MemoryService
 }
@@ -440,23 +428,6 @@ export async function hindsightFixture(bankName = 'test-bank'): Promise<Hindsigh
     retained,
     deleted,
     control,
-    seedLegacyDocument(bankId, document) {
-      const bank = banks.get(bankId) ?? emptyBank(bankId)
-      banks.set(bankId, bank)
-      for (const fact of document.facts) {
-        bank.facts.set(fact.id, {
-          id: fact.id,
-          text: fact.text,
-          fact_type: 'world',
-          document_id: document.id,
-          metadata: {},
-          tags: [document.tag],
-          state: 'valid',
-          updated_at: fact.updatedAt,
-          mentioned_at: fact.updatedAt,
-        })
-      }
-    },
     open(directory, config) {
       const service = createMemoryService(directory, {
         provider: 'hindsight',
@@ -470,9 +441,6 @@ export async function hindsightFixture(bankName = 'test-bank'): Promise<Hindsigh
           writer: config.writer,
           sourceKey: config.hindsight.sourceKey,
           provisionBanks: config.hindsight.provisionBanks,
-          ...(config.hindsight.migrationCatalog === undefined
-            ? {}
-            : { migrationCatalog: config.hindsight.migrationCatalog }),
         },
       })
       services.push(service)

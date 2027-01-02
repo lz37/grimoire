@@ -2,6 +2,8 @@ amends "package://github.com/jdx/hk/releases/download/v2.8.1/hk@2.8.1#/Config.pk
 
 import "package://github.com/jdx/hk/releases/download/v2.8.1/hk@2.8.1#/Builtins.pkl"
 
+local retagExample = "packages/omp-legendlore/examples/retag.mjs"
+
 local jsGlobs =
   List(
     "**/*.js",
@@ -25,6 +27,7 @@ steps {
 
   ["oxlint"] = new Step {
     glob = List("**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.mts", "**/*.cts")
+    exclude = List(retagExample)
     check = "pnpm exec oxlint {{files}}"
     // Removing a redundant assertion can leave its type import unused.
     fix = "pnpm exec oxlint --fix {{files}} && \(check)"
@@ -34,7 +37,7 @@ steps {
     // Type-aware fixes can leave whitespace behind.
     depends = "oxlint"
     glob = jsGlobs + List("**/*.css", "**/*.toml")
-    exclude = List("**/lib/**", "**/node_modules/**")
+    exclude = List("**/lib/**", "**/node_modules/**", retagExample)
     check = "pnpm exec oxfmt -c oxfmt.config.ts --check {{files}}"
     fix = "pnpm exec oxfmt -c oxfmt.config.ts --write {{files}}"
   }

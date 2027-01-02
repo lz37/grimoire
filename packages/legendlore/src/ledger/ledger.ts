@@ -15,16 +15,10 @@ import {
 import { ensureFactClaims } from '#legendlore/ledger/fact-claims'
 import { LegendReplay } from '#legendlore/ledger/recovery'
 import { openLegendDatabase, readGeneration, writeTransaction } from '#legendlore/ledger/sqlite'
-import { MAX_SYNC_ATTEMPTS } from '#legendlore/ledger/transitions'
 
 import type { DatabaseSync } from 'node:sqlite'
 
-import type {
-  RemoteRecord,
-  RemoteScope,
-  SourceProvenance,
-  SourceVersion,
-} from '#legendlore/common/remote'
+import type { RemoteScope, SourceProvenance, SourceVersion } from '#legendlore/common/remote'
 import type { SourceDomain } from '#legendlore/common/source-domain'
 import type { LegendContext, LegendMode, RemoteMemory } from '#legendlore/common/types'
 
@@ -35,14 +29,6 @@ interface SourceBackend {
   readonly client: RemoteMemory
   /** Trusted cross-client domain; absent in standalone mode. */
   readonly domain?: SourceDomain
-  readonly archive?: {
-    recall(
-      ctx: LegendContext,
-      query: string | undefined,
-      limit: number,
-    ): Promise<readonly RemoteRecord[]>
-    allows(space: string, record: RemoteRecord): boolean
-  }
 }
 
 /** One ledger per local store or external delivery and provenance domain. */
@@ -52,7 +38,6 @@ export class Ledger {
   readonly client: RemoteMemory | undefined
   readonly mode: LegendMode
   readonly domain: SourceDomain | undefined
-  readonly archive: SourceBackend['archive']
   readonly #salt: string
   readonly activeSends = new Set<string>()
   readonly replay: LegendReplay
@@ -75,13 +60,11 @@ export class Ledger {
     this.db = db
     this.#salt = salt
     this.domain = config?.domain
-    this.archive = config?.archive
     this.remoteName = config?.name ?? 'local'
     this.client = config?.client
     this.replay = new LegendReplay({
       db,
       activeSends: this.activeSends,
-      maxAttempts: MAX_SYNC_ATTEMPTS,
       write: <T>(work: (db: DatabaseSync) => T): T => this.write(work),
       remote: () => this.remote(),
       remoteScope: (ctx) => this.remoteScope(ctx),
@@ -185,6 +168,7 @@ export class Ledger {
     if (sources.length === 0) return false
     const origin = originMarker(domain, ctx.nodeId)
     return sources.every((source) => {
+      if (source.externalDocument !== undefined) return false
       const stored = readSourceProvenance(this.db, ctx.space, source.id, source.revision)
       if (stored === undefined) return false
       if (stored.origin !== origin || stored.writer !== domain.writer) return false

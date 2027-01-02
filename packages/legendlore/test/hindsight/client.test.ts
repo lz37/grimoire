@@ -465,6 +465,29 @@ describe('Hindsight HTTP adapter', () => {
     },
   )
 
+  it('continues recent recall when the service lowers the requested page size', async () => {
+    const rows = [fact(65, SOURCE, 'first'), fact(66, SECOND, 'second')]
+    const fixture = await listen((req, res) => {
+      if (req.url.pathname === `${API}/memories/list`) {
+        const offset = Number(params(req).offset)
+        reply(res, { items: [rows[offset]], total: rows.length, limit: 1, offset })
+      } else unavailableRoute(req, res)
+    })
+    const result = await fixture.client().recall(scope(), undefined, 2)
+    expect(result.map(({ text }) => text)).toEqual(['first', 'second'])
+  })
+
+  it('does not return a successful empty recall for an incomplete page', async () => {
+    const fixture = await listen((req, res) => {
+      if (req.url.pathname === `${API}/memories/list`) {
+        reply(res, { items: [], total: 5, limit: Number(params(req).limit), offset: 0 })
+      } else unavailableRoute(req, res)
+    })
+    await expect(fixture.client().recall(scope(), undefined, 5)).rejects.toMatchObject({
+      kind: 'contract',
+    })
+  })
+
   it('backfills ranked and recent results past a locally suppressed fact', async () => {
     const suppressed = fact(71, SOURCE, 'quarantined fact')
     const eligible = fact(72, SECOND, 'eligible fact')

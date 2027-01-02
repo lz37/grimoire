@@ -7,7 +7,7 @@ import {
   findSource,
   setSourceStatus,
 } from '#legendlore/ledger/sqlite'
-import { MAX_SYNC_ATTEMPTS, errorKindOf, translateError } from '#legendlore/ledger/transitions'
+import { errorKindOf, translateError } from '#legendlore/ledger/transitions'
 
 import type { MemoryResult } from '#legendlore/common/memory'
 import type { LegendContext, LegendRemoteStatus } from '#legendlore/common/types'
@@ -62,10 +62,7 @@ export async function readReceipt(
       source: ledger.remoteName,
       id: cleanup.target_id,
       revision: cleanup.target_revision,
-      status: cleanupStatus(
-        cleanup.state,
-        cleanup.claim_token === null && cleanup.attempts >= MAX_SYNC_ATTEMPTS,
-      ),
+      status: cleanupStatus(cleanup.state),
     }
   }
 

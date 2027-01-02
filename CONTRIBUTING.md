@@ -83,6 +83,8 @@ comparing them. Do not hand-edit generated output to get past an import or type 
 
 ## Make a change
 
+Read [Limits not to add](docs/development/limits.md) before changing a default, a budget or a data path.
+
 1. Identify the public behavior and the module that owns it. Read its local guide, including the
    guide for the underlying core if you are changing a binding.
 2. Change the source of truth and its callers together. For example, change a tool parameter in

@@ -1,6 +1,6 @@
 # omp-legendlore
 
-OMP 19.9.1 extension for explicitly shared LegendLore long-term memory. It keeps
+OMP extension for explicitly shared LegendLore long-term memory. It keeps
 OMP out of the Hindsight protocol: the Bun extension calls a small Node bridge
 that uses the public interfaces of the bundled `legendlore` and `sending` libraries.
 
@@ -56,17 +56,16 @@ not put real credentials in the example.
 | `stateDirectory`                                     | Absolute per-client private directory for the ledger, workspace physical identity pins (`workspace-pins.sqlite`), and optional PGlite queue. Use a distinct directory for every OMP client/profile.                                                                  |
 | `delivery`                                           | `direct` (default) or opt-in `durable`. Durable uses `openSending({ deployment: "memory", backend: { kind: "pglite" } })` under `<stateDirectory>/sending`, opened only when a write needs it.                                                                       |
 | `hindsight.url`, `bank`, `bankMode`                  | Loopback or hosted Hindsight endpoint and Bank layout: `shared` (default) or `per-space`; `null`/other values fail. Tags stay required; shared allows same-Bank synthesis.                                                                                           |
-| `hindsight.namespace`, `sourceKey`, `provisionBanks` | Trusted shared source domain. Only the configured owner may set `provisionBanks: true`.                                                                                                                                                                              |
-| `hindsight.migrationCatalog`                         | Optional absolute path to a signed catalog published by the migration flow. Forwarded to LegendLore so only catalogued historical facts become visible; omit unless migrating. Signature, namespace, source key, Bank and Bank mode are checked by LegendLore.       |
+| `hindsight.namespace`, `sourceKey`, `provisionBanks` | Trusted shared source domain. Use a nonempty `sourceKey` independent of the API key. Only the configured owner may set `provisionBanks: true`.                                                                                                                       |
 | `spaces.projects`                                    | Entries `{ path, project, confirmation? }`: absolute workspace path and logical project id. The logical space is `project:<project>`; nothing is inferred from a basename, directory name, or Git remote. Two confirmed checkouts may map to the same project space. |
-| `spaces.global`, `spaces.node`, `spaces.extra`       | Explicit grants for `global`, the current `node:<nodeId>`, and explicitly listed other logical spaces. Absent grants fail closed.                                                                                                                                    |
-| `recall`                                             | Automatic first-prompt recall switch, item limit (1-100), and deadline in milliseconds. Automatic recall is best effort and never blocks the task.                                                                                                                   |
+| `spaces.global`, `spaces.node`, `spaces.extra`       | Explicit grants for `global`, the current `node:<nodeId>`, and listed `node:` or `project:` spaces. Grant `global` only through `spaces.global`.                                                                                                                     |
+| `recall`                                             | Automatic first-prompt `auto` switch, `limit` (positive safe integer, default 5), and `timeoutMs` (default 900, up to 2,147,483,647 ms). The separate `hindsight.timeoutMs` service deadline can end the recall sooner.                                              |
 
 The server release number is not a compatibility gate. Without an explicit
 `features.observations: true` from `/version`, recall returns only verified facts.
 
 Credentials and rotation do not change the data-domain identity. Changing the
-namespace, source key, writer, node, Bank, mapping, catalog, confirmation, or
+namespace, source key, writer, node, Bank, mapping, confirmation, or
 state directory requires a fresh session; in-flight work re-reads the trusted
 file before dispatch and stops if its mapping or authorization changed.
 
@@ -84,9 +83,10 @@ disabled at `session_start`, and are also blocked by the `tool_call` gate and
 the bridge. Unknown roles never receive write authority.
 
 - `recall(query?, limit?, space?, scope?)` — search one authorized space; returns
-  item ids and revisions. `scope` is `project` or `global`; `space` accepts
-  `global`, `node:<machine>`, or `project:<project>` (or `project`/`node`
-  aliases for the current workspace/machine).
+  item ids and revisions. The explicit query is used in full; `limit` is a
+  positive safe integer (default 10). `scope` is `project` or `global`;
+  `space` accepts `global`, `node:<machine>`, or `project:<project>` (or
+  `project`/`node` aliases for the current workspace/machine).
 - `retain(text, space?, scope?)` — explicitly retain one source.
 - `memory_edit(id, revision, text, space?, scope?)` — correct one fact from a
   single source.
@@ -144,6 +144,24 @@ projects in that Bank; the service may return tagged derived knowledge that
 combines authorized spaces. `bankMode: per-space` uses a separate Bank per
 logical space and never borrows results from another Bank.
 
+In shared mode, a current fact with the exact trusted space tag but no
+LegendLore provenance can be recalled as read-only. A matching tag does not
+confer permission to edit, forget, or delete the source.
+
+The [retagging example](https://github.com/lz37/grimoire/blob/main/packages/omp-legendlore/examples/retag.mjs)
+only lives in the repository. Edit `spaces` to map old tags to `global`,
+`node:<nodeId>` or `project:<project>`. The first matching rule replaces all
+tags on a document. Put specific project rules before broader node rules;
+unmatched documents are unchanged. Pass your existing shared Bank configuration.
+
+```sh
+node packages/omp-legendlore/examples/retag.mjs /path/to/legendlore.config.json
+```
+
+This previews the mapping. Review the preview, back up the Bank and stop
+writers before adding `--apply` to replace tags. The extension does not run
+this example, and it is not a supported migration command.
+
 ## Verification entry
 
 After `legendlore` and `sending` are built, build this package and run its tests:
@@ -164,8 +182,8 @@ OpenAI-compatible scripted model endpoint. It uses synthetic A/B/C Grimoire
 profile.
 
 The bridge tests cover durable PGlite ownership/restart, revocation before
-resumption, same-path workspace replacement pin/reconfirmation, trusted
-migration catalog forwarding, and source deletion. The runtime tests cover
+resumption, same-path workspace replacement pin/reconfirmation, read-only
+shared-tag fact recall, and source deletion. The runtime tests cover
 automatic first-turn recall, explicit retain/learn, cross-client reads, edits,
 forgets, wrong mappings, another tenant, global/node/project spaces, per-space
 ownership, durable pending resume, missing-config fail-closed, concurrent

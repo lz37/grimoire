@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import { describe, expect, it } from 'vitest'
 
 import { createAutomaticRecall } from '#omp-legendlore/recall'
@@ -91,6 +95,26 @@ describe('automatic recall retry validation', () => {
       expect(deadlineMs).toBe(1400)
     }
   })
+
+  it.each([
+    [120_000, 120_500],
+    [2_147_483_647, 2_147_483_647],
+  ])(
+    'honors a %i ms recall budget without overflowing the transport timer',
+    async (timeoutMs, deadlineMs) => {
+      const dir = mkdtempSync(join(tmpdir(), 'omp-legendlore-recall-'))
+      try {
+        const path = join(dir, 'recall.json')
+        writeFileSync(path, JSON.stringify({ recall: { timeoutMs } }))
+        const bridge = new ScriptedBridge([recallResult('slow synthetic fact')])
+        const recall = createAutomaticRecall(bridge, () => path)
+        expect(await recall.prepare('prompt', '/workspace')).toContain('slow synthetic fact')
+        expect(bridge.calls[0]?.deadlineMs).toBe(deadlineMs)
+      } finally {
+        rmSync(dir, { force: true, recursive: true })
+      }
+    },
+  )
 
   it('retries a prompt that first found nothing or was denied and skips other prompts', async () => {
     const bridge = new ScriptedBridge([

@@ -25,6 +25,8 @@ import type { MemoryBinding } from '#arcanist/ports/memory'
 const state = vi.hoisted(() => ({
   requests: [] as { readonly space: string; readonly request: MemoryRequest }[],
   items: undefined as MemoryResult['items'],
+  spaceItems: undefined as Readonly<Record<string, MemoryResult['items']>> | undefined,
+  hangSpace: undefined as string | undefined,
   context: undefined as MemoryResult['context'],
   contextChecks: [] as string[],
   currentContext: true,
@@ -48,6 +50,22 @@ function memoryService(): MemoryService {
     async execute(ctx, request) {
       state.requests.push({ space: ctx.space, request })
       state.lastContext = ctx
+      if (state.hangSpace === ctx.space) {
+        if (ctx.signal.aborted) {
+          state.aborted = true
+          throw new Error('aborted')
+        }
+        const waiting = Promise.withResolvers<MemoryResult>()
+        ctx.signal.addEventListener(
+          'abort',
+          () => {
+            state.aborted = true
+            waiting.reject(new Error('aborted'))
+          },
+          { once: true },
+        )
+        return await waiting.promise
+      }
       if (state.hangEnhancement && request.action === 'recall' && request.enhance !== undefined) {
         const optional = ctx.enhancementSignal
         if (optional === undefined) {
@@ -114,7 +132,8 @@ function memoryService(): MemoryService {
         return await waiting.promise
       }
       const result: MemoryResult = { source: 'test-memory' }
-      if (state.items !== undefined) result.items = state.items
+      const items = state.spaceItems?.[ctx.space] ?? state.items
+      if (items !== undefined) result.items = items
       if (state.context !== undefined) result.context = state.context
       return result
     },
@@ -206,6 +225,8 @@ beforeEach(() => {
   state.requests.length = 0
   state.contextChecks.length = 0
   state.items = undefined
+  state.spaceItems = undefined
+  state.hangSpace = undefined
   state.context = undefined
   state.currentContext = true
   state.requestTimeoutMs = undefined
@@ -421,16 +442,24 @@ describe('role-based automatic memory enhancement', () => {
 
   it.each([
     {
-      name: 'plain recall with an explicit service timeout',
+      name: 'plain recall with the default budget',
       rootRecall: 'recall' as const,
-      requestTimeoutMs: 5000,
+      requestTimeoutMs: undefined,
+      deadline: 900,
     },
     {
       name: 'enhanced recall with the default budget',
       rootRecall: 'reflect' as const,
       requestTimeoutMs: undefined,
+      deadline: 900,
     },
-  ])('keeps the 900ms outer budget when $name hangs', async (input) => {
+    {
+      name: 'plain recall with an explicit service timeout',
+      rootRecall: 'recall' as const,
+      requestTimeoutMs: 5000,
+      deadline: 5000,
+    },
+  ])('honors $name when the service hangs', async (input) => {
     const fixture = await setup({ rootRecall: input.rootRecall })
     try {
       state.requestTimeoutMs = input.requestTimeoutMs
@@ -439,9 +468,41 @@ describe('role-based automatic memory enhancement', () => {
       const pending = fixture.step('root', 'inspect release')
       // oxlint-disable-next-line no-await-in-loop -- flush the worker microtasks until the service waits on the signal
       for (let index = 0; index < 20; index++) await Promise.resolve()
-      await vi.advanceTimersByTimeAsync(900)
+      await vi.advanceTimersByTimeAsync(input.deadline - 1)
+      expect(state.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
       expect(state.aborted).toBe(true)
       expect(await pending).toBeUndefined()
+    } finally {
+      vi.useRealTimers()
+      await fixture.close()
+    }
+  })
+
+  it('keeps a fast space when a slower space reaches the explicit provider timeout', async () => {
+    state.spaceItems = {
+      global: [item('fast global fact')],
+      'node:alpha-id': [item('slow node fact')],
+    }
+    state.hangSpace = 'node:alpha-id'
+    state.requestTimeoutMs = 5000
+    const fixture = await setup({ rootRecall: 'recall', childRecall: 'recall' })
+    try {
+      vi.useFakeTimers()
+      const pending = fixture.step('child', 'inspect release')
+      // oxlint-disable-next-line no-await-in-loop -- flush the worker microtasks until the slow space waits on its signal
+      for (let index = 0; index < 20; index++) await Promise.resolve()
+      await vi.advanceTimersByTimeAsync(4999)
+      expect(state.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(state.aborted).toBe(true)
+      const delivered = await pending
+      expect(delivered).toContain('fast global fact')
+      expect(delivered).not.toContain('slow node fact')
+      expect(state.requests.map(({ space }) => space).toSorted()).toEqual([
+        'global',
+        'node:alpha-id',
+      ])
     } finally {
       vi.useRealTimers()
       await fixture.close()

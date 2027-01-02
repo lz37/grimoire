@@ -1,5 +1,3 @@
-import { existsSync, readdirSync } from 'node:fs'
-
 import { MemoryError } from '#legendlore/common/errors'
 import { ProviderError } from '#legendlore/common/remote'
 import { Ledger } from '#legendlore/ledger/ledger'
@@ -29,19 +27,7 @@ export function createMemoryService(
   delivery?: MemoryDelivery,
 ): MemoryService {
   if ('fallback' in config) {
-    throw new MemoryError(
-      'scope_invalid',
-      'memory.fallback was removed. Back up the ledger and preview migration before selecting direct or durable delivery.',
-    )
-  }
-  if (
-    existsSync(directory) &&
-    readdirSync(directory).some((name) => /^legend-dual-[a-f0-9]{16}\.sqlite$/u.test(name))
-  ) {
-    process.emitWarning(
-      'Legacy memory ledger detected; no pending tasks or original text imported. Stop old writers, back up and inspect with legendlore-migrate. See docs/memory-upgrade.md.',
-      { code: 'LEGENDLORE_MIGRATION' },
-    )
+    throw new MemoryError('scope_invalid', 'memory.fallback was removed.')
   }
   const { provider = 'local', options, ...unknown } = config
   if (

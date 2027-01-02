@@ -42,14 +42,33 @@ export function sourceRevision(metadata: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined
 }
 
+function nativeMetadata(metadata: unknown): boolean {
+  return (
+    metadata == null ||
+    (typeof metadata === 'object' &&
+      !Array.isArray(metadata) &&
+      !(
+        REVISION_KEY in metadata ||
+        ORIGIN_KEY in metadata ||
+        WRITER_KEY in metadata ||
+        PROOF_KEY in metadata
+      ))
+  )
+}
+
 export function sourceOf(
   row: unknown,
   domain?: SourceDomain,
   space?: string,
+  factRevision?: string,
 ): SourceVersion | undefined {
   if (row === null || typeof row !== 'object' || Array.isArray(row)) return undefined
   const id = 'document_id' in row ? row.document_id : undefined
   const metadata = 'metadata' in row ? row.metadata : undefined
+  if (domain && space && factRevision && nativeMetadata(metadata)) {
+    if (typeof id !== 'string' || !id || !('id' in row) || !pathSegment(row.id)) return undefined
+    return { id: row.id, revision: factRevision, externalDocument: id }
+  }
   if (!pathSegment(id)) return undefined
   if (domain !== undefined) {
     if (space === undefined) return undefined
@@ -73,16 +92,12 @@ export function sameSource(left: SourceVersion, right: SourceVersion): boolean {
 }
 
 export function sameProvenance(left: SourceVersion, right: SourceVersion): boolean {
-  if (
-    left.origin === undefined &&
-    left.writer === undefined &&
-    left.proof === undefined &&
-    right.origin === undefined &&
-    right.writer === undefined &&
-    right.proof === undefined
+  return (
+    left.externalDocument === right.externalDocument &&
+    left.origin === right.origin &&
+    left.writer === right.writer &&
+    left.proof === right.proof
   )
-    return true
-  return left.origin === right.origin && left.writer === right.writer && left.proof === right.proof
 }
 
 export function count(value: unknown): value is number {
@@ -97,9 +112,10 @@ export function page<T extends ListPage>(value: T, limit: number, offset: number
   if (
     !Array.isArray(value.items) ||
     !count(value.total) ||
-    value.limit !== limit ||
+    !count(value.limit) ||
     value.offset !== offset ||
-    value.items.length > limit
+    value.items.length > Math.min(limit, value.limit) ||
+    (value.items.length === 0 && offset < value.total)
   ) {
     throw new ProviderError('contract', 'Hindsight returned an invalid list page')
   }
@@ -122,7 +138,11 @@ type Candidate = {
   type: FactType
 }
 
-export type RankedMemory = Candidate & { source?: SourceVersion; tags?: string[] }
+export type RankedMemory = Candidate & {
+  source?: SourceVersion
+  externalDocument?: string
+  tags?: string[]
+}
 
 export type ListedMemory = Candidate & { revision: string; time: string } & (
     | { kind: 'fact'; source: SourceVersion }
@@ -163,6 +183,9 @@ export function rankedMemories(
     if (memory === undefined || ranked.has(memory.id)) continue
     if (tags !== undefined) {
       ranked.set(memory.id, { ...memory, tags })
+    } else if (domain && space && entry.document_id && nativeMetadata(entry.metadata)) {
+      // A ranking carries no revision. Only the current scoped listing can supply it.
+      ranked.set(memory.id, { ...memory, externalDocument: entry.document_id })
     } else {
       const source = sourceOf(entry, domain, space)
       if (source !== undefined) ranked.set(memory.id, { ...memory, source })
@@ -198,7 +221,7 @@ export function listedMemory(
       return undefined
     return { ...memory, kind: 'observation', revision: updated, time, tags, proof }
   }
-  const source = sourceOf(value, domain, space)
+  const source = sourceOf(value, domain, space, updated)
   if (source !== undefined) return { ...memory, kind: 'fact', revision: updated, time, source }
   return undefined
 }
@@ -213,6 +236,8 @@ export function matchesRank(row: ListedMemory, rank: RankedMemory): boolean {
       row.tags.every((tag) => tags.includes(tag))
     )
   }
+  if (rank.externalDocument !== undefined)
+    return rank.externalDocument === row.source.externalDocument
   return (
     rank.source !== undefined &&
     sameSource(row.source, rank.source) &&

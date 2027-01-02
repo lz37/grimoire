@@ -181,7 +181,10 @@ export function impacted(paths, { root = repo, previousRoot } = {}) {
         /^(?:src\/|client\/|scripts\/build\.ts$|tsconfig\.build\.json$|package\.json$)/u.test(
           file,
         ) ||
-        shipped.get(name)?.has(file.split('/')[0])
+        shipped
+          .get(name)
+          ?.values()
+          .some((entry) => file === entry || file.startsWith(`${entry}/`))
       )
         propagate(name, path)
     } else if (name) include(rustInputs(name, file), path)

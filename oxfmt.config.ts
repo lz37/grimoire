@@ -26,5 +26,9 @@ export default defineConfig({
     order: 'asc',
     ignoreCase: true,
   },
-  ignorePatterns: ['crates/**/fixtures/invalid/**', 'packages/sigil/src/protocol.gen.ts'],
+  ignorePatterns: [
+    'crates/**/fixtures/invalid/**',
+    'packages/sigil/src/protocol.gen.ts',
+    'packages/omp-legendlore/examples/retag.mjs',
+  ],
 })

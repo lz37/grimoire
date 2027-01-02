@@ -38,6 +38,8 @@ cross-module change, follow both ends of the interface. Paths in commands start 
 
 ## Keep changes reviewable
 
+- Do not turn personal workflows, fixture sizes, pagination or display budgets into product limits.
+  Apply [Limits not to add](docs/development/limits.md) when designing, implementing and reviewing changes.
 - Extend the existing owner instead of adding a parallel abstraction. Split files at responsibility
   boundaries; keep large fixtures and independent test scenarios out of production modules.
 - Validate at trust boundaries. Do not revalidate an internal invariant without a failure it can

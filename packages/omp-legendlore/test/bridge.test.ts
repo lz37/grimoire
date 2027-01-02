@@ -1,14 +1,6 @@
 import { spawn } from 'node:child_process'
-import { createHmac } from 'node:crypto'
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -23,6 +15,8 @@ import { repoRoot, writeClientConfig } from './omp-runtime.js'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 
 import type { BridgeErrorPayload, BridgeResponse, BridgeResult } from '#omp-legendlore/protocol'
+
+import type { FixtureFact } from './hindsight-fixture.js'
 
 const cleanups: Array<() => Promise<void> | void> = []
 
@@ -45,76 +39,6 @@ function bridgePath(): string {
   const path = join(repoRoot(), 'packages', 'omp-legendlore', 'lib', 'bridge.js')
   if (!existsSync(path)) throw new Error('Build omp-legendlore before running bridge tests.')
   return path
-}
-
-interface LegacyFact {
-  readonly id: string
-  readonly text: string
-  readonly updatedAt: string
-}
-
-function writeMigrationCatalog(
-  path: string,
-  options: {
-    readonly namespace: string
-    readonly sourceKey: string
-    readonly bank: string
-    readonly bankMode: 'shared' | 'per-space'
-    readonly tag: string
-    readonly documentId: string
-    readonly space: string
-    readonly originNode: string
-    readonly updatedAt: string
-    readonly facts: readonly LegacyFact[]
-  },
-): void {
-  const origin = createHmac('sha256', options.sourceKey)
-    .update(JSON.stringify(['grimoire-legend-origin-v1', options.namespace, options.originNode]))
-    .digest('hex')
-  const fingerprint = options.facts
-    .toSorted((left, right) => left.id.localeCompare(right.id))
-    .reduce(
-      (hmac, fact) =>
-        hmac.update('\0').update(JSON.stringify([fact.id, fact.updatedAt, 'world', fact.text])),
-      createHmac('sha256', options.sourceKey)
-        .update(
-          JSON.stringify([
-            'legendlore-legacy-document-v1',
-            options.namespace,
-            options.bank,
-            options.tag,
-            options.documentId,
-            null,
-            options.updatedAt,
-          ]),
-        )
-        .update(''),
-    )
-    .digest('hex')
-  const payload = {
-    version: 1,
-    namespace: options.namespace,
-    bank: options.bank,
-    bankMode: options.bankMode,
-    entries: [
-      {
-        bank: options.bank,
-        tag: options.tag,
-        id: options.documentId,
-        space: options.space,
-        origin,
-        revision: null,
-        updatedAt: options.updatedAt,
-        fingerprint,
-        factIds: options.facts.map((fact) => fact.id),
-      },
-    ],
-  }
-  const signature = createHmac('sha256', options.sourceKey)
-    .update('legendlore-migration-catalog-v1\0')
-    .update(JSON.stringify(payload))
-    .digest('hex')
-  writeFileSync(path, `${JSON.stringify({ payload, signature })}\n`, { mode: 0o600 })
 }
 
 type BridgeReply = BridgeResponse & {
@@ -439,96 +363,92 @@ describe('node bridge protocol', () => {
     durableRestartTimeout,
   )
 
-  it('accepts and forwards a trusted migration catalog for historical facts', async () => {
-    const remote = await hindsightFixture()
+  it('recalls an ordinary external fact only under its exact trusted shared tag', async () => {
+    const bank = 'test-bank'
+    const remote = await hindsightFixture(bank)
     cleanups.push(() => remote.close())
     const root = tempDir()
     const workspace = join(root, 'workspace')
     mkdirSync(workspace, { recursive: true, mode: 0o700 })
     const updatedAt = '2026-12-01T00:00:00.000Z'
     const namespace = 'atlas-synthetic-team'
-    const sourceKey = 'synthetic-source-domain-key-0001'
-    const bank = 'test-bank'
-    const tag = 'legacy-omp-project-tag'
-    const documentId = 'legacy-omp-document'
-    const factId = 'legacy-omp-fact'
-    remote.seedLegacyDocument(bank, {
-      id: documentId,
-      tag,
-      facts: [{ id: factId, text: 'Migrated historical OMP fact', updatedAt }],
+    const digest = createHash('sha256').update(`grimoire-source-v1\0${namespace}\0project:atlas`)
+    const tag = `lore-${digest.digest('hex')}`
+    const fact: FixtureFact = {
+      id: '0cf7cde2-8b54-4d40-9e22-6e51d24bc9a1',
+      text: 'Ordinary external OMP fact',
+      fact_type: 'world',
+      document_id: 'omp-document',
+      metadata: {},
+      tags: [tag],
+      state: 'valid',
+      updated_at: updatedAt,
+      mentioned_at: updatedAt,
+    }
+    const facts = remote.banks.get(bank)?.facts
+    if (facts === undefined) throw new Error('Expected seeded Bank')
+    facts.set(fact.id, fact)
+    const wrongTagId = '0cf7cde2-8b54-4d40-9e22-6e51d24bc9a2'
+    facts.set(wrongTagId, {
+      ...fact,
+      id: wrongTagId,
+      document_id: 'wrong-tag-document',
+      tags: ['unrelated-tag'],
     })
-    const catalogPath = join(root, 'migration-catalog.json')
-    writeMigrationCatalog(catalogPath, {
-      namespace,
-      sourceKey,
-      bank,
-      bankMode: 'shared',
-      tag,
-      documentId,
-      space: 'project:atlas',
-      originNode: 'old-node',
-      updatedAt,
-      facts: [{ id: factId, text: 'Migrated historical OMP fact', updatedAt }],
+    const mixedTagsId = '0cf7cde2-8b54-4d40-9e22-6e51d24bc9a3'
+    facts.set(mixedTagsId, {
+      ...fact,
+      id: mixedTagsId,
+      document_id: 'mixed-tags-document',
+      tags: [tag, 'unrelated-tag'],
     })
-    const path = join(root, 'with-catalog.json')
+
+    const path = join(root, 'bridge.json')
     writeClientConfig(path, {
       clientId: 'bridge-x',
       nodeId: 'node-x',
       writer: 'writer-x',
-      stateDirectory: join(root, 'state-catalog'),
+      stateDirectory: join(root, 'state'),
       hindsightUrl: remote.url,
       bank,
       bankMode: 'shared',
       namespace,
-      sourceKey,
+      sourceKey: 'short-key',
       workspace,
       project: 'atlas',
-      migrationCatalog: catalogPath,
-      timeoutMs: 3000,
     })
-    const bridged = new BridgeProcess()
-    const recalled = await bridged.call({
-      op: 'recall',
-      configPath: path,
-      cwd: workspace,
-      root: true,
-      query: 'Migrated historical',
-    })
+    const bridge = new BridgeProcess()
+    const request = { op: 'recall', configPath: path, cwd: workspace, root: true }
+    const query = `${'ordinary OMP fact '.repeat(70)}full search term`
+    const recalled = await bridge.call({ ...request, query, limit: 101 })
     expect(recalled.ok, JSON.stringify(recalled)).toBe(true)
-    const item = recalled.result?.result.items?.find((entry) => entry.id === factId)
-    expect(item).toMatchObject({
-      id: factId,
-      text: 'Migrated historical OMP fact',
-      revision: updatedAt,
+    expect(recalled.result?.result).toMatchObject({
+      source: 'hindsight',
+      items: [{ id: fact.id, kind: 'fact', text: fact.text, revision: updatedAt, actions: [] }],
     })
-    await bridged.close()
+    const search = remote.requests.find(({ pathname }) => pathname.endsWith('/memories/recall'))
+    expect(search?.body).toMatchObject({ query, tags: [tag] })
+    expect(
+      remote.requests.some(
+        (req) => req.pathname.includes('/documents') || req.query.has('document_id'),
+      ),
+    ).toBe(false)
+  })
 
-    const withoutPath = join(root, 'without-catalog.json')
-    writeClientConfig(withoutPath, {
-      clientId: 'bridge-x',
-      nodeId: 'node-x',
-      writer: 'writer-x',
-      stateDirectory: join(root, 'state-no-catalog'),
-      hindsightUrl: remote.url,
-      bank,
-      bankMode: 'shared',
-      namespace,
-      sourceKey,
-      workspace,
-      project: 'atlas',
-      timeoutMs: 3000,
-    })
-    const untrusted = new BridgeProcess()
-    const hidden = await untrusted.call({
+  it('correlates malformed request errors without affecting another pending request', async () => {
+    const bridge = new BridgeProcess()
+    const request = {
       op: 'recall',
-      configPath: withoutPath,
-      cwd: workspace,
+      configPath: join(tempDir(), 'absent.json'),
+      cwd: '/',
       root: true,
-      query: 'Migrated historical',
-    })
-    expect(hidden.ok, JSON.stringify(hidden)).toBe(true)
-    expect(hidden.result?.result.items).toEqual([])
-    await untrusted.close()
+    }
+    const [badQuery, absentConfig] = await Promise.all([
+      bridge.call({ ...request, query: 'invalid\0query' }),
+      bridge.call(request),
+    ])
+    expect(badQuery).toMatchObject({ ok: false, error: { code: 'invalid_arguments' } })
+    expect(absentConfig).toMatchObject({ ok: false, error: { code: 'scope_invalid' } })
   })
 
   it('distinguishes source deletion from unsupported single-record hard deletion', async () => {

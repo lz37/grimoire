@@ -26,22 +26,6 @@ import type { LegendContext } from '#legendlore/common/types'
 import type { Ledger } from '#legendlore/ledger/ledger'
 import type { RemoteItemRow } from '#legendlore/ledger/sqlite'
 
-function recordSources(record: RemoteReference): SourceVersion[] {
-  const sources: SourceVersion[] = []
-  for (const source of record.sources) {
-    if (typeof source.id === 'string' && typeof source.revision === 'string') {
-      sources.push({
-        id: source.id,
-        revision: source.revision,
-        ...(typeof source.origin === 'string' ? { origin: source.origin } : {}),
-        ...(typeof source.writer === 'string' ? { writer: source.writer } : {}),
-        ...(typeof source.proof === 'string' ? { proof: source.proof } : {}),
-      })
-    }
-  }
-  return sources
-}
-
 function recordProofs(record: RemoteReference & Pick<RemoteRecord, 'proof'>): SourceVersion[] {
   if (record.kind !== 'observation' || record.proof === undefined) return []
   const proofs: SourceVersion[] = []
@@ -67,15 +51,6 @@ export async function recall(
     enhance === undefined || remote.recallWithContext === undefined
       ? { records: await remote.recall(scope, query, limit, accept) }
       : await remote.recallWithContext(scope, { query, limit, enhance, accept })
-  if (ledger.archive && recalled.records.length < limit) {
-    await ctx.verify()
-    ctx.check()
-    const archived = await ledger.archive.recall(ctx, query, limit - recalled.records.length)
-    for (const record of archived) {
-      if (record.kind === 'fact' && ledger.archive.allows(ctx.space, record))
-        recalled.records.push(record)
-    }
-  }
   await ctx.verify()
   ctx.check()
   ctx.signal.throwIfAborted()
@@ -103,16 +78,8 @@ function acceptRemoteRecall(
   for (const record of records) {
     if (record.kind !== 'fact' && record.kind !== 'observation') continue
     if (seen.has(record.id)) continue
-    if (
-      !remoteRecordEligible(ledger, ctx.space, record) &&
-      !(
-        record.kind === 'fact' &&
-        ledger.archive?.allows(ctx.space, record) &&
-        !isItemInvalid(ledger.db, ctx.space, record.id, record.revision, record.sources)
-      )
-    )
-      continue
-    const sources = recordSources(record)
+    if (!remoteRecordEligible(ledger, ctx.space, record)) continue
+    const { sources } = record
     seen.add(record.id)
     accepted.push({
       row: {
@@ -139,10 +106,10 @@ function acceptRemoteRecall(
       return left.row.id < right.row.id ? -1 : left.row.id > right.row.id ? 1 : 0
     })
   }
-  const limited = accepted.slice(0, limit)
-  rememberResults(ledger, ctx.space, limited)
+  if (accepted.length > limit) accepted.length = limit
+  rememberResults(ledger, ctx.space, accepted)
 
-  return limited.map(({ row, sources, unresolved, text }) => {
+  return accepted.map(({ row, sources, unresolved, text }) => {
     const single = sources.length === 1 && unresolved.length === 0 ? sources[0] : undefined
     const item: MemoryItem = {
       id: row.id,
@@ -160,14 +127,15 @@ function acceptRemoteRecall(
             : ['memory_edit', 'forget', 'memory_delete'],
     }
     if (unresolved.length > 0 || !ledger.canMutate(ctx, sources)) item.actions = []
-    if (single !== undefined) {
+    if (single !== undefined && single.externalDocument === undefined) {
       item.sourceId = single.id
       item.sourceRevision = single.revision
     }
     if (ctx.nodeId !== undefined && sources.length > 0) {
       if (ledger.domain !== undefined) {
         const own = originMarker(ledger.domain, ctx.nodeId)
-        if (sources.some((source) => source.origin !== own)) item.differentEnvironment = true
+        if (sources.some((source) => source.origin !== undefined && source.origin !== own))
+          item.differentEnvironment = true
       } else {
         for (const source of sources) {
           const sourceRow = findSource(ledger.db, ctx.space, source.id)
@@ -185,7 +153,7 @@ function acceptRemoteRecall(
 
 /**
  * One locally eligible remote record. The same synchronous predicate is passed
- * to the provider before it limits/pages results, so tombstoned or unowned
+ * to the provider before it limits/pages results, so tombstoned or ineligible
  * candidates do not consume the caller's limit, and it is rechecked after the
  * provider returns before metadata or results are accepted.
  */
@@ -208,9 +176,10 @@ export function remoteRecordEligible(
   }
   const domain = ledger.domain
   if (domain !== undefined) {
-    // Shared domain: admission rests on authenticated provenance verified against
-    // the current remote source; local rows are only optional cache/suppression.
-    return record.sources.every((source) => verifySourceVersion(domain, space, source))
+    return record.sources.every(
+      (source) =>
+        source.externalDocument !== undefined || verifySourceVersion(domain, space, source),
+    )
   }
   return remoteSourcesAllowed(ledger, space, record.sources)
 }

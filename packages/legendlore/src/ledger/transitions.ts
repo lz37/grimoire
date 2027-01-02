@@ -3,7 +3,6 @@ import { ProviderError } from '#legendlore/common/remote'
 
 import type { MutationOutcome } from '#legendlore/common/types'
 
-export const MAX_SYNC_ATTEMPTS = 20
 export const BASE_BACKOFF_MS = 1_000
 export const MAX_BACKOFF_MS = 60_000
 

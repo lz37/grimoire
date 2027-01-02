@@ -14,7 +14,7 @@ tool = new Tool.Tool {
       )
     ["id"] = Tool.string("Reference to the editable record")
     ["revision"] = Tool.string("Current revision of that record")
-    ["text"] = Tool.string("Non-blank replacement, up to 64 KiB of UTF-8 text")
+    ["text"] = Tool.string("Non-blank replacement")
   }
 
   required {

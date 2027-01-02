@@ -4,13 +4,7 @@ import { remoteRecordEligible } from '#legendlore/facts/recall'
 import { isCachedObservationProofInvalid } from '#legendlore/ledger/fact-claims'
 import { assertWrite, requireText } from '#legendlore/ledger/mutation'
 import { readReceipt } from '#legendlore/ledger/receipts'
-import {
-  decodeSources,
-  findRecord,
-  findRemoteItem,
-  isItemInvalid,
-  isSourceInvalid,
-} from '#legendlore/ledger/sqlite'
+import { decodeSources, findRecord, findRemoteItem, isItemInvalid } from '#legendlore/ledger/sqlite'
 import { translateError } from '#legendlore/ledger/transitions'
 
 import type { MemoryDelivery } from '#legendlore/common/delivery'
@@ -67,14 +61,13 @@ export class LegendLore implements MemoryService {
       const row = findRecord(this.#ledger.db, space, item.id)
       return row?.state === 'active' && row.revision === item.revision
     }
-    if (isItemInvalid(this.#ledger.db, space, item.id, item.revision, [])) return false
     const row = findRemoteItem(this.#ledger.db, space, item.id)
     if (row === undefined || row.revision !== item.revision || row.kind !== item.kind) {
       return false
     }
     const sources = decodeSources(row.sources)
     if (sources.length === 0) return false
-    if (sources.some((source) => isSourceInvalid(this.#ledger.db, space, source.id))) return false
+    if (isItemInvalid(this.#ledger.db, space, item.id, item.revision, sources)) return false
     return row.kind !== 'observation' || !isCachedObservationProofInvalid(this.#ledger.db, row)
   }
 
@@ -157,8 +150,8 @@ export class LegendLore implements MemoryService {
   async #recall(ctx: LegendContext, request: Action<'recall'>): Promise<MemoryResult> {
     const { query, limit = 10 } = request
     if (query !== undefined) requireText(query, 'memory recall query')
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
-      throw new MemoryError('scope_invalid', 'memory recall limit must be between 1 and 100')
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new MemoryError('scope_invalid', 'memory recall limit must be a positive safe integer')
     }
     try {
       const enhance = request.automatic === true ? request.enhance : undefined

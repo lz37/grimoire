@@ -12,7 +12,7 @@ tool = new Tool.Tool {
         "Explicit memory target: global, node:<node>, or ws:<workspace>",
         Tool.allTargetKinds,
       )
-    ["text"] = Tool.string("Non-blank information to save, up to 64 KiB of UTF-8 text")
+    ["text"] = Tool.string("Non-blank information to save")
   }
 
   required {

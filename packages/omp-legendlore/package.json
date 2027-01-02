@@ -5,7 +5,8 @@
   "description": "OMP adapter for explicitly shared scoped memory",
   "files": [
     "lib",
-    "examples"
+    "examples/legendlore.config.json",
+    "examples/profile/config.yml"
   ],
   "type": "module",
   "main": "lib/index.js",

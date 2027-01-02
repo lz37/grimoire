@@ -26,41 +26,42 @@ export interface BankContinuity {
 }
 
 const ownership = new Map<string, Promise<boolean>>()
-const BANK_PAGE = 2
+const BANK_PAGE = 100
 
 async function owned(call: HindsightSession, path: BankPath, owner: string): Promise<boolean> {
-  const { data } = await sdk.listBanks({
-    ...call.read,
-    query: { q: path.bank_id, limit: BANK_PAGE, offset: 0 },
-  })
-  // The unguessable exact ID narrows this substring search to one bank and its aliases.
-  // An incomplete search is not proof of absence.
-  if (
-    !Array.isArray(data?.banks) ||
-    !count(data.total) ||
-    data.total !== data.banks.length ||
-    data.limit !== BANK_PAGE ||
-    data.offset !== 0 ||
-    data.banks.length > BANK_PAGE
-  ) {
-    throw new ProviderError('contract', 'Hindsight did not return a complete bank lookup')
-  }
+  // The server matches substrings. The exact bank and conflicting aliases can be on later pages.
   let found = false
-  for (const bank of data.banks) {
-    if (typeof bank?.bank_id !== 'string') {
-      throw new ProviderError('contract', 'Hindsight returned an invalid bank row')
-    }
-    if (bank.bank_id === path.bank_id) {
-      if (found || bank.name !== owner) throw wrongOwner()
-      found = true
-    } else if (
-      bank.display_alias === path.bank_id ||
-      (Array.isArray(bank.matched_aliases) && bank.matched_aliases.includes(path.bank_id))
+  for (let offset = 0; ;) {
+    // oxlint-disable-next-line no-await-in-loop -- Use the actual number returned as the next offset.
+    const { data } = await sdk.listBanks({
+      ...call.read,
+      query: { q: path.bank_id, limit: BANK_PAGE, offset },
+    })
+    if (
+      !Array.isArray(data?.banks) ||
+      !count(data.total) ||
+      data.offset !== offset ||
+      (data.banks.length === 0 && offset < data.total)
     ) {
-      throw wrongOwner()
+      throw new ProviderError('contract', 'Hindsight did not return a complete bank lookup')
     }
+    for (const bank of data.banks) {
+      if (typeof bank?.bank_id !== 'string') {
+        throw new ProviderError('contract', 'Hindsight returned an invalid bank row')
+      }
+      if (bank.bank_id === path.bank_id) {
+        if (found || bank.name !== owner) throw wrongOwner()
+        found = true
+      } else if (
+        bank.display_alias === path.bank_id ||
+        bank.matched_aliases?.includes(path.bank_id)
+      ) {
+        throw wrongOwner()
+      }
+    }
+    offset += data.banks.length
+    if (offset >= data.total) return found
   }
-  return found
 }
 
 function wrongOwner(): ProviderError {

@@ -10,7 +10,7 @@ tool = new Tool.Tool {
   parameters {
     ["target"] = Tool.target
     ["query"] = Tool.string("Non-blank search query; omit for recent memories")
-    ["limit"] = Tool.boundedInteger("Maximum number of memories to return", 1, 100)
+    ["limit"] = Tool.integer("Maximum number of memories to return", 1)
     ["receipt"] =
       Tool.string(
         "Non-blank id returned by `retain` on this target; check status only, without query or limit",

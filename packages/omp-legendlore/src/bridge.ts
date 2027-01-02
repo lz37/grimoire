@@ -11,7 +11,7 @@ import {
   memoryOptions,
   resolveSpace,
 } from '#omp-legendlore/config'
-import { isRecord } from '#omp-legendlore/protocol'
+import { isPositiveSafeInteger, isRecord, isTimerDelay } from '#omp-legendlore/protocol'
 
 import type { LegendContext, MemoryDelivery, MemoryResult, MemoryService } from 'legendlore'
 import type { Sending, SendingJob, SendingLease, SendingState } from 'sending'
@@ -119,18 +119,16 @@ function optionalString(value: unknown, field: string): string | undefined {
 
 function optionalLimit(value: unknown): number | undefined {
   if (value === undefined) return undefined
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 100) {
-    throw new BridgeError('invalid_arguments', 'Memory recall limit must be between 1 and 100')
+  if (!isPositiveSafeInteger(value)) {
+    throw new BridgeError(
+      'invalid_arguments',
+      'Memory recall limit must be a positive safe integer',
+    )
   }
   return value
 }
 
-function parseRequest(value: unknown): BridgeRequest {
-  if (!isRecord(value)) throw new BridgeError('invalid_arguments', 'Invalid bridge request')
-  const idValue = value.id
-  if (typeof idValue !== 'number' || !Number.isSafeInteger(idValue) || idValue < 1) {
-    throw new BridgeError('invalid_arguments', 'Invalid bridge request id')
-  }
+function parseRequest(value: Record<string, unknown>, id: number): BridgeRequest {
   const pathValue = assertString(value.configPath, 'configPath')
   const cwdValue = assertString(value.cwd, 'cwd')
   const rootValue = value.root
@@ -144,14 +142,11 @@ function parseRequest(value: unknown): BridgeRequest {
   else if (rawScope === 'project' || rawScope === 'global') scopeValue = rawScope
   else throw new BridgeError('invalid_arguments', 'Invalid bridge scope')
   const timeoutValue = value.timeoutMs
-  if (
-    timeoutValue !== undefined &&
-    (typeof timeoutValue !== 'number' || !Number.isSafeInteger(timeoutValue) || timeoutValue < 1)
-  ) {
+  if (timeoutValue !== undefined && !isTimerDelay(timeoutValue)) {
     throw new BridgeError('invalid_arguments', 'Invalid bridge timeout')
   }
   const common = {
-    id: idValue,
+    id,
     configPath: pathValue,
     cwd: cwdValue,
     root: rootValue,
@@ -410,6 +405,7 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
     let result: MemoryResult
     switch (request.op) {
       case 'recall': {
+        // Only prompt-derived context uses an excerpt. Explicit searches keep the entire query.
         const query =
           request.automatic === true
             ? request.query?.trim().slice(0, 1000) || undefined
@@ -417,11 +413,11 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
         if (query !== undefined && query.trim() === '') {
           throw new BridgeError('scope_invalid', 'memory recall query must not be empty')
         }
-        const limit = request.automatic === true ? config.recall.limit : (request.limit ?? 10)
+        const limit = request.automatic === true ? config.recall.limit : request.limit
         result = await service.execute(ctx, {
           action: 'recall',
           ...(query === undefined ? {} : { query }),
-          limit,
+          ...(limit === undefined ? {} : { limit }),
           ...(request.automatic === true ? { automatic: true } : {}),
         })
         if (result.items !== undefined) {
@@ -474,24 +470,16 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
   }
 }
 
-function failure(error: unknown): BridgeResponse {
-  if (error instanceof MemoryError) {
-    return { id: null, ok: false, error: { code: error.code, message: error.message } }
-  }
-  if (error instanceof BridgeError) {
-    return { id: null, ok: false, error: { code: error.code, message: error.message } }
+function errorPayload(error: unknown): BridgeErrorPayload {
+  if (error instanceof MemoryError || error instanceof BridgeError) {
+    return { code: error.code, message: error.message }
   }
   if (error instanceof ConfigError) {
-    const payload: BridgeErrorPayload = error.denied
+    return error.denied
       ? { code: 'target_denied', message: denied(error).message }
       : { code: 'scope_invalid', message: error.message }
-    return { id: null, ok: false, error: payload }
   }
-  return {
-    id: null,
-    ok: false,
-    error: { code: 'upstream_error', message: 'Memory operation failed.' },
-  }
+  return { code: 'upstream_error', message: 'Memory operation failed.' }
 }
 
 function write(response: BridgeResponse): void {
@@ -515,20 +503,28 @@ async function handleLine(line: string): Promise<void> {
     }
     return
   }
-  let request: BridgeRequest
-  try {
-    request = parseRequest(raw)
-  } catch (error) {
-    const payload = failure(error)
-    write(payload)
+  if (!isRecord(raw)) {
+    write({
+      id: null,
+      ok: false,
+      error: { code: 'invalid_arguments', message: 'Invalid bridge request' },
+    })
+    return
+  }
+  const id = raw.id
+  if (!isPositiveSafeInteger(id)) {
+    write({
+      id: null,
+      ok: false,
+      error: { code: 'invalid_arguments', message: 'Invalid bridge request id' },
+    })
     return
   }
   try {
-    const result = await execute(request)
-    write({ id: request.id, ok: true, result })
+    const result = await execute(parseRequest(raw, id))
+    write({ id, ok: true, result })
   } catch (error) {
-    const payload = failure(error)
-    write({ ...payload, id: request.id })
+    write({ id, ok: false, error: errorPayload(error) })
   }
 }
 

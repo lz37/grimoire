@@ -689,4 +689,118 @@ describe('LegendLore cleanup recovery', () => {
     expect(remote.proofs).toHaveLength(2)
     expect(remote.forgets).toHaveLength(1)
   })
+
+  it('keeps verifying unsettled source receipts past the former attempt limit with capped backoff', async () => {
+    let now = 5_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const path = directory()
+    const remote = new RecoveryRemote()
+    const store = open(path, remote)
+    const ctx = context()
+    remote.failRetain = true
+    const source = credential(
+      await store.execute(ctx, { action: 'retain', text: 'unresolved input' }),
+    )
+    const db = openFixtureDatabase(path)
+    try {
+      db.prepare(
+        'UPDATE sources SET verify_attempts = 25, next_ms = 0 WHERE space = ? AND id = ?',
+      ).run(ctx.space, source.id)
+
+      await store.execute(ctx, { action: 'recall' })
+      await until(() => remote.statuses.length === 1)
+      let row = db
+        .prepare('SELECT verify_attempts, next_ms FROM sources WHERE space = ? AND id = ?')
+        .get(ctx.space, source.id)
+      expect(row?.verify_attempts).toBe(26)
+      expect(Number(row?.next_ms) - now).toBe(60_000)
+
+      await store.execute(ctx, { action: 'recall' })
+      expect(remote.statuses).toHaveLength(1)
+
+      now += 60_000
+      await store.execute(ctx, { action: 'recall' })
+      await until(() => remote.statuses.length === 2)
+      row = db
+        .prepare('SELECT verify_attempts, next_ms FROM sources WHERE space = ? AND id = ?')
+        .get(ctx.space, source.id)
+      expect(row?.verify_attempts).toBe(27)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('keeps source deletion cleanup progressing past the former attempt limit', async () => {
+    const path = directory()
+    const remote = new RecoveryRemote()
+    const store = open(path, remote)
+    const ctx = context()
+    const source = credential(await store.execute(ctx, { action: 'retain', text: 'to be deleted' }))
+    await store.status(ctx, source.id, source.revision)
+    remote.deleteError = new ProviderError('unavailable', 'unsent delete')
+    expect((await store.execute(ctx, deleteRequest(source))).status).toBe('pending_delete')
+    remote.deleteError = undefined
+
+    const db = openFixtureDatabase(path)
+    try {
+      db.prepare(
+        `UPDATE remote_ops SET attempts = 25, next_ms = 0
+         WHERE space = ? AND kind = 'delete_source' AND target_id = ?`,
+      ).run(ctx.space, source.id)
+      await store.execute(ctx, { action: 'recall' })
+      await until(() => !remote.documents.has(source.id))
+      await until(
+        () =>
+          db
+            .prepare(
+              `SELECT state FROM remote_ops
+               WHERE space = ? AND kind = 'delete_source' AND target_id = ?`,
+            )
+            .get(ctx.space, source.id)?.state === 'deleted',
+      )
+    } finally {
+      db.close()
+    }
+    expect((await store.status(ctx, source.id, source.revision)).status).toBe('deleted')
+  })
+
+  it('keeps pending forget reconciliation progressing past the former attempt limit without resubmitting', async () => {
+    const path = directory()
+    const remote = new RecoveryRemote()
+    const store = open(path, remote)
+    const ctx = context()
+    const source = credential(await store.execute(ctx, { action: 'retain', text: 'origin' }))
+    await store.status(ctx, source.id, source.revision)
+    const item = fact(source)
+    remote.records = [item]
+    await store.execute(ctx, { action: 'recall' })
+    expect(
+      (await store.execute(ctx, { action: 'forget', id: item.id, revision: item.revision })).status,
+    ).toBe('pending_verify')
+    expect(remote.forgets).toHaveLength(1)
+    remote.forgetProof = true
+
+    const db = openFixtureDatabase(path)
+    try {
+      db.prepare(
+        `UPDATE remote_ops SET attempts = 25, next_ms = 0
+         WHERE space = ? AND kind = 'forget_record' AND target_id = ?`,
+      ).run(ctx.space, item.id)
+      await store.execute(ctx, { action: 'recall' })
+      await until(() => remote.proofs.length === 1)
+      await until(
+        () =>
+          db
+            .prepare(
+              `SELECT 1 AS hit FROM remote_ops
+               WHERE space = ? AND kind = 'forget_record' AND target_id = ?`,
+            )
+            .get(ctx.space, item.id) === undefined,
+      )
+    } finally {
+      db.close()
+    }
+    expect(remote.forgets).toHaveLength(1)
+    expect((await store.status(ctx, item.id, item.revision)).status).toBe('forgotten')
+  })
 })

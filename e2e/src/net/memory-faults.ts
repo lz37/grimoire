@@ -72,9 +72,10 @@ export async function memoryFaults(test: Case) {
   const address = peer.address()
   assert(address && typeof address !== 'string')
   test.task = task
+  const timeoutMs = 2000
   test.memory = {
     provider: 'hindsight',
-    options: { url: `http://127.0.0.1:${address.port}`, bank: 'legend-e2e', timeoutMs: 6000 },
+    options: { url: `http://127.0.0.1:${address.port}`, bank: 'legend-e2e', timeoutMs },
   }
   const plan = script(test)
   plan.step('get_default_target', {}, ['default target not set'])
@@ -154,8 +155,8 @@ export async function memoryFaults(test: Case) {
     }
     const cancelled = queryHits[0].cancelledMs
     assert(
-      cancelled !== undefined && cancelled < 5000,
-      'automatic recall outlived its pre-step budget',
+      cancelled !== undefined && cancelled > timeoutMs / 2 && cancelled < timeoutMs + 1000,
+      `automatic recall ignored the configured ${timeoutMs} ms timeout (cancelled after ${cancelled} ms)`,
     )
   } finally {
     fs.writeFileSync(
