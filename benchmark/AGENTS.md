@@ -20,8 +20,9 @@ Own task fixtures, isolated workspaces, independent graders, review feedback and
   `hindsight-contract` is loopback contract evidence only, never an intelligent result; the
   `hindsight-real` arm requires explicit loopback `--hindsight`/`--bank` and readiness/retrieval
   polling, and sets `memory.provider: 'hindsight'` with the explicit loopback endpoint and Bank.
-  No arm configures the removed `memory.fallback` field; external arms only read the remote
-  provider and return explicit failures without a local copy.
+  Memory calls use LegendLore v1 target sets. Per-sample synthetic Git remotes exercise automatic
+  project identity, including HTTPS/SSH aliases in `migration`. External arms never read a local
+  copy; the contract fixture checks v1 tags and observation scopes without running extraction.
   Live memory runs surface independent dsh tasks (scripted seed/probe/readback sessions are
   excluded) and enforce a per-invocation `--task-limit` guard (default 10). This guard is not
   authorization. Account separately for retries and any shared E2E and benchmark allowance.

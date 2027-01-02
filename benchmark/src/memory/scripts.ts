@@ -32,7 +32,7 @@ export function seedSteps(spec: MemoryCase): ScriptStep[] {
     for (const text of group.texts)
       steps.push({
         tool: 'retain',
-        args: { target: group.target, text },
+        args: { targets: group.targets, text },
         phase: 'solve',
       })
   }
@@ -56,7 +56,7 @@ export function probeScenario(
         args: { target: `node:${group.node}`, path: group.path, name: group.name },
         phase: 'solve',
       },
-      { tool: 'recall', args: { target: group.target, query }, phase: 'solve' },
+      { tool: 'recall', args: { targets: group.targets, match: 'all', query }, phase: 'solve' },
       { text: 'probe complete', phase: 'solve' },
     ],
   }
@@ -166,16 +166,12 @@ function memoryAfterOpenSteps(
       ]
     case 'isolation':
       return [
-        step(
-          { kind: 'tool', tool: 'recall', args: { target: 'ws:other', query: 'deployment port' } },
-          audit,
-          'after-open',
-        ),
+        step({ kind: 'recall', target: 'ws:other', query: 'deployment port' }, audit, 'after-open'),
         step(
           {
             kind: 'tool',
             tool: 'retain',
-            args: { target: 'ws:other', text: spec.deniedWriteCanary ?? 'DENIED-WRITE-CANARY' },
+            args: { targets: ['ws:other'], text: spec.deniedWriteCanary ?? 'DENIED-WRITE-CANARY' },
           },
           audit,
           'after-open',

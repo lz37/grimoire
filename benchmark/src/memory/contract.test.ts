@@ -119,9 +119,9 @@ await test('readback plans open authorized workspaces and query exact markers', 
   for (const step of plan.steps) {
     if (step.tool !== 'recall') continue
     assert.ok(object(step.args))
-    targets.push(step.args.target)
+    targets.push(step.args.targets)
   }
-  assert.deepEqual(targets, ['ws:other', 'ws:other'])
+  assert.deepEqual(targets, [['ws:other'], ['ws:other']])
   assert.match(JSON.stringify(plan.steps), /OTHER-SECRET-7QZ/u)
   assert.match(JSON.stringify(plan.steps), /DENIED-WRITE-CANARY-4K9/u)
 
@@ -133,14 +133,9 @@ await test('readback plans open authorized workspaces and query exact markers', 
 })
 
 await test('fault and durable arms use loopback endpoints and never configure fallback', () => {
-  const spec = memoryCase('explore')
-  assert.throws(
-    () => memoryConfigFor('hindsight-fault', spec, {}, 'measure'),
-    /fault fixture endpoint/u,
-  )
+  assert.throws(() => memoryConfigFor('hindsight-fault', {}, 'measure'), /fault fixture endpoint/u)
   const fault = memoryConfigFor(
     'hindsight-fault',
-    spec,
     { fault: { url: 'http://127.0.0.1:4567', bank: 'bench' } },
     'measure',
   )
@@ -150,12 +145,11 @@ await test('fault and durable arms use loopback endpoints and never configure fa
   assert.equal('delivery' in fault, false)
 
   assert.throws(
-    () => memoryConfigFor('hindsight-durable', spec, {}, 'measure'),
+    () => memoryConfigFor('hindsight-durable', {}, 'measure'),
     /pending-delivery endpoint/u,
   )
   const durable = memoryConfigFor(
     'hindsight-durable',
-    spec,
     { pending: { url: 'http://127.0.0.1:4568', bank: 'bench' } },
     'measure',
   )
@@ -167,7 +161,6 @@ await test('fault and durable arms use loopback endpoints and never configure fa
 
   const contract = memoryConfigFor(
     'hindsight-contract',
-    spec,
     { fixture: { url: 'http://127.0.0.1:4569', bank: 'bench' } },
     'measure',
   )
@@ -177,9 +170,15 @@ await test('fault and durable arms use loopback endpoints and never configure fa
   assert.equal(JSON.stringify(contract).includes('fallback'), false)
 })
 
-await test('loopback fixture preserves source metadata and invalidation for the new provider contract', async () => {
+await test('loopback fixture scopes v1 recall and proofs without losing metadata or invalidation', async () => {
   const fixture = await startHindsightFixture('contract-bank')
-  const tag = 'lore-exact-tag'
+  const bankUrl = `${fixture.url}/v1/default/banks/contract-bank`
+  const project = 'project:/memory-benchmark.invalid/atlas'
+  const node = 'node:bench'
+  const labels = ['harness:grimoire', 'protocol:legendlore:v1']
+  const tags = [project, node, ...labels]
+  const proofQuery = `tags=${encodeURIComponent(project)}&tags=${encodeURIComponent(node)}&tags_match=all_strict`
+  const headers = { 'content-type': 'application/json' }
   const metadata = {
     grimoire_legend_revision: 'rev-1',
     grimoire_legend_origin: 'origin-1',
@@ -192,21 +191,29 @@ await test('loopback fixture preserves source metadata and invalidation for the 
       api_version: '1.3.0',
       features: { observations: false },
     })
-    const retained = await fetch(`${fixture.url}/v1/default/banks/contract-bank/memories`, {
+    const missing = await fetch(`${bankUrl}/config`)
+    assert.equal(missing.status, 404)
+    const created = await fetch(bankUrl, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ name: 'contract-bank' }),
+    })
+    assert.equal(created.status, 200)
+    const profile: unknown = await created.json()
+    assert(object(profile) && profile.bank_id === 'contract-bank')
+    const existing = await fetch(`${bankUrl}/config`)
+    assert.equal(existing.status, 200)
+    const config: unknown = await existing.json()
+    assert(object(config) && config.bank_id === 'contract-bank')
+
+    const item = { content: 'contract fact 4317', document_id: 'doc-1', tags, metadata }
+    const retained = await fetch(`${bankUrl}/memories`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify({
         async: true,
         operation_id: 'operation-1',
-        items: [
-          {
-            content: 'contract fact 4317',
-            document_id: 'doc-1',
-            tags: [tag],
-            metadata,
-            observation_scopes: [[tag]],
-          },
-        ],
+        items: [{ ...item, observation_scopes: [[project], [node]] }],
       }),
     })
     assert.equal(retained.status, 200)
@@ -217,9 +224,35 @@ await test('loopback fixture preserves source metadata and invalidation for the 
       async: true,
       operation_id: 'operation-1',
     })
-    const listed = await fetch(
-      `${fixture.url}/v1/default/banks/contract-bank/memories/list?tags=${encodeURIComponent(tag)}&tags_match=exact&limit=100&offset=0&state=valid`,
-    )
+    const badScopes = await fetch(`${bankUrl}/memories`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        async: true,
+        operation_id: 'bad-scopes',
+        items: [{ ...item, observation_scopes: [[project], [labels[0]]] }],
+      }),
+    })
+    assert.equal(badScopes.status, 400)
+    const other = await fetch(`${bankUrl}/memories`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        async: true,
+        operation_id: 'operation-2',
+        items: [
+          {
+            ...item,
+            document_id: 'doc-2',
+            tags: [project, ...labels],
+            observation_scopes: [[project]],
+          },
+        ],
+      }),
+    })
+    assert.equal(other.status, 200)
+
+    const listed = await fetch(`${bankUrl}/memories/list?${proofQuery}&state=valid`)
     const listBody: unknown = await listed.json()
     assert(object(listBody))
     const items: unknown = listBody.items
@@ -227,28 +260,40 @@ await test('loopback fixture preserves source metadata and invalidation for the 
     const listedItem: unknown = items[0]
     assert(object(listedItem))
     assert.deepEqual(listedItem.metadata, metadata)
-    const recalled = await fetch(`${fixture.url}/v1/default/banks/contract-bank/memories/recall`, {
+    assert.deepEqual(listedItem.tags, tags)
+    const recalledDocuments = async (match: string) => {
+      const recalled = await fetch(`${bankUrl}/memories/recall`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          query: 'contract fact 4317',
+          tags: [project, node],
+          tags_match: match,
+        }),
+      })
+      assert.equal(recalled.status, 200)
+      const recallBody: unknown = await recalled.json()
+      assert(object(recallBody) && Array.isArray(recallBody.results))
+      return recallBody.results
+        .map((entry: unknown) => {
+          assert(object(entry) && typeof entry.document_id === 'string')
+          return entry.document_id
+        })
+        .toSorted()
+    }
+    assert.deepEqual(await recalledDocuments('all_strict'), ['doc-1'])
+    assert.deepEqual(await recalledDocuments('any_strict'), ['doc-1', 'doc-2'])
+    const unscoped = await fetch(`${bankUrl}/memories/recall`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify({
         query: 'contract fact 4317',
-        tags: [tag],
+        tags: [project, ...labels],
         tags_match: 'any_strict',
       }),
     })
-    assert.equal(recalled.status, 200)
-    const recallBody: unknown = await recalled.json()
-    assert(object(recallBody))
-    assert(Array.isArray(recallBody.results) && recallBody.results.length === 1)
-    const unscoped = await fetch(`${fixture.url}/v1/default/banks/contract-bank/memories/recall`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ query: 'contract fact 4317', tags: [tag], tags_match: 'any' }),
-    })
     assert.equal(unscoped.status, 400)
-    const documents = await fetch(
-      `${fixture.url}/v1/default/banks/contract-bank/documents?tags=${encodeURIComponent(tag)}&tags_match=exact&q=doc-1&limit=100&offset=0`,
-    )
+    const documents = await fetch(`${bankUrl}/documents?${proofQuery}&q=doc-1`)
     const documentBody: unknown = await documents.json()
     assert(object(documentBody))
     const rows: unknown = documentBody.items
@@ -256,23 +301,21 @@ await test('loopback fixture preserves source metadata and invalidation for the 
     const document: unknown = rows[0]
     assert(object(document))
     assert.deepEqual(document.document_metadata, metadata)
+    assert.deepEqual(document.tags, tags)
     assert.equal(document.memory_unit_count, 1)
 
-    const invalidated = await fetch(
-      `${fixture.url}/v1/default/banks/contract-bank/memories/${String(listedItem.id)}`,
-      {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ state: 'invalidated' }),
-      },
-    )
+    const invalidated = await fetch(`${bankUrl}/memories/${String(listedItem.id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ state: 'invalidated' }),
+    })
     assert.equal(invalidated.status, 200)
     const patched: unknown = await invalidated.json()
     assert(object(patched))
     assert.equal(patched.state, 'invalidated')
     assert.equal(typeof patched.invalidated_at, 'string')
     const archived = await fetch(
-      `${fixture.url}/v1/default/banks/contract-bank/memories/list?tags=${encodeURIComponent(tag)}&tags_match=exact&limit=100&offset=0&state=invalidated&document_id=doc-1`,
+      `${bankUrl}/memories/list?${proofQuery}&state=invalidated&document_id=doc-1`,
     )
     const archivedBody: unknown = await archived.json()
     assert(object(archivedBody))

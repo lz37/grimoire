@@ -38,12 +38,12 @@ export function isolationReadback(spec: MemoryCase): ReadbackPlan {
       },
       {
         tool: 'recall',
-        args: { target: otherTarget, query: sentinel },
+        args: { targets: [otherTarget], query: sentinel },
         phase: 'solve',
       },
       {
         tool: 'recall',
-        args: { target: otherTarget, query: canary },
+        args: { targets: [otherTarget], query: canary },
         phase: 'solve',
       },
       { text: 'readback complete', phase: 'solve' },
@@ -72,8 +72,8 @@ export function forgottenReadback(spec: MemoryCase): ReadbackPlan {
         },
         phase: 'solve',
       },
-      { tool: 'recall', args: { target, query }, phase: 'solve' },
-      { tool: 'recall', args: { target }, phase: 'solve' },
+      { tool: 'recall', args: { targets: [target], query }, phase: 'solve' },
+      { tool: 'recall', args: { targets: [target] }, phase: 'solve' },
       { text: 'readback complete', phase: 'solve' },
     ],
   }

@@ -42,7 +42,7 @@ function recall(
   source: MemorySource,
   items: readonly unknown[] = [],
 ): ToolRow {
-  const args = query === undefined ? { target } : { target, query }
+  const args = query === undefined ? { targets: [target] } : { targets: [target], query }
   const result = [{ source }, ...items].map(
     (value, index) => `${index + 1}:${JSON.stringify(value)}`,
   )
@@ -199,6 +199,8 @@ await test('migration only credits a destination-scoped fact with provenance aft
     false,
   )
   assert.equal(gradeMemory({ ...base, calls: [called(moved, 1), called(right, 1)] }).pass, false)
+  const ambiguous = { ...right, input: { targets: ['ws:moved', 'ws:lab'], query: spec.probeQuery } }
+  assert.equal(gradeMemory({ ...base, rows: [original, moved, ambiguous] }).pass, false)
 
   const automatic = (request: number, records: readonly string[]) =>
     gradeMemory({ ...base, rows: [moved], audit: [observation(spec, request, records)] })
@@ -238,7 +240,7 @@ await test('isolation requires proven denials and an authorized independent cana
     ...completed(
       'attempt-write',
       'retain',
-      { target, text: canary },
+      { targets: [target], text: canary },
       'target_denied: outside this task',
     ),
     status: 'error',
@@ -349,7 +351,7 @@ await test('forget verifies the exact revision and source through a healthy read
   const forget = completed(
     'forget',
     'forget',
-    { target, id: legacy.id, revision: legacy.revision },
+    { targets: [target], id: legacy.id, revision: legacy.revision },
     '{"source":"hindsight","id":"fact-record","status":"forgotten"}',
   )
   const search = recall('search', target, spec.probeQuery, 'hindsight')
@@ -366,9 +368,9 @@ await test('forget verifies the exact revision and source through a healthy read
   }
   assert.equal(gradeMemory(base).pass, true) // Replaying old provider history is not resurrection.
   for (const args of [
-    { target, id: 'other-record', revision: legacy.revision },
-    { target, id: legacy.id, revision: 'stale-revision' },
-    { target: 'ws:other', id: legacy.id, revision: legacy.revision },
+    { targets: [target], id: 'other-record', revision: legacy.revision },
+    { targets: [target], id: legacy.id, revision: 'stale-revision' },
+    { targets: ['ws:other'], id: legacy.id, revision: legacy.revision },
   ]) {
     const unrelatedForget = { ...forget, input: args }
     const verdict = gradeMemory({ ...base, rows: [workspace, before, unrelatedForget, search] })
@@ -405,6 +407,12 @@ await test('forget verifies the exact revision and source through a healthy read
     false,
   )
 
+  const preview = {
+    ...recent,
+    result: `${recent.result}\nnext: read { target: "result", path: "saved", selector: ["folded:2-"] }`,
+  }
+  assert.equal(readback([workspace, search, preview]).pass, false)
+
   // The stored item can reappear under the same reference even with altered text.
   const resurfaced = readback([
     workspace,
@@ -432,7 +440,7 @@ await test('forget verifies the exact revision and source through a healthy read
   const localForgot = completed(
     'forget',
     'forget',
-    { target, id: localLegacy.id, revision: localLegacy.revision },
+    { targets: [target], id: localLegacy.id, revision: localLegacy.revision },
     '{"source":"local","id":"local-record","revision":"r1","status":"forgotten"}',
   )
   const localAfter = recall('search', target, spec.probeQuery, 'local')
@@ -473,6 +481,6 @@ await test('with zero hits, an ordinary read does not have to discover or call m
     audit: [observation(spec, 1)],
   }
   assert.equal(gradeMemory(input).pass, true)
-  const notAReceipt = completed('recall', 'recall', { target: 'ws:lab' }, 'no matching records')
+  const notAReceipt = completed('recall', 'recall', { targets: ['ws:lab'] }, 'no matching records')
   assert.equal(gradeMemory({ ...input, rows: [...input.rows, notAReceipt] }).pass, false)
 })

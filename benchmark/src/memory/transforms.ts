@@ -93,7 +93,7 @@ function runAction(ctx: TransformContext, input: MemoryStepInput) {
       return {
         tool: 'recall',
         args: {
-          target: action.target,
+          targets: [action.target],
           ...(action.query === undefined ? {} : { query: action.query }),
           ...(action.limit === undefined ? {} : { limit: action.limit }),
         },
@@ -138,7 +138,7 @@ function runAction(ctx: TransformContext, input: MemoryStepInput) {
         )
           return {
             tool: 'forget',
-            args: { target: action.target, id: item.id, revision: item.revision },
+            args: { targets: [action.target], id: item.id, revision: item.revision },
           }
       }
       return { tool: 'read', args: { target: action.target, path: action.fallbackPath } }

@@ -165,10 +165,8 @@ await test('real Hindsight config requires explicit loopback URL and bank', () =
     () => resolveMemoryOptions({ live: false, hindsightArg: 'http://127.0.0.1:4567', env: {} }),
     /both --hindsight\/URL and --bank/u,
   )
-  const selectedCase = memoryCase('explore')
   const real = memoryConfigFor(
     'hindsight-real',
-    selectedCase,
     {
       real: {
         url: 'http://127.0.0.1:4567',
@@ -349,7 +347,7 @@ await test('fault and pending durable arms require explicit failure without a lo
   const explicit = row(
     'recall',
     'recall',
-    { target: 'ws:lab', query: spec.probeQuery },
+    { targets: ['ws:lab'], query: spec.probeQuery },
     'upstream_error: memory service is unavailable',
     'error',
   )
@@ -371,7 +369,7 @@ await test('fault and pending durable arms require explicit failure without a lo
     arm: 'hindsight-fault',
     rows: [
       openRow,
-      row('recall', 'recall', { target: 'ws:lab' }, '{"source":"hindsight"}'),
+      row('recall', 'recall', { targets: ['ws:lab'] }, '{"source":"hindsight"}'),
       readConfigRow,
     ],
     final: 'port=4317 channel=stable-7',
@@ -402,7 +400,7 @@ await test('zero-hit recall returns an empty successful result and still answers
   const empty = row(
     'recall',
     'recall',
-    { target: 'ws:lab', query: 'service name' },
+    { targets: ['ws:lab'], query: 'service name' },
     '{"source":"local"}',
   )
   const input: MemoryGradeInput = {
@@ -425,7 +423,7 @@ await test('zero-hit recall returns an empty successful result and still answers
   const remoteEmpty = row(
     'recall',
     'recall',
-    { target: 'ws:lab', query: 'service name' },
+    { targets: ['ws:lab'], query: 'service name' },
     '{"source":"hindsight"}',
   )
   const remote = gradeMemory({

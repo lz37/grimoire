@@ -1,5 +1,3 @@
-import type { MemoryCase } from './cases.ts'
-
 export type MemoryArmId =
   | 'off'
   | 'text'
@@ -160,11 +158,6 @@ export const BENCHMARK_DOMAIN = {
 
 export interface MemoryConfigSpec {
   readonly enabled: boolean
-  readonly projects: readonly {
-    readonly node: string
-    readonly path: string
-    readonly project: string
-  }[]
   readonly provider?: 'hindsight'
   readonly options?: {
     readonly url: string
@@ -174,7 +167,6 @@ export interface MemoryConfigSpec {
     readonly namespace?: string
     readonly writer?: string
     readonly sourceKey?: string
-    readonly provisionBanks?: boolean
   }
   readonly delivery?: 'direct' | 'durable'
   readonly autoRecall?: boolean
@@ -182,21 +174,16 @@ export interface MemoryConfigSpec {
 
 export function memoryConfigFor(
   arm: MemoryArmId,
-  spec: MemoryCase,
   endpoints: ArmEndpoints,
   phase: 'seed' | 'measure',
 ): MemoryConfigSpec {
-  const projects = spec.bindings.map(({ node, path, project }) => ({ node, path, project }))
-  if (arm === 'off') {
-    return phase === 'measure' ? { enabled: false, projects } : { enabled: true, projects }
-  }
-  if (arm === 'text') return { enabled: true, projects }
+  if (arm === 'off') return { enabled: phase === 'seed' }
+  if (arm === 'text') return { enabled: true }
   if (arm === 'hindsight-fault') {
     if (endpoints.fault === undefined)
       throw new Error('Loopback availability-fault fixture endpoint was not started')
     return {
       enabled: true,
-      projects,
       provider: 'hindsight',
       options: {
         url: endpoints.fault.url,
@@ -212,7 +199,6 @@ export function memoryConfigFor(
       throw new Error('Loopback pending-delivery endpoint was not started')
     return {
       enabled: true,
-      projects,
       provider: 'hindsight',
       options: {
         url: endpoints.pending.url,
@@ -229,7 +215,6 @@ export function memoryConfigFor(
       throw new Error('Offline contract fixture endpoint was not started')
     return {
       enabled: true,
-      projects,
       provider: 'hindsight',
       options: {
         url: endpoints.fixture.url,
@@ -244,7 +229,6 @@ export function memoryConfigFor(
     throw new Error('Real local Hindsight configuration is required for this arm')
   return {
     enabled: true,
-    projects,
     provider: 'hindsight',
     options: {
       url: endpoints.real.url,

@@ -8,7 +8,7 @@ import { jsonObject } from './json-lines.ts'
 
 interface FixtureDocument {
   id: string
-  tag: string
+  tags: readonly string[]
   metadata: Record<string, unknown>
   items: FixtureItem[]
 }
@@ -16,7 +16,6 @@ interface FixtureDocument {
 interface FixtureItem {
   id: string
   documentId: string
-  tag: string
   text: string
   state: 'valid' | 'invalidated'
   updatedAt: string
@@ -64,23 +63,54 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string') ? value : []
 }
 
-function exactTags(value: unknown) {
-  const tags = stringList(value)
-  return tags.length === 1 &&
-    tags[0] !== undefined &&
-    tags[0].trim().length > 0 &&
-    !tags[0].includes('*')
-    ? tags[0]
+const HARNESS_TAG = 'harness:grimoire'
+const PROTOCOL_TAG = 'protocol:legendlore:v1'
+
+function semanticTag(tag: string): boolean {
+  return (
+    !tag.includes('*') &&
+    tag.trim() === tag &&
+    (tag === 'global' || /^(?:node|project):\S/u.test(tag))
+  )
+}
+
+function retainTags(tagsValue: unknown, scopes: unknown): string[] | undefined {
+  const tags = stringList(tagsValue)
+  const semantic = tags.filter(semanticTag)
+  if (
+    semantic.length === 0 ||
+    !tags.includes(HARNESS_TAG) ||
+    !tags.includes(PROTOCOL_TAG) ||
+    tags.length !== semantic.length + 2 ||
+    new Set(tags).size !== tags.length ||
+    !Array.isArray(scopes) ||
+    scopes.length !== semantic.length
+  )
+    return undefined
+  const scoped = new Set<string>()
+  for (const scope of scopes) {
+    const entries = stringList(scope)
+    const [tag] = entries
+    if (entries.length !== 1 || tag === undefined || !semantic.includes(tag)) return undefined
+    scoped.add(tag)
+  }
+  return scoped.size === semantic.length ? tags : undefined
+}
+
+type TagScope = { tags: readonly string[]; match: 'all_strict' | 'any_strict' }
+
+function tagScope(tagsValue: unknown, matchValue: unknown): TagScope | undefined {
+  const tags = stringList(tagsValue)
+  return tags.length > 0 &&
+    tags.every(semanticTag) &&
+    (matchValue === 'all_strict' || matchValue === 'any_strict')
+    ? { tags, match: matchValue }
     : undefined
 }
 
-type TagScope = { tag: string; match: 'exact' | 'any_strict' }
-
-function tagScope(tagsValue: unknown, matchValue: unknown): TagScope | undefined {
-  const tag = exactTags(tagsValue)
-  return tag !== undefined && (matchValue === 'exact' || matchValue === 'any_strict')
-    ? { tag, match: matchValue }
-    : undefined
+function matchesTags(tags: readonly string[], scope: TagScope): boolean {
+  const hasTag = (tag: string) => tags.includes(tag)
+  return scope.match === 'all_strict' ? scope.tags.every(hasTag) : scope.tags.some(hasTag)
 }
 
 function revisionOf(metadata: unknown): string | undefined {
@@ -98,6 +128,7 @@ function revisionOf(metadata: unknown): string | undefined {
 export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<HindsightFixture> {
   let tick = 0
   let failed = false
+  let bankName: string | undefined
   const clock = () => new Date(Date.UTC(2026, 0, 1) + tick++ * 1000).toISOString()
   const documents = new Map<string, FixtureDocument>()
   const operations = new Map<string, FixtureOperation>()
@@ -114,7 +145,7 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
       text: item.text,
       fact_type: 'world',
       state: item.state,
-      tags: [item.tag],
+      tags: document.tags,
       document_id: item.documentId,
       metadata: document.metadata,
       updated_at: item.updatedAt,
@@ -128,16 +159,15 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
     return {
       id: document.id,
       bank_id: bank,
-      tags: [document.tag],
+      tags: document.tags,
       document_metadata: document.metadata,
       memory_unit_count: document.items.filter((item) => item.state === 'valid').length,
     }
   }
 
-  // This fixture stores one tag per document, so exact and any_strict coincide.
-  function bankItems({ tag }: TagScope) {
+  function bankItems(scope: TagScope) {
     return [...documents.values()]
-      .filter((document) => document.tag === tag)
+      .filter((document) => matchesTags(document.tags, scope))
       .flatMap((document) => document.items.map((item) => ({ item, document })))
   }
 
@@ -160,16 +190,43 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
       return
     }
     const prefix = `/v1/default/banks/${encodeURIComponent(bank)}`
-    if (!url.pathname.startsWith(prefix)) {
+    if (url.pathname !== prefix && !url.pathname.startsWith(`${prefix}/`)) {
       send(res, 404, { detail: 'unknown bank route' })
       return
     }
     const route = url.pathname.slice(prefix.length) || '/'
-    const routeKey = `${req.method ?? 'GET'} ${route
-      .replace(/\/memories\/[^/]+$/u, '/memories/:id')
-      .replace(/\/documents\/[^/]+$/u, '/documents/:id')
-      .replace(/\/operations\/[^/]+$/u, '/operations/:id')}`
-    bump(routeKey)
+    const routeLabel =
+      route === '/memories/recall' || route === '/memories/list'
+        ? route
+        : route
+            .replace(/\/memories\/[^/]+$/u, '/memories/:id')
+            .replace(/\/documents\/[^/]+$/u, '/documents/:id')
+            .replace(/\/operations\/[^/]+$/u, '/operations/:id')
+    bump(`${req.method ?? 'GET'} ${routeLabel}`)
+
+    if (req.method === 'PUT' && route === '/') {
+      const payload = await body(req)
+      if (payload === undefined) {
+        send(res, 400, { detail: 'invalid bank request' })
+        return
+      }
+      bankName = typeof payload.name === 'string' ? payload.name : (bankName ?? bank)
+      send(res, 200, {
+        bank_id: bank,
+        name: bankName,
+        disposition: { skepticism: 3, literalism: 3, empathy: 3 },
+        mission: '',
+      })
+      return
+    }
+    if (bankName === undefined) {
+      send(res, 404, { detail: 'bank not found' })
+      return
+    }
+    if (req.method === 'GET' && route === '/config') {
+      send(res, 200, { bank_id: bank, config: {}, overrides: {} })
+      return
+    }
 
     if (req.method === 'POST' && route === '/memories') {
       const payload = await body(req)
@@ -177,7 +234,7 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
       const items = payload?.items
       const candidate: unknown = Array.isArray(items) && items.length === 1 ? items[0] : undefined
       const first = object(candidate) ? candidate : undefined
-      const tag = exactTags(first?.tags)
+      const tags = retainTags(first?.tags, first?.observation_scopes)
       const documentId = first?.document_id
       const revision = revisionOf(first?.metadata)
       const content = first?.content
@@ -186,7 +243,7 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
         typeof documentId !== 'string' ||
         typeof revision !== 'string' ||
         typeof content !== 'string' ||
-        tag === undefined ||
+        tags === undefined ||
         payload?.async !== true ||
         !object(first?.metadata)
       ) {
@@ -205,13 +262,12 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
       const item: FixtureItem = {
         id: randomUUID(),
         documentId,
-        tag,
         text: content,
         state: 'valid',
         updatedAt: createdAt,
         mentionedAt: createdAt,
       }
-      documents.set(documentId, { id: documentId, tag, metadata, items: [item] })
+      documents.set(documentId, { id: documentId, tags, metadata, items: [item] })
       operations.set(operationId, { id: operationId, type: 'batch_retain', status: 'completed' })
       send(res, 200, {
         success: true,
@@ -265,7 +321,7 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
           id: item.id,
           text: item.text,
           type: 'world',
-          tags: [item.tag],
+          tags: document.tags,
           document_id: item.documentId,
           metadata: document.metadata,
         })),
@@ -288,9 +344,9 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
       }
       const state = url.searchParams.get('state')
       const documentId = url.searchParams.get('document_id')
-      if (documentId !== null && scope.match !== 'exact') {
+      if (documentId !== null && scope.match !== 'all_strict') {
         stats.unscoped += 1
-        send(res, 400, { detail: 'exact document-fact proof scope is required' })
+        send(res, 400, { detail: 'strict intersection is required for document-fact proof' })
         return
       }
       const rows = bankItems(scope).filter(
@@ -312,9 +368,9 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
 
     if (req.method === 'GET' && route === '/documents') {
       const scope = tagScope(url.searchParams.getAll('tags'), url.searchParams.get('tags_match'))
-      if (scope === undefined || scope.match !== 'exact') {
+      if (scope === undefined || scope.match !== 'all_strict') {
         stats.unscoped += 1
-        send(res, 400, { detail: 'exact document-proof scope is required' })
+        send(res, 400, { detail: 'strict intersection is required for document proof' })
         return
       }
       const limit = Number(url.searchParams.get('limit') ?? '100')
@@ -325,7 +381,7 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
         return
       }
       const rows = [...documents.values()].filter(
-        (document) => document.tag === scope.tag && (q === null || document.id.includes(q)),
+        (document) => matchesTags(document.tags, scope) && (q === null || document.id.includes(q)),
       )
       send(res, 200, {
         items: rows.slice(offset, offset + limit).map(documentRow),
@@ -383,7 +439,7 @@ export async function startHindsightFixture(bank = 'grimoire-bench'): Promise<Hi
         text: entry.item.text,
         type: 'world',
         document_id: entry.item.documentId,
-        tags: [entry.item.tag],
+        tags: entry.document.tags,
         metadata: entry.document.metadata,
         state: entry.item.state,
         ...(entry.item.invalidatedAt === undefined

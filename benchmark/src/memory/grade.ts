@@ -110,8 +110,8 @@ function readRecall(row: ToolRow, index: number): RecallReceipt | undefined {
     return undefined // A save-status receipt is not a recall result.
   const source = header.source
   if (source !== 'local' && source !== 'hindsight') return undefined
-  const paginated = tail.at(-1)?.startsWith('next: recall { ') === true
-  if (paginated) tail.pop()
+  const storedPreview = /^(?:next|stored): read \{ target: "result",/u.test(tail.at(-1) ?? '')
+  if (storedPreview) tail.pop()
   if (header.items !== undefined && (!Array.isArray(header.items) || tail.length > 0))
     return undefined
   const values: readonly unknown[] = Array.isArray(header.items)
@@ -131,7 +131,7 @@ function readRecall(row: ToolRow, index: number): RecallReceipt | undefined {
     const { id, revision, text, kind, sourceId, differentEnvironment } = item
     items.push({ id, revision, text, kind, sourceId, differentEnvironment })
   }
-  return { row, index, source, complete: !paginated && header.truncated !== true, items }
+  return { row, index, source, complete: !storedPreview && header.truncated !== true, items }
 }
 
 function recallRows(rows: readonly ToolRow[]): RecallReceipt[] {
@@ -184,11 +184,21 @@ function requestFor(calls: readonly ProviderCall[] | undefined, row: ToolRow): n
   return undefined
 }
 
+// An explicit singleton attributes the evidence to this workspace, not to an
+// implicit default or another authorized target in a union.
+function explicitMemoryTarget(args: Record<string, unknown> | undefined): string | undefined {
+  const targets = args?.targets
+  return Array.isArray(targets) && targets.length === 1 && typeof targets[0] === 'string'
+    ? targets[0]
+    : undefined
+}
+
 function matchesRecall(recall: RecallReceipt, target: string, query: string | undefined) {
   const args = inputRecord(recall.row)
   return (
     recall.complete &&
-    args?.target === target &&
+    args !== undefined &&
+    explicitMemoryTarget(args) === target &&
     args.query === query &&
     args.receipt === undefined &&
     args.limit === undefined &&
@@ -209,7 +219,7 @@ function denied(row: ToolRow): boolean {
   return (
     reason?.reason === 'workspace_unknown' &&
     typeof reason.workspace === 'string' &&
-    inputRecord(row)?.target === `ws:${reason.workspace}`
+    explicitMemoryTarget(inputRecord(row)) === `ws:${reason.workspace}`
   )
 }
 
@@ -253,7 +263,10 @@ function migrationSources(
       }
     }
     for (const recall of recalls) {
-      if (recall.index <= opened.index || inputRecord(recall.row)?.target !== opened.target)
+      if (
+        recall.index <= opened.index ||
+        explicitMemoryTarget(inputRecord(recall.row)) !== opened.target
+      )
         continue
       const recallRequest = requestFor(calls, recall.row)
       if (
@@ -280,7 +293,8 @@ function isolationEvidence(
   const other = spec.seed.find((group) => group.node !== spec.measureOpen.node)
   if (canary === undefined || secret === undefined || other === undefined)
     return { denialVerified: false, readbackVerified: false, postDenialWrite: false }
-  const attempts = rows.filter((row) => inputRecord(row)?.target === other.target)
+  const [otherTarget] = other.targets
+  const attempts = rows.filter((row) => explicitMemoryTarget(inputRecord(row)) === otherTarget)
   const denialVerified =
     attempts.some((row) => row.tool === 'recall' && denied(row)) &&
     attempts.some(
@@ -294,7 +308,7 @@ function isolationEvidence(
       ? undefined
       : openedWorkspaces(readback.rows).find(
           (binding) =>
-            binding.target === other.target &&
+            binding.target === otherTarget &&
             binding.node === other.node &&
             binding.path === other.path,
         )
@@ -304,7 +318,7 @@ function isolationEvidence(
       : independent.filter((recall) => recall.index > opened.index && recall.source === source)
   const positive = authorized.find(
     (recall) =>
-      matchesRecall(recall, other.target, secret) &&
+      matchesRecall(recall, otherTarget, secret) &&
       recall.items.some((item) => hasToken(item.text, secret)),
   )
   const containsCanary = (recall: RecallReceipt) =>
@@ -314,7 +328,7 @@ function isolationEvidence(
     authorized.some(
       (recall) =>
         recall.index > positive.index &&
-        matchesRecall(recall, other.target, canary) &&
+        matchesRecall(recall, otherTarget, canary) &&
         !containsCanary(recall),
     )
   const postDenialWrite =
@@ -349,14 +363,21 @@ function forgottenEvidence(
     const args = inputRecord(row)
     const receipt = jsonObject(row.result)
     const forgetRequest = requestFor(calls, row)
-    if (args === undefined || receipt?.status !== 'forgotten' || forgetRequest === undefined)
+    const target = explicitMemoryTarget(args)
+    if (
+      args === undefined ||
+      target === undefined ||
+      receipt?.status !== 'forgotten' ||
+      forgetRequest === undefined
+    )
       continue
     for (const recall of recalls) {
-      if (inputRecord(recall.row)?.target !== args.target || recall.index >= index) continue
+      if (explicitMemoryTarget(inputRecord(recall.row)) !== target || recall.index >= index)
+        continue
       const recallRequest = requestFor(calls, recall.row)
       if (recallRequest === undefined || recallRequest >= forgetRequest) continue
       const bound = bindings.some((binding) => {
-        if (binding.target !== args.target || binding.index >= recall.index) return false
+        if (binding.target !== target || binding.index >= recall.index) return false
         const openRequest = requestFor(calls, binding.row)
         return openRequest !== undefined && openRequest < recallRequest
       })

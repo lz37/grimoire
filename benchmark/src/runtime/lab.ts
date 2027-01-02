@@ -104,6 +104,19 @@ export async function stop(child: ChildProcess): Promise<void> {
   await closed
 }
 
+interface MemoryWorktree {
+  readonly path: string
+  readonly remote: string
+}
+
+function stageMemoryWorktree(work: string, fixture: MemoryWorktree): void {
+  fs.cpSync(fixture.path, work, { recursive: true })
+  // weaved reads the worktree's Git config directly; no Git executable or access to the remote.
+  const git = path.join(work, '.git')
+  fs.mkdirSync(git)
+  fs.writeFileSync(path.join(git, 'config'), `[remote "origin"]\n\turl = ${fixture.remote}\n`)
+}
+
 export async function lab(
   base: string,
   dir: string,
@@ -113,7 +126,7 @@ export async function lab(
   options: {
     seed?: number
     entry?: BenchmarkEntry
-    memory?: { readonly bench: string; readonly peer?: string }
+    memory?: { readonly bench: MemoryWorktree; readonly peer?: MemoryWorktree }
   } = {},
 ) {
   const dual = task === 'drift' || (task === 'memory' && options.memory?.peer !== undefined)
@@ -254,11 +267,8 @@ export async function lab(
         }
       }
     } else if (task === 'memory' && options.memory !== undefined) {
-      fs.cpSync(options.memory.bench, work, { recursive: true })
-      if (options.memory.peer !== undefined) {
-        if (workB === undefined) throw new Error('Memory peer fixture requires a second workdir')
-        fs.cpSync(options.memory.peer, workB, { recursive: true })
-      }
+      stageMemoryWorktree(work, options.memory.bench)
+      if (options.memory.peer !== undefined) stageMemoryWorktree(workB, options.memory.peer)
     } else if (task === 'drift') {
       if (!dual || workB === undefined) throw new Error('Drift requires two nodes')
       const seed = options.seed ?? 1

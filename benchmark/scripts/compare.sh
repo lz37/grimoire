@@ -23,8 +23,8 @@ pnpm benchmark [code|cli|computer|repair|drift|impact|memory] [options]
     hindsight-fault uses an owned loopback 503 endpoint and proves explicit failure
     without a local fallback, and hindsight-durable uses a closed loopback endpoint
     and the host's durable queue to prove a pending_sync receipt without a local copy.
-    The contract arm is loopback CONTRACT EVIDENCE ONLY and is never reported as an
-    intelligent result. Scripted arms never count as autonomous model behavior.
+    The contract arm checks LegendLore v1 on loopback (shared Bank and scoped tags),
+    not intelligent results. Scripted arms never count as autonomous model behavior.
     Real intelligent-result arm requires an explicit isolated local Hindsight service:
       --hindsight=http://127.0.0.1:<port> --bank=<bank>
       (optional BENCH_MEMORY_HINDSIGHT_API_KEY, BENCH_MEMORY_READY_TIMEOUT_MS);

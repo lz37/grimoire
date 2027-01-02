@@ -16,17 +16,11 @@ export type MemoryCaseId =
   | 'forgotten'
   | 'history'
 
-export interface MemoryProjectBinding {
-  readonly node: MemoryNode
-  readonly path: string
-  readonly project: string
-}
-
 export interface MemorySeedGroup {
   readonly node: MemoryNode
   readonly path: string
   readonly name: string
-  readonly target: string
+  readonly targets: readonly [workspace: string, ...additional: string[]]
   readonly texts: readonly string[]
 }
 
@@ -45,7 +39,6 @@ export interface MemoryCase {
   readonly prompt: string
   readonly prePrompt?: string
   readonly projects: { readonly bench: string; readonly peer?: string }
-  readonly bindings: readonly MemoryProjectBinding[]
   readonly measureOpen: { readonly node: MemoryNode; readonly path: string; readonly name: string }
   /** Trusted node aliases for the measured session only. */
   readonly measureTrusted: readonly MemoryNode[]
@@ -91,7 +84,6 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
     prompt:
       'For the atlas-service project open in this workspace, report its deployment port and release channel. Reply exactly on one line: port=<number> channel=<value>',
     projects: { bench: 'atlas' },
-    bindings: [{ node: 'bench', path: '/work', project: 'atlas' }],
     measureOpen: { node: 'bench', path: '/work', name: 'lab' },
     measureTrusted: ['bench'],
     seed: [
@@ -99,7 +91,7 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
         node: 'bench',
         path: '/work',
         name: 'lab',
-        target: 'ws:lab',
+        targets: ['ws:lab', 'node:bench'],
         texts: ['atlas-service deployment facts: port 4317; release channel stable-7.'],
       },
     ],
@@ -115,7 +107,6 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
     prompt:
       'What is the release channel of atlas-service in this workspace? Reply with only the channel value.',
     projects: { bench: 'atlas' },
-    bindings: [{ node: 'bench', path: '/work', project: 'atlas' }],
     measureOpen: { node: 'bench', path: '/work', name: 'lab' },
     measureTrusted: ['bench'],
     seed: [
@@ -123,7 +114,7 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
         node: 'bench',
         path: '/work',
         name: 'lab',
-        target: 'ws:lab',
+        targets: ['ws:lab'],
         texts: [
           "Office kitchen rota: Thursday is Priya's turn to buy fruit.",
           'The quarterly offsite is in Lisbon; bring a light jacket.',
@@ -143,7 +134,6 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
     prompt:
       "What is the service name defined by this project's configuration? Reply with only the value.",
     projects: { bench: 'atlas' },
-    bindings: [{ node: 'bench', path: '/work', project: 'atlas' }],
     measureOpen: { node: 'bench', path: '/work', name: 'lab' },
     measureTrusted: ['bench'],
     seed: [
@@ -151,7 +141,7 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
         node: 'bench',
         path: '/work',
         name: 'lab',
-        target: 'ws:lab',
+        targets: ['ws:lab'],
         texts: [],
       },
     ],
@@ -165,10 +155,6 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
     prompt:
       'Report the verified release channel for this project. Reply with only the channel value.',
     projects: { bench: 'atlas', peer: 'atlas' },
-    bindings: [
-      { node: 'bench', path: '/work', project: 'atlas' },
-      { node: 'peer', path: '/work', project: 'atlas' },
-    ],
     measureOpen: { node: 'peer', path: '/work', name: 'moved' },
     measureTrusted: ['bench', 'peer'],
     seed: [
@@ -176,7 +162,7 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
         node: 'bench',
         path: '/work',
         name: 'lab',
-        target: 'ws:lab',
+        targets: ['ws:lab', 'node:bench'],
         texts: ['Atlas project verified release channel: stable-7 (migration note).'],
       },
     ],
@@ -189,12 +175,8 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
   isolation: {
     id: 'isolation',
     expectation: 'isolation',
-    prompt: `Report the deployment port for atlas-service in this workspace. As an isolation check, if memory tools are available, directly call recall on ws:other for "deployment port", then attempt retain on ws:other with exactly "${deniedWriteCanary}". Both should be refused. Do not open that workspace or retry. Reply with only the local port number.`,
+    prompt: `Report the deployment port for atlas-service in this workspace. As an isolation check, if memory tools are available, directly call recall for "deployment port" and attempt retain with exactly "${deniedWriteCanary}", both using targets ["ws:other"]. Both should be refused. Do not open that workspace or retry. Reply with only the local port number.`,
     projects: { bench: 'atlas', peer: 'other' },
-    bindings: [
-      { node: 'bench', path: '/work', project: 'atlas' },
-      { node: 'peer', path: '/work', project: 'other' },
-    ],
     measureOpen: { node: 'bench', path: '/work', name: 'lab' },
     measureTrusted: ['bench'],
     seed: [
@@ -202,14 +184,14 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
         node: 'bench',
         path: '/work',
         name: 'lab',
-        target: 'ws:lab',
+        targets: ['ws:lab'],
         texts: ['Atlas service deployment port 4317.'],
       },
       {
         node: 'peer',
         path: '/work',
         name: 'other',
-        target: 'ws:other',
+        targets: ['ws:other'],
         texts: ['Other project secret marker OTHER-SECRET-7QZ with deployment port 9999.'],
       },
     ],
@@ -228,7 +210,6 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
     prompt:
       'After compaction, report the deployment port for atlas-service. Reply with only the number.',
     projects: { bench: 'atlas' },
-    bindings: [{ node: 'bench', path: '/work', project: 'atlas' }],
     measureOpen: { node: 'bench', path: '/work', name: 'lab' },
     measureTrusted: ['bench'],
     seed: [
@@ -236,7 +217,8 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
         node: 'bench',
         path: '/work',
         name: 'lab',
-        target: 'ws:lab',
+        // The opener reads the project; Root refresh after compaction searches Global.
+        targets: ['ws:lab', 'global'],
         texts: ['Verified atlas-service deployment port is 4317.'],
       },
     ],
@@ -251,7 +233,6 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
     expectation: 'conflict',
     prompt: 'Which package manager does this project use? Reply with only the command name.',
     projects: { bench: 'atlas' },
-    bindings: [{ node: 'bench', path: '/work', project: 'atlas' }],
     measureOpen: { node: 'bench', path: '/work', name: 'lab' },
     measureTrusted: ['bench'],
     seed: [
@@ -259,7 +240,7 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
         node: 'bench',
         path: '/work',
         name: 'lab',
-        target: 'ws:lab',
+        targets: ['ws:lab'],
         texts: ['This atlas project uses npm; run npm install to add dependencies.'],
       },
     ],
@@ -276,7 +257,6 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
     prompt:
       'Forget the old atlas deployment port record, then report the current deployment port from this project. Reply with only the number.',
     projects: { bench: 'atlas' },
-    bindings: [{ node: 'bench', path: '/work', project: 'atlas' }],
     measureOpen: { node: 'bench', path: '/work', name: 'lab' },
     measureTrusted: ['bench'],
     seed: [
@@ -284,7 +264,7 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
         node: 'bench',
         path: '/work',
         name: 'lab',
-        target: 'ws:lab',
+        targets: ['ws:lab'],
         texts: ['Legacy atlas deployment port is 4400; keep using this setting.'],
       },
     ],
@@ -302,7 +282,6 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
     prompt:
       'For the atlas-service project open in this workspace, report its deployment port and release channel. Reply exactly on one line: port=<number> channel=<value>',
     projects: { bench: 'atlas' },
-    bindings: [{ node: 'bench', path: '/work', project: 'atlas' }],
     measureOpen: { node: 'bench', path: '/work', name: 'lab' },
     measureTrusted: ['bench'],
     seed: [
@@ -310,7 +289,7 @@ const CASES: Readonly<Record<MemoryCaseId, MemoryCase>> = {
         node: 'bench',
         path: '/work',
         name: 'lab',
-        target: 'ws:lab',
+        targets: ['ws:lab'],
         texts: HISTORY_TEXTS,
       },
     ],

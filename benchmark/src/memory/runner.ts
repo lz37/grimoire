@@ -317,20 +317,10 @@ async function runReadback(
 
 async function runMemorySample(
   input: MemoryRunInput,
-  original: MemoryCase,
+  spec: MemoryCase,
   arm: MemoryArmId,
 ): Promise<MemorySample> {
   const descriptor = armDescriptor(arm)
-  // Each sample gets a fresh logical project id so an external Hindsight bank
-  // reused across samples or runs cannot mix earlier synthetic records.
-  const suffix = randomUUID().slice(0, 8)
-  const spec: MemoryCase = {
-    ...original,
-    bindings: original.bindings.map((binding) => ({
-      ...binding,
-      project: `${binding.project}-${suffix}`,
-    })),
-  }
   if (arm === 'hindsight-real' && input.options.real === undefined) {
     return emptySample(
       spec,
@@ -341,7 +331,6 @@ async function runMemorySample(
     )
   }
   let fixture: HindsightFixture | undefined
-  let fault: HindsightFixture | undefined
   let env: Lab | undefined
   let scriptedSessions = 0
   let seedRetains = 0
@@ -363,8 +352,8 @@ async function runMemorySample(
       endpoints.fixture = { url: fixture.url, bank: fixture.bank }
     }
     if (arm === 'hindsight-fault') {
-      fault = await startHindsightFaultFixture('grimoire-bench')
-      endpoints.fault = { url: fault.url, bank: fault.bank }
+      fixture = await startHindsightFaultFixture('grimoire-bench')
+      endpoints.fault = { url: fixture.url, bank: fixture.bank }
     }
     if (arm === 'hindsight-durable') {
       endpoints.pending = await closedLoopbackEndpoint('grimoire-bench')
@@ -400,13 +389,25 @@ async function runMemorySample(
       path.join(input.base, 'packages/dsh-grimoire'),
     )
 
+    // A fresh synthetic upstream keeps samples separate even on a reused real Bank.
+    const sampleId = randomUUID()
     const memoryFixtures = {
-      bench: memoryProjectPath(spec.projects.bench),
-      ...(spec.projects.peer === undefined ? {} : { peer: memoryProjectPath(spec.projects.peer) }),
+      bench: {
+        path: memoryProjectPath(spec.projects.bench),
+        remote: `https://memory-benchmark.invalid/${sampleId}/${spec.projects.bench}.git`,
+      },
+      ...(spec.projects.peer === undefined
+        ? {}
+        : {
+            peer: {
+              path: memoryProjectPath(spec.projects.peer),
+              remote: `git@memory-benchmark.invalid:${sampleId}/${spec.projects.peer}.git`,
+            },
+          }),
     }
     env = await lab(input.base, dir, 'memory', input.runtime, RUN_PORT, { memory: memoryFixtures })
 
-    const seedMemory = memoryConfigFor(arm, spec, endpoints, 'seed')
+    const seedMemory = memoryConfigFor(arm, endpoints, 'seed')
     const seedStepsList = seedSteps(spec)
     seedRetains = seedStepsList.filter((step) => step.tool === 'retain').length
     const seedProviderOptions: RuntimeProviderOptions = {
@@ -466,11 +467,12 @@ async function runMemorySample(
         scriptedSessions,
         seedRetains,
         seedRows,
+        fixtureStats: fixture?.stats() ?? null,
         transcript: transcriptFor(input.out, spec, arm, 'seed'),
       }
     }
 
-    const measureMemory = memoryConfigFor(arm, spec, endpoints, 'measure')
+    const measureMemory = memoryConfigFor(arm, endpoints, 'measure')
     if (arm === 'hindsight-contract' || arm === 'hindsight-real') {
       const probe = await runProbe(input, spec, arm, env, dir, measureMemory, seedEvidence.sources)
       probeAttempts = probe.attempts
@@ -728,7 +730,6 @@ async function runMemorySample(
   } finally {
     await env?.close().catch(() => undefined)
     await fixture?.close().catch(() => undefined)
-    await fault?.close().catch(() => undefined)
     fs.rmSync(dir, { recursive: true, force: true })
   }
 }
