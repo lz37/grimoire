@@ -3,6 +3,8 @@ import { createServer } from 'node:http'
 
 import { createMemoryService } from 'legendlore'
 
+import { memoryOptions } from '#omp-legendlore/config'
+
 import type { ServerResponse } from 'node:http'
 
 import type { MemoryService } from 'legendlore'
@@ -23,7 +25,7 @@ export interface FixtureFact {
   readonly fact_type: 'world' | 'experience' | 'observation'
   readonly document_id: string
   readonly metadata: Record<string, string>
-  readonly tags: string[]
+  tags: string[]
   state: 'valid' | 'invalidated'
   updated_at: string
   mentioned_at: string
@@ -49,7 +51,7 @@ export interface HindsightFixture {
     metadata: Record<string, string>
   }>
   readonly deleted: string[]
-  readonly control: { offline: boolean }
+  readonly control: { offline: boolean; documentPageSize?: number }
   close(): Promise<void>
   open(directory: string, config: OmpLegendConfig): MemoryService
 }
@@ -90,11 +92,12 @@ function page(
   request: RecordedRequest,
   response: ServerResponse,
   entries: readonly unknown[],
+  pageSize?: number,
 ): void {
   const limit = Number(request.query.get('limit') ?? '10')
   const offset = Number(request.query.get('offset') ?? '0')
   reply(response, {
-    items: entries.slice(offset, offset + limit),
+    items: entries.slice(offset, offset + Math.min(limit, pageSize ?? limit)),
     total: entries.length,
     limit,
     offset,
@@ -129,7 +132,7 @@ export async function hindsightFixture(bankName = 'test-bank'): Promise<Hindsigh
   const requests: RecordedRequest[] = []
   const retained: HindsightFixture['retained'] = []
   const deleted: string[] = []
-  const control = { offline: false }
+  const control: HindsightFixture['control'] = { offline: false }
   let clock = Date.parse('2027-01-01T00:00:00.000Z')
   const nextTimestamp = (): string => {
     clock += 1000
@@ -203,15 +206,14 @@ export async function hindsightFixture(bankName = 'test-bank'): Promise<Hindsigh
       const route = bankMatch[2] ?? ''
       let bank = banks.get(bankId)
       if (request.method === 'PUT' && route === '') {
-        const name = field(body, 'name')
-        if (typeof name !== 'string') {
+        if (!isRecord(body)) {
           reply(res, { error: 'invalid bank' }, 400)
           return
         }
-        bank = bank ?? emptyBank(name)
-        bank.name = name
+        bank = bank ?? emptyBank(bankId)
+        if (typeof body.name === 'string') bank.name = body.name
         banks.set(bankId, bank)
-        reply(res, { bank_id: bankId, name })
+        reply(res, { bank_id: bankId, name: bank.name })
         return
       }
       if (bank === undefined) {
@@ -287,34 +289,48 @@ export async function hindsightFixture(bankName = 'test-bank'): Promise<Hindsigh
         (request.method === 'GET' && (route === '/memories/list' || route === '/documents'))
       let scoped: FixtureFact[] = []
       if (taggedRoute) {
-        const [tag] = tags
         const match = field(body, 'tags_match') ?? request.query.get('tags_match')
-        if (
-          tags.length !== 1 ||
-          tag === undefined ||
-          tag.trim() === '' ||
-          tag.includes('*') ||
-          (match !== 'exact' && match !== 'any_strict')
-        ) {
-          reply(res, { error: 'explicit tag scope is required' }, 400)
-          return
+        const unfilteredDocumentList =
+          route === '/documents' &&
+          tags.length === 0 &&
+          request.query.get('time_field') === 'created_at'
+        if (unfilteredDocumentList) {
+          scoped = [...bank.facts.values()]
+        } else {
+          if (
+            tags.length === 0 ||
+            tags.some((tag) => tag.trim() === '' || tag.includes('*')) ||
+            (match !== 'all_strict' && match !== 'any_strict')
+          ) {
+            reply(res, { error: 'explicit strict semantic tag scope is required' }, 400)
+            return
+          }
+          if (
+            match !== 'all_strict' &&
+            (route === '/documents' || request.query.has('document_id'))
+          ) {
+            reply(res, { error: 'document proof requires all source tags' }, 400)
+            return
+          }
+          scoped = [...bank.facts.values()].filter((fact) =>
+            match === 'all_strict'
+              ? tags.every((tag) => fact.tags.includes(tag))
+              : tags.some((tag) => fact.tags.includes(tag)),
+          )
         }
-        if (
-          match !== 'exact' &&
-          (route === '/documents' || request.query.get('document_id') !== null)
-        ) {
-          reply(res, { error: 'document proof requires exact tag scope' }, 400)
-          return
-        }
-        scoped = [...bank.facts.values()].filter((fact) =>
-          match === 'exact'
-            ? fact.tags.length === 1 && fact.tags[0] === tag
-            : fact.tags.includes(tag),
-        )
       }
       if (request.method === 'POST' && route === '/memories/recall') {
+        const query = field(body, 'query')
+        const terms =
+          typeof query === 'string' ? (query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) : []
         reply(res, {
-          results: scoped.filter((fact) => fact.state === 'valid').map((fact) => factPayload(fact)),
+          results: scoped
+            .filter(
+              (fact) =>
+                fact.state === 'valid' &&
+                terms.some((term) => fact.text.toLowerCase().includes(term)),
+            )
+            .map((fact) => factPayload(fact)),
         })
         return
       }
@@ -362,7 +378,28 @@ export async function hindsightFixture(bankName = 'test-bank'): Promise<Hindsigh
           }
           documents.set(fact.document_id, document)
         }
-        page(request, res, [...documents.values()])
+        page(request, res, [...documents.values()], control.documentPageSize)
+        return
+      }
+      if (request.method === 'PATCH' && route.startsWith('/documents/')) {
+        const id = decodeURIComponent(route.slice('/documents/'.length))
+        const documentTags = field(body, 'tags')
+        if (!Array.isArray(documentTags) || !documentTags.every((tag) => typeof tag === 'string')) {
+          reply(res, { error: 'invalid document tags' }, 400)
+          return
+        }
+        const facts = [...bank.facts.values()].filter(
+          (fact) => fact.fact_type !== 'observation' && fact.document_id === id,
+        )
+        if (facts.length === 0) {
+          reply(res, {}, 404)
+          return
+        }
+        for (const fact of facts) {
+          fact.tags = documentTags
+          fact.updated_at = nextTimestamp()
+        }
+        reply(res, { success: true })
         return
       }
       if (request.method === 'GET' && route.startsWith('/operations/')) {
@@ -429,20 +466,7 @@ export async function hindsightFixture(bankName = 'test-bank'): Promise<Hindsigh
     deleted,
     control,
     open(directory, config) {
-      const service = createMemoryService(directory, {
-        provider: 'hindsight',
-        options: {
-          url: `http://127.0.0.1:${address.port}`,
-          bank: config.hindsight.bank,
-          bankMode: config.hindsight.bankMode,
-          apiKey: config.hindsight.apiKey,
-          timeoutMs: config.hindsight.timeoutMs,
-          namespace: config.hindsight.namespace,
-          writer: config.writer,
-          sourceKey: config.hindsight.sourceKey,
-          provisionBanks: config.hindsight.provisionBanks,
-        },
-      })
+      const service = createMemoryService(directory, memoryOptions(config))
       services.push(service)
       return service
     },

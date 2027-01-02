@@ -8,23 +8,14 @@
   "hindsight": {
     "url": "http://127.0.0.1:8888",
     "bank": "shared-memory",
-    "bankMode": "shared",
     "namespace": "team-memory",
     "sourceKey": "replace-with-a-long-independent-hmac-key",
-    "provisionBanks": false,
     "timeoutMs": 5000
   },
   "spaces": {
-    "global": false,
+    "global": true,
     "node": true,
-    "projects": [
-      {
-        "path": "/absolute/path/to/workspace",
-        "project": "atlas",
-        "confirmation": "initial-workspace-2027-01"
-      }
-    ],
-    "extra": []
+    "project": true
   },
   "recall": {
     "auto": true,

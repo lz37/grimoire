@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { devNull } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -16,15 +17,11 @@ export interface FixtureClientConfig {
   readonly stateDirectory: string
   readonly hindsightUrl: string
   readonly bank: string
-  readonly bankMode: 'shared' | 'per-space'
   readonly namespace: string
   readonly sourceKey: string
-  readonly provisionBanks?: boolean
   readonly apiKey?: string
   readonly delivery?: 'direct' | 'durable'
-  readonly workspace?: string
-  readonly project?: string
-  readonly confirmation?: string
+  readonly project?: boolean
   readonly global?: boolean
   readonly node?: boolean
   readonly extraSpaces?: readonly string[]
@@ -38,6 +35,25 @@ export interface FixtureClientConfig {
 
 export const SYNTHETIC_NAMESPACE = 'atlas-synthetic-team'
 export const SYNTHETIC_SOURCE_KEY = 'synthetic-source-domain-key-0001'
+export const SYNTHETIC_PROJECT = 'project:/github.example/fictional-team/atlas'
+export const SYNTHETIC_REMOTE = 'git@github.example:fictional-team/atlas.git'
+
+export function initProject(cwd: string, remote?: string): void {
+  mkdirSync(cwd, { recursive: true, mode: 0o700 })
+  // Fixture Git never uses the operator's settings, templates, credentials or hooks.
+  const env = {
+    PATH: process.env.PATH,
+    GIT_CONFIG_GLOBAL: devNull,
+    GIT_CONFIG_NOSYSTEM: '1',
+  }
+  const run = (args: string[]): void => {
+    const result = spawnSync('git', args, { cwd, env, encoding: 'utf8' })
+    if (result.error !== undefined) throw result.error
+    if (result.status !== 0) throw new Error(`Fixture Git failed: ${result.stderr}`)
+  }
+  run(['init', '--quiet', '--template='])
+  if (remote !== undefined) run(['remote', 'add', 'origin', remote])
+}
 
 export function repoRoot(): string {
   return fileURLToPath(new URL('../../../', import.meta.url))
@@ -46,7 +62,7 @@ export function repoRoot(): string {
 function ompExecutable(): string {
   const value = process.env.OMP_BIN?.trim()
   if (value === undefined || value === '') {
-    throw new Error('Set OMP_BIN to the pinned OMP 19.9.1 executable')
+    throw new Error('Set OMP_BIN to the OMP executable to exercise')
   }
   return value
 }
@@ -74,29 +90,16 @@ export function writeClientConfig(path: string, options: FixtureClientConfig): v
     hindsight: {
       url: options.hindsightUrl,
       bank: options.bank,
-      bankMode: options.bankMode,
       namespace: options.namespace,
       sourceKey: options.sourceKey,
-      provisionBanks: options.provisionBanks ?? false,
       ...(options.apiKey === undefined ? {} : { apiKey: options.apiKey }),
       timeoutMs: options.timeoutMs ?? 3000,
     },
     spaces: {
-      global: options.global ?? false,
-      node: options.node ?? false,
-      projects:
-        options.workspace === undefined || options.project === undefined
-          ? []
-          : [
-              {
-                path: options.workspace,
-                project: options.project,
-                ...(options.confirmation === undefined
-                  ? {}
-                  : { confirmation: options.confirmation }),
-              },
-            ],
-      ...(options.extraSpaces === undefined ? {} : { extra: [...options.extraSpaces] }),
+      global: options.global,
+      node: options.node,
+      project: options.project,
+      extra: options.extraSpaces,
     },
     recall: {
       auto: options.recall?.auto ?? true,
@@ -118,7 +121,8 @@ export function legendContext(
     space,
     binding,
     canWrite: true,
-    ...(space.startsWith('node:') || space.startsWith('project:') ? { nodeId: config.nodeId } : {}),
+    nodeId: config.nodeId,
+    harness: 'grimoire',
     signal: new AbortController().signal,
     check: () => {},
     verify: async () => {},
@@ -136,15 +140,16 @@ export interface OmpHome {
   readonly tmpDir: string
 }
 
-export function prepareOmpHome(root: string, modelUrl: string): OmpHome {
+export function prepareOmpHome(root: string, modelUrl: string, remote = SYNTHETIC_REMOTE): OmpHome {
   const home = join(root, 'home')
   const agentDir = join(home, '.omp', 'agent')
   const workspace = join(root, 'workspace')
   const sessionDir = join(root, 'sessions')
   const tmpDir = join(root, 'tmp')
-  for (const directory of [agentDir, workspace, sessionDir, tmpDir]) {
+  for (const directory of [agentDir, sessionDir, tmpDir]) {
     mkdirSync(directory, { recursive: true, mode: 0o700 })
   }
+  initProject(workspace, remote)
   writeFileSync(
     join(agentDir, 'models.yml'),
     `providers:
@@ -206,21 +211,6 @@ export function isolatedEnv(
     OMP_LEGENDLORE_NODE: process.execPath,
     ...extras,
   }
-}
-
-export function ompVersion(ompHome: OmpHome): string {
-  const result = spawnSync(ompExecutable(), ['--version'], {
-    env: isolatedEnv(ompHome),
-    encoding: 'utf8',
-    timeout: 15_000,
-  })
-  if (result.error !== undefined) {
-    throw new Error(`OMP runtime is unavailable: ${result.error.message}`)
-  }
-  if (result.status !== 0) {
-    throw new Error(`OMP --version failed (${result.status ?? 'signal'}): ${result.stderr.trim()}`)
-  }
-  return result.stdout.trim()
 }
 
 export interface OmpRunOptions {

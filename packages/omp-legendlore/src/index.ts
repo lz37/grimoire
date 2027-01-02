@@ -1,7 +1,7 @@
 import { resolve } from 'node:path'
 
 import { BridgeClient, BridgeClientError } from '#omp-legendlore/client'
-import { isPositiveSafeInteger, isRecord } from '#omp-legendlore/protocol'
+import { isPositiveSafeInteger, isRecord, isSpaceSelection } from '#omp-legendlore/protocol'
 import { createAutomaticRecall } from '#omp-legendlore/recall'
 
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent'
@@ -91,36 +91,13 @@ function optionalLimit(params: Record<string, unknown>): number | undefined {
   return value
 }
 
-function optionalScope(params: Record<string, unknown>): 'project' | 'global' | undefined {
-  const value = params.scope
-  if (value === undefined || value === null) return undefined
-  if (value !== 'project' && value !== 'global') {
-    throw new ToolInputError('scope must be "project" or "global"')
+function spaceSelection(params: Record<string, unknown>): { spaces?: readonly string[] } {
+  const spaces = params.spaces
+  if (spaces === undefined) return {}
+  if (!isSpaceSelection(spaces)) {
+    throw new ToolInputError('spaces must be a non-empty array of strings')
   }
-  return value
-}
-
-function spaceSelector(
-  params: Record<string, unknown>,
-  allowScope = true,
-): {
-  space?: string
-  scope?: 'project' | 'global'
-} {
-  const space = optionalNonBlank(params, 'space')
-  const scope = allowScope ? optionalScope(params) : undefined
-  if (space !== undefined && scope !== undefined) {
-    throw new ToolInputError('Use either space or scope, not both')
-  }
-  return {
-    ...(space === undefined ? {} : { space }),
-    ...(scope === undefined ? {} : { scope }),
-  }
-}
-
-function paramsRecord(params: unknown): Record<string, unknown> {
-  if (!isRecord(params)) throw new ToolInputError('Tool arguments must be an object')
-  return params
+  return { spaces }
 }
 
 function hasSkillPayload(value: unknown): boolean {
@@ -137,10 +114,15 @@ function hasSkillPayload(value: unknown): boolean {
 function formatRecall(space: string, result: BridgeResult): string {
   const { result: memory } = result
   const items = memory.items ?? []
+  const partial = memory.status === 'partial'
   if (items.length === 0) {
-    return `No relevant memories found in ${space}.${memory.note === undefined ? '' : ` ${memory.note}`}`
+    const heading = partial
+      ? `Partial recall in ${space}: no items recovered from the completed part.`
+      : `No relevant memories found in ${space}.`
+    return `${heading}${memory.note === undefined ? '' : ` ${memory.note}`}`
   }
-  const lines = [`Found ${items.length} memory item(s) in ${space} (source: ${memory.source}):`]
+  const heading = `Found ${items.length} memory item(s) in ${space} (source: ${memory.source}):`
+  const lines = [partial ? `Partial recall. ${heading}` : heading]
   for (const item of items) {
     lines.push(`- [${item.kind}] ${item.text}`)
     const meta = [`id: ${item.id}`, `revision: ${item.revision}`, `time: ${item.time}`]
@@ -241,94 +223,122 @@ export default function ompLegendLore(pi: ExtensionAPI): void {
   })
 
   const z = pi.zod
-  const spaceParam = z
-    .string()
-    .describe('Optional logical space: global, node:<machine>, or project:<project>')
-    .optional()
-  const scopeParam = z
-    .string()
-    .describe('Optional space scope alias: project (default workspace) or global')
+  function register({
+    fields,
+    execute,
+    ...tool
+  }: Pick<Parameters<typeof pi.registerTool>[0], 'name' | 'label' | 'description' | 'approval'> & {
+    fields: Parameters<typeof z.object>[0]
+    execute(
+      this: void,
+      params: Record<string, unknown>,
+      signal: AbortSignal | undefined,
+      ctx: ExtensionContext,
+    ): Promise<ToolResult>
+  }): void {
+    pi.registerTool({
+      ...tool,
+      loadMode: 'essential',
+      // Closed schemas cause OMP to drop unknown fields before tool_call. Reject them
+      // here so a stale or misspelled selector never writes to the default project.
+      parameters: z.object(fields).passthrough(),
+      execute: (_id, params, signal, _update, ctx) =>
+        invoke(async () => {
+          if (tool.approval === 'write') requireRoot(ctx)
+          for (const key in params) {
+            if (!Object.hasOwn(fields, key))
+              throw new ToolInputError(`Unknown ${tool.name} argument: ${key}`)
+          }
+          return execute(params, signal, ctx)
+        }),
+    })
+  }
+  const spacesParam = z
+    .array(z.string())
+    .min(1)
+    .describe(
+      'Authorized spaces: global, node, project, or explicit node:<machine>/project:/<repo> tags. Omit for the current repository or, outside Git, Global. Use project to explicitly select a non-Git directory.',
+    )
     .optional()
 
-  pi.registerTool({
+  register({
     name: 'recall',
     label: 'Recall Memory',
     description:
-      'Search shared LegendLore long-term memory in one confirmed space. Returns item ids and revisions for correction.',
-    parameters: z.object({
+      'Search shared LegendLore memory across authorized spaces. Returns item ids and revisions for correction.',
+    fields: {
       query: z.string().describe('Search query; omit for recent items').optional(),
       limit: z.number().int().min(1).describe('Maximum items to return (default 10)').optional(),
-      space: spaceParam,
-      scope: scopeParam,
-    }),
+      spaces: spacesParam,
+      match: z
+        .enum(['any', 'all'])
+        .describe('Match any selected space (default) or all')
+        .optional(),
+    },
     approval: 'read',
-    loadMode: 'essential',
-    execute: (_toolCallId, rawParams, signal, _onUpdate, ctx) =>
-      invoke(async () => {
-        const params = paramsRecord(rawParams)
-        const query = optionalNonBlank(params, 'query')
-        const limit = optionalLimit(params)
-        const selector = spaceSelector(params)
-        const result = await call(
-          {
-            op: 'recall',
-            cwd: ctx.cwd,
-            root: rootOf(ctx),
-            ...selector,
-            ...(query === undefined ? {} : { query }),
-            ...(limit === undefined ? {} : { limit }),
-          },
-          signal,
-        )
-        return textResult(formatRecall(result.space, result), {
-          space: result.space,
-          result: result.result,
-        })
-      }),
+    execute: async (params, signal, ctx) => {
+      const query = optionalNonBlank(params, 'query')
+      const limit = optionalLimit(params)
+      const selector = spaceSelection(params)
+      const match = params.match
+      if (match !== undefined && match !== 'any' && match !== 'all') {
+        throw new ToolInputError('match must be "any" or "all"')
+      }
+      const result = await call(
+        {
+          op: 'recall',
+          cwd: ctx.cwd,
+          root: rootOf(ctx),
+          ...selector,
+          ...(query === undefined ? {} : { query }),
+          ...(limit === undefined ? {} : { limit }),
+          ...(match === undefined ? {} : { match }),
+        },
+        signal,
+      )
+      return textResult(formatRecall(result.space, result), {
+        space: result.space,
+        result: result.result,
+      })
+    },
   })
 
-  pi.registerTool({
+  register({
     name: 'retain',
     label: 'Retain Memory',
     description:
-      'Explicitly retain one memory in a confirmed LegendLore space. Main agent only; subagents are read-only.',
-    parameters: z.object({
+      'Retain one memory with the selected LegendLore spaces as its full set of tags. Main agent only.',
+    fields: {
       text: z.string().describe('Information to remember'),
-      space: spaceParam,
-      scope: scopeParam,
-    }),
+      spaces: spacesParam,
+    },
     approval: 'write',
-    loadMode: 'essential',
-    execute: (_toolCallId, rawParams, signal, _onUpdate, ctx) =>
-      invoke(async () => {
-        requireRoot(ctx)
-        const params = paramsRecord(rawParams)
-        const text = requiredString(params, 'text')
-        const selector = spaceSelector(params)
-        const result = await call(
-          {
-            op: 'retain',
-            cwd: ctx.cwd,
-            root: true,
-            text,
-            ...selector,
-          },
-          signal,
-        )
-        return textResult(formatReceipt(result), { space: result.space, result: result.result })
-      }),
+    execute: async (params, signal, ctx) => {
+      const text = requiredString(params, 'text')
+      const selector = spaceSelection(params)
+      const result = await call(
+        {
+          op: 'retain',
+          cwd: ctx.cwd,
+          root: true,
+          text,
+          ...selector,
+        },
+        signal,
+      )
+      return textResult(formatReceipt(result), { space: result.space, result: result.result })
+    },
   })
 
-  pi.registerTool({
+  register({
     name: 'learn',
     label: 'Learn',
     description:
       'Explicitly capture a durable lesson in LegendLore memory. Main agent only. Skill generation is separate and must use manage_skill.',
-    parameters: z.object({
+    fields: {
       memory: z.string().describe('The durable lesson to remember'),
       context: z.string().describe('Optional source context appended to the lesson').optional(),
-      scope: scopeParam,
-      space: spaceParam,
+      spaces: spacesParam,
       skill: z
         .object({
           action: z.string().describe('create or update').optional(),
@@ -338,182 +348,159 @@ export default function ompLegendLore(pi: ExtensionAPI): void {
         })
         .describe('Not supported here; use manage_skill for skills')
         .optional(),
-    }),
+    },
     approval: 'write',
-    loadMode: 'essential',
-    execute: (_toolCallId, rawParams, signal, _onUpdate, ctx) =>
-      invoke(async () => {
-        requireRoot(ctx)
-        const params = paramsRecord(rawParams)
-        const memory = requiredString(params, 'memory')
-        if (hasSkillPayload(params.skill)) {
-          throw new ToolInputError(
-            'Skill generation is separate from long-term memory; use manage_skill. No memory was written.',
-          )
-        }
-        const context = optionalString(params, 'context')
-        const selector = spaceSelector(params)
-        const text =
-          context === undefined || context.trim() === ''
-            ? memory
-            : `${memory}\n\nContext: ${context}`
-        const result = await call(
-          {
-            op: 'retain',
-            cwd: ctx.cwd,
-            root: true,
-            text,
-            ...selector,
-          },
-          signal,
+    execute: async (params, signal, ctx) => {
+      const memory = requiredString(params, 'memory')
+      if (hasSkillPayload(params.skill)) {
+        throw new ToolInputError(
+          'Skill generation is separate from long-term memory; use manage_skill. No memory was written.',
         )
-        return textResult(formatReceipt(result), { space: result.space, result: result.result })
-      }),
+      }
+      const context = optionalString(params, 'context')
+      const selector = spaceSelection(params)
+      const text =
+        context === undefined || context.trim() === '' ? memory : `${memory}\n\nContext: ${context}`
+      const result = await call(
+        {
+          op: 'retain',
+          cwd: ctx.cwd,
+          root: true,
+          text,
+          ...selector,
+        },
+        signal,
+      )
+      return textResult(formatReceipt(result), { space: result.space, result: result.result })
+    },
   })
 
-  pi.registerTool({
+  register({
     name: 'memory_edit',
     label: 'Memory Edit',
     description:
-      'Correct the text of one LegendLore fact from a single source. Requires the current id and revision; main agent only.',
-    parameters: z.object({
+      'Correct a LegendLore fact. Requires the current id, revision and full original set of spaces. Main agent only.',
+    fields: {
       id: z.string().describe('Memory item id from recall'),
       revision: z.string().describe('Current item revision from recall'),
       text: z.string().describe('Replacement text'),
-      space: spaceParam,
-      scope: scopeParam,
-    }),
+      spaces: spacesParam,
+    },
     approval: 'write',
-    loadMode: 'essential',
-    execute: (_toolCallId, rawParams, signal, _onUpdate, ctx) =>
-      invoke(async () => {
-        requireRoot(ctx)
-        const params = paramsRecord(rawParams)
-        const targetId = requiredString(params, 'id')
-        const revision = requiredString(params, 'revision')
-        const text = requiredString(params, 'text')
-        const selector = spaceSelector(params)
-        const result = await call(
-          {
-            op: 'memory_edit',
-            cwd: ctx.cwd,
-            root: true,
-            targetId,
-            revision,
-            text,
-            ...selector,
-          },
-          signal,
-        )
-        return textResult(formatReceipt(result), { space: result.space, result: result.result })
-      }),
+    execute: async (params, signal, ctx) => {
+      const targetId = requiredString(params, 'id')
+      const revision = requiredString(params, 'revision')
+      const text = requiredString(params, 'text')
+      const selector = spaceSelection(params)
+      const result = await call(
+        {
+          op: 'memory_edit',
+          cwd: ctx.cwd,
+          root: true,
+          targetId,
+          revision,
+          text,
+          ...selector,
+        },
+        signal,
+      )
+      return textResult(formatReceipt(result), { space: result.space, result: result.result })
+    },
   })
 
-  pi.registerTool({
+  register({
     name: 'forget',
     label: 'Forget Memory',
     description:
-      'Invalidate one LegendLore fact so it leaves recall across clients. Requires the current id and revision; main agent only.',
-    parameters: z.object({
+      'Invalidate one LegendLore fact across clients. Requires the current id, revision and full original set of spaces. Main agent only.',
+    fields: {
       id: z.string().describe('Memory item id from recall'),
       revision: z.string().describe('Current item revision from recall'),
-      space: spaceParam,
-      scope: scopeParam,
-    }),
+      spaces: spacesParam,
+    },
     approval: 'write',
-    loadMode: 'essential',
-    execute: (_toolCallId, rawParams, signal, _onUpdate, ctx) =>
-      invoke(async () => {
-        requireRoot(ctx)
-        const params = paramsRecord(rawParams)
-        const targetId = requiredString(params, 'id')
-        const revision = requiredString(params, 'revision')
-        const selector = spaceSelector(params)
-        const result = await call(
-          {
-            op: 'forget',
-            cwd: ctx.cwd,
-            root: true,
-            targetId,
-            revision,
-            ...selector,
-          },
-          signal,
-        )
-        return textResult(formatReceipt(result), { space: result.space, result: result.result })
-      }),
+    execute: async (params, signal, ctx) => {
+      const targetId = requiredString(params, 'id')
+      const revision = requiredString(params, 'revision')
+      const selector = spaceSelection(params)
+      const result = await call(
+        {
+          op: 'forget',
+          cwd: ctx.cwd,
+          root: true,
+          targetId,
+          revision,
+          ...selector,
+        },
+        signal,
+      )
+      return textResult(formatReceipt(result), { space: result.space, result: result.result })
+    },
   })
 
-  pi.registerTool({
+  register({
     name: 'memory_delete',
     label: 'Delete Memory',
     description:
-      'Delete one record or a whole retained source in a confirmed LegendLore space. Main agent only; requires id and revision.',
-    parameters: z.object({
+      'Delete one record or a whole retained source. Requires the id, revision and full original set of spaces. Main agent only.',
+    fields: {
       id: z.string().describe('Fact id for record scope, or source id for source scope'),
       revision: z.string().describe('Current revision for record scope, or source revision'),
-      scope: z.string().describe('Deletion scope: record or source'),
-      space: spaceParam,
-    }),
+      scope: z.enum(['record', 'source']).describe('Deletion scope'),
+      spaces: spacesParam,
+    },
     approval: 'write',
-    loadMode: 'essential',
-    execute: (_toolCallId, rawParams, signal, _onUpdate, ctx) =>
-      invoke(async () => {
-        requireRoot(ctx)
-        const params = paramsRecord(rawParams)
-        const targetId = requiredString(params, 'id')
-        const revision = requiredString(params, 'revision')
-        const target = params.scope
-        if (target !== 'record' && target !== 'source') {
-          throw new ToolInputError('scope must be "record" or "source"')
-        }
-        const selector = spaceSelector(params, false)
-        const result = await call(
-          {
-            op: 'memory_delete',
-            cwd: ctx.cwd,
-            root: true,
-            targetId,
-            revision,
-            target,
-            ...selector,
-          },
-          signal,
-        )
-        return textResult(formatReceipt(result), { space: result.space, result: result.result })
-      }),
+    execute: async (params, signal, ctx) => {
+      const targetId = requiredString(params, 'id')
+      const revision = requiredString(params, 'revision')
+      const target = params.scope
+      if (target !== 'record' && target !== 'source') {
+        throw new ToolInputError('scope must be "record" or "source"')
+      }
+      const selector = spaceSelection(params)
+      const result = await call(
+        {
+          op: 'memory_delete',
+          cwd: ctx.cwd,
+          root: true,
+          targetId,
+          revision,
+          target,
+          ...selector,
+        },
+        signal,
+      )
+      return textResult(formatReceipt(result), { space: result.space, result: result.result })
+    },
   })
 
-  pi.registerTool({
+  register({
     name: 'memory_status',
     label: 'Memory Receipt Status',
     description:
-      'Check the receipt and remote operation status for a retained source in a confirmed LegendLore space.',
-    parameters: z.object({
+      'Check the receipt and remote operation status using the original set of memory spaces.',
+    fields: {
       id: z.string().describe('Retained source id or memory item id'),
       revision: z.string().describe('Optional revision').optional(),
-      space: spaceParam,
-    }),
+      spaces: spacesParam,
+    },
     approval: 'read',
-    loadMode: 'essential',
-    execute: (_toolCallId, rawParams, signal, _onUpdate, ctx) =>
-      invoke(async () => {
-        const params = paramsRecord(rawParams)
-        const targetId = requiredString(params, 'id')
-        const revision = optionalNonBlank(params, 'revision')
-        const selector = spaceSelector(params, false)
-        const result = await call(
-          {
-            op: 'status',
-            cwd: ctx.cwd,
-            root: rootOf(ctx),
-            targetId,
-            ...(revision === undefined ? {} : { revision }),
-            ...selector,
-          },
-          signal,
-        )
-        return textResult(formatReceipt(result), { space: result.space, result: result.result })
-      }),
+    execute: async (params, signal, ctx) => {
+      const targetId = requiredString(params, 'id')
+      const revision = optionalNonBlank(params, 'revision')
+      const selector = spaceSelection(params)
+      const result = await call(
+        {
+          op: 'status',
+          cwd: ctx.cwd,
+          root: rootOf(ctx),
+          targetId,
+          ...(revision === undefined ? {} : { revision }),
+          ...selector,
+        },
+        signal,
+      )
+      return textResult(formatReceipt(result), { space: result.space, result: result.result })
+    },
   })
 }

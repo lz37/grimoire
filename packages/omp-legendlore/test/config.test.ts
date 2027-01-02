@@ -1,24 +1,20 @@
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { memoryTags, projectSpace } from 'legendlore'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import {
-  ConfigError,
-  configFingerprint,
-  memoryOptions,
-  parseConfig,
-  resolveSpace,
-  spaceAuthorized,
-} from '#omp-legendlore/config'
+import { ConfigError, configFingerprint, parseConfig, resolveSpace } from '#omp-legendlore/config'
+
+import { initProject, SYNTHETIC_PROJECT, SYNTHETIC_REMOTE } from './omp-runtime.js'
 
 const roots: string[] = []
 
 function tempDir(): string {
-  const path = mkdtempSync(join(tmpdir(), 'omp-legendlore-config-'))
+  const path = realpathSync(mkdtempSync(join(tmpdir(), 'omp-legendlore-config-')))
   roots.push(path)
-  return realpathSync(path)
+  return path
 }
 
 afterEach(() => {
@@ -26,355 +22,151 @@ afterEach(() => {
 })
 
 function rawConfig() {
-  const workspace = tempDir()
-  const state = join(workspace, 'state')
   return {
     version: 1,
     clientId: 'omp-client-a',
     nodeId: 'node-a',
     writer: 'writer-a',
-    stateDirectory: state,
-    delivery: 'direct',
+    stateDirectory: join(tempDir(), 'state'),
     hindsight: {
       url: 'http://127.0.0.1:18080',
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: 'atlas-team',
       sourceKey: 'synthetic-source-key-0001',
-      provisionBanks: false,
-      timeoutMs: 2500,
     },
-    spaces: {
-      global: true,
-      node: true,
-      projects: [{ path: workspace, project: 'atlas' }],
-      extra: [],
-    },
-    recall: { auto: true, limit: 4, timeoutMs: 750 },
   }
 }
 
-describe('trusted config', () => {
-  it('parses explicit mapping and builds only the public legendlore options', () => {
+describe('trusted OMP space admission', () => {
+  it('resolves real repository roots below cwd and shares SSH/HTTPS identities but not forks', () => {
+    const root = tempDir()
+    const ssh = join(root, 'first', 'atlas')
+    const https = join(root, 'second', 'atlas')
+    const fork = join(root, 'third', 'atlas')
+    initProject(ssh, SYNTHETIC_REMOTE)
+    writeFileSync(join(ssh, '.git', 'config'), '\n[remote]\n\tpushDefault = origin\n', {
+      flag: 'a',
+    })
+    initProject(https, 'https://user:placeholder@github.example/fictional-team/atlas')
+    initProject(fork, 'ssh://git@github.example:2222/different-team/atlas.git')
+    const nested = join(ssh, 'pkg', 'src')
+    mkdirSync(nested, { recursive: true })
     const config = parseConfig(rawConfig())
-    expect(config.clientId).toBe('omp-client-a')
-    expect(config.hindsight).toMatchObject({
-      bankMode: 'shared',
-      namespace: 'atlas-team',
-      provisionBanks: false,
-    })
-    expect(memoryOptions(config)).toEqual({
-      provider: 'hindsight',
-      options: {
-        url: 'http://127.0.0.1:18080',
-        bank: 'test-bank',
-        bankMode: 'shared',
-        namespace: 'atlas-team',
-        writer: 'writer-a',
-        sourceKey: 'synthetic-source-key-0001',
-        provisionBanks: false,
-        timeoutMs: 2500,
-      },
-    })
+    const checkedOut = resolveSpace(config, ssh)
+    expect(resolveSpace(config, nested)).toEqual(checkedOut)
+    expect(checkedOut.space).toBe(SYNTHETIC_PROJECT)
+    expect(resolveSpace(config, https).space).toBe(SYNTHETIC_PROJECT)
+    expect(resolveSpace(config, https).binding).not.toBe(checkedOut.binding)
+    expect(resolveSpace(config, fork).space).toBe(
+      'project:/github.example:2222/different-team/atlas',
+    )
   })
 
-  it('defaults bankMode to shared and rejects null or retired guard options with removal guidance', () => {
+  it('uses Global for a plain cwd and a path identity for an explicitly selected or initialized project', () => {
+    const cwd = tempDir()
     const raw = rawConfig()
-    const withoutMode: Record<string, unknown> = { ...raw.hindsight }
-    delete withoutMode.bankMode
-    const defaulted = parseConfig({ ...raw, hindsight: withoutMode })
-    expect(defaulted.hindsight.bankMode).toBe('shared')
-    expect(memoryOptions(defaulted).options).toMatchObject({ bankMode: 'shared' })
+    const config = parseConfig({ ...raw, nodeId: undefined })
+    const before = resolveSpace(config, cwd, ['project'])
+    expect(resolveSpace(config, cwd).space).toBe('global')
+    expect(before.space).toBe(projectSpace(raw.clientId, cwd))
+    expect(resolveSpace(config, cwd, [before.space])).toEqual(before)
+    initProject(cwd)
+    expect(resolveSpace(config, cwd)).toEqual(before)
+    initProject(cwd, SYNTHETIC_REMOTE)
+    expect(resolveSpace(config, cwd).space).toBe(SYNTHETIC_PROJECT)
+    expect(resolveSpace(config, cwd).binding).not.toBe(before.binding)
+  })
 
-    expect(() => parseConfig({ ...raw, hindsight: { ...raw.hindsight, bankMode: null } })).toThrow(
-      ConfigError,
+  it('does not turn an unreadable or ambiguous repository into Global or a path identity', () => {
+    const broken = tempDir()
+    writeFileSync(join(broken, '.git'), 'not a Git file\n')
+    const ambiguous = tempDir()
+    initProject(ambiguous, SYNTHETIC_REMOTE)
+    writeFileSync(
+      join(ambiguous, '.git', 'config'),
+      '\n[remote "fork"]\n\turl = https://github.example/other/atlas\n',
+      { flag: 'a' },
     )
-    for (const key of ['singleTagGuard', 'rawlessBankGuard'] as const) {
-      let failure: unknown
-      try {
-        parseConfig({ ...raw, hindsight: { ...raw.hindsight, [key]: true } })
-      } catch (error) {
-        failure = error
-      }
-      expect(failure).toBeInstanceOf(ConfigError)
-      expect(failure).toHaveProperty('field', `hindsight.${key}`)
-      expect(failure).toHaveProperty(
-        'message',
-        expect.stringMatching(new RegExp(`delete hindsight\\.${key}`, 'iu')),
+    const config = parseConfig(rawConfig())
+    for (const cwd of [broken, ambiguous]) {
+      expect(() => resolveSpace(config, cwd)).toThrow('spaces.git')
+      expect(() => resolveSpace(config, cwd, ['project', 'global'])).toThrow('spaces.git')
+      expect(resolveSpace(config, cwd, ['global']).space).toBe('global')
+    }
+  })
+
+  it('canonicalizes the entire selection without granting a denied member or omitting its physical binding', () => {
+    const cwd = tempDir()
+    initProject(cwd, SYNTHETIC_REMOTE)
+    const raw = rawConfig()
+    const other = 'node:other-machine'
+    const config = parseConfig({ ...raw, spaces: { node: true, extra: [other] } })
+    const base = resolveSpace(config, cwd, ['project', 'node', 'global', other])
+    expect(memoryTags(base.space)).toEqual(['global', 'node:node-a', other, SYNTHETIC_PROJECT])
+    expect(
+      resolveSpace(config, cwd, [other, 'node:node-a', 'global', SYNTHETIC_PROJECT, 'project']),
+    ).toEqual(base)
+    expect(() => resolveSpace(config, cwd, ['project', 'node:unauthorized'])).toThrow(
+      'spaces.authorization',
+    )
+    const denied = parseConfig({ ...raw, spaces: { project: false } })
+    expect(() => resolveSpace(denied, cwd)).toThrow('spaces.authorization')
+    expect(() => resolveSpace(denied, cwd, ['project', 'global'])).toThrow('spaces.authorization')
+    const noGlobal = parseConfig({ ...raw, spaces: { global: false } })
+    expect(() => resolveSpace(noGlobal, tempDir())).toThrow('spaces.authorization')
+    expect(() => resolveSpace(noGlobal, cwd, ['project', 'global'])).toThrow('spaces.authorization')
+
+    renameSync(cwd, `${cwd}-old`)
+    roots.push(`${cwd}-old`)
+    initProject(cwd, SYNTHETIC_REMOTE)
+    const replaced = resolveSpace(config, cwd, ['project', 'node', 'global', other])
+    expect(replaced.space).toBe(base.space)
+    expect(replaced.binding).not.toBe(base.binding)
+  })
+
+  it('rejects obsolete configuration and selectors that could produce wildcard grants', () => {
+    const raw = rawConfig()
+    for (const key of ['bankMode', 'provisionBanks', 'singleTagGuard', 'rawlessBankGuard']) {
+      expect(() => parseConfig({ ...raw, hindsight: { ...raw.hindsight, [key]: true } })).toThrow(
+        `hindsight.${key}`,
       )
     }
-  })
-
-  it('defaults delivery to direct and accepts a short independent source key', () => {
-    const raw = rawConfig()
-    const config = parseConfig({
-      ...raw,
-      delivery: undefined,
-      hindsight: { ...raw.hindsight, sourceKey: 'short', apiKey: 'credential' },
-    })
-    expect(config.delivery).toBe('direct')
-    expect(memoryOptions(config).options).toMatchObject({ sourceKey: 'short' })
-  })
-
-  it('rejects malformed, unknown, relative or ambiguous configuration', () => {
-    const cases: Array<() => unknown> = [
-      () => parseConfig({ ...rawConfig(), version: 2 }),
-      () => parseConfig({ ...rawConfig(), unexpected: true }),
-      () => parseConfig({ ...rawConfig(), stateDirectory: 'relative/state' }),
-      () => parseConfig({ ...rawConfig(), delivery: 'publish' }),
-      () => parseConfig({ ...rawConfig(), delivery: null }),
-      () => {
-        const raw = rawConfig()
-        return parseConfig({
-          ...raw,
-          hindsight: { ...raw.hindsight, url: 'file:///tmp/hindsight' },
-        })
-      },
-      () => {
-        const raw = rawConfig()
-        return parseConfig({ ...raw, hindsight: { ...raw.hindsight, sourceKey: '' } })
-      },
-      () => {
-        const raw = rawConfig()
-        return parseConfig({
-          ...raw,
-          hindsight: {
-            ...raw.hindsight,
-            apiKey: 'same-credential-value-0001',
-            sourceKey: 'same-credential-value-0001',
-          },
-        })
-      },
-      () =>
-        parseConfig({
-          ...rawConfig(),
-          spaces: {
-            global: 'yes',
-            node: false,
-            projects: [],
-            extra: [],
-          },
-        }),
-      () =>
-        parseConfig({
-          ...rawConfig(),
-          spaces: {
-            global: false,
-            node: false,
-            projects: [],
-            extra: ['basename-only'],
-          },
-        }),
-      () =>
-        parseConfig({
-          ...rawConfig(),
-          spaces: {
-            global: false,
-            node: false,
-            projects: [],
-            extra: ['project:atlas', 'project:atlas'],
-          },
-        }),
-      () => parseConfig({ ...rawConfig(), spaces: { global: false, extra: ['global'] } }),
-      () =>
-        parseConfig({
-          ...rawConfig(),
-          spaces: { projects: [{ path: tempDir(), project: 'atlas', confirmation: '   ' }] },
-        }),
-    ]
-    for (const build of cases) {
-      expect(build).toThrow(ConfigError)
-    }
-  })
-
-  it('confirms only the exact mapped workspace and never infers from names', () => {
-    const workspace = tempDir()
-    const sibling = tempDir()
-    const nested = join(workspace, 'atlas')
-    const config = parseConfig({
-      ...rawConfig(),
-      spaces: {
-        global: false,
-        node: true,
-        projects: [
-          { path: workspace, project: 'atlas' },
-          { path: sibling, project: 'atlas' },
-        ],
-        extra: [],
-      },
-    })
-    expect(resolveSpace(config, workspace, {}).space).toBe('project:atlas')
-    expect(resolveSpace(config, sibling, {}).space).toBe('project:atlas')
-    expect(resolveSpace(config, workspace, { scope: 'project' }).space).toBe('project:atlas')
-    expect(resolveSpace(config, workspace, { space: 'project:atlas' }).space).toBe('project:atlas')
-    expect(resolveSpace(config, workspace, { space: 'node:node-a' }).space).toBe('node:node-a')
-    expect(resolveSpace(config, workspace, { space: 'node' }).space).toBe('node:node-a')
-    expect(() => resolveSpace(config, workspace, { space: 'global' })).toThrow(ConfigError)
-    expect(() => resolveSpace(config, nested, {})).toThrow(ConfigError)
-    expect(() => resolveSpace(config, nested, { scope: 'project' })).toThrow(ConfigError)
-    expect(() => resolveSpace(config, workspace, { space: 'node:node-b' })).toThrow(ConfigError)
-    expect(() => resolveSpace(config, workspace, { space: 'project:other' })).toThrow(ConfigError)
-    expect(spaceAuthorized(config, workspace, 'project:atlas')).toBe(true)
-    expect(spaceAuthorized(config, workspace, 'project:other')).toBe(false)
-  })
-
-  it('resolves the same long logical project and namespace as the controller', () => {
-    const raw = rawConfig()
-    const path = raw.spaces.projects[0].path
-    const project = `org/${'long-name-'.repeat(12)}app`
-    const namespace = 'shared/'.repeat(90)
-    const url = `${raw.hindsight.url}/${'path/'.repeat(420)}`
-    const config = parseConfig({
-      ...raw,
-      hindsight: { ...raw.hindsight, namespace, url },
-      spaces: { projects: [{ path, project, confirmation: 'check-'.repeat(100) }] },
-    })
-    expect(resolveSpace(config, path, {}).space).toBe(`project:${project}`)
-    expect(memoryOptions(config).options).toMatchObject({ namespace, url })
-  })
-
-  it('resolves configured node IDs consistently and honors explicit extra grants', () => {
-    const workspace = tempDir()
-    const nodeId = `node-a:+@${'x'.repeat(160)}`
-    const config = parseConfig({
-      ...rawConfig(),
-      nodeId,
-      spaces: {
-        global: true,
-        node: true,
-        projects: [{ path: workspace, project: 'atlas' }],
-        extra: ['node:node-b@other', 'project:other'],
-      },
-    })
-    const binding: unknown = expect.any(String)
-    expect(resolveSpace(config, workspace, { space: 'global' })).toEqual({
-      space: 'global',
-      binding,
-    })
-    const ownNode = resolveSpace(config, workspace, { space: 'node' })
-    expect(ownNode).toMatchObject({ space: `node:${nodeId}`, nodeId })
-    expect(resolveSpace(config, workspace, { space: `node:${nodeId}` })).toEqual(ownNode)
-    expect(resolveSpace(config, workspace, { space: 'project:atlas' })).toMatchObject({
-      space: 'project:atlas',
-      nodeId,
-    })
-    expect(resolveSpace(config, workspace, { space: 'project:other' })).toMatchObject({
-      space: 'project:other',
-      nodeId,
-    })
-    expect(resolveSpace(config, workspace, { space: 'node:node-b@other' })).toMatchObject({
-      space: 'node:node-b@other',
-      nodeId,
-    })
-    expect(() => resolveSpace(config, workspace, { space: 'global', scope: 'global' })).toThrow(
-      ConfigError,
+    expect(() => parseConfig({ ...raw, spaces: { projects: [] } })).toThrow('spaces.projects')
+    expect(() => parseConfig({ ...raw, spaces: { extra: ['project:*'] } })).toThrow('spaces.extra')
+    expect(() => parseConfig({ ...raw, spaces: { extra: ['global'] } })).toThrow('spaces.extra')
+    expect(() => parseConfig({ ...raw, nodeId: '*' })).toThrow('nodeId')
+    expect(() => parseConfig({ ...raw, stateDirectory: 'relative/state' })).toThrow(
+      'stateDirectory',
     )
-  })
-
-  it('fingerprints the remote domain and revocations but not credentials or tuning', () => {
-    const raw = rawConfig()
-    const hindsight = raw.hindsight
-    const base = parseConfig(raw)
-    const same = parseConfig({
-      ...raw,
-      hindsight: {
-        ...hindsight,
-        apiKey: 'rotated-synthetic-credential',
-        timeoutMs: 9000,
-      },
-      recall: { auto: false, limit: 20, timeoutMs: 5000 },
-    })
-    expect(configFingerprint(same)).toBe(configFingerprint(base))
-    const rotatedSource = parseConfig({
-      ...raw,
-      hindsight: { ...hindsight, sourceKey: 'another-synthetic-source-key-0002' },
-    })
-    expect(configFingerprint(rotatedSource)).not.toBe(configFingerprint(base))
-    const otherTenant = parseConfig({
-      ...raw,
-      hindsight: { ...hindsight, namespace: 'other-tenant' },
-    })
-    expect(configFingerprint(otherTenant)).not.toBe(configFingerprint(base))
-    const revoked = parseConfig({
-      ...raw,
-      spaces: { global: false, node: true, projects: [], extra: [] },
-    })
-    expect(configFingerprint(revoked)).not.toBe(configFingerprint(base))
-  })
-
-  it('pins the physical workspace and requires a new confirmation after same-path replacement', () => {
-    const workspace = tempDir()
-    const state = tempDir()
-    const raw = {
-      ...rawConfig(),
-      stateDirectory: state,
-      spaces: {
-        global: false,
-        node: true,
-        projects: [{ path: workspace, project: 'atlas' }],
-        extra: [],
-      },
-    }
-    const config = parseConfig(raw)
-    const original = resolveSpace(config, workspace, {})
-    expect(resolveSpace(config, workspace, {}).binding).toBe(original.binding)
-    const moved = `${workspace}-old`
-    renameSync(workspace, moved)
-    mkdirSync(workspace, { mode: 0o700 })
-    let failure: unknown
-    try {
-      resolveSpace(config, workspace, {})
-    } catch (error) {
-      failure = error
-    }
-    expect(failure).toBeInstanceOf(ConfigError)
-    expect(failure).toMatchObject({ field: 'spaces.identity', denied: true })
-    expect(() => resolveSpace(config, workspace, { space: 'global' })).toThrow(ConfigError)
-    const reconfirmed = parseConfig({
-      ...raw,
-      spaces: {
-        global: false,
-        node: true,
-        projects: [{ path: workspace, project: 'atlas', confirmation: 'replacement-1' }],
-        extra: [],
-      },
-    })
-    expect(configFingerprint(reconfirmed)).not.toBe(configFingerprint(config))
-    const replacement = resolveSpace(reconfirmed, workspace, {})
-    expect(replacement.space).toBe('project:atlas')
-    expect(replacement.binding).not.toBe(original.binding)
-  })
-
-  it('accepts safe recall limits and rejects deadlines that overflow the timer', () => {
-    const raw = rawConfig()
-    const recall = { ...raw.recall, limit: Number.MAX_SAFE_INTEGER, timeoutMs: 2_147_483_647 }
-    expect(parseConfig({ ...raw, recall }).recall).toEqual(recall)
     expect(() =>
-      parseConfig({ ...raw, recall: { ...recall, limit: Number.MAX_SAFE_INTEGER + 1 } }),
-    ).toThrow('recall.limit')
-    expect(() => parseConfig({ ...raw, recall: { ...recall, timeoutMs: 2_147_483_648 } })).toThrow(
+      parseConfig({ ...raw, hindsight: { ...raw.hindsight, apiKey: raw.hindsight.sourceKey } }),
+    ).toThrow('sourceKey')
+    expect(() => parseConfig({ ...raw, version: 2 })).toThrow(ConfigError)
+  })
+
+  it('fingerprints authorization and domain changes but not transport credentials or tuning', () => {
+    const raw = rawConfig()
+    const baseline = configFingerprint(parseConfig(raw))
+    const rotated = parseConfig({
+      ...raw,
+      hindsight: { ...raw.hindsight, apiKey: 'synthetic-new-credential', timeoutMs: 1000 },
+      recall: { timeoutMs: 1500 },
+    })
+    expect(configFingerprint(rotated)).toBe(baseline)
+    expect(configFingerprint(parseConfig({ ...raw, spaces: { project: false } }))).not.toBe(
+      baseline,
+    )
+    expect(
+      configFingerprint(
+        parseConfig({ ...raw, hindsight: { ...raw.hindsight, namespace: 'other' } }),
+      ),
+    ).not.toBe(baseline)
+  })
+
+  it('rejects a timeout that would fire immediately because of timer overflow', () => {
+    const raw = rawConfig()
+    expect(() => parseConfig({ ...raw, recall: { timeoutMs: 2_147_483_648 } })).toThrow(
       'recall.timeoutMs',
     )
-  })
-
-  it('supports per-space provisioning only when the trusted config is the owner', () => {
-    const raw = rawConfig()
-    const hindsight = raw.hindsight
-    const owner = parseConfig({
-      ...raw,
-      hindsight: { ...hindsight, bankMode: 'per-space', provisionBanks: true },
-    })
-    const reader = parseConfig({
-      ...raw,
-      hindsight: { ...hindsight, bankMode: 'per-space', provisionBanks: false },
-    })
-    expect(memoryOptions(owner).options).toMatchObject({
-      bankMode: 'per-space',
-      provisionBanks: true,
-    })
-    expect(memoryOptions(reader).options).toMatchObject({
-      bankMode: 'per-space',
-      provisionBanks: false,
-    })
   })
 })

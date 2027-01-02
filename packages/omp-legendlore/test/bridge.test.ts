@@ -1,16 +1,31 @@
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
+import { projectSpace } from 'legendlore'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { isBridgeResponse } from '#omp-legendlore/protocol'
 
 import { hindsightFixture } from './hindsight-fixture.js'
-import { repoRoot, writeClientConfig } from './omp-runtime.js'
+import {
+  initProject,
+  repoRoot,
+  SYNTHETIC_PROJECT,
+  SYNTHETIC_REMOTE,
+  writeClientConfig,
+} from './omp-runtime.js'
 
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 
@@ -125,13 +140,14 @@ async function closeForRetry(bridge: BridgeProcess) {
 
 describe('node bridge protocol', () => {
   it(
-    'keeps one durable PGlite owner, resumes an unsent task after restart and never duplicates it',
+    'resumes one unsent task from the exact non-Git path tag after restart without a second queue owner',
     async () => {
       const remote = await hindsightFixture()
       cleanups.push(() => remote.close())
       const root = tempDir()
       const workspace = join(root, 'workspace')
-      mkdirSync(workspace, { recursive: true, mode: 0o700 })
+      mkdirSync(workspace)
+      const project = projectSpace('node-x', workspace)
       const path = join(root, 'bridge.json')
       writeClientConfig(path, {
         clientId: 'bridge-x',
@@ -140,11 +156,10 @@ describe('node bridge protocol', () => {
         stateDirectory: join(root, 'state'),
         hindsightUrl: remote.url,
         bank: 'test-bank',
-        bankMode: 'shared',
         namespace: 'atlas-synthetic-team',
         sourceKey: 'synthetic-source-domain-key-0001',
-        workspace,
-        project: 'atlas',
+        node: true,
+        extraSpaces: [project],
         delivery: 'durable',
         timeoutMs: 1500,
       })
@@ -155,6 +170,7 @@ describe('node bridge protocol', () => {
         configPath: path,
         cwd: workspace,
         root: true,
+        spaces: ['project', 'global', 'node'],
         text: 'Durable synthetic fact',
       })
       expect(queued.ok, JSON.stringify(queued)).toBe(true)
@@ -168,13 +184,20 @@ describe('node bridge protocol', () => {
 
       remote.control.offline = false
       const second = new BridgeProcess()
-      const status = await second.call({
+      const receipt = {
         op: 'status',
         configPath: path,
         cwd: workspace,
         root: true,
-        ...(sourceId === undefined ? {} : { targetId: sourceId }),
-        ...(revision === undefined ? {} : { revision }),
+        targetId: sourceId,
+        revision,
+      }
+      const subset = await second.call({ ...receipt, spaces: ['project', 'node'] })
+      expect(subset).toMatchObject({ ok: false, error: { code: 'gone' } })
+      expect(remote.retained).toHaveLength(0)
+      const status = await second.call({
+        ...receipt,
+        spaces: ['node:node-x', 'global', project],
       })
       expect(status.ok, JSON.stringify(status)).toBe(true)
       expect(status.result?.result.status).toBe('accepted')
@@ -206,13 +229,13 @@ describe('node bridge protocol', () => {
   )
 
   it(
-    'rechecks the trusted mapping after a restart and refuses to resume a revoked space',
+    'rechecks all selected spaces after restart and refuses to resume if one was revoked',
     async () => {
       const remote = await hindsightFixture()
       cleanups.push(() => remote.close())
       const root = tempDir()
       const workspace = join(root, 'workspace')
-      mkdirSync(workspace, { recursive: true, mode: 0o700 })
+      initProject(workspace, SYNTHETIC_REMOTE)
       const path = join(root, 'bridge.json')
       const base = {
         clientId: 'bridge-x',
@@ -221,11 +244,8 @@ describe('node bridge protocol', () => {
         stateDirectory: join(root, 'state'),
         hindsightUrl: remote.url,
         bank: 'test-bank',
-        bankMode: 'shared' as const,
         namespace: 'atlas-synthetic-team',
         sourceKey: 'synthetic-source-domain-key-0001',
-        workspace,
-        project: 'atlas',
         delivery: 'durable' as const,
         timeoutMs: 1500,
       }
@@ -237,6 +257,7 @@ describe('node bridge protocol', () => {
         configPath: path,
         cwd: workspace,
         root: true,
+        spaces: ['project', 'global'],
         text: 'Revoked pending fact',
       })
       expect(queued.ok).toBe(true)
@@ -244,7 +265,7 @@ describe('node bridge protocol', () => {
       const revision = queued.result?.result.revision
       await first.close()
 
-      writeClientConfig(path, { ...base, workspace: undefined, project: undefined })
+      writeClientConfig(path, { ...base, project: false })
       remote.control.offline = false
       const second = new BridgeProcess()
       const status = await second.call({
@@ -254,6 +275,7 @@ describe('node bridge protocol', () => {
         root: true,
         ...(sourceId === undefined ? {} : { targetId: sourceId }),
         ...(revision === undefined ? {} : { revision }),
+        spaces: ['project', 'global'],
       })
       expect(status.ok).toBe(false)
       expect(status.error?.code).toBe('target_denied')
@@ -263,14 +285,15 @@ describe('node bridge protocol', () => {
     durableRestartTimeout,
   )
 
-  it(
-    'pins the physical workspace across same-path replacement until reconfirmed',
-    async () => {
+  it.each(['checkout replacement', 'upstream change'] as const)(
+    'never dispatches an old write after %s with identical selected spaces',
+    async (change) => {
       const remote = await hindsightFixture()
       cleanups.push(() => remote.close())
       const root = tempDir()
       const workspace = join(root, 'workspace')
-      mkdirSync(workspace, { recursive: true, mode: 0o700 })
+      initProject(workspace, SYNTHETIC_REMOTE)
+      const spaces = [SYNTHETIC_PROJECT, 'project:/github.example/another-team/atlas']
       const path = join(root, 'bridge.json')
       const base = {
         clientId: 'bridge-x',
@@ -279,11 +302,9 @@ describe('node bridge protocol', () => {
         stateDirectory: join(root, 'state'),
         hindsightUrl: remote.url,
         bank: 'test-bank',
-        bankMode: 'shared' as const,
         namespace: 'atlas-synthetic-team',
         sourceKey: 'synthetic-source-domain-key-0001',
-        workspace,
-        project: 'atlas',
+        extraSpaces: spaces,
         delivery: 'durable' as const,
         timeoutMs: 1500,
       }
@@ -295,6 +316,7 @@ describe('node bridge protocol', () => {
         configPath: path,
         cwd: workspace,
         root: true,
+        spaces,
         text: 'Workspace-bound pending fact',
       })
       expect(queued.ok, JSON.stringify(queued)).toBe(true)
@@ -303,77 +325,60 @@ describe('node bridge protocol', () => {
       const revision = queued.result?.result.revision
       await closeForRetry(first)
 
-      renameSync(workspace, `${workspace}-old`)
-      mkdirSync(workspace, { recursive: true, mode: 0o700 })
+      if (change === 'checkout replacement') {
+        renameSync(workspace, `${workspace}-old`)
+        initProject(workspace, SYNTHETIC_REMOTE)
+      } else {
+        // Both project tags stay authorized; only their link to this cwd changes.
+        const gitConfig = join(workspace, '.git', 'config')
+        const oldConfig = readFileSync(gitConfig, 'utf8')
+        writeFileSync(
+          gitConfig,
+          oldConfig.replace(SYNTHETIC_REMOTE, 'https://github.example/another-team/atlas.git'),
+        )
+      }
       remote.control.offline = false
-      const replaced = new BridgeProcess()
-      const deniedStatus = await replaced.call({
+      const replacement = new BridgeProcess()
+      const binding = {
+        configPath: path,
+        cwd: workspace,
+        root: true,
+        spaces,
+      }
+      const oldStatus = await replacement.call({
+        ...binding,
         op: 'status',
-        configPath: path,
-        cwd: workspace,
-        root: true,
-        ...(sourceId === undefined ? {} : { targetId: sourceId }),
-        ...(revision === undefined ? {} : { revision }),
-      })
-      expect(deniedStatus.ok).toBe(false)
-      expect(deniedStatus.error?.code).toBe('target_denied')
-      expect(deniedStatus.error?.message).toContain('Workspace directory changed')
-      const deniedRecall = await replaced.call({
-        op: 'recall',
-        configPath: path,
-        cwd: workspace,
-        root: true,
-      })
-      expect(deniedRecall.ok).toBe(false)
-      expect(deniedRecall.error?.code).toBe('target_denied')
-      const deniedRetain = await replaced.call({
-        op: 'retain',
-        configPath: path,
-        cwd: workspace,
-        root: true,
-        text: 'Replacement must not write before confirmation',
-      })
-      expect(deniedRetain.ok).toBe(false)
-      expect(deniedRetain.error?.code).toBe('target_denied')
-      expect(remote.retained).toHaveLength(0)
-      await replaced.close()
-
-      writeClientConfig(path, { ...base, confirmation: 'replacement-confirmed-1' })
-      const reconfirmed = new BridgeProcess()
-      const allowed = await reconfirmed.call({
-        op: 'recall',
-        configPath: path,
-        cwd: workspace,
-        root: true,
-      })
-      expect(allowed.ok, JSON.stringify(allowed)).toBe(true)
-      const oldStatus = await reconfirmed.call({
-        op: 'status',
-        configPath: path,
-        cwd: workspace,
-        root: true,
-        ...(sourceId === undefined ? {} : { targetId: sourceId }),
-        ...(revision === undefined ? {} : { revision }),
+        targetId: sourceId,
+        revision,
       })
       expect(oldStatus.ok, JSON.stringify(oldStatus)).toBe(true)
       expect(oldStatus.result?.result.status).toBe('pending_sync')
       expect(remote.retained).toHaveLength(0)
-      await reconfirmed.close()
+      const fresh = await replacement.call({
+        ...binding,
+        op: 'retain',
+        text: 'Replacement checkout new fact',
+      })
+      expect(fresh.result?.result.status, JSON.stringify(fresh)).toBe('accepted')
+      const remoteFacts = remote.banks.get('test-bank')?.facts.values()
+      expect(Array.from(remoteFacts ?? [], (fact) => fact.text)).toEqual([
+        'Replacement checkout new fact',
+      ])
+      await replacement.close()
     },
     durableRestartTimeout,
   )
 
-  it('recalls an ordinary external fact only under its exact trusted shared tag', async () => {
+  it('recalls native facts by a semantic tag with or without descriptive tags, but cannot edit them', async () => {
     const bank = 'test-bank'
     const remote = await hindsightFixture(bank)
     cleanups.push(() => remote.close())
     const root = tempDir()
     const workspace = join(root, 'workspace')
-    mkdirSync(workspace, { recursive: true, mode: 0o700 })
+    initProject(workspace, SYNTHETIC_REMOTE)
     const updatedAt = '2026-12-01T00:00:00.000Z'
     const namespace = 'atlas-synthetic-team'
-    const digest = createHash('sha256').update(`grimoire-source-v1\0${namespace}\0project:atlas`)
-    const tag = `lore-${digest.digest('hex')}`
+    const tag = SYNTHETIC_PROJECT
     const fact: FixtureFact = {
       id: '0cf7cde2-8b54-4d40-9e22-6e51d24bc9a1',
       text: 'Ordinary external OMP fact',
@@ -411,28 +416,73 @@ describe('node bridge protocol', () => {
       stateDirectory: join(root, 'state'),
       hindsightUrl: remote.url,
       bank,
-      bankMode: 'shared',
       namespace,
       sourceKey: 'short-key',
-      workspace,
-      project: 'atlas',
     })
     const bridge = new BridgeProcess()
     const request = { op: 'recall', configPath: path, cwd: workspace, root: true }
     const query = `${'ordinary OMP fact '.repeat(70)}full search term`
     const recalled = await bridge.call({ ...request, query, limit: 101 })
     expect(recalled.ok, JSON.stringify(recalled)).toBe(true)
-    expect(recalled.result?.result).toMatchObject({
-      source: 'hindsight',
-      items: [{ id: fact.id, kind: 'fact', text: fact.text, revision: updatedAt, actions: [] }],
-    })
+    expect(recalled.result?.result.source).toBe('hindsight')
+    const items = recalled.result?.result.items ?? []
+    expect(items.map((item) => item.id).toSorted()).toEqual([fact.id, mixedTagsId].toSorted())
+    expect(items.every((item) => item.text === fact.text && item.actions.length === 0)).toBe(true)
     const search = remote.requests.find(({ pathname }) => pathname.endsWith('/memories/recall'))
-    expect(search?.body).toMatchObject({ query, tags: [tag] })
+    expect(search?.body).toMatchObject({ query, tags: [tag], tags_match: 'any_strict' })
     expect(
       remote.requests.some(
         (req) => req.pathname.includes('/documents') || req.query.has('document_id'),
       ),
     ).toBe(false)
+    const edit = await bridge.call({
+      ...request,
+      op: 'memory_edit',
+      targetId: fact.id,
+      revision: updatedAt,
+      text: 'Not its writer',
+    })
+    expect(edit.ok).toBe(false)
+    expect(facts.get(fact.id)?.text).toBe('Ordinary external OMP fact')
+    expect(remote.requests.some(({ method }) => method === 'PATCH')).toBe(false)
+  })
+
+  it('keeps a plain cwd on Global unless that directory is explicitly selected as a project', async () => {
+    const remote = await hindsightFixture()
+    cleanups.push(() => remote.close())
+    const root = tempDir()
+    const cwd = join(root, 'plain')
+    mkdirSync(cwd)
+    const configPath = join(root, 'bridge.json')
+    writeClientConfig(configPath, {
+      clientId: 'bridge-x',
+      nodeId: 'node-x',
+      writer: 'writer-x',
+      stateDirectory: join(root, 'state'),
+      hindsightUrl: remote.url,
+      bank: 'test-bank',
+      namespace: 'atlas-synthetic-team',
+      sourceKey: 'synthetic-source-domain-key-0001',
+    })
+    const bridge = new BridgeProcess()
+    const request = { configPath, cwd, root: true }
+    const global = await bridge.call({ ...request, op: 'retain', text: 'Plain cwd global memory' })
+    expect(global.result?.space, JSON.stringify(global)).toBe('global')
+    const local = await bridge.call({
+      ...request,
+      op: 'retain',
+      spaces: ['project'],
+      text: 'Explicit path project memory',
+    })
+    expect(local.result?.space, JSON.stringify(local)).toBe(projectSpace('node-x', cwd))
+    const recalled = await bridge.call({ ...request, op: 'recall' })
+    expect(recalled.result?.result.items?.map((item) => item.text)).toEqual([
+      'Plain cwd global memory',
+    ])
+    const localRecall = await bridge.call({ ...request, op: 'recall', spaces: ['project'] })
+    expect(localRecall.result?.result.items?.map((item) => item.text)).toEqual([
+      'Explicit path project memory',
+    ])
   })
 
   it('correlates malformed request errors without affecting another pending request', async () => {
@@ -443,20 +493,28 @@ describe('node bridge protocol', () => {
       cwd: '/',
       root: true,
     }
-    const [badQuery, absentConfig] = await Promise.all([
+    const replies = await Promise.all([
       bridge.call({ ...request, query: 'invalid\0query' }),
+      bridge.call({ ...request, spaces: [] }),
+      bridge.call({ ...request, space: 'global' }),
+      bridge.call({ ...request, spaces: ['global'], match: 'exact' }),
       bridge.call(request),
     ])
-    expect(badQuery).toMatchObject({ ok: false, error: { code: 'invalid_arguments' } })
-    expect(absentConfig).toMatchObject({ ok: false, error: { code: 'scope_invalid' } })
+    expect(replies.slice(0, 4)).toMatchObject(
+      Array.from({ length: 4 }, () => ({
+        ok: false,
+        error: { code: 'invalid_arguments' },
+      })),
+    )
+    expect(replies[4]).toMatchObject({ ok: false, error: { code: 'scope_invalid' } })
   })
 
-  it('distinguishes source deletion from unsupported single-record hard deletion', async () => {
+  it('requires the full original space set for source deletion and keeps record deletion distinct', async () => {
     const remote = await hindsightFixture()
     cleanups.push(() => remote.close())
     const root = tempDir()
     const workspace = join(root, 'workspace')
-    mkdirSync(workspace, { recursive: true, mode: 0o700 })
+    initProject(workspace, SYNTHETIC_REMOTE)
     const path = join(root, 'bridge.json')
     writeClientConfig(path, {
       clientId: 'bridge-x',
@@ -465,11 +523,8 @@ describe('node bridge protocol', () => {
       stateDirectory: join(root, 'state'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: 'atlas-synthetic-team',
       sourceKey: 'synthetic-source-domain-key-0001',
-      workspace,
-      project: 'atlas',
     })
     const bridge = new BridgeProcess()
     const denied = await bridge.call({
@@ -488,6 +543,7 @@ describe('node bridge protocol', () => {
       configPath: path,
       cwd: workspace,
       root: true,
+      spaces: ['project', 'global'],
       text: 'Deletable synthetic fact',
     })
     expect(retained.ok, JSON.stringify(retained)).toBe(true)
@@ -506,11 +562,24 @@ describe('node bridge protocol', () => {
     const item = recalled.result?.result.items?.[0]
     expect(item?.text).toBe('Deletable synthetic fact')
     if (item === undefined) throw new Error('expected recalled item')
+    const subset = await bridge.call({
+      op: 'memory_delete',
+      configPath: path,
+      cwd: workspace,
+      root: true,
+      spaces: ['project'],
+      targetId: sourceId,
+      revision: sourceRevision,
+      target: 'source',
+    })
+    expect(subset.ok).toBe(false)
+    expect(remote.deleted).toEqual([])
     const recordDelete = await bridge.call({
       op: 'memory_delete',
       configPath: path,
       cwd: workspace,
       root: true,
+      spaces: ['project', 'global'],
       targetId: item.id,
       revision: item.revision,
       target: 'record',
@@ -523,6 +592,7 @@ describe('node bridge protocol', () => {
       configPath: path,
       cwd: workspace,
       root: true,
+      spaces: ['global', 'project'],
       targetId: sourceId,
       revision: sourceRevision,
       target: 'source',
@@ -534,6 +604,7 @@ describe('node bridge protocol', () => {
       configPath: path,
       cwd: workspace,
       root: true,
+      spaces: ['global', 'project'],
       query: 'Deletable',
     })
     expect(after.ok).toBe(true)

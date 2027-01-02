@@ -1,7 +1,10 @@
-import { readFileSync, realpathSync } from 'node:fs'
-import { isAbsolute, resolve } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { devNull } from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 
-import { directoryIdentity, matchWorkspacePin } from '#omp-legendlore/pins'
+import { memorySpace, normalizeGitRemote, projectSpace, semanticTags } from 'legendlore'
+
 import {
   DEFAULT_AUTO_RECALL_MS,
   isPositiveSafeInteger,
@@ -10,32 +13,20 @@ import {
 
 import type { MemoryOptions } from 'legendlore'
 
-export type BankMode = 'shared' | 'per-space'
 export type DeliveryMode = 'direct' | 'durable'
-
-export interface ProjectGrant {
-  /** Absolute configured workspace path. Only the directory this path resolves to is confirmed. */
-  readonly path: string
-  /** Logical project identifier; the logical space is `project:<project>`. */
-  readonly project: string
-  /** Operator confirmation changed when a different physical directory takes the same path. */
-  readonly confirmation?: string
-}
 
 export interface SpaceGrants {
   readonly global: boolean
   readonly node: boolean
-  readonly projects: readonly ProjectGrant[]
+  readonly project: boolean
   readonly extra: readonly string[]
 }
 
 export interface HindsightConfig {
   readonly url: string
   readonly bank: string
-  readonly bankMode: BankMode
   readonly namespace: string
   readonly sourceKey: string
-  readonly provisionBanks: boolean
   readonly apiKey?: string
   readonly timeoutMs: number
 }
@@ -58,28 +49,20 @@ export interface OmpLegendConfig {
   readonly recall: RecallConfig
 }
 
-export type SpaceScope = 'project' | 'global'
-
-export interface SpaceSelector {
-  readonly space?: string
-  readonly scope?: SpaceScope
-}
-
 export interface ResolvedSpace {
   readonly space: string
   readonly binding: string
-  readonly nodeId?: string
 }
 
 /** Safe configuration error: never includes configuration values or secrets. */
 export class ConfigError extends Error {
   readonly code = 'config_invalid' as const
   readonly field: string
-  /** True when a trusted mapping or physical workspace identity is no longer confirmed. */
+  /** True when a selected space or its physical identity cannot be authorized. */
   readonly denied: boolean
 
-  constructor(field: string, denied = false, message?: string) {
-    super(message ?? `Invalid omp-legendlore configuration (${field})`)
+  constructor(field: string, denied = false) {
+    super(`Invalid omp-legendlore configuration (${field})`)
     this.name = 'ConfigError'
     this.field = field
     this.denied = denied
@@ -97,18 +80,8 @@ const TOP_KEYS = [
   'spaces',
   'recall',
 ] as const
-const HINDSIGHT_KEYS = [
-  'url',
-  'bank',
-  'bankMode',
-  'namespace',
-  'sourceKey',
-  'provisionBanks',
-  'apiKey',
-  'timeoutMs',
-] as const
-const SPACE_KEYS = ['global', 'node', 'projects', 'extra'] as const
-const PROJECT_KEYS = ['path', 'project', 'confirmation'] as const
+const HINDSIGHT_KEYS = ['url', 'bank', 'namespace', 'sourceKey', 'apiKey', 'timeoutMs'] as const
+const SPACE_KEYS = ['global', 'node', 'project', 'extra'] as const
 const RECALL_KEYS = ['auto', 'limit', 'timeoutMs'] as const
 
 const NODE_PREFIX = 'node:'
@@ -158,32 +131,23 @@ function timerDelay(value: unknown, field: string, fallback: number): number {
   return parsed
 }
 
-function extraSpace(value: unknown, field: string): string {
-  if (typeof value !== 'string') throw new ConfigError(field)
-  if (value.startsWith(NODE_PREFIX)) nonempty(value.slice(NODE_PREFIX.length), field)
-  else if (value.startsWith(PROJECT_PREFIX)) nonempty(value.slice(PROJECT_PREFIX.length), field)
-  else throw new ConfigError(field)
+function literalTag(value: string, field: string): string {
+  // The server supports tag globs even with strict matching. Grants are exact.
+  if (/[\r\n*]/u.test(value)) throw new ConfigError(field)
   return value
+}
+
+function extraSpace(value: unknown, field: string): string {
+  const tag = literalTag(nonempty(value, field), field)
+  if (tag === 'global' || semanticTags([tag]).length === 0) throw new ConfigError(field)
+  nonempty(tag.slice(tag.indexOf(':') + 1), field)
+  return tag
 }
 
 function hindsightConfig(value: unknown): HindsightConfig {
   if (!isRecord(value)) throw new ConfigError('hindsight')
-  for (const [key, guidance] of [
-    [
-      'singleTagGuard',
-      'Delete hindsight.singleTagGuard from the trusted configuration; this option was removed and no guard attestation is used. Use bankMode "per-space" when separate Banks are required.',
-    ],
-    [
-      'rawlessBankGuard',
-      'Delete hindsight.rawlessBankGuard from the trusted configuration; this option was removed and no guard attestation is used.',
-    ],
-  ] as const) {
-    if (Object.hasOwn(value, key)) {
-      throw new ConfigError(`hindsight.${key}`, false, `hindsight.${key}: ${guidance}`)
-    }
-  }
   assertKeys(value, HINDSIGHT_KEYS, 'hindsight')
-  const { url, bank, bankMode, sourceKey, apiKey } = value
+  const { url, bank, sourceKey, apiKey } = value
   if (typeof url !== 'string' || url.includes('\0')) {
     throw new ConfigError('hindsight.url')
   }
@@ -211,8 +175,6 @@ function hindsightConfig(value: unknown): HindsightConfig {
   ) {
     throw new ConfigError('hindsight.bank')
   }
-  const mode = bankMode === undefined ? 'shared' : bankMode
-  if (mode !== 'shared' && mode !== 'per-space') throw new ConfigError('hindsight.bankMode')
   const namespace = nonempty(value.namespace, 'hindsight.namespace')
   if (typeof sourceKey !== 'string' || sourceKey.length === 0 || sourceKey.includes('\0')) {
     throw new ConfigError('hindsight.sourceKey')
@@ -224,44 +186,20 @@ function hindsightConfig(value: unknown): HindsightConfig {
   return {
     url,
     bank,
-    bankMode: mode,
     namespace,
     sourceKey,
-    provisionBanks: boolean(value.provisionBanks, 'hindsight.provisionBanks', false),
     timeoutMs: timerDelay(value.timeoutMs, 'hindsight.timeoutMs', 5000),
     ...(apiKey === undefined ? {} : { apiKey }),
   }
 }
 
 function spacesConfig(value: unknown): SpaceGrants {
-  if (value === undefined) return { global: false, node: false, projects: [], extra: [] }
+  if (value === undefined) return { global: true, node: false, project: true, extra: [] }
   if (!isRecord(value)) throw new ConfigError('spaces')
   assertKeys(value, SPACE_KEYS, 'spaces')
-  const global = boolean(value.global, 'spaces.global', false)
+  const global = boolean(value.global, 'spaces.global', true)
   const node = boolean(value.node, 'spaces.node', false)
-  const projects: ProjectGrant[] = []
-  const paths = new Set<string>()
-  if (value.projects !== undefined) {
-    if (!Array.isArray(value.projects)) throw new ConfigError('spaces.projects')
-    for (const [index, entry] of value.projects.entries()) {
-      const field = `spaces.projects[${index}]`
-      if (!isRecord(entry)) throw new ConfigError(field)
-      assertKeys(entry, PROJECT_KEYS, field)
-      const path = absolutePath(entry.path, `${field}.path`)
-      const project = nonempty(entry.project, `${field}.project`)
-      const confirmation =
-        entry.confirmation === undefined
-          ? undefined
-          : nonempty(entry.confirmation, `${field}.confirmation`)
-      if (paths.has(path)) throw new ConfigError(`${field}.path`)
-      paths.add(path)
-      projects.push({
-        path,
-        project,
-        ...(confirmation === undefined ? {} : { confirmation }),
-      })
-    }
-  }
+  const project = boolean(value.project, 'spaces.project', true)
   const extra: string[] = []
   if (value.extra !== undefined) {
     if (!Array.isArray(value.extra)) throw new ConfigError('spaces.extra')
@@ -273,7 +211,7 @@ function spacesConfig(value: unknown): SpaceGrants {
       extra.push(space)
     }
   }
-  return { global, node, projects, extra }
+  return { global, node, project, extra }
 }
 
 function recallConfig(value: unknown): RecallConfig {
@@ -294,7 +232,10 @@ export function parseConfig(value: unknown): OmpLegendConfig {
   assertKeys(value, TOP_KEYS, 'root')
   if (value.version !== 1) throw new ConfigError('version')
   const clientId = nonempty(value.clientId, 'clientId')
-  const nodeId = nonempty(value.nodeId, 'nodeId')
+  const nodeId = literalTag(
+    value.nodeId === undefined ? clientId : nonempty(value.nodeId, 'nodeId'),
+    'nodeId',
+  )
   const writer = nonempty(value.writer, 'writer')
   const stateDirectory = absolutePath(value.stateDirectory, 'stateDirectory')
   const delivery = value.delivery === undefined ? 'direct' : value.delivery
@@ -333,11 +274,7 @@ export function loadConfig(path: string): OmpLegendConfig {
 
 /** Security and domain identity of the trusted config. Excludes credentials and timeout tuning. */
 export function configFingerprint(config: OmpLegendConfig): string {
-  const projects = config.spaces.projects.map(
-    (entry) => [entry.path, entry.project, entry.confirmation ?? ''] as const,
-  )
-  projects.sort(([left], [right]) => left.localeCompare(right))
-  const extra = [...config.spaces.extra].sort()
+  const extra = config.spaces.extra.toSorted()
   return JSON.stringify([
     config.version,
     config.clientId,
@@ -347,129 +284,177 @@ export function configFingerprint(config: OmpLegendConfig): string {
     config.delivery,
     config.hindsight.url,
     config.hindsight.bank,
-    config.hindsight.bankMode,
     config.hindsight.namespace,
     config.hindsight.sourceKey,
-    config.hindsight.provisionBanks,
     config.spaces.global,
     config.spaces.node,
-    projects,
+    config.spaces.project,
     extra,
   ])
 }
 
-export function canonicalCwd(cwd: string): string {
-  if (typeof cwd !== 'string' || cwd.length === 0 || cwd.includes('\0') || !isAbsolute(cwd)) {
-    throw new ConfigError('cwd')
-  }
+function canonicalCwd(cwd: string): string {
+  if (!isAbsolute(cwd)) throw new ConfigError('cwd')
   try {
-    return realpathSync(cwd)
+    const canonical = realpathSync(cwd)
+    if (statSync(canonical).isDirectory()) return canonical
   } catch {
-    throw new ConfigError('cwd')
+    // The cwd may have been moved or become inaccessible.
   }
+  throw new ConfigError('cwd', true)
 }
 
-function canonicalConfigured(path: string): string | undefined {
+function directoryIdentity(path: string): string {
   try {
-    return realpathSync(path)
+    const stats = statSync(path, { bigint: true })
+    if (stats.isDirectory() && stats.birthtimeNs > 0n) {
+      return JSON.stringify([
+        stats.dev.toString(),
+        stats.ino.toString(),
+        stats.birthtimeNs.toString(),
+      ])
+    }
   } catch {
-    return undefined
+    // A failed observation is not evidence that the project is absent.
+  }
+  throw new ConfigError('spaces.identity', true)
+}
+
+function gitRoot(cwd: string): string | undefined {
+  for (let directory = cwd; ; directory = dirname(directory)) {
+    const marker = join(directory, '.git')
+    try {
+      const stats = lstatSync(marker, { throwIfNoEntry: false })
+      if (stats?.isDirectory() || stats?.isFile()) return directory
+      if (stats !== undefined) throw new ConfigError('spaces.git', true)
+    } catch {
+      throw new ConfigError('spaces.git', true)
+    }
+    if (dirname(directory) === directory) return undefined
   }
 }
 
-function projectGrant(config: OmpLegendConfig, cwd: string): ProjectGrant | undefined {
-  const canonical = canonicalCwd(cwd)
-  return config.spaces.projects.find((entry) => canonicalConfigured(entry.path) === canonical)
+let gitEnvironment: NodeJS.ProcessEnv | undefined
+
+function gitRemote(root: string, timeout: number): string | undefined {
+  // Query only the selected repository's local config, not includes, rewrite
+  // rules, inherited Git settings, credential helpers or any remote services.
+  gitEnvironment ??= {
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/iu.test(key))),
+    GIT_CONFIG_GLOBAL: devNull,
+    GIT_CONFIG_NOSYSTEM: '1',
+  }
+  const result = spawnSync(
+    'git',
+    [
+      '--git-dir=.git',
+      'config',
+      '--local',
+      '--no-includes',
+      '--null',
+      '--get-regexp',
+      '^remote\\.',
+    ],
+    {
+      cwd: root,
+      env: gitEnvironment,
+      encoding: 'utf8',
+      timeout,
+      killSignal: 'SIGKILL',
+      windowsHide: true,
+    },
+  )
+  if (result.error === undefined && result.status === 1 && result.stderr === '') return undefined
+  if (result.error !== undefined || result.status !== 0) throw new ConfigError('spaces.git', true)
+
+  const remotes = new Map<string, string | undefined>()
+  for (const entry of result.stdout.split('\0')) {
+    if (entry === '') continue
+    const newline = entry.indexOf('\n')
+    const key = newline === -1 ? entry : entry.slice(0, newline)
+    // This names a preferred remote, not another remote section.
+    if (key === 'remote.pushdefault') continue
+    const dot = key.lastIndexOf('.')
+    if (dot <= 'remote.'.length) throw new ConfigError('spaces.git', true)
+    const name = key.slice(0, dot)
+    if (!remotes.has(name)) remotes.set(name, undefined)
+    if (key.slice(dot + 1) !== 'url') continue
+    const remote = newline === -1 ? undefined : normalizeGitRemote(entry.slice(newline + 1))
+    if (remote === undefined || (remotes.get(name) ?? remote) !== remote) {
+      throw new ConfigError('spaces.git', true)
+    }
+    remotes.set(name, remote)
+  }
+  let remote: string | undefined
+  for (const value of remotes.values()) {
+    if (value === undefined || (remote !== undefined && remote !== value)) {
+      throw new ConfigError('spaces.git', true)
+    }
+    remote = value
+  }
+  return remote
 }
 
-function currentProject(config: OmpLegendConfig, cwd: string): string | undefined {
-  const grant = projectGrant(config, cwd)
-  return grant === undefined ? undefined : `project:${grant.project}`
-}
-
-function workspaceIdentity(config: OmpLegendConfig, grant: ProjectGrant, cwd: string): string {
-  let physical: string
-  try {
-    physical = directoryIdentity(cwd)
-  } catch {
-    throw new ConfigError('spaces.identity', true)
-  }
-  const approval = JSON.stringify([
-    'omp-legendlore-workspace-pin-v1',
-    grant.path,
-    grant.project,
-    grant.confirmation ?? null,
-  ])
-  let matched: boolean
-  try {
-    matched = matchWorkspacePin(config.stateDirectory, approval, physical)
-  } catch {
-    throw new ConfigError('spaces.identity', true)
-  }
-  if (!matched) throw new ConfigError('spaces.identity', true)
-  return physical
-}
-
-export function spaceAuthorized(config: OmpLegendConfig, cwd: string, space: string): boolean {
-  if (space === 'global') return config.spaces.global
-  if (space.startsWith(NODE_PREFIX)) {
-    return (
-      (config.spaces.node && space === `${NODE_PREFIX}${config.nodeId}`) ||
-      config.spaces.extra.includes(space)
-    )
-  }
-  if (space.startsWith(PROJECT_PREFIX)) {
-    const project = currentProject(config, cwd)
-    if (project === space) return true
-    return config.spaces.extra.includes(space)
-  }
-  return false
-}
-
-/**
- * Resolve one request to a confirmed logical space. Only the exact configured
- * workspace path, the current logical node, or an explicitly listed extra space
- * can be selected. Nothing is inferred from directory names or Git remotes.
- */
+/** Resolve every requested space before admitting the set; never substitute Global on failure. */
 export function resolveSpace(
   config: OmpLegendConfig,
   cwd: string,
-  selector: SpaceSelector,
+  selection?: readonly string[],
 ): ResolvedSpace {
-  if (selector.space !== undefined && selector.scope !== undefined) {
-    throw new ConfigError('spaces.selector')
-  }
-  let space: string | undefined
-  if (selector.scope === 'project') {
-    space = currentProject(config, cwd)
-  } else if (selector.scope === 'global') {
-    space = 'global'
-  } else if (selector.scope !== undefined) {
-    throw new ConfigError('spaces.scope')
-  } else if (selector.space === undefined || selector.space === 'project') {
-    space = currentProject(config, cwd)
-  } else if (selector.space === 'node') {
-    space = `${NODE_PREFIX}${config.nodeId}`
-  } else if (selector.space === 'global') {
-    space = 'global'
-  } else {
-    space = selector.space
-  }
-  if (space === undefined || !spaceAuthorized(config, cwd, space)) {
-    throw new ConfigError('spaces.authorization', true)
-  }
   const canonical = canonicalCwd(cwd)
-  const grant = projectGrant(config, cwd)
-  const physical = grant === undefined ? undefined : workspaceIdentity(config, grant, canonical)
+  const { global, node, project, extra } = config.spaces
+  const ownNode = `${NODE_PREFIX}${config.nodeId}`
+  const discover =
+    selection === undefined ||
+    selection.some((tag) => tag === 'project' || tag.startsWith(PROJECT_PREFIX))
+  const repo = discover ? gitRoot(canonical) : undefined
+  // In a non-Git directory, only an explicit request for this path selects it.
+  const pathProject =
+    repo === undefined && discover && selection !== undefined
+      ? projectSpace(config.nodeId, canonical)
+      : undefined
+  const selectedPath =
+    pathProject !== undefined &&
+    selection?.some((tag) => tag === 'project' || tag === pathProject) === true
+  const root = repo ?? (selectedPath ? canonical : undefined)
+  const physical = root === undefined ? undefined : directoryIdentity(root)
+  const remote = repo === undefined ? undefined : gitRemote(repo, config.hindsight.timeoutMs)
+  if (repo !== undefined && directoryIdentity(repo) !== physical) {
+    throw new ConfigError('spaces.identity', true)
+  }
+  const currentProject =
+    repo === undefined
+      ? selectedPath
+        ? pathProject
+        : undefined
+      : projectSpace(config.nodeId, repo, remote)
+  const selected = selection ?? [currentProject ?? 'global']
+  let boundToProject = false
+  const tags = selected.map((selector) => {
+    const tag = selector === 'project' ? currentProject : selector === 'node' ? ownNode : selector
+    if (tag === 'global' && global) return tag
+    if (tag !== undefined && tag === currentProject && project) {
+      boundToProject = true
+      return tag
+    }
+    if (
+      tag !== undefined &&
+      tag !== currentProject &&
+      ((tag === ownNode && node) || extra.includes(tag))
+    ) {
+      return tag
+    }
+    throw new ConfigError('spaces.authorization', true)
+  })
+  const space = memorySpace(tags)
   const binding = JSON.stringify([
     'omp-legendlore-v1',
     config.clientId,
     config.nodeId,
     space,
-    space.startsWith('project:') ? canonical : '',
-    physical ?? '',
+    ...(boundToProject ? [currentProject, root, physical] : []),
   ])
-  return space === 'global' ? { space, binding } : { space, binding, nodeId: config.nodeId }
+  return { space, binding }
 }
 
 /** The public legendlore factory configuration for the trusted Hindsight domain. */
@@ -478,11 +463,9 @@ export function memoryOptions(config: OmpLegendConfig): MemoryOptions {
   const options: Record<string, unknown> = {
     url: hindsight.url,
     bank: hindsight.bank,
-    bankMode: hindsight.bankMode,
     namespace: hindsight.namespace,
     writer: config.writer,
     sourceKey: hindsight.sourceKey,
-    provisionBanks: hindsight.provisionBanks,
     timeoutMs: hindsight.timeoutMs,
   }
   if (hindsight.apiKey !== undefined) options.apiKey = hindsight.apiKey

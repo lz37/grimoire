@@ -11,7 +11,12 @@ import {
   memoryOptions,
   resolveSpace,
 } from '#omp-legendlore/config'
-import { isPositiveSafeInteger, isRecord, isTimerDelay } from '#omp-legendlore/protocol'
+import {
+  isPositiveSafeInteger,
+  isRecord,
+  isSpaceSelection,
+  isTimerDelay,
+} from '#omp-legendlore/protocol'
 
 import type { LegendContext, MemoryDelivery, MemoryResult, MemoryService } from 'legendlore'
 import type { Sending, SendingJob, SendingLease, SendingState } from 'sending'
@@ -20,6 +25,7 @@ import type { OmpLegendConfig, ResolvedSpace } from '#omp-legendlore/config'
 import type {
   BridgeErrorPayload,
   BridgeRequest,
+  BridgeRequestBase,
   BridgeResponse,
   BridgeResult,
 } from '#omp-legendlore/protocol'
@@ -135,12 +141,16 @@ function parseRequest(value: Record<string, unknown>, id: number): BridgeRequest
   if (typeof rootValue !== 'boolean') {
     throw new BridgeError('invalid_arguments', 'Invalid bridge role')
   }
-  const spaceValue = optionalString(value.space, 'space')
-  const rawScope = value.scope
-  let scopeValue: 'project' | 'global' | undefined
-  if (rawScope === undefined) scopeValue = undefined
-  else if (rawScope === 'project' || rawScope === 'global') scopeValue = rawScope
-  else throw new BridgeError('invalid_arguments', 'Invalid bridge scope')
+  if ('space' in value || 'scope' in value) {
+    throw new BridgeError('invalid_arguments', 'Use spaces to select memory spaces')
+  }
+  const spaces = value.spaces
+  if (spaces !== undefined && !isSpaceSelection(spaces)) {
+    throw new BridgeError('invalid_arguments', 'spaces must be a non-empty array of strings')
+  }
+  if (value.op !== 'recall' && 'match' in value) {
+    throw new BridgeError('invalid_arguments', 'Only recall accepts a match mode')
+  }
   const timeoutValue = value.timeoutMs
   if (timeoutValue !== undefined && !isTimerDelay(timeoutValue)) {
     throw new BridgeError('invalid_arguments', 'Invalid bridge timeout')
@@ -150,8 +160,7 @@ function parseRequest(value: Record<string, unknown>, id: number): BridgeRequest
     configPath: pathValue,
     cwd: cwdValue,
     root: rootValue,
-    ...(spaceValue === undefined ? {} : { space: spaceValue }),
-    ...(scopeValue === undefined ? {} : { scope: scopeValue }),
+    ...(spaces === undefined ? {} : { spaces }),
     ...(timeoutValue === undefined ? {} : { timeoutMs: timeoutValue }),
   }
   return parseBody(value.op, value, common)
@@ -160,20 +169,16 @@ function parseRequest(value: Record<string, unknown>, id: number): BridgeRequest
 function parseBody(
   op: unknown,
   value: Record<string, unknown>,
-  common: {
-    id: number
-    configPath: string
-    cwd: string
-    root: boolean
-    space?: string
-    scope?: 'project' | 'global'
-    timeoutMs?: number
-  },
+  common: BridgeRequestBase,
 ): BridgeRequest {
   switch (op) {
     case 'recall': {
       const query = optionalString(value.query, 'query')
       const limit = optionalLimit(value.limit)
+      const match = value.match
+      if (match !== undefined && match !== 'any' && match !== 'all') {
+        throw new BridgeError('invalid_arguments', 'match must be "any" or "all"')
+      }
       const automatic = value.automatic
       if (automatic !== undefined && typeof automatic !== 'boolean') {
         throw new BridgeError('invalid_arguments', 'Invalid automatic recall flag')
@@ -183,6 +188,7 @@ function parseBody(
         op,
         ...(query === undefined ? {} : { query }),
         ...(limit === undefined ? {} : { limit }),
+        ...(match === undefined ? {} : { match }),
         ...(automatic === undefined ? {} : { automatic }),
       }
     }
@@ -273,42 +279,28 @@ async function serviceFor(config: OmpLegendConfig): Promise<MemoryService> {
 }
 
 function denied(error?: ConfigError): BridgeError {
-  const message =
-    error?.field === 'spaces.identity'
-      ? 'Workspace directory changed; update the project confirmation in trusted configuration.'
-      : 'Memory space is not confirmed for this workspace.'
+  let message = 'One or more memory spaces are not authorized for this workspace.'
+  if (error?.field === 'spaces.git') message = 'Project Git identity is unreadable or ambiguous.'
+  else if (error?.field === 'spaces.identity' || error?.field === 'cwd') {
+    message = 'Workspace directory changed or could not be identified.'
+  }
   return new BridgeError('target_denied', message)
 }
 
-function authorize(
-  request: BridgeRequest,
-  expectedConfig: OmpLegendConfig,
-  expectedSpace: ResolvedSpace,
-): void {
-  const current = loadConfig(request.configPath)
-  if (configFingerprint(current) !== fingerprint) {
-    throw new BridgeError(
-      'target_denied',
-      'Trusted memory configuration changed; restart the session.',
-    )
-  }
-  let resolved: ResolvedSpace
+function authorize(request: BridgeRequest, expectedSpace: ResolvedSpace): void {
   try {
-    resolved = resolveSpace(current, request.cwd, {
-      ...(request.space === undefined ? {} : { space: request.space }),
-      ...(request.scope === undefined ? {} : { scope: request.scope }),
-    })
+    const current = loadConfig(request.configPath)
+    if (configFingerprint(current) !== fingerprint) {
+      throw new BridgeError(
+        'target_denied',
+        'Trusted memory configuration changed; restart the session.',
+      )
+    }
+    const resolved = resolveSpace(current, request.cwd, request.spaces)
+    if (resolved.binding !== expectedSpace.binding) throw denied()
   } catch (error) {
     if (error instanceof ConfigError) throw denied(error)
     throw error
-  }
-  if (
-    resolved.space !== expectedSpace.space ||
-    resolved.binding !== expectedSpace.binding ||
-    resolved.nodeId !== expectedSpace.nodeId ||
-    expectedConfig.clientId !== current.clientId
-  ) {
-    throw denied()
   }
 }
 
@@ -332,19 +324,15 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
     if (!request.root && request.op !== 'recall' && request.op !== 'status') {
       throw new BridgeError('target_denied', 'Only the main agent can change shared memory.')
     }
+    const automatic = request.op === 'recall' && request.automatic === true
+    if (automatic && !config.recall.auto) {
+      return { space: '', result: { source: 'hindsight', items: [] }, skipped: true }
+    }
     let resolved: ResolvedSpace
     try {
-      resolved = resolveSpace(config, request.cwd, {
-        ...(request.space === undefined ? {} : { space: request.space }),
-        ...(request.scope === undefined ? {} : { scope: request.scope }),
-      })
+      resolved = resolveSpace(config, request.cwd, request.spaces)
     } catch (error) {
-      if (
-        request.op === 'recall' &&
-        request.automatic === true &&
-        error instanceof ConfigError &&
-        error.denied
-      ) {
+      if (automatic && error instanceof ConfigError && error.denied) {
         return {
           space: '',
           result: { source: 'hindsight', items: [] },
@@ -353,36 +341,27 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
       }
       throw error
     }
-    const service = await serviceFor(config)
-    if (request.op === 'recall' && request.automatic === true && !config.recall.auto) {
-      return {
-        space: resolved.space,
-        result: { source: 'hindsight', items: [] },
-        skipped: true,
-      }
-    }
-    const timeout =
-      request.op === 'recall' && request.automatic === true
-        ? config.recall.timeoutMs
-        : request.timeoutMs
+    const timeout = automatic ? config.recall.timeoutMs : request.timeoutMs
     if (timeout !== undefined) {
       timer = setTimeout(() => {
         controller.abort(new BridgeError('cancelled', 'Memory operation timed out.'))
       }, timeout)
       timer.unref?.()
     }
+    const service = await serviceFor(config)
     const signal = controller.signal
     const check = (): void => {
       if (controller.signal.aborted) {
         throw new BridgeError('cancelled', 'Memory operation was cancelled.')
       }
-      authorize(request, config, resolved)
+      authorize(request, resolved)
     }
     const ctx: LegendContext = {
       space: resolved.space,
       binding: resolved.binding,
       canWrite: request.root,
-      ...(resolved.nodeId === undefined ? {} : { nodeId: resolved.nodeId }),
+      nodeId: config.nodeId,
+      harness: 'omp',
       signal,
       check,
       verify: async (scopeSignal?: AbortSignal): Promise<void> => {
@@ -393,7 +372,7 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
           throw new MemoryError('cancelled', 'Memory operation was cancelled.')
         }
         try {
-          authorize(request, config, resolved)
+          authorize(request, resolved)
         } catch (error) {
           if (error instanceof BridgeError) {
             throw new MemoryError('target_denied', error.message)
@@ -418,7 +397,8 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
           action: 'recall',
           ...(query === undefined ? {} : { query }),
           ...(limit === undefined ? {} : { limit }),
-          ...(request.automatic === true ? { automatic: true } : {}),
+          ...(request.match === undefined ? {} : { match: request.match }),
+          ...(automatic ? { automatic: true } : {}),
         })
         if (result.items !== undefined) {
           const items = result.items.filter((item) => service.current(resolved.space, item))

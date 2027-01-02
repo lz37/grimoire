@@ -12,6 +12,16 @@ export function isTimerDelay(value: unknown): value is number {
   return isPositiveSafeInteger(value) && value <= MAX_TIMER_DELAY_MS
 }
 
+export function isSpaceSelection(value: unknown): value is readonly string[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every(
+      (entry: unknown) => typeof entry === 'string' && entry.trim() !== '' && !entry.includes('\0'),
+    )
+  )
+}
+
 export type BridgeOp = 'recall' | 'retain' | 'memory_edit' | 'forget' | 'memory_delete' | 'status'
 
 export interface BridgeRequestBase {
@@ -20,8 +30,7 @@ export interface BridgeRequestBase {
   readonly cwd: string
   /** True only for the host-confirmed main agent. */
   readonly root: boolean
-  readonly space?: string
-  readonly scope?: 'project' | 'global'
+  readonly spaces?: readonly string[]
   /** Per-call deadline in milliseconds; automatic recall uses the trusted config instead. */
   readonly timeoutMs?: number
 }
@@ -30,6 +39,7 @@ export interface BridgeRecallRequest extends BridgeRequestBase {
   readonly op: 'recall'
   readonly query?: string
   readonly limit?: number
+  readonly match?: 'any' | 'all'
   readonly automatic?: boolean
 }
 

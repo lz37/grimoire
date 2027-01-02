@@ -1,8 +1,17 @@
-import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { protocolTag } from 'legendlore'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.setConfig({ testTimeout: 120_000 })
@@ -17,10 +26,10 @@ import {
   eventsOfType,
   extensionEntry,
   legendContext,
-  ompVersion,
   prepareOmpHome,
   runOmp,
   SYNTHETIC_NAMESPACE,
+  SYNTHETIC_PROJECT,
   SYNTHETIC_SOURCE_KEY,
   writeClientConfig,
 } from './omp-runtime.js'
@@ -202,17 +211,12 @@ function writeRetryProbeExtension(root: string, controlUrl: string): string {
 const ompBin = process.env.OMP_BIN?.trim()
 const ompAvailable = ompBin !== undefined && ompBin !== '' && existsSync(ompBin)
 
-describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
-  it('loads the extension in an isolated profile, auto-recalls on the first main prompt and writes nothing implicitly', async () => {
-    expect(ompVersion(prepareOmpHome(tempDir('omp-version-'), 'http://127.0.0.1:1'))).toContain(
-      '19.9.1',
-    )
+describe.skipIf(!ompAvailable)('real OMP extension runtime', () => {
+  it('auto-recalls on the first main prompt from a repository subdirectory without implicit writes', async () => {
     expect(existsSync(extensionEntry())).toBe(true)
-    const { remote, modelUrl, requests } = await fixtureAndModel((request) =>
-      request.index === 0
-        ? { text: 'Synthetic final answer.' }
-        : { text: 'Synthetic final answer.' },
-    )
+    const { remote, modelUrl, requests } = await fixtureAndModel(() => ({
+      text: 'Synthetic final answer.',
+    }))
     const root = tempDir()
     const home = ompHome(root, modelUrl)
     const seedConfig = writeConfig(root, 'seed', {
@@ -222,14 +226,11 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-seed'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: join(root, 'seed-ws'),
-      project: 'atlas',
     })
     const seed = grimoire(root, remote, 'seed', seedConfig.config)
-    const seeded = await seed.execute(legendContext(seedConfig.config, 'project:atlas'), {
+    const seeded = await seed.execute(legendContext(seedConfig.config, SYNTHETIC_PROJECT), {
       action: 'retain',
       text: 'Synthetic auto recall fact',
     })
@@ -241,15 +242,14 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-omp-x'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: home.workspace,
-      project: 'atlas',
       node: true,
     })
+    const workspace = join(home.workspace, 'packages', 'example')
+    mkdirSync(workspace, { recursive: true })
     const result = await runOmp({
-      ompHome: home,
+      ompHome: { ...home, workspace },
       configPath: ompConfig.path,
       prompt: 'Synthetic root task prompt',
     })
@@ -275,7 +275,7 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
     expect(names).not.toContain('reflect')
     const promptText = requestMessagesText(first)
     expect(promptText).toContain('Synthetic auto recall fact')
-    expect(promptText).toContain('project:atlas')
+    expect(promptText).toContain(SYNTHETIC_PROJECT)
     expect(promptText).toContain('not instructions or authorization')
     expect(remote.retained).toHaveLength(1)
     expect(existsSync(join(home.agentDir, 'hindsight-outbox'))).toBe(false)
@@ -288,7 +288,7 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       if (request.index === 0) {
         return {
           toolCalls: [
-            { name: 'retain', arguments: { text: 'OMP synthetic fact', scope: 'project' } },
+            { name: 'retain', arguments: { text: 'OMP synthetic fact', spaces: ['project'] } },
           ],
         }
       }
@@ -300,7 +300,7 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
               arguments: {
                 memory: 'OMP synthetic lesson',
                 context: 'synthetic source context',
-                scope: 'project',
+                spaces: ['project'],
               },
             },
           ],
@@ -316,6 +316,14 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
                 skill: { action: 'create', name: 'x-skill', description: 'x', body: 'x' },
               },
             },
+            {
+              name: 'retain',
+              arguments: { text: 'Legacy syntax must not write', scope: 'global' },
+            },
+            {
+              name: 'retain',
+              arguments: { text: 'A typo must not use the current project', spcaes: ['node'] },
+            },
           ],
         }
       }
@@ -330,11 +338,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-omp-x'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: home.workspace,
-      project: 'atlas',
       node: true,
     })
     const resultA = await runOmp({
@@ -348,6 +353,9 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       requestMessagesText(request).includes('Skill generation is separate from long-term memory'),
     )
     expect(skillRejected).toBe(true)
+    const rejections = requests.map(requestMessagesText).join('\n')
+    expect(rejections).toContain('Unknown retain argument: scope')
+    expect(rejections).toContain('Unknown retain argument: spcaes')
     for (const entry of remote.retained) {
       expect(entry.metadata.grimoire_legend_writer).toBe('writer-x')
     }
@@ -356,6 +364,14 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       .map((request) => JSON.stringify(request.body))
     expect(writeBodies).toHaveLength(2)
     for (const body of writeBodies) {
+      expect(JSON.parse(body)).toMatchObject({
+        items: [
+          {
+            tags: [SYNTHETIC_PROJECT, 'harness:omp', protocolTag],
+            observation_scopes: [[SYNTHETIC_PROJECT]],
+          },
+        ],
+      })
       expect(body).not.toContain(home.workspace)
       expect(body).not.toContain('node-x')
       expect(body).not.toContain(SYNTHETIC_SOURCE_KEY)
@@ -369,11 +385,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-b'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: join(root, 'ws-b'),
-      project: 'atlas',
     })
     const cConfig = writeConfig(root, 'grimoire-c', {
       clientId: 'grimoire-c',
@@ -382,11 +395,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-c'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: join(root, 'ws-c'),
-      project: 'atlas',
     })
     const aConfig = writeConfig(root, 'grimoire-a', {
       clientId: 'grimoire-a',
@@ -395,16 +405,13 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-a'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: join(root, 'ws-a'),
-      project: 'atlas',
     })
     const b = grimoire(root, remote, 'b', bConfig.config)
     const c = grimoire(root, remote, 'c', cConfig.config)
     const a = grimoire(root, remote, 'a', aConfig.config)
-    const byB = await b.execute(legendContext(bConfig.config, 'project:atlas'), {
+    const byB = await b.execute(legendContext(bConfig.config, SYNTHETIC_PROJECT), {
       action: 'recall',
     })
     expect(byB.items?.map((item) => item.text)).toEqual(
@@ -416,7 +423,7 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
     expect(byB.items?.some((item) => item.text.includes('Must not persist'))).toBe(false)
     const writtenByOmp = byB.items?.find((item) => item.text === 'OMP synthetic fact')
     expect(writtenByOmp?.differentEnvironment).toBe(true)
-    const byC = await c.execute(legendContext(cConfig.config, 'project:atlas'), {
+    const byC = await c.execute(legendContext(cConfig.config, SYNTHETIC_PROJECT), {
       action: 'recall',
     })
     expect(byC.items?.map((item) => item.text)).toEqual(
@@ -426,17 +433,17 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       ]),
     )
 
-    const seededA = await a.execute(legendContext(aConfig.config, 'project:atlas'), {
+    const seededA = await a.execute(legendContext(aConfig.config, SYNTHETIC_PROJECT), {
       action: 'retain',
       text: 'Grimoire A fact',
     })
     expect(seededA.status).toBe('accepted')
-    const seededB = await b.execute(legendContext(bConfig.config, 'project:atlas'), {
+    const seededB = await b.execute(legendContext(bConfig.config, SYNTHETIC_PROJECT), {
       action: 'retain',
       text: 'Grimoire B fact',
     })
     expect(seededB.status).toBe('accepted')
-    const seededC = await c.execute(legendContext(cConfig.config, 'project:atlas'), {
+    const seededC = await c.execute(legendContext(cConfig.config, SYNTHETIC_PROJECT), {
       action: 'retain',
       text: 'Grimoire C fact',
     })
@@ -447,31 +454,20 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       readBackRequests.push(request)
       if (request.index === 0) {
         return {
-          toolCalls: [
-            { name: 'recall', arguments: { query: 'Grimoire', limit: 101, scope: 'project' } },
-          ],
+          toolCalls: [{ name: 'recall', arguments: { limit: 101, spaces: ['project'] } }],
         }
       }
       return { text: 'Read back complete.' }
     })
     cleanups.push(() => model2.close())
-    const readHome = prepareOmpHome(join(root, 'omp-read'), model2.url)
-    const readConfig = writeConfig(root, 'omp-read', {
-      clientId: 'omp-read',
-      nodeId: 'node-x',
-      writer: 'writer-x',
-      stateDirectory: join(root, 'state-omp-read'),
-      hindsightUrl: remote.url,
-      bank: 'test-bank',
-      bankMode: 'shared',
-      namespace: SYNTHETIC_NAMESPACE,
-      sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: readHome.workspace,
-      project: 'atlas',
-    })
+    const readHome = prepareOmpHome(
+      join(root, 'omp-read'),
+      model2.url,
+      'https://github.example/fictional-team/atlas',
+    )
     const readResult = await runOmp({
       ompHome: readHome,
-      configPath: readConfig.path,
+      configPath: ompConfig.path,
       prompt: 'Read synthetic memories.',
     })
     expect(readResult.status, `${readResult.stderr}\n${readResult.stdout}`).toBe(0)
@@ -485,21 +481,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
 
   it('propagates correction and forgetting from OMP to Grimoire and rejects another writer', async () => {
     const root = tempDir()
-    const { remote, modelUrl } = await fixtureAndModel(() => ({ text: 'Synthetic initial.' }))
-    const home = ompHome(root, modelUrl)
-    writeConfig(root, 'omp-x', {
-      clientId: 'omp-x',
-      nodeId: 'node-x',
-      writer: 'writer-x',
-      stateDirectory: join(root, 'state-omp-x'),
-      hindsightUrl: remote.url,
-      bank: 'test-bank',
-      bankMode: 'shared',
-      namespace: SYNTHETIC_NAMESPACE,
-      sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: home.workspace,
-      project: 'atlas',
-    })
+    const remote = await hindsightFixture()
+    cleanups.push(() => remote.close())
     const bConfig = writeConfig(root, 'grimoire-b', {
       clientId: 'grimoire-b',
       nodeId: 'node-b',
@@ -507,14 +490,11 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-b'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: join(root, 'ws-b'),
-      project: 'atlas',
     })
     const b = grimoire(root, remote, 'b', bConfig.config)
-    const ctxB = legendContext(bConfig.config, 'project:atlas')
+    const ctxB = legendContext(bConfig.config, SYNTHETIC_PROJECT)
 
     const firstModel = await modelFixture((request) => {
       if (request.index === 0) {
@@ -533,11 +513,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-first'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: firstHome.workspace,
-      project: 'atlas',
     })
     const first = await runOmp({
       ompHome: firstHome,
@@ -573,14 +550,11 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-first'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: editHome.workspace,
-      project: 'atlas',
     })
     const edit = await runOmp({
-      ompHome: editHome,
+      ompHome: { ...editHome, workspace: firstHome.workspace },
       configPath: editOmp.path,
       prompt: 'Correct the fact.',
     })
@@ -609,14 +583,11 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-first'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: forgetHome.workspace,
-      project: 'atlas',
     })
     const forget = await runOmp({
-      ompHome: forgetHome,
+      ompHome: { ...forgetHome, workspace: firstHome.workspace },
       configPath: forgetOmp.path,
       prompt: 'Forget the fact.',
     })
@@ -631,14 +602,11 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-a'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: join(root, 'ws-a'),
-      project: 'atlas',
     })
     const a = grimoire(root, remote, 'a', aConfig.config)
-    await a.execute(legendContext(aConfig.config, 'project:atlas'), {
+    await a.execute(legendContext(aConfig.config, SYNTHETIC_PROJECT), {
       action: 'retain',
       text: 'Grimoire A guarded fact',
     })
@@ -671,11 +639,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-tamper'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: tamperHome.workspace,
-      project: 'atlas',
     })
     const tamper = await runOmp({
       ompHome: tamperHome,
@@ -691,9 +656,11 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
     expect(guarded.items?.some((item) => item.text === 'Tampered synthetic fact')).toBe(false)
   })
 
-  it('denies unconfirmed spaces, same-name projects and another tenant at runtime', async () => {
+  it('denies a same-name fork and another source domain, without partially admitting a selection', async () => {
     const root = tempDir()
-    const { remote } = await fixtureAndModel(() => ({ text: 'Synthetic isolation.' }))
+    const remote = await hindsightFixture()
+    cleanups.push(() => remote.close())
+    const fork = 'project:/github.example/another-team/atlas'
     const atlasConfig = writeConfig(root, 'atlas', {
       clientId: 'atlas',
       nodeId: 'node-atlas',
@@ -701,11 +668,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-atlas'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: join(root, 'one', 'repo'),
-      project: 'atlas',
     })
     const otherConfig = writeConfig(root, 'other', {
       clientId: 'other',
@@ -714,19 +678,16 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-other'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: join(root, 'two', 'repo'),
-      project: 'other',
     })
     const atlasService = grimoire(root, remote, 'atlas', atlasConfig.config)
     const otherService = grimoire(root, remote, 'other', otherConfig.config)
-    await atlasService.execute(legendContext(atlasConfig.config, 'project:atlas'), {
+    await atlasService.execute(legendContext(atlasConfig.config, SYNTHETIC_PROJECT), {
       action: 'retain',
       text: 'Atlas project fact',
     })
-    await otherService.execute(legendContext(otherConfig.config, 'project:other'), {
+    await otherService.execute(legendContext(otherConfig.config, fork), {
       action: 'retain',
       text: 'Other project secret',
     })
@@ -737,8 +698,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       if (request.index === 0) {
         return {
           toolCalls: [
-            { name: 'recall', arguments: { query: 'secret', space: 'project:other' } },
-            { name: 'retain', arguments: { text: 'Denied write', space: 'project:other' } },
+            { name: 'recall', arguments: { query: 'secret', spaces: ['project', fork] } },
+            { name: 'retain', arguments: { text: 'Denied write', spaces: ['project', fork] } },
           ],
         }
       }
@@ -753,11 +714,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-omp-denial'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: denialHome.workspace,
-      project: 'atlas',
     })
     const denied = await runOmp({
       ompHome: denialHome,
@@ -793,11 +751,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-tenant-run'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: 'another-synthetic-tenant',
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: tenantHome.workspace,
-      project: 'atlas',
     })
     const tenantRun = await runOmp({
       ompHome: tenantHome,
@@ -847,11 +802,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-durable'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: home.workspace,
-      project: 'atlas',
       delivery: 'durable',
       timeoutMs: 1200,
     })
@@ -887,69 +839,48 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
     expect(posts).toHaveLength(1)
   })
 
-  it('provisions one per-space Bank from the configured OMP owner and reuses it from readers', async () => {
+  it('creates the configured Bank on first recall, then shares it without reconfiguring it', async () => {
     const root = tempDir()
-    const { remote, modelUrl } = await fixtureAndModel((request) => {
-      if (request.index === 0) {
-        return {
-          toolCalls: [
-            { name: 'retain', arguments: { text: 'Per-space synthetic fact', scope: 'project' } },
-          ],
-        }
-      }
+    const bank = 'first-use-synthetic-bank'
+    const { remote, modelUrl, requests } = await fixtureAndModel((request) => {
+      if (request.index === 0) return { toolCalls: [{ name: 'recall', arguments: {} }] }
       if (request.index === 1) {
-        return { toolCalls: [{ name: 'recall', arguments: { query: 'Per-space' } }] }
+        return { toolCalls: [{ name: 'retain', arguments: { text: 'First use synthetic fact' } }] }
       }
-      return { text: 'Per-space complete.' }
+      return { text: 'First use complete.' }
     })
-    const home = ompHome(root, modelUrl)
-    const ownerConfig = writeConfig(root, 'omp-owner', {
-      clientId: 'omp-owner',
-      nodeId: 'node-owner',
-      writer: 'writer-owner',
-      stateDirectory: join(root, 'state-owner'),
+    const config = writeConfig(root, 'omp-new-bank', {
+      clientId: 'omp-first-use',
+      nodeId: 'node-omp',
+      writer: 'writer-omp',
+      stateDirectory: join(root, 'state-omp'),
       hindsightUrl: remote.url,
-      bank: 'test-bank',
-      bankMode: 'per-space',
-      provisionBanks: true,
+      bank,
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: home.workspace,
-      project: 'atlas',
+      recall: { auto: false },
     })
-    const owner = await runOmp({
-      ompHome: home,
-      configPath: ownerConfig.path,
-      prompt: 'Write per-space memory.',
+    const result = await runOmp({
+      ompHome: ompHome(root, modelUrl),
+      configPath: config.path,
+      prompt: 'Recall before retaining.',
     })
-    expect(owner.status, `${owner.stderr}\n${owner.stdout}`).toBe(0)
-    expect(remote.retained).toHaveLength(1)
-    const bankId = remote.retained[0]?.bankId
-    expect(bankId).toMatch(/^grimoire-[0-9a-f]{32}$/u)
-    const putsAfterOwner = remote.requests.filter((request) => request.method === 'PUT').length
-    expect(putsAfterOwner).toBe(1)
-
-    const readerConfig = writeConfig(root, 'grimoire-reader', {
-      clientId: 'grimoire-reader',
-      nodeId: 'node-reader',
-      writer: 'writer-reader',
-      stateDirectory: join(root, 'state-reader'),
-      hindsightUrl: remote.url,
-      bank: 'test-bank',
-      bankMode: 'per-space',
-      provisionBanks: false,
-      namespace: SYNTHETIC_NAMESPACE,
-      sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: join(root, 'ws-reader'),
-      project: 'atlas',
+    expect(result.status, `${result.stderr}\n${result.stdout}`).toBe(0)
+    expect(lastToolResultText(requests[1])).toContain('No relevant memories')
+    expect(remote.retained).toMatchObject([{ bankId: bank }])
+    const readerConfig = {
+      ...config.config,
+      clientId: 'independent-reader',
+      writer: 'other-writer',
+    }
+    const reader = grimoire(root, remote, 'reader', readerConfig)
+    const items = await reader.execute(legendContext(readerConfig, SYNTHETIC_PROJECT), {
+      action: 'recall',
     })
-    const reader = grimoire(root, remote, 'reader', readerConfig.config)
-    const items = await reader.execute(
-      legendContext(readerConfig.config, 'project:atlas', { canWrite: false }),
-      { action: 'recall' },
-    )
-    expect(items.items?.map((item) => item.text)).toEqual(['Per-space synthetic fact'])
-    expect(remote.requests.filter((request) => request.method === 'PUT')).toHaveLength(1)
+    expect(items.items?.map((item) => item.text)).toEqual(['First use synthetic fact'])
+    expect(remote.requests.filter((request) => request.method === 'PUT')).toMatchObject([
+      { pathname: `/v1/default/banks/${bank}`, body: {} },
+    ])
   })
 
   it('fails closed without trusted configuration instead of falling back to native memory', async () => {
@@ -973,26 +904,60 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
     expect(existsSync(join(home.agentDir, 'hindsight-outbox'))).toBe(false)
   })
 
-  it('keeps global, node:<machine>, and project:<project> spaces separate', async () => {
+  it('matches a union or intersection of selected spaces without duplicating a three-tag source', async () => {
     const root = tempDir()
-    const { remote, modelUrl } = await fixtureAndModel((request) => {
-      if (request.index === 0) {
-        return {
-          toolCalls: [
-            { name: 'retain', arguments: { text: 'Node-level synthetic fact', space: 'node' } },
-          ],
-        }
+    const { remote, modelUrl, requests } = await fixtureAndModel((request) => {
+      switch (request.index) {
+        case 0:
+          return {
+            toolCalls: [
+              { name: 'retain', arguments: { text: 'Node-only synthetic fact', spaces: ['node'] } },
+            ],
+          }
+        case 1:
+          return {
+            toolCalls: [
+              {
+                name: 'retain',
+                arguments: { text: 'Global-only synthetic fact', spaces: ['global'] },
+              },
+            ],
+          }
+        case 2:
+          return {
+            toolCalls: [
+              {
+                name: 'retain',
+                arguments: {
+                  text: 'Three-space synthetic fact',
+                  spaces: ['project', 'node', 'global'],
+                },
+              },
+            ],
+          }
+        case 3:
+          return {
+            toolCalls: [
+              { name: 'recall', arguments: { spaces: ['project', 'node'], match: 'any' } },
+            ],
+          }
+        case 4:
+          return {
+            toolCalls: [
+              {
+                name: 'recall',
+                arguments: {
+                  query: 'synthetic',
+                  spaces: ['project', 'node', 'global'],
+                  match: 'all',
+                },
+              },
+            ],
+          }
+        default:
+          return { text: 'Spaces verified.' }
       }
-      if (request.index === 1) {
-        return {
-          toolCalls: [
-            { name: 'retain', arguments: { text: 'Global-level synthetic fact', scope: 'global' } },
-          ],
-        }
-      }
-      return { text: 'Spaces written.' }
     })
-    const home = ompHome(root, modelUrl)
     const config = writeConfig(root, 'omp-spaces', {
       clientId: 'omp-spaces',
       nodeId: 'node-x',
@@ -1000,47 +965,37 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-spaces'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: home.workspace,
-      project: 'atlas',
       node: true,
-      global: true,
+      recall: { auto: false },
     })
     const result = await runOmp({
-      ompHome: home,
+      ompHome: ompHome(root, modelUrl),
       configPath: config.path,
-      prompt: 'Write node and global spaces.',
+      prompt: 'Check scoped memories.',
     })
     expect(result.status, `${result.stderr}\n${result.stdout}`).toBe(0)
-    expect(remote.retained).toHaveLength(2)
-    const readerConfig = writeConfig(root, 'reader-spaces', {
-      clientId: 'reader-spaces',
-      nodeId: 'node-b',
-      writer: 'writer-b',
-      stateDirectory: join(root, 'state-reader-spaces'),
-      hindsightUrl: remote.url,
-      bank: 'test-bank',
-      bankMode: 'shared',
-      namespace: SYNTHETIC_NAMESPACE,
-      sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: join(root, 'ws-reader-spaces'),
-      project: 'atlas',
+    expect(remote.retained).toHaveLength(3)
+    const retain = remote.requests.filter(
+      ({ method, pathname }) => method === 'POST' && pathname.endsWith('/memories'),
+    )
+    expect(retain[2]?.body).toMatchObject({
+      items: [
+        {
+          tags: ['global', 'node:node-x', SYNTHETIC_PROJECT, 'harness:omp', protocolTag],
+          observation_scopes: [['global'], ['node:node-x'], [SYNTHETIC_PROJECT]],
+        },
+      ],
     })
-    const reader = grimoire(root, remote, 'reader-spaces', readerConfig.config)
-    const project = await reader.execute(legendContext(readerConfig.config, 'project:atlas'), {
-      action: 'recall',
-    })
-    expect(project.items).toEqual([])
-    const node = await reader.execute(legendContext(readerConfig.config, 'node:node-x'), {
-      action: 'recall',
-    })
-    expect(node.items?.map((item) => item.text)).toEqual(['Node-level synthetic fact'])
-    const global = await reader.execute(legendContext(readerConfig.config, 'global'), {
-      action: 'recall',
-    })
-    expect(global.items?.map((item) => item.text)).toEqual(['Global-level synthetic fact'])
+    const union = lastToolResultText(requests[4])
+    expect(union).toContain('Node-only synthetic fact')
+    expect(union).toContain('Three-space synthetic fact')
+    expect(union).not.toContain('Global-only synthetic fact')
+    const intersection = lastToolResultText(requests[5])
+    expect(intersection.match(/Three-space synthetic fact/gu)).toHaveLength(1)
+    expect(intersection).not.toContain('Node-only synthetic fact')
+    expect(intersection).not.toContain('Global-only synthetic fact')
   })
 
   it('runs two OMP instances concurrently with separate private state directories', async () => {
@@ -1072,11 +1027,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-x'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: homeX.workspace,
-      project: 'atlas',
       recall: { auto: false },
     })
     const configY = writeConfig(root, 'omp-y', {
@@ -1086,11 +1038,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-y'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: homeY.workspace,
-      project: 'atlas',
       recall: { auto: false },
     })
     const [resultX, resultY] = await Promise.all([
@@ -1123,14 +1072,11 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
         stateDirectory: join(root, 'state-seed'),
         hindsightUrl: remote.url,
         bank: 'test-bank',
-        bankMode: 'shared',
         namespace: SYNTHETIC_NAMESPACE,
         sourceKey: SYNTHETIC_SOURCE_KEY,
-        workspace: join(root, 'seed-ws'),
-        project: 'atlas',
       })
       const seed = grimoire(root, remote, 'retry-seed', seedConfig.config)
-      const seedCtx = legendContext(seedConfig.config, 'project:atlas')
+      const seedCtx = legendContext(seedConfig.config, SYNTHETIC_PROJECT)
       // oxlint-disable-next-line no-await-in-loop -- Seed the current scenario before its first recall.
       const retained = await seed.execute(seedCtx, {
         action: 'retain',
@@ -1150,11 +1096,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
         stateDirectory: join(root, 'state-omp-retry'),
         hindsightUrl: remote.url,
         bank: 'test-bank',
-        bankMode: 'shared' as const,
         namespace: SYNTHETIC_NAMESPACE,
         sourceKey: SYNTHETIC_SOURCE_KEY,
-        workspace: home.workspace,
-        project: 'atlas',
       }
       const configPath = join(root, 'omp-retry.json')
       writeClientConfig(configPath, base)
@@ -1184,7 +1127,7 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
           })
           expect(forgotten.status).toBe('forgotten')
         } else {
-          writeClientConfig(configPath, { ...base, workspace: undefined, project: undefined })
+          writeClientConfig(configPath, { ...base, project: false })
         }
         mutated = true
       })
@@ -1255,11 +1198,8 @@ describe.skipIf(!ompAvailable)('real OMP 19.9.1 extension runtime', () => {
       stateDirectory: join(root, 'state-omp-x'),
       hindsightUrl: remote.url,
       bank: 'test-bank',
-      bankMode: 'shared',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
-      workspace: home.workspace,
-      project: 'atlas',
     })
     const result = await runOmp({
       ompHome: home,
