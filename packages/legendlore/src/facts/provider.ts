@@ -1,29 +1,39 @@
 import { removeMemory } from '#legendlore/facts/delete'
 import { edit } from '#legendlore/facts/edit'
 import { forget } from '#legendlore/facts/forget'
-import { recall } from '#legendlore/facts/recall'
+import { FactReads } from '#legendlore/facts/reads'
 import { retain } from '#legendlore/facts/retain'
 
 import type { MemoryDelivery } from '#legendlore/common/delivery'
-import type { MemoryEnhancement, MemoryResult } from '#legendlore/common/memory'
+import type { MemoryResult } from '#legendlore/common/memory'
 import type { Action, MemoryProvider, ProviderRecall } from '#legendlore/common/provider'
 import type { LegendContext } from '#legendlore/common/types'
 import type { Ledger } from '#legendlore/ledger/ledger'
 
 export class FactProvider implements MemoryProvider {
   readonly ledger: Ledger
+  readonly #reads: FactReads
 
-  constructor(ledger: Ledger) {
+  constructor(ledger: Ledger, options?: { recallCacheMs?: number; mentalModelsCacheMs?: number }) {
     this.ledger = ledger
+    this.#reads = new FactReads(
+      ledger,
+      options?.recallCacheMs ?? 30_000,
+      options?.mentalModelsCacheMs ?? 600_000,
+    )
+  }
+
+  close(): void {
+    this.#reads.close()
   }
 
   recall(
     ctx: LegendContext,
     query: string | undefined,
     limit: number,
-    enhance?: MemoryEnhancement,
+    options: Action<'recall'>,
   ): Promise<ProviderRecall> {
-    return recall(this.ledger, ctx, query, limit, enhance)
+    return this.#reads.recall(ctx, query, limit, options)
   }
 
   retain(ctx: LegendContext, request: Action<'retain'>): Promise<MemoryResult> {

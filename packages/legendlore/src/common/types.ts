@@ -72,10 +72,7 @@ export interface RemoteMemory {
     limit: number,
     accept?: (record: RemoteRecord) => boolean,
   ): Promise<RemoteRecord[]>
-  recallWithContext?(
-    scope: RemoteScope,
-    request: RecallWithContext,
-  ): Promise<{ records: RemoteRecord[]; context?: RemoteContext[] }>
+  enhance?(scope: RemoteScope, request: RecallWithContext): Promise<RemoteContext[]>
   retain(
     scope: RemoteScope,
     source: SourceVersion,

@@ -11,7 +11,7 @@ import {
 import { memorySpace, memoryTags, protocolTag } from '#legendlore/common/spaces'
 import { HindsightClient } from '#legendlore/providers/hindsight/client'
 
-import { BANKS, LEGACY_BANK, REFRESHED, context, directory, fixture } from './bank-fixture.js'
+import { LEGACY_BANK, REFRESHED, context, directory, fixture } from './bank-fixture.js'
 import { reply } from './http-fixture.js'
 
 import type { MemoryService } from '#legendlore/index'
@@ -22,6 +22,15 @@ const NAMESPACE = 'atlas-team'
 const SOURCE_KEY = 'isolated-source-domain-key'
 const SPACE = 'project:/github.com/synthetic/atlas'
 const recall = { action: 'recall' } as const
+
+async function rejectsUnmanagedWrite(promise: Promise<unknown>): Promise<void> {
+  const failure: unknown = await promise.then(
+    () => undefined,
+    (error: unknown) => error,
+  )
+  assert(failure && typeof failure === 'object' && 'code' in failure)
+  expect(failure.code).toMatch(/^(gone|precondition_failed)$/u)
+}
 
 function domainFor(writer = 'writer-a', sourceKey = SOURCE_KEY) {
   const domain = parseSourceDomain({ namespace: NAMESPACE, writer, sourceKey })
@@ -36,6 +45,7 @@ function shared(
     apiKey?: string
     namespace?: string
     sourceKey?: string
+    recallCacheMs?: number
   } = {},
 ): MemoryService {
   return remote.open(directory(), {
@@ -43,6 +53,7 @@ function shared(
     writer,
     sourceKey: options.sourceKey ?? SOURCE_KEY,
     apiKey: options.apiKey,
+    ...(options.recallCacheMs === undefined ? {} : { recallCacheMs: options.recallCacheMs }),
   })
 }
 
@@ -50,7 +61,7 @@ it('shares a full semantic space across independent Grimoire and OMP writers', a
   const remote = await fixture()
   const a = shared(remote, 'writer-a')
   const b = shared(remote, 'writer-b')
-  const c = shared(remote, 'writer-c')
+  const c = shared(remote, 'writer-c', { recallCacheMs: 0 })
   const space = memorySpace(['node:app-host', SPACE, 'global'])
   const tags = memoryTags(space)
   const ctxA = context({ space, binding: 'a-binding', nodeId: 'node-a', harness: 'grimoire' })
@@ -139,7 +150,7 @@ it('separates namespaces, credential rotation and unverified source keys', async
 
 it('recalls native facts by their current tag across pages without assigning a writer', async () => {
   const remote = await fixture()
-  const store = shared(remote, 'reader')
+  const store = shared(remote, 'reader', { recallCacheMs: 0 })
   const ctx = context({ space: SPACE, nodeId: 'laptop' })
   const bank = remote.banks.get(LEGACY_BANK)
   assert(bank)
@@ -167,13 +178,15 @@ it('recalls native facts by their current tag across pages without assigning a w
   expect(item.text).toBe(native.text)
   expect(item.actions).toEqual([])
   expect(item.sourceId).toBeUndefined()
+  expect(item.sourceRevision).toBeUndefined()
   expect(item.differentEnvironment).toBeUndefined()
   expect(store.current(SPACE, item)).toBe(true)
+  const recentRevision = item.revision ?? REFRESHED
   await expect(
-    store.execute(ctx, { action: 'forget', id: item.id, revision: item.revision }),
-  ).rejects.toMatchObject({ code: 'precondition_failed', data: { reason: 'not_owner' } })
+    store.execute(ctx, { action: 'forget', id: item.id, revision: recentRevision }),
+  ).rejects.toMatchObject({ code: 'gone', data: { reason: 'not_found' } })
 
-  // Ranked hits have no current revision. The scoped listing supplies it, not the ranking.
+  // Ranked native hits carry no fake revision or time and need no listing or document proof.
   remote.controls.before = (req, res) => {
     if (!req.url.pathname.endsWith('/memories/recall')) return false
     reply(res, {
@@ -183,14 +196,31 @@ it('recalls native facts by their current tag across pages without assigning a w
           text: native.text,
           type: 'world',
           document_id: native.document_id,
-          tags: [tag],
+          tags: [...native.tags],
         },
       ],
     })
     return true
   }
   const query = { ...recall, query: 'release branch' }
-  expect((await store.execute(ctx, query)).items).toEqual([item])
+  const queryStart = remote.requests.length
+  const ranked = await store.execute(ctx, query)
+  expect(ranked.items).toHaveLength(1)
+  const rankedItem = ranked.items?.[0]
+  assert(rankedItem)
+  expect(rankedItem).toMatchObject({ id: native.id, text: native.text, kind: 'fact', actions: [] })
+  expect('revision' in rankedItem).toBe(false)
+  expect('time' in rankedItem).toBe(false)
+  expect(rankedItem.sourceId).toBeUndefined()
+  expect(rankedItem.sourceRevision).toBeUndefined()
+  expect(store.current(SPACE, rankedItem)).toBe(true)
+  const queryRequests = remote.requests.slice(queryStart)
+  expect(queryRequests.some(({ url }) => url.pathname.endsWith('/memories/recall'))).toBe(true)
+  expect(
+    queryRequests.some(
+      ({ url }) => url.pathname.includes('/memories/list') || url.pathname.includes('/documents'),
+    ),
+  ).toBe(false)
   native.tags = [other]
   expect((await store.execute(ctx, query)).items).toEqual([])
   const node = context({ space: 'node:laptop' })
@@ -198,7 +228,7 @@ it('recalls native facts by their current tag across pages without assigning a w
   expect(retagged?.map(({ id }) => id)).toEqual([native.id])
   assert(retagged?.[0])
   expect(store.current(node.space, retagged[0])).toBe(true)
-  expect(store.current(SPACE, item)).toBe(false)
+  expect(store.current(SPACE, retagged[0])).toBe(false)
   native.tags = [tag, other, 'history:imported']
   expect((await store.execute(node, recall)).items?.map(({ id }) => id)).toEqual([native.id])
   native.tags = [other]
@@ -207,11 +237,12 @@ it('recalls native facts by their current tag across pages without assigning a w
   expect(remote.requests.some(({ method }) => method === 'PATCH' || method === 'DELETE')).toBe(
     false,
   )
+  expect(remote.requests.some(({ url }) => url.pathname.includes('/documents'))).toBe(false)
 })
 
-it('never admits retagged managed facts, mismatched documents, or damaged provenance', async () => {
+it('never admits retagged managed facts or damaged provenance as native facts', async () => {
   const remote = await fixture()
-  const writer = shared(remote, 'writer-a')
+  const writer = shared(remote, 'writer-a', { recallCacheMs: 0 })
   const space = memorySpace(['global', SPACE])
   const ctx = context({ space, binding: 'a-binding', nodeId: 'node-a' })
   const reader = {
@@ -219,16 +250,11 @@ it('never admits retagged managed facts, mismatched documents, or damaged proven
     canWrite: false,
   }
   await writer.execute(ctx, { action: 'retain', text: 'genuine fact' })
-  const source = remote.retained[0]
-  assert(source)
   const bank = remote.banks.get(LEGACY_BANK)
   assert(bank)
   const genuine = [...bank.facts.values()][0]
   assert(genuine)
-  const domain = domainFor('writer-a')
   expect(genuine.tags).toContain(SPACE)
-  const documentId = genuine.document_id
-  assert(documentId)
   const genuineRevision = genuine.metadata?.grimoire_legend_revision
   assert(genuineRevision)
 
@@ -270,102 +296,18 @@ it('never admits retagged managed facts, mismatched documents, or damaged proven
   genuine.tags = subsetTags
   expect((await writer.execute(reader, recall)).items).toEqual([])
   genuine.tags = originallyTagged
-
-  // The original metadata cannot prove a document retagged to a subset.
-  let estimated = false
-  remote.controls.before = (req, res) => {
-    if (req.url.pathname !== `${BANKS}/${LEGACY_BANK}/documents`) return false
-    if (estimated && !req.url.searchParams.has('q')) return false
-    reply(res, {
-      items: [
-        {
-          id: documentId,
-          bank_id: LEGACY_BANK,
-          tags: subsetTags,
-          document_metadata: genuine.metadata,
-          memory_unit_count: 1,
-        },
-      ],
-      total: 1,
-      offset: 0,
-      limit: Number(req.url.searchParams.get('limit')),
-      total_is_estimate: estimated,
-    })
-    return true
-  }
-  expect((await writer.execute(reader, recall)).items).toEqual([])
-  estimated = true
   expect((await writer.execute(reader, recall)).items?.map(({ text }) => text)).toEqual([
     'genuine fact',
   ])
-
-  // A valid proof whose document is absent is not admitted.
-  remote.controls.before = (req, res) => {
-    if (req.url.pathname !== `${BANKS}/${LEGACY_BANK}/documents`) return false
-    reply(res, { items: [], total: 0, offset: 0, limit: Number(req.url.searchParams.get('limit')) })
-    return true
-  }
-  expect((await writer.execute(reader, recall)).items).toEqual([])
-
-  // The document count and its valid fact listing must agree.
-  remote.controls.before = (req, res) => {
-    if (req.url.pathname !== `${BANKS}/${LEGACY_BANK}/documents`) return false
-    reply(res, {
-      items: [
-        {
-          id: documentId,
-          bank_id: LEGACY_BANK,
-          tags: genuine.tags,
-          document_metadata: genuine.metadata,
-          memory_unit_count: 2,
-        },
-      ],
-      total: 1,
-      offset: 0,
-      limit: Number(req.url.searchParams.get('limit')),
-      total_is_estimate: false,
-    })
-    return true
-  }
-  expect((await writer.execute(reader, recall)).items).toEqual([])
-
-  // A different authenticated document revision is not the listed fact's source version.
-  const alternateMetadata = sourceMetadata(domain, {
-    space,
-    id: documentId,
-    origin: originMarker(domain, 'node-a'),
-    writer: 'writer-a',
-    revision: randomUUID(),
-  })
-  remote.controls.before = (req, res) => {
-    if (req.url.pathname !== `${BANKS}/${LEGACY_BANK}/documents`) return false
-    reply(res, {
-      items: [
-        {
-          id: documentId,
-          bank_id: LEGACY_BANK,
-          tags: genuine.tags,
-          document_metadata: alternateMetadata,
-          memory_unit_count: 1,
-        },
-      ],
-      total: 1,
-      offset: 0,
-      limit: Number(req.url.searchParams.get('limit')),
-      total_is_estimate: false,
-    })
-    return true
-  }
-  expect((await writer.execute(reader, recall)).items).toEqual([])
-  delete remote.controls.before
-  expect((await writer.execute(reader, recall)).items?.map(({ text }) => text)).toEqual([
-    'genuine fact',
-  ])
+  expect(remote.requests.some(({ url }) => url.pathname.includes('/documents'))).toBe(false)
+  expect(remote.requests.some(({ method }) => method === 'PATCH' || method === 'DELETE')).toBe(
+    false,
+  )
 })
 
-it('checks all in-scope observation support for current fact and document evidence', async () => {
+it('displays observations directly without reading support evidence or documents', async () => {
   const remote = await fixture()
-  const writer = shared(remote, 'writer-a')
+  const writer = shared(remote, 'writer-a', { recallCacheMs: 0 })
   const ctx = context({ space: SPACE, binding: 'a-binding', nodeId: 'node-a' })
   const reader = {
     ...context({ space: SPACE, binding: 'c-binding', nodeId: 'node-c' }),
@@ -421,11 +363,32 @@ it('checks all in-scope observation support for current fact and document eviden
     ['fact', 'second supporting fact'],
     ['observation', 'derived observation'],
   ])
-
-  bank.facts.set(observationId, observation({ source_memory_ids: [firstRow.id, foreignRow.id] }))
+  const queryStart = remote.requests.length
+  const ranked = await writer.execute(reader, { ...recall, query: 'derived observation' })
+  const rankedObservation = ranked.items?.find(({ id }) => id === observationId)
+  assert(rankedObservation)
+  expect(rankedObservation).toMatchObject({
+    kind: 'observation',
+    text: 'derived observation',
+    actions: [],
+  })
+  const rankedRequests = remote.requests.slice(queryStart)
+  expect(rankedRequests.some(({ url }) => url.pathname.endsWith('/memories/recall'))).toBe(true)
   expect(
-    (await writer.execute(reader, recall)).items?.some(({ kind }) => kind === 'observation'),
+    rankedRequests.some(
+      ({ url }) => url.pathname.includes('/memories/list') || url.pathname.includes('/documents'),
+    ),
   ).toBe(false)
+
+  // Opaque support IDs never leak foreign text or authority into a readable observation.
+  bank.facts.set(observationId, observation({ source_memory_ids: [firstRow.id, foreignRow.id] }))
+  const opaque = (await writer.execute(reader, recall)).items?.find(
+    ({ id }) => id === observationId,
+  )
+  assert(opaque)
+  expect(opaque.kind).toBe('observation')
+  expect(JSON.stringify(opaque)).not.toContain(foreignRow.id)
+  expect(JSON.stringify(opaque)).not.toContain(foreignRow.text)
   bank.facts.set(observationId, observation({ tags: [SPACE, 'project:other'] }))
   expect(
     (await writer.execute(reader, recall)).items?.some(({ kind }) => kind === 'observation'),
@@ -437,33 +400,22 @@ it('checks all in-scope observation support for current fact and document eviden
   bank.facts.set(observationId, observation({ source_memory_ids: [firstRow.id, randomUUID()] }))
   expect(
     (await writer.execute(reader, recall)).items?.some(({ kind }) => kind === 'observation'),
-  ).toBe(false)
+  ).toBe(true)
 
-  // Losing a previously verified scoped fact does not turn it into an opaque foreign reference.
+  // Losing a remotely listed support fact locally does not require a document proof.
   bank.facts.set(observationId, observation({ tags: [SPACE, 'project:other'] }))
   bank.facts.delete(secondId)
   expect(
     (await writer.execute(reader, recall)).items?.some(({ kind }) => kind === 'observation'),
-  ).toBe(false)
+  ).toBe(true)
   bank.facts.set(secondId, secondRow)
-
-  // Matching derived knowledge still fails when one in-scope document cannot verify.
-  remote.controls.before = (req, res) => {
-    if (req.url.pathname !== `${BANKS}/${LEGACY_BANK}/documents`) return false
-    const q = req.url.searchParams.get('q')
-    if (q !== null && q !== secondSourceId) return false
-    reply(res, { items: [], total: 0, offset: 0, limit: Number(req.url.searchParams.get('limit')) })
-    return true
-  }
-  const unbacked = await writer.execute(reader, recall)
-  expect(unbacked.items?.some(({ kind }) => kind === 'observation')).toBe(false)
-  delete remote.controls.before
+  expect(remote.requests.some(({ url }) => url.pathname.includes('/documents'))).toBe(false)
 })
 
 it('refuses cross-owner and cross-origin mutations while a fresh root owner can still correct', async () => {
   const remote = await fixture()
   const writerA = shared(remote, 'writer-a')
-  const writerB = shared(remote, 'writer-b')
+  const writerB = shared(remote, 'writer-b', { recallCacheMs: 0 })
   const freshRoot = directory()
   const reopen = () =>
     remote.open(freshRoot, {
@@ -472,12 +424,17 @@ it('refuses cross-owner and cross-origin mutations while a fresh root owner can 
       sourceKey: SOURCE_KEY,
     })
   const writerAFresh = reopen()
-  const writerAOtherOrigin = shared(remote, 'writer-a')
   const ctxA = context({ space: SPACE, binding: 'a-binding', nodeId: 'node-a' })
   const ctxB = context({ space: SPACE, binding: 'b-binding', nodeId: 'node-b' })
   await writerA.execute(ctxA, { action: 'retain', text: 'owned by writer A' })
   const source = remote.retained[0]
   assert(source)
+  const forA = await writerA.execute(ctxA, recall)
+  const ownedForA = forA.items?.[0]
+  assert(ownedForA?.id && ownedForA.revision)
+  expect(ownedForA.actions).toContain('memory_edit')
+  expect(ownedForA.sourceId).toBe(source.sourceId)
+  assert(ownedForA.sourceRevision)
 
   const forB = await writerB.execute(ctxB, recall)
   const ownedItem = forB.items?.[0]
@@ -485,43 +442,40 @@ it('refuses cross-owner and cross-origin mutations while a fresh root owner can 
   expect(ownedItem.sourceId).toBe(source.sourceId)
   const editRequest = {
     action: 'memory_edit',
-    id: ownedItem.id,
-    revision: ownedItem.revision,
+    id: ownedForA.id,
+    revision: ownedForA.revision,
     text: 'must be refused',
   } as const
-  await expect(writerB.execute(ctxB, editRequest)).rejects.toMatchObject({
-    code: 'precondition_failed',
-  })
-  await expect(
+  await rejectsUnmanagedWrite(writerB.execute(ctxB, editRequest))
+  await rejectsUnmanagedWrite(
     writerB.execute(ctxB, { action: 'forget', id: ownedItem.id, revision: ownedItem.revision }),
-  ).rejects.toMatchObject({ code: 'precondition_failed' })
-  await expect(
+  )
+  await rejectsUnmanagedWrite(
     writerB.execute(ctxB, {
       action: 'memory_delete',
       scope: 'record',
       id: ownedItem.id,
       revision: ownedItem.revision,
     }),
-  ).rejects.toMatchObject({ code: 'precondition_failed' })
-  assert(ownedItem.sourceId && ownedItem.sourceRevision)
-  await expect(
+  )
+  await rejectsUnmanagedWrite(
     writerB.execute(ctxB, {
       action: 'memory_delete',
       scope: 'source',
       id: source.sourceId,
-      revision: ownedItem.sourceRevision,
+      revision: ownedForA.sourceRevision,
     }),
-  ).rejects.toMatchObject({ code: 'precondition_failed', data: { reason: 'not_owner' } })
+  )
   expect(ownedItem.actions).toEqual([])
   expect(remote.requests.some(({ method }) => method === 'PATCH' || method === 'DELETE')).toBe(
     false,
   )
 
-  // Same writer but a different origin marker is also refused.
+  // Same writer but a different origin marker is refused without side effects.
   const otherOrigin = context({ space: SPACE, binding: 'a2-binding', nodeId: 'node-x' })
-  await writerAOtherOrigin.execute(otherOrigin, recall)
-  await expect(writerAOtherOrigin.execute(otherOrigin, editRequest)).rejects.toMatchObject({
+  await expect(writerA.execute(otherOrigin, editRequest)).rejects.toMatchObject({
     code: 'precondition_failed',
+    data: { reason: 'not_owner' },
   })
   expect(remote.requests.some(({ method }) => method === 'PATCH')).toBe(false)
 
@@ -530,6 +484,8 @@ it('refuses cross-owner and cross-origin mutations while a fresh root owner can 
   const freshRecall = await writerAFresh.execute(ctxAFresh, recall)
   const freshItem = freshRecall.items?.[0]
   assert(freshItem?.id && freshItem.revision)
+  assert(freshItem.sourceRevision)
+  expect(freshItem.actions).toContain('memory_edit')
   const corrected = await writerAFresh.execute(ctxAFresh, {
     action: 'memory_edit',
     id: freshItem.id,
@@ -542,12 +498,14 @@ it('refuses cross-owner and cross-origin mutations while a fresh root owner can 
   expect(afterEdit.items?.map(({ text, revision }) => [text, revision])).toEqual([
     ['corrected by writer A', REFRESHED],
   ])
+  expect(afterEdit.items?.[0]?.actions).toEqual([])
+  expect(remote.requests.filter(({ method }) => method === 'PATCH')).toHaveLength(1)
   expect((await writerAFresh.status(ctxAFresh, freshItem.id)).status).toBe('edited')
   const deletion = {
     action: 'memory_delete',
     scope: 'source',
     id: source.sourceId,
-    revision: ownedItem.sourceRevision,
+    revision: freshItem.sourceRevision,
   } as const
   remote.controls.failDelete = true
   expect((await writerAFresh.execute(ctxAFresh, deletion)).status).toBe('pending_verify')
@@ -632,11 +590,14 @@ it('fences side-effecting provider calls by trusted writer and scope', async () 
   expect(rows).toMatchObject([
     { text: 'owned through client', space: fullSpace, sources: [{ space: fullSpace }] },
   ])
+  const row = rows[0]
+  assert(row?.revision)
+  const reference = { ...row, revision: row.revision }
   await expect(
-    client.edit({ ...owner, key: SPACE, space: SPACE }, rows[0], 'subset mutation'),
+    client.edit({ ...owner, key: SPACE, space: SPACE }, reference, 'subset mutation'),
   ).rejects.toMatchObject({ kind: 'rejected' })
   expect(remote.requests.some(({ method }) => method === 'PATCH')).toBe(false)
-  await client.edit(owner, rows[0], 'authorized correction')
+  await client.edit(owner, reference, 'authorized correction')
   expect(await client.recall(reader, undefined, 5)).toMatchObject([
     { text: 'authorized correction', space: fullSpace },
   ])

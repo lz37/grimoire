@@ -17,7 +17,13 @@ import { openLegendDatabase, readGeneration, writeTransaction } from '#legendlor
 
 import type { DatabaseSync } from 'node:sqlite'
 
-import type { RemoteScope, SourceProvenance, SourceVersion } from '#legendlore/common/remote'
+import type { MemoryItem } from '#legendlore/common/memory'
+import type {
+  RemoteRecord,
+  RemoteScope,
+  SourceProvenance,
+  SourceVersion,
+} from '#legendlore/common/remote'
 import type { SourceDomain } from '#legendlore/common/source-domain'
 import type { LegendContext, LegendMode, RemoteMemory } from '#legendlore/common/types'
 
@@ -40,6 +46,8 @@ export class Ledger {
   readonly #salt: string
   readonly activeSends = new Set<string>()
   readonly replay: LegendReplay
+  /** Read-only evidence lives only as long as the delivered object, never in remote_items. */
+  readonly displays = new WeakMap<MemoryItem, { record: RemoteRecord; snapshot: string }>()
   closed = false
 
   constructor(directory: string, config?: SourceBackend) {
@@ -79,6 +87,14 @@ export class Ledger {
     return readGeneration(this.db)
   }
 
+  get snapshotKey(): string {
+    return `${this.#salt}:${readGeneration(this.db, 'invalidation')}`
+  }
+
+  get mutation(): number {
+    return readGeneration(this.db, 'mutation')
+  }
+
   close(): void {
     if (this.closed) return
     this.closed = true
@@ -111,7 +127,6 @@ export class Ledger {
         ? {}
         : { origin: originMarker(domain, ctx.nodeId), writer: domain.writer }),
       signal: ctx.signal,
-      enhancementSignal: ctx.enhancementSignal,
       check: () => ctx.check(),
       verify: (signal) => ctx.verify(signal),
       ...(beforeWrite === undefined ? {} : { beforeWrite }),

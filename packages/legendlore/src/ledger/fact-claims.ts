@@ -74,6 +74,12 @@ CREATE INDEX IF NOT EXISTS remote_items_by_id ON remote_items(id);
 }
 
 export function claimFact(db: DatabaseSync, claim: FactClaim, now: number): boolean {
+  // A read-only lookup can disprove a handle, but cannot replace it with a new grant.
+  if (conflictingFact(db, claim.itemId, claim.revision)) {
+    throw new MemoryError('precondition_failed', 'memory revision is stale', {
+      reason: 'stale_version',
+    })
+  }
   const result = db
     .prepare(
       `INSERT INTO fact_claims (space, item_id, revision, token, kind, binding, claimed_ms)
@@ -178,6 +184,14 @@ export function settleFactEditDispatch(
   bumpGeneration(db)
 }
 
+/** Evidence for suppressing derived memories, never a source or mutation reference. */
+export function observedFacts(db: DatabaseSync) {
+  return db.prepare(`INSERT INTO observed_facts (fact_id, revision, space, source_id)
+    VALUES (?, ?, ?, ?) ON CONFLICT (fact_id, revision) DO UPDATE SET
+      space = excluded.space, source_id = excluded.source_id
+    WHERE space <> excluded.space OR source_id <> excluded.source_id`)
+}
+
 export function saveObservationProof(
   db: DatabaseSync,
   space: string,
@@ -188,10 +202,7 @@ export function saveObservationProof(
 ): boolean {
   // Another tag may expose the same observation without these facts. A later
   // source deletion must still suppress it even if no fact was a standalone hit.
-  const evidence = db.prepare(`INSERT INTO observed_facts (fact_id, revision, space, source_id)
-    VALUES (?, ?, ?, ?) ON CONFLICT (fact_id, revision) DO UPDATE SET
-      space = excluded.space, source_id = excluded.source_id
-    WHERE space <> excluded.space OR source_id <> excluded.source_id`)
+  const evidence = observedFacts(db)
   let changed = false
   for (const fact of proof) {
     if (
@@ -250,15 +261,24 @@ export function isUnresolvedObservationFactInvalid(
   db: DatabaseSync,
   space: string,
   id: string,
-  observationRevision: string,
+  observationRevision: string | undefined,
   match?: 'any' | 'all',
+  listed = true,
+  observationId?: string,
 ): boolean {
   // A shared Bank's fact IDs are scoped by the ledger's Bank namespace. Other
   // spaces may veto a known invalid reference, but never provide text or authority.
+  const verified =
+    observationId && observationRevision
+      ? db
+          .prepare(`SELECT fact_revision FROM observation_proofs WHERE space = ?
+        AND observation_id = ? AND observation_revision = ? AND fact_id = ? AND fact_revision <> ''`)
+          .get(space, observationId, observationRevision, id)?.fact_revision
+      : undefined
   const invalid = db
     .prepare(
       `SELECT 1 FROM invalid_items WHERE item_id = $id
-     UNION ALL SELECT 1 FROM invalid_versions WHERE item_id = $id
+     UNION ALL SELECT 1 FROM invalid_versions WHERE item_id = $id AND ($verified IS NULL OR revision = $verified)
      UNION ALL SELECT 1 FROM fact_edit_dispatches WHERE item_id = $id
      UNION ALL SELECT 1 FROM remote_items i JOIN json_each(i.sources) s
        JOIN invalid_sources x ON x.space = coalesce(json_extract(s.value, '$.space'), i.space)
@@ -269,14 +289,19 @@ export function isUnresolvedObservationFactInvalid(
        WHERE f.fact_id = $id
      LIMIT 1`,
     )
-    .get({ $id: id })
+    .get({ $id: id, $verified: verified ?? null })
   if (invalid !== undefined) return true
-  return conflictingFact(db, id, observationRevision, space, match)
+  if (typeof verified === 'string') return conflictingFact(db, id, verified)
+  // Rank-only support is not evidence that a fact was missing from a complete list.
+  return (
+    observationRevision !== undefined &&
+    conflictingFact(db, id, observationRevision, listed ? space : undefined, match)
+  )
 }
 
 // Support may have been seen only through another observation. A missing fact
 // is not opaque if it should have been visible to this particular selection.
-function conflictingFact(
+export function conflictingFact(
   db: DatabaseSync,
   id: string,
   revision: string,
@@ -284,7 +309,7 @@ function conflictingFact(
   match?: 'any' | 'all',
 ): boolean {
   const known = db.prepare(
-    `SELECT revision, space FROM remote_items WHERE id = $id AND kind = 'fact'
+    `SELECT revision, space FROM remote_items WHERE id = $id
      UNION ALL SELECT revision, space FROM observed_facts WHERE fact_id = $id`,
   )
   for (const fact of known.iterate({ $id: id })) {

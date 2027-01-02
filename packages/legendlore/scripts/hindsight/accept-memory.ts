@@ -21,7 +21,7 @@ const directory = mkdtempSync('/lab/accept-')
 const bank = `lab-${randomUUID()}`
 const config = {
   provider: 'hindsight',
-  options: { url, bank, timeoutMs: 20000 },
+  options: { url, bank, timeoutMs: 20000, recallCacheMs: 0 },
 }
 const signal = AbortSignal.timeout(480_000)
 const ctx: LegendContext = {
@@ -193,7 +193,7 @@ try {
   )
   const day = facts.find((item) => /Tuesday/iu.test(item.text))
   const owner = facts.find((item) => /Miriam/iu.test(item.text) && item.id !== day?.id)
-  assert(day && owner, 'one input must yield two separately addressable facts')
+  assert(day?.revision && owner?.revision, 'one input must yield two separately addressable facts')
   const topic = await call({ action: 'recall', query: 'Who owns Atlas releases?' })
   assert(
     topic.items?.some((item) => item.id === owner.id),

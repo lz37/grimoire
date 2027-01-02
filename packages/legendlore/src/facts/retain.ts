@@ -42,7 +42,7 @@ export function stageSource(ledger: Ledger, ctx: LegendContext, queued = false):
       time,
       now,
     )
-    bumpGeneration(db)
+    bumpGeneration(db, 'addition')
   })
   return {
     id: sourceId,
@@ -163,6 +163,7 @@ export async function submitSource(
             `UPDATE sources SET status = 'unknown', attempts = ?, next_ms = 0
              WHERE space = ? AND id = ? AND status = 'sending'`,
           ).run(claim, ctx.space, sourceId)
+          bumpGeneration(db, 'addition')
         })
       } catch {
         // Keep the sending row for later reconciliation.
@@ -193,6 +194,7 @@ export async function submitSource(
           `UPDATE sources SET status = 'unknown', attempts = ?, next_ms = 0
            WHERE space = ? AND id = ? AND status = 'sending'`,
         ).run(claim, ctx.space, sourceId)
+        bumpGeneration(db, 'addition')
       })
     } catch {
       // Keep the sending row for later reconciliation.
@@ -211,6 +213,8 @@ export async function submitSource(
         `UPDATE sources SET status = 'accepted', attempts = ?, next_ms = 0
          WHERE space = ? AND id = ? AND status = 'sending'`,
       ).run(claim, ctx.space, sourceId)
+      // A query may have completed while the submission was still in flight.
+      bumpGeneration(db, 'addition')
     })
   } catch {
     return {

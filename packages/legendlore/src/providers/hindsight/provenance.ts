@@ -11,9 +11,9 @@ import { pathSegment } from '#legendlore/providers/hindsight/config'
 import { matchesTags } from '#legendlore/providers/hindsight/policy'
 
 import type {
-  ListDocumentsResponse,
   ListMemoryUnitsResponse,
   RecallResponse,
+  RecallResult,
 } from '@vectorize-io/hindsight-client'
 
 import type { SourceVersion } from '#legendlore/common/remote'
@@ -81,6 +81,16 @@ export function sourceOf(
       return undefined
     return { id: row.id, revision: factRevision, space, externalDocument: id }
   }
+  return managedSource(id, metadata, tags, space, domain)
+}
+
+function managedSource(
+  id: unknown,
+  metadata: unknown,
+  tags: readonly string[],
+  space: string,
+  domain: SourceDomain | undefined,
+): SourceVersion | undefined {
   if (!pathSegment(id) || !tags.includes(protocolTag)) return undefined
   if (domain !== undefined) {
     const verified = verifySourceMetadata(domain, space, id, metadata)
@@ -117,18 +127,17 @@ export function count(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
-type ListPage = ListDocumentsResponse | ListMemoryUnitsResponse
+type ListPage = { items: unknown[]; total: number; limit: number; offset: number }
 
 export function page<T extends ListPage>(value: T, limit: number, offset: number): T {
-  if (value === null || typeof value !== 'object' || Array.isArray(value))
-    throw new ProviderError('contract', 'Hindsight returned an invalid object')
+  validateObject(value)
   if (
     !Array.isArray(value.items) ||
     !count(value.total) ||
     !count(value.limit) ||
     value.offset !== offset ||
     value.items.length > Math.min(limit, value.limit) ||
-    (value.items.length === 0 && offset < value.total)
+    (value.items.length === 0 ? offset < value.total : offset + value.items.length > value.total)
   ) {
     throw new ProviderError('contract', 'Hindsight returned an invalid list page')
   }
@@ -146,113 +155,124 @@ export function timestamp(value: unknown): value is string {
 type SourceFactType = 'world' | 'experience'
 type FactType = SourceFactType | 'observation'
 
-type Candidate = {
-  id: string
-  text: string
-  type: FactType
-  space: string
-}
+type Candidate = { id: string; text: string; space: string; revision?: string; time?: string }
 
-export type RankedMemory = Candidate & {
-  source?: SourceVersion
-  externalDocument?: string
-}
-
-export type ListedMemory = Candidate & { revision: string; time: string } & (
-    | { kind: 'fact'; type: SourceFactType; source: SourceVersion; tags: string[] }
-    | { kind: 'observation'; type: 'observation'; proof: string[] }
+type Support = { ids: readonly string[]; complete: boolean }
+export type ReadMemory = Candidate &
+  (
+    | {
+        kind: 'fact'
+        type: SourceFactType
+        tags: string[]
+        source?: SourceVersion
+        externalDocument?: string
+      }
+    | { kind: 'observation'; type: 'observation'; support?: Support }
   )
+export type ListedFact = Extract<ReadMemory, { kind: 'fact' }> & {
+  revision: string
+  time: string
+  source: SourceVersion
+}
 
 type ReadEvidence = { observations?: boolean; domain?: SourceDomain }
+type ListRow = ListMemoryUnitsResponse['items'][number]
 
-function candidate(row: object, type: unknown, space: string): Candidate | undefined {
-  if (type !== 'world' && type !== 'experience' && type !== 'observation') return undefined
-  const id = 'id' in row ? row.id : undefined
-  const text = 'text' in row ? row.text : undefined
+function supportIds(value: string[] | null | undefined): Support | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined
+  const ids = new Set<string>()
+  for (const id of value) if (pathSegment(id)) ids.add(id)
+  if (ids.size === 0) return undefined
+  // Keep usable IDs for local suppression without treating incomplete evidence as proof.
+  const complete = ids.size === value.length
+  return { ids: complete ? value : [...ids], complete }
+}
+
+function validateObject(value: unknown): void {
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
+    throw new ProviderError('contract', 'Hindsight returned an invalid object')
+}
+
+function readMemory(
+  row: RecallResult | ListRow,
+  type: FactType,
+  space: string,
+  tags: string[],
+  support: string[] | null | undefined,
+  domain: SourceDomain | undefined,
+): ReadMemory | undefined {
+  const { id, text, document_id: documentId, metadata } = row
   if (!pathSegment(id) || typeof text !== 'string') {
     throw new ProviderError('contract', 'Hindsight returned an invalid memory row')
   }
-  return { id, text, type, space }
-}
-
-export function rankedMemories(
-  value: RecallResponse,
-  scope: TagScope,
-  { observations, domain }: ReadEvidence,
-): Map<string, RankedMemory> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value))
-    throw new ProviderError('contract', 'Hindsight returned an invalid object')
-  const results = value.results
-  if (!Array.isArray(results))
-    throw new ProviderError('contract', 'Hindsight returned an invalid recall result')
-  const ranked = new Map<string, RankedMemory>()
-  for (const entry of results) {
-    if (entry === null || typeof entry !== 'object' || Array.isArray(entry))
-      throw new ProviderError('contract', 'Hindsight returned an invalid object')
-    const tags = entry.tags
-    if (!wireTags(tags)) continue
-    const space = semanticSpace(tags, scope)
-    if (space === undefined || (entry.type === 'observation' && !observations)) continue
-    const memory = candidate(entry, entry.type, space)
-    if (memory === undefined || ranked.has(memory.id)) continue
-    if (memory.type === 'observation') {
-      ranked.set(memory.id, memory)
-    } else if (
-      typeof entry.document_id === 'string' &&
-      entry.document_id &&
-      nativeFact(entry.metadata, tags)
-    ) {
-      // A ranking carries no revision. Only the current scoped listing can supply it.
-      ranked.set(memory.id, { ...memory, externalDocument: entry.document_id })
-    } else {
-      const source = sourceOf(entry, space, domain)
-      if (source !== undefined) ranked.set(memory.id, { ...memory, source })
-    }
+  if (type === 'observation')
+    return { id, text, space, kind: 'observation', type, support: supportIds(support) }
+  if (nativeFact(metadata, tags)) {
+    const externalDocument = typeof documentId === 'string' && documentId ? documentId : undefined
+    return { id, text, space, kind: 'fact', type, tags, externalDocument }
   }
-  return ranked
-}
-
-export function listedMemory(
-  value: ListMemoryUnitsResponse['items'][number],
-  scope: TagScope,
-  { observations, domain }: ReadEvidence = {},
-): ListedMemory | undefined {
-  if (value === null || typeof value !== 'object' || Array.isArray(value))
-    throw new ProviderError('contract', 'Hindsight returned an invalid object')
-  if (value.state !== 'valid') return undefined
-  const tags = value.tags
-  if (!wireTags(tags)) return undefined
-  const space = semanticSpace(tags, scope)
-  if (space === undefined || (value.fact_type === 'observation' && !observations)) return undefined
-  const memory = candidate(value, value.fact_type, space)
-  const updated = value.updated_at
-  if (memory === undefined || !timestamp(updated)) return undefined
-  const time = timestamp(value.mentioned_at) ? value.mentioned_at : updated
-  if (memory.type === 'observation') {
-    const proof = value.source_memory_ids
-    if (
-      !Array.isArray(proof) ||
-      proof.length === 0 ||
-      !proof.every(pathSegment) ||
-      new Set(proof).size !== proof.length
-    )
-      return undefined
-    return { ...memory, kind: 'observation', type: memory.type, revision: updated, time, proof }
-  }
-  const source = sourceOf(value, space, domain, updated)
-  if (source !== undefined)
-    return { ...memory, kind: 'fact', type: memory.type, revision: updated, time, source, tags }
+  const source = managedSource(documentId, metadata, tags, space, domain)
+  if (source !== undefined) return { id, text, space, kind: 'fact', type, tags, source }
   return undefined
 }
 
-export function matchesRank(row: ListedMemory, rank: RankedMemory): boolean {
-  if (row.type !== rank.type || row.text !== rank.text || row.space !== rank.space) return false
-  if (row.kind === 'observation') return true
-  if (rank.externalDocument !== undefined)
-    return rank.externalDocument === row.source.externalDocument
-  return (
-    rank.source !== undefined &&
-    sameSource(row.source, rank.source) &&
-    sameProvenance(row.source, rank.source)
-  )
+function supportedType(value: unknown, observations?: boolean): value is FactType {
+  return value === 'world' || value === 'experience' || (value === 'observation' && !!observations)
+}
+
+export function* rankedMemories(
+  value: RecallResponse,
+  scope: TagScope,
+  { observations, domain }: ReadEvidence,
+): Generator<ReadMemory> {
+  validateObject(value)
+  const { results } = value
+  if (!Array.isArray(results))
+    throw new ProviderError('contract', 'Hindsight returned an invalid recall result')
+  for (const entry of results) {
+    validateObject(entry)
+    const { tags, type } = entry
+    if (!wireTags(tags) || !supportedType(type, observations)) continue
+    const space = semanticSpace(tags, scope)
+    if (space === undefined) continue
+    const memory = readMemory(entry, type, space, tags, entry.source_fact_ids, domain)
+    if (memory === undefined) continue
+    if (timestamp(entry.mentioned_at)) memory.time = entry.mentioned_at
+    yield memory
+  }
+}
+
+export function recentMemory(
+  value: ListRow,
+  scope: TagScope,
+  { observations, domain }: ReadEvidence,
+): ReadMemory | undefined {
+  validateObject(value)
+  const { tags, fact_type: type, updated_at: updated, mentioned_at: mentioned } = value
+  if (value.state !== 'valid' || !wireTags(tags) || !supportedType(type, observations))
+    return undefined
+  const space = semanticSpace(tags, scope)
+  if (space === undefined) return undefined
+  const memory = readMemory(value, type, space, tags, value.source_memory_ids, domain)
+  if (memory === undefined) return undefined
+  if (timestamp(updated)) memory.revision = updated
+  const time = timestamp(mentioned) ? mentioned : memory.revision
+  if (time !== undefined) memory.time = time
+  return memory
+}
+
+/** Curation and enhancement require the actual unit version and its source. */
+export function listedFact(
+  value: ListRow,
+  scope: TagScope,
+  domain?: SourceDomain,
+): ListedFact | undefined {
+  const row = recentMemory(value, scope, { domain })
+  if (row?.kind !== 'fact' || row.revision === undefined) return undefined
+  const { id, revision, space, externalDocument } = row
+  const source =
+    row.source ??
+    (externalDocument === undefined ? undefined : { id, revision, space, externalDocument })
+  if (source !== undefined) return { ...row, revision, time: row.time ?? revision, source }
+  return undefined
 }

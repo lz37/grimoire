@@ -37,7 +37,7 @@ export class HindsightProvider extends FactProvider {
 
   constructor(directory: string, settings: MemoryOptions['options']) {
     const options = connection(settings)
-    super(openLedger(directory, options))
+    super(openLedger(directory, options), options)
     if (options.timeoutMs !== undefined) this.requestTimeoutMs = options.timeoutMs
   }
 }

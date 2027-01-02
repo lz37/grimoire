@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, assert, describe, expect, it } from 'vitest'
 
 import { memorySpace, protocolTag } from '#legendlore/common/spaces'
 import { createMemoryService, MemoryError } from '#legendlore/index'
@@ -12,8 +12,14 @@ import { FEATURES, list, loopback, reply } from './http-fixture.js'
 
 import type { ServerResponse } from 'node:http'
 
-import type { RemoteReference, RemoteScope, SourceVersion } from '#legendlore/common/remote'
+import type {
+  RemoteRecord,
+  RemoteReference,
+  RemoteScope,
+  SourceVersion,
+} from '#legendlore/common/remote'
 import type { MemoryService } from '#legendlore/index'
+import type { HindsightConnection } from '#legendlore/providers/hindsight/config'
 
 import type { Handler, Request } from './http-fixture.js'
 
@@ -37,6 +43,20 @@ function scope(tag = TAG, signal = new AbortController().signal): RemoteScope {
   return { key: tag, signal, check: () => undefined, verify: async () => undefined }
 }
 
+function managedScope(source: SourceVersion): RemoteScope {
+  return {
+    ...scope(source.space),
+    manage: true,
+    owns: ({ id, revision }) => id === source.id && revision === source.revision,
+  }
+}
+
+function reference(record: RemoteRecord): RemoteReference {
+  const { id, kind, space, revision, sources, displayOnly } = record
+  assert(revision !== undefined && !displayOnly, 'expected a current management reference')
+  return { id, kind, space, revision, sources }
+}
+
 const stops: Array<() => Promise<void>> = []
 
 afterEach(async () => {
@@ -55,12 +75,13 @@ async function listen(handle: Handler, version?: (() => unknown) | null, feature
     features,
   )
   stops.push(fixture.close)
-  const client = (timeoutMs?: number) =>
+  const client = (timeoutMs?: number, autoRecall?: HindsightConnection['autoRecall']) =>
     new HindsightClient({
       url: fixture.url,
       bank: 'test-bank',
       apiKey: AUTH,
       timeoutMs,
+      autoRecall,
     })
   return { ...fixture, client }
 }
@@ -308,199 +329,118 @@ describe('Hindsight HTTP adapter', () => {
     expect(fixture.requests).toEqual([])
   })
 
-  it('keeps full fact provenance in ranked and recent semantic results', async () => {
-    const owned = fact(1, SOURCE, 'one fact')
-    const second = fact(2, SECOND, 'another fact', AFTER)
-    const foreign = { ...fact(3, SECOND, 'foreign signal'), tags: [OTHER, protocolTag] }
-    const mixedSource = {
-      id: 'mixed-source',
-      revision: 'input-3',
-      space: memorySpace([TAG, OTHER]),
+  it.each([10_000, 100_000])('uses one cold rank for a %i-row Bank', async (size) => {
+    const managed = fact(size - 1, SOURCE, 'managed memory near the end')
+    const native = {
+      ...fact(size - 2, SECOND, 'old tagged journal entry'),
+      document_id: 'notes/journal',
+      tags: [TAG],
+      metadata: { category: 'history' },
+      mentioned_at: undefined,
     }
-    const mixed = {
-      ...fact(4, mixedSource, 'mixed signal'),
-      tags: [TAG, 'harness:omp', OTHER, 'description:shared', protocolTag],
-    }
-    const untagged = { ...fact(5, SECOND, 'untagged signal'), tags: [] }
-    const invalid = { ...fact(6, SECOND, 'invalid signal'), state: 'invalidated' }
-    const unknown = {
-      ...fact(7, SECOND, 'unknown source'),
-      metadata: { grimoire_legend_writer: 'unverified' },
-    }
-    const cross = observation(8, 'cross-space observation', [owned.id, foreign.id])
-    const stale = observation(
-      9,
-      'derived before an edit in the same millisecond',
-      [owned.id, second.id],
-      BEFORE,
-    )
-    const missing = observation(10, 'missing source observation', [owned.id, invalid.id])
-    const proven = observation(11, 'two sources', [owned.id, second.id])
-    const nested = observation(12, 'indirect observation', [proven.id])
-    const rankedStale = fact(13, SOURCE, 'edited while ranking')
-    const rows = [
-      foreign,
-      mixed,
-      untagged,
-      invalid,
-      unknown,
-      cross,
-      stale,
-      missing,
-      proven,
-      nested,
-      owned,
-      second,
-      rankedStale,
-    ]
-    const rank = [
-      proven,
-      cross,
-      foreign,
-      mixed,
-      untagged,
-      missing,
-      stale,
-      invalid,
-      unknown,
-      nested,
-      second,
-      owned,
-      { ...rankedStale, text: 'previous text' },
-    ]
+    const derived = observation(size - 3, 'related synthesis', [managed.id])
+    const tail = [derived, native, managed]
     const fixture = await listen((req, res) => {
-      if (req.url.pathname === `${API}/memories/recall` && req.method === 'POST') {
+      if (req.url.pathname === `${API}/memories/recall`) {
         reply(res, {
-          results: rank.map((row) => ({
-            id: row.id,
-            type: row.fact_type,
-            text: row.text,
-            // Description labels may change without changing the semantic scope or source.
-            tags:
-              row.id === mixed.id
-                ? row.tags.filter((tag) => !tag.startsWith('description:'))
-                : row.tags,
-            document_id: 'document_id' in row ? row.document_id : undefined,
-            metadata: 'metadata' in row ? row.metadata : undefined,
-          })),
-          source_facts: { [foreign.id]: foreign },
-          chunks: { foreign: { text: 'must not be projected' } },
+          results: [
+            {
+              ...derived,
+              type: 'observation',
+              source_fact_ids: [managed.id],
+              mentioned_at: BEFORE,
+            },
+            { ...native, id: uuid(1), tags: [OTHER], type: 'experience' },
+            { ...native, type: 'experience' },
+            { ...native, text: 'duplicate must not consume the limit', type: 'experience' },
+            { ...native, id: uuid(2), tags: [], type: 'world' },
+            { ...managed, type: 'world' },
+          ],
+          source_facts: { untrusted: { text: 'must not be projected' } },
         })
-      } else if (req.url.pathname === `${API}/memories/list` && req.method === 'GET') {
-        // Even if an intermediary disregards filters, no unsafe row becomes visible.
-        list(req, res, rows)
+      } else if (req.url.pathname === `${API}/memories/list`) {
+        // The fixture materializes list rows only if a regression requests a page.
+        const { limit, offset } = params(req)
+        const start = Number(offset)
+        const items = Array.from({ length: Math.min(Number(limit), size - start) }, (_, index) => {
+          const row = start + index
+          return tail[row - (size - tail.length)] ?? fact(row + size, SECOND, `earlier row ${row}`)
+        })
+        reply(res, { items, offset: start, limit: Number(limit), total: size })
       } else unavailableRoute(req, res)
     })
-    const client = fixture.client()
-    expect(await client.recall(scope(), 'search fixture', 8)).toEqual([
+    expect(await fixture.client().recall(scope(), 'tail fixture', 3)).toEqual([
       {
-        id: proven.id,
         kind: 'observation',
-        revision: LATEST,
+        id: derived.id,
         space: TAG,
+        text: derived.text,
         time: BEFORE,
-        text: proven.text,
-        sources: [SOURCE, SECOND],
-        proof: [
-          { id: owned.id, revision: BEFORE, space: TAG, sourceId: SOURCE.id },
-          { id: second.id, revision: AFTER, space: TAG, sourceId: SECOND.id },
-        ],
+        sources: [],
+        unresolvedFactIds: [managed.id],
+        displayOnly: true,
       },
       {
-        id: mixed.id,
         kind: 'fact',
-        revision: BEFORE,
-        space: mixedSource.space,
-        time: BEFORE,
-        text: mixed.text,
-        sources: [mixedSource],
+        id: native.id,
+        space: TAG,
+        text: native.text,
+        externalDocument: 'notes/journal',
+        sources: [],
+        displayOnly: true,
       },
       {
-        id: second.id,
         kind: 'fact',
-        revision: AFTER,
+        id: managed.id,
         space: TAG,
+        text: managed.text,
         time: BEFORE,
-        text: second.text,
-        sources: [SECOND],
-      },
-      {
-        id: owned.id,
-        kind: 'fact',
-        revision: BEFORE,
-        space: TAG,
-        time: BEFORE,
-        text: owned.text,
         sources: [SOURCE],
+        displayOnly: true,
       },
     ])
-    expect((await client.recall(scope(), undefined, 5)).map(({ id }) => id)).toEqual([
-      mixed.id,
-      proven.id,
-      owned.id,
-      second.id,
-      rankedStale.id,
+    const requests = fixture.requests.filter(({ url }) => url.pathname.startsWith(`${API}/`))
+    expect(requests.map(({ url }) => url.pathname)).toEqual([
+      `${API}/config`,
+      `${API}/memories/recall`,
     ])
-    const search = fixture.requests.find(({ method }) => method === 'POST')
-    expect(search?.body).toEqual({
-      query: 'search fixture',
+    expect(requests.at(-1)?.body).toEqual({
+      query: 'tail fixture',
       tags: [TAG],
       tags_match: 'any_strict',
       prefer_observations: false,
       include: { entities: null, chunks: null, source_facts: null },
     })
-    const lists = fixture.requests.filter(({ url }) => url.pathname === `${API}/memories/list`)
-    for (const req of lists) {
-      expect(params(req)).toMatchObject({
-        tags: TAG,
-        tags_match: 'any_strict',
-        state: 'valid',
-        time_field: 'created_at',
-      })
-    }
-    expect(lists.map(({ url }) => url.searchParams.get('offset'))).toEqual(['0', '0', '5', '10'])
-    expect(
-      fixture.requests
-        .filter(({ url }) => url.pathname.startsWith(`${API}/memories/`))
-        .every(
-          ({ url }) =>
-            url.pathname === `${API}/memories/list` || url.pathname === `${API}/memories/recall`,
-        ),
-    ).toBe(true)
   })
 
-  it.each(['missing ranked fact', 'unranked observation'] as const)(
-    'does not treat a %s as foreign support for a ranked observation',
-    async (dependency) => {
-      const supporting = fact(14, SOURCE, 'current support')
-      const missing = fact(15, SECOND, 'invalidated between rank and list')
-      const nested = observation(16, 'inner observation', [supporting.id])
-      const foreignId = uuid(17)
-      const lostFact = dependency === 'missing ranked fact'
-      const stale = {
-        ...observation(18, 'unsupported synthesis', [
-          supporting.id,
-          lostFact ? missing.id : nested.id,
-          foreignId,
-        ]),
-        tags: [TAG, OTHER],
-      }
-      const valid = {
-        ...observation(19, 'supported mixed synthesis', [supporting.id, foreignId]),
-        tags: [TAG, OTHER],
-      }
-      const fixture = await listen((req, res) => {
-        if (req.url.pathname === `${API}/memories/recall`) {
-          const ranked = lostFact ? [stale, valid, missing] : [stale, valid]
-          reply(res, { results: Array.from(ranked, (row) => ({ ...row, type: row.fact_type })) })
-        } else if (req.url.pathname === `${API}/memories/list`) {
-          list(req, res, lostFact ? [stale, valid, supporting] : [stale, valid, supporting, nested])
-        } else unavailableRoute(req, res)
-      })
-      const result = await fixture.client().recall(scope(), 'scoped synthesis', 1)
-      expect(result.map(({ text }) => text)).toEqual([valid.text])
-    },
-  )
+  it('adds retrieval tuning only to automatic ranked requests', async () => {
+    const fixture = await listen((req, res) => {
+      if (req.url.pathname === `${API}/memories/recall`) reply(res, { results: [] })
+      else unavailableRoute(req, res)
+    })
+    const tuned = fixture.client(undefined, {
+      budget: 'low',
+      maxTokens: 90,
+      rerank: { dedup: false },
+    })
+    const noRerank = fixture.client(undefined, { rerank: {} })
+    const automatic = { ...scope(), automatic: true }
+    await tuned.recall(automatic, 'automatic', 3)
+    await tuned.recall(scope(), 'manual', 3)
+    await noRerank.recall(automatic, 'default', 3)
+    const tuning = fixture.requests.filter(({ method }) => method === 'POST')
+    expect(tuning[0]?.body).toMatchObject({
+      query: 'automatic',
+      budget: 'low',
+      max_tokens: 90,
+      rerank: { dedup: false },
+    })
+    for (const request of tuning.slice(1)) {
+      expect(request.body).not.toHaveProperty('budget')
+      expect(request.body).not.toHaveProperty('max_tokens')
+      expect(request.body).not.toHaveProperty('rerank')
+    }
+  })
 
   it('never recalls a damaged managed fact as native in standalone mode', async () => {
     const native = {
@@ -530,88 +470,79 @@ describe('Hindsight HTTP adapter', () => {
         id: native.id,
         text: native.text,
         space: full,
-        sources: [{ id: native.id, space: full, externalDocument: native.document_id }],
+        sources: [],
+        externalDocument: native.document_id,
+        displayOnly: true,
       },
     ])
-    expect(await client.recall(scope(), 'native note', 3)).toEqual(recent)
-    await expect(client.forget(scope(full), recent[0])).rejects.toMatchObject({ kind: 'rejected' })
+    const ranked = await client.recall(scope(), 'native note', 3)
+    expect(ranked).toEqual([
+      {
+        id: native.id,
+        text: native.text,
+        space: full,
+        kind: 'fact',
+        time: BEFORE,
+        sources: [],
+        externalDocument: native.document_id,
+        displayOnly: true,
+      },
+    ])
+    await expect(
+      client.forget(scope(full), { ...recent[0], revision: BEFORE }),
+    ).rejects.toMatchObject({ kind: 'rejected' })
     expect(fixture.requests.some(({ method }) => method === 'PATCH')).toBe(false)
   })
 
-  it.each([undefined, 'ranked union evidence'])(
-    'uses the authorized union only for missing intersection proof (query: %s)',
+  it.each([undefined, 'ranked intersection'])(
+    'does not widen selection to resolve observation support (%s)',
     async (query) => {
       const both = { ...fact(64, SOURCE, 'matches both tags'), tags: [...MANAGED_TAGS, OTHER] }
-      const subset = fact(65, SECOND, 'additional support')
-      const synthesis = {
-        ...observation(66, 'shared synthesis', [both.id], AFTER),
-        tags: [TAG, OTHER],
-      }
+      const subset = fact(65, SECOND, 'not in the intersection')
+      const synthesis = { ...observation(66, 'shared synthesis', [subset.id]), tags: [TAG, OTHER] }
       const fixture = await listen((req, res) => {
         if (req.url.pathname === `${API}/memories/recall`) {
-          const results = [synthesis, both, subset].map((row) =>
-            Object.assign({}, row, { type: row.fact_type }),
-          )
-          reply(res, { results })
+          reply(res, {
+            results: [
+              { ...synthesis, type: 'observation', source_fact_ids: [subset.id] },
+              { ...subset, type: 'world' },
+              { ...both, type: 'world' },
+            ],
+          })
         } else if (req.url.pathname === `${API}/memories/list`) {
-          const rows = [synthesis, both]
-          const all = req.url.searchParams.get('tags_match') === 'all_strict'
-          list(req, res, all ? rows : [...rows, subset])
+          list(req, res, [synthesis, subset, both])
         } else unavailableRoute(req, res)
       })
-      const client = fixture.client()
-      const selected = { ...scope(memorySpace([TAG, OTHER])), match: 'all' as const }
-      expect((await client.recall(selected, query, 2)).map(({ id }) => id)).toEqual([
-        synthesis.id,
-        both.id,
-      ])
-      const scopedLists = fixture.requests.filter(({ url }) =>
-        url.pathname.endsWith('/memories/list'),
-      )
-      expect(scopedLists.map(({ url }) => url.searchParams.get('tags_match'))).toEqual([
-        'all_strict',
-      ])
-
-      synthesis.source_memory_ids.push(subset.id)
-      expect(await client.recall(selected, query, 2)).toMatchObject([
+      const selection = memorySpace([TAG, OTHER])
+      expect(
+        await fixture.client().recall({ ...scope(selection), match: 'all' }, query, 2),
+      ).toMatchObject([
         {
           id: synthesis.id,
-          proof: [
-            { id: both.id, sourceId: SOURCE.id },
-            { id: subset.id, sourceId: SECOND.id },
-          ],
+          space: selection,
+          unresolvedFactIds: [subset.id],
+          sources: [],
+          displayOnly: true,
         },
-        { id: both.id },
+        { id: both.id, space: selection, displayOnly: true },
       ])
-      expect(
-        fixture.requests.some(
-          ({ url }) =>
-            url.pathname.endsWith('/memories/list') &&
-            url.searchParams.get('tags_match') === 'any_strict' &&
-            url.searchParams.getAll('tags').join(',') === `${OTHER},${TAG}`,
-        ),
-      ).toBe(true)
-
-      subset.updated_at = LATEST
-      expect((await client.recall(selected, query, 2)).map(({ id }) => id)).toEqual([both.id])
+      const reads = fixture.requests.filter(({ url }) =>
+        url.pathname.startsWith(`${API}/memories/`),
+      )
+      for (const req of reads) {
+        if (req.method === 'GET') {
+          expect(req.url.searchParams.getAll('tags')).toEqual([OTHER, TAG])
+          expect(req.url.searchParams.get('tags_match')).toBe('all_strict')
+          expect(req.url.searchParams.has('document_id')).toBe(false)
+        } else {
+          expect(req.body).toMatchObject({ tags: [OTHER, TAG], tags_match: 'all_strict' })
+        }
+      }
+      expect(reads.map(({ method }) => method)).toEqual(
+        query === undefined ? ['GET', 'GET'] : ['POST'],
+      )
     },
   )
-
-  it('does not certify opaque support when a proof listing repeats an unrelated row', async () => {
-    const supporting = fact(67, SOURCE, 'current supporting fact')
-    const repeated = fact(68, SECOND, 'unrelated repeated fact')
-    const synthesis = {
-      ...observation(69, 'unproven mixed synthesis', [supporting.id, uuid(70)]),
-      tags: [TAG, OTHER],
-    }
-    const fixture = await listen((req, res) => {
-      if (req.url.pathname === `${API}/memories/list`) {
-        list(req, res, [synthesis, supporting, repeated, repeated])
-      } else unavailableRoute(req, res)
-    })
-    const records = await fixture.client().recall(scope(), undefined, 2)
-    expect(records.map(({ id }) => id)).toEqual([supporting.id])
-  })
 
   it('continues recent recall when the service lowers the requested page size', async () => {
     const rows = [fact(65, SOURCE, 'first'), fact(66, SECOND, 'second')]
@@ -625,95 +556,237 @@ describe('Hindsight HTTP adapter', () => {
     expect(result.map(({ text }) => text)).toEqual(['first', 'second'])
   })
 
-  it('does not return a successful empty recall for an incomplete page', async () => {
-    const fixture = await listen((req, res) => {
-      if (req.url.pathname === `${API}/memories/list`) {
-        reply(res, { items: [], total: 5, limit: Number(params(req).limit), offset: 0 })
-      } else unavailableRoute(req, res)
-    })
-    await expect(fixture.client().recall(scope(), undefined, 5)).rejects.toMatchObject({
-      kind: 'contract',
-    })
-  })
+  it.each([200, 503])(
+    'never succeeds with partial recent results before a broken page (HTTP %i)',
+    async (status) => {
+      const fixture = await listen((req, res) => {
+        if (req.url.pathname !== `${API}/memories/list`) {
+          unavailableRoute(req, res)
+          return
+        }
+        const offset = Number(params(req).offset)
+        if (offset === 0)
+          reply(res, { items: [fact(67, SOURCE, 'first page')], total: 5, limit: 1, offset })
+        else reply(res, { items: [], total: 5, limit: 1, offset }, status)
+      })
+      await expect(fixture.client().recall(scope(), undefined, 5)).rejects.toMatchObject({
+        kind: status === 200 ? 'contract' : 'unavailable',
+      })
+    },
+  )
 
-  it('backfills ranked and recent results past a locally suppressed fact', async () => {
+  it('fills recent and ranked results past foreign, suppressed and duplicate rows', async () => {
     const suppressed = fact(71, SOURCE, 'quarantined fact')
     const eligible = fact(72, SECOND, 'eligible fact')
-    const entries = [suppressed, eligible]
+    const long = fact(73, SECOND, 'long memory '.repeat(1024))
+    const historical = {
+      ...fact(74, SECOND, 'historical note'),
+      tags: [TAG],
+      metadata: {},
+      updated_at: undefined,
+      mentioned_at: undefined,
+    }
+    const foreign = { ...fact(75, SECOND, 'a different semantic space'), tags: [OTHER] }
+    const dependent = observation(76, 'depends on the suppressed item', [suppressed.id])
+    const rows = [
+      foreign,
+      suppressed,
+      eligible,
+      { ...eligible, text: 'duplicate' },
+      dependent,
+      long,
+      historical,
+    ]
     const fixture = await listen((req, res) => {
-      if (req.method === 'POST' && req.url.pathname === `${API}/memories/recall`) {
+      if (req.url.pathname === `${API}/memories/recall`) {
         reply(res, {
-          results: entries.map((row) => ({
-            id: row.id,
-            text: row.text,
+          results: rows.map((row) => ({
+            ...row,
             type: row.fact_type,
-            tags: row.tags,
-            document_id: row.document_id,
-            metadata: row.metadata,
+            source_fact_ids: row.source_memory_ids,
           })),
         })
-      } else if (req.method === 'GET' && req.url.pathname === `${API}/memories/list`) {
-        list(req, res, entries)
+      } else if (req.url.pathname === `${API}/memories/list`) {
+        const offset = Number(params(req).offset)
+        const limit = Math.min(2, Number(params(req).limit))
+        reply(res, { items: rows.slice(offset, offset + limit), total: rows.length, offset, limit })
       } else unavailableRoute(req, res)
     })
     const client = fixture.client()
-    const accept = ({ id }: RemoteReference) => id !== suppressed.id
-    expect(await client.recall(scope(), undefined, 1, accept)).toMatchObject([{ id: eligible.id }])
-    expect(await client.recall(scope(), 'one eligible result', 1, accept)).toMatchObject([
-      { id: eligible.id },
-    ])
-    const listed = fixture.requests.filter(({ url }) => url.pathname === `${API}/memories/list`)
-    expect(
-      listed.map(({ url }) => [url.searchParams.get('offset'), url.searchParams.get('limit')]),
-    ).toEqual([
-      ['0', '1'],
-      ['1', '1'],
-      ['0', '100'],
-    ])
+    const accept = ({ id, unresolvedFactIds }: RemoteRecord) =>
+      id !== suppressed.id && !unresolvedFactIds?.includes(suppressed.id)
+    const recent = await client.recall(scope(), undefined, 3, accept)
+    const ranked = await client.recall(scope(), 'three eligible results', 3, accept)
+    for (const records of [recent, ranked]) {
+      expect(records.map(({ id, text }) => [id, text])).toEqual(
+        [eligible, long, historical].map(({ id, text }) => [id, text]),
+      )
+      expect(records.at(-1)).not.toHaveProperty('revision')
+      expect(records.at(-1)).not.toHaveProperty('time')
+    }
+    const requests = fixture.requests.filter(({ url }) => url.pathname === `${API}/memories/list`)
+    expect(requests.map(({ url }) => url.searchParams.get('offset'))).toEqual(['0', '2', '4', '6'])
   })
 
-  it('pages supporting facts independently of the requested recent limit', async () => {
-    const supporting = fact(202, SOURCE, 'supporting fact')
-    const recent = observation(201, 'recent observation', [supporting.id])
-    const rows: unknown[] = [recent]
-    for (let index = 1; index < 400; index += 1) {
-      rows.push(
-        index === 250
-          ? supporting
-          : { ...fact(300 + index, SECOND, `other ${index}`), tags: [OTHER] },
-      )
-    }
+  it('only completes owned ranked facts, sharing one strict document lookup with siblings', async () => {
+    const owned = fact(78, SOURCE, 'corrected own text', AFTER)
+    const sibling = fact(79, SOURCE, 'sibling fact', LATEST)
+    const other = fact(80, SECOND, 'a source this writer does not own')
+    const wider = { ...fact(81, SOURCE, 'scope is not exact'), tags: [TAG, OTHER, protocolTag] }
+    const unranked = fact(88, SOURCE, 'unranked document sibling', AFTER)
+    const tail = fact(89, SECOND, 'ranked below the result limit')
+    const ranked = [{ ...owned, text: 'outdated rank text' }, owned, other, wider, sibling, tail]
     const fixture = await listen((req, res) => {
-      if (req.method === 'GET' && req.url.pathname === `${API}/memories/list`) {
-        list(req, res, rows)
+      if (req.url.pathname === `${API}/memories/recall`) {
+        reply(res, {
+          results: ranked.map(({ id, text, document_id, metadata, tags }) => ({
+            id,
+            text,
+            type: 'world',
+            document_id,
+            metadata,
+            tags,
+          })),
+        })
+      } else if (req.url.pathname === `${API}/memories/list`) {
+        list(req, res, [owned, sibling, unranked])
       } else unavailableRoute(req, res)
     })
+    const dependencies: RemoteRecord[] = []
+    const managed: RemoteScope = {
+      ...managedScope(SOURCE),
+      observe: (record) => dependencies.push(record),
+    }
+    const accept = ({ id, revision }: RemoteRecord) => id !== owned.id || revision === AFTER
+    expect(await fixture.client().recall(managed, 'management lookup', 4, accept)).toMatchObject([
+      { id: owned.id, text: owned.text, revision: AFTER, sources: [SOURCE] },
+      { id: other.id, displayOnly: true, sources: [SECOND] },
+      { id: wider.id, displayOnly: true },
+      { id: sibling.id, text: sibling.text, revision: LATEST, sources: [SOURCE] },
+    ])
+    expect(dependencies).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: unranked.id, revision: AFTER, sources: [SOURCE] }),
+        expect.objectContaining({ id: tail.id, sources: [SECOND] }),
+      ]),
+    )
+    expect(dependencies.filter(({ displayOnly }) => displayOnly !== true)).toEqual([])
+    const supplemental = fixture.requests.filter(
+      ({ url }) =>
+        url.pathname.startsWith(`${API}/`) &&
+        !['config', 'recall'].some((suffix) => url.pathname.endsWith(`/${suffix}`)),
+    )
+    expect(supplemental.map(({ url }) => url.pathname)).toEqual([`${API}/memories/list`])
+    expect(params(supplemental[0])).toMatchObject({
+      document_id: SOURCE.id,
+      tags: TAG,
+      tags_match: 'all_strict',
+    })
+  })
+
+  it.each(['missing', 'wrong source', 503, 403] as const)(
+    'does not issue a management reference after supplemental lookup %s',
+    async (defect) => {
+      const owned = fact(82, SOURCE, 'readable ranked fact')
+      const fixture = await listen((req, res) => {
+        if (req.url.pathname === `${API}/memories/recall`) {
+          reply(res, { results: [{ ...owned, type: 'world' }] })
+        } else if (req.url.pathname === `${API}/memories/list`) {
+          if (typeof defect === 'number') reply(res, {}, defect)
+          else
+            list(req, res, defect === 'missing' ? [] : [{ ...owned, tags: [...owned.tags, OTHER] }])
+        } else unavailableRoute(req, res)
+      })
+      const result = fixture.client().recall(managedScope(SOURCE), 'optional proof unavailable', 1)
+      if (defect === 403) await expect(result).rejects.toMatchObject({ kind: 'rejected' })
+      else {
+        expect(await result).toEqual([
+          {
+            id: owned.id,
+            kind: 'fact',
+            space: TAG,
+            text: owned.text,
+            time: BEFORE,
+            sources: [SOURCE],
+            displayOnly: true,
+            managementIncomplete: true,
+          },
+        ])
+      }
+    },
+  )
+
+  it.each([false, true])(
+    'does not count an observation contradicted later on its recent page (manage: %s)',
+    async (manage) => {
+      const supporting = fact(86, SOURCE, 'revised support', AFTER)
+      const obsolete = observation(87, 'outdated observation', [supporting.id], BEFORE)
+      const next = fact(88, SECOND, 'next eligible result')
+      const fixture = await listen((req, res) => {
+        if (req.url.pathname === `${API}/memories/list`)
+          list(req, res, [obsolete, supporting, next])
+        else unavailableRoute(req, res)
+      })
+      const client = fixture.client()
+      const result = await client.recall(manage ? managedScope(SOURCE) : scope(), undefined, 2)
+      expect(result.map(({ id }) => id)).toEqual([supporting.id, next.id])
+      const requests = fixture.requests.filter(({ url }) =>
+        url.pathname.startsWith(`${API}/memories/`),
+      )
+      expect(
+        requests.map(({ url }) => [url.searchParams.get('offset'), url.searchParams.get('limit')]),
+      ).toEqual([
+        ['0', '2'],
+        ['2', '1'],
+      ])
+      expect(requests.some(({ url }) => url.searchParams.has('document_id'))).toBe(false)
+    },
+  )
+
+  it('keeps complete recent observation proof without paging for unavailable support', async () => {
+    const supporting = fact(83, SOURCE, 'supporting fact')
+    const sibling = fact(84, SOURCE, 'related support', AFTER)
+    const derived = observation(85, 'recent observation', [supporting.id, sibling.id])
+    const fixture = await listen((req, res) => {
+      if (req.url.pathname === `${API}/memories/list`)
+        list(req, res, [derived, supporting, sibling])
+      else unavailableRoute(req, res)
+    })
     const client = fixture.client()
-    expect(await client.recall(scope(), undefined, 1)).toEqual([
+    expect(await client.recall(managedScope(SOURCE), undefined, 1)).toEqual([
       {
-        id: recent.id,
+        id: derived.id,
         kind: 'observation',
         revision: LATEST,
         space: TAG,
         time: BEFORE,
-        text: recent.text,
-        sources: [SOURCE],
-        proof: [{ id: supporting.id, revision: BEFORE, space: TAG, sourceId: SOURCE.id }],
+        text: derived.text,
+        displayOnly: true,
+        sources: [],
+        unresolvedFactIds: [supporting.id, sibling.id],
       },
     ])
-    const listed = fixture.requests.filter(({ url }) => url.pathname === `${API}/memories/list`)
+    const [proved] = await client.recall(managedScope(SOURCE), undefined, 3)
+    expect(reference(proved)).toMatchObject({
+      kind: 'observation',
+      revision: LATEST,
+      sources: [SOURCE],
+    })
+    expect(proved.proof).toEqual([
+      { id: supporting.id, revision: BEFORE, space: TAG, sourceId: SOURCE.id },
+      { id: sibling.id, revision: AFTER, space: TAG, sourceId: SOURCE.id },
+    ])
+    expect(proved.unresolvedFactIds).toBeUndefined()
+    const requests = fixture.requests.filter(({ url }) =>
+      url.pathname.startsWith(`${API}/memories/`),
+    )
     expect(
-      listed.map(({ url }) => [url.searchParams.get('offset'), url.searchParams.get('limit')]),
+      requests.map(({ url }) => [url.searchParams.get('offset'), url.searchParams.get('limit')]),
     ).toEqual([
       ['0', '1'],
-      ['1', '100'],
-      ['101', '100'],
-      ['201', '100'],
+      ['0', '3'],
     ])
-    for (const { url } of listed) {
-      expect(url.searchParams.get('tags')).toBe(TAG)
-      expect(url.searchParams.get('tags_match')).toBe('any_strict')
-    }
+    expect(requests.some(({ url }) => url.searchParams.has('document_id'))).toBe(false)
   })
 
   it('returns an accepted receipt separately from processing, no facts, success, failure, or unknown', async () => {
@@ -876,21 +949,25 @@ describe('Hindsight HTTP adapter', () => {
       } else unavailableRoute(req, res)
     })
     const client = fixture.client()
-    const [derived, old] = await client.recall(scope(), undefined, 5)
-    await expect(client.edit(scope(), derived, 'cannot edit an observation')).rejects.toMatchObject(
-      { kind: 'rejected' },
-    )
-    await client.edit(scope(), old, 'corrected text')
-    await expect(client.edit(scope(), old, 'would overwrite the edit')).rejects.toMatchObject({
+    const managed = managedScope(SOURCE)
+    const [derived, old] = await client.recall(managed, undefined, 5)
+    await expect(
+      client.edit(scope(), reference(derived), 'cannot edit an observation'),
+    ).rejects.toMatchObject({ kind: 'rejected' })
+    await client.edit(scope(), reference(old), 'corrected text')
+    await expect(
+      client.edit(scope(), reference(old), 'would overwrite the edit'),
+    ).rejects.toMatchObject({
       kind: 'conflict',
     })
-    const current = await client.recall(scope(), undefined, 5)
-    expect(current.map(({ text, revision }) => [text, revision])).toEqual([
-      ['corrected text', AFTER],
-      [sibling.text, BEFORE],
+    const current = await client.recall(managed, undefined, 5)
+    expect(current).toMatchObject([
+      { text: 'corrected text', revision: AFTER },
+      { text: sibling.text, revision: BEFORE },
     ])
-    await client.forget(scope(), current[0])
+    await client.forget(scope(), reference(current[0]))
     expect((await client.recall(scope(), undefined, 5)).map(({ text }) => text)).toEqual([
+      obsolete.text,
       sibling.text,
     ])
     expect(

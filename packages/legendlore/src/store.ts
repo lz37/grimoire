@@ -6,12 +6,7 @@ import { remoteRecordEligible } from '#legendlore/facts/recall'
 import { isCachedObservationProofInvalid } from '#legendlore/ledger/fact-claims'
 import { assertWrite, requireText } from '#legendlore/ledger/mutation'
 import { readReceipt } from '#legendlore/ledger/receipts'
-import {
-  decodeSources,
-  localRecordCurrent,
-  recalledRemoteItem,
-  isItemInvalid,
-} from '#legendlore/ledger/sqlite'
+import { decodeSources, localRecordCurrent, recalledRemoteItem } from '#legendlore/ledger/sqlite'
 import { translateError } from '#legendlore/ledger/transitions'
 
 import type { MemoryDelivery } from '#legendlore/common/delivery'
@@ -51,7 +46,12 @@ export class LegendLore implements MemoryService {
     return this.#ledger.generation
   }
 
+  get snapshotKey(): string {
+    return this.#ledger.snapshotKey
+  }
+
   close(): void {
+    this.#primary.close?.()
     this.#ledger.close()
   }
 
@@ -67,8 +67,17 @@ export class LegendLore implements MemoryService {
   current(space: string, item: MemoryItem): boolean {
     if (this.#ledger.closed || space.length === 0) return false
     if (item.kind === 'record') {
-      if (this.#ledger.mode !== 'local') return false
+      if (this.#ledger.mode !== 'local' || item.revision === undefined) return false
       return localRecordCurrent(this.#ledger.db, space, item.id, item.revision)
+    }
+    const display = this.#ledger.displays.get(item)
+    if (display) {
+      const { record, snapshot } = display
+      return (
+        record.id === item.id &&
+        record.kind === item.kind &&
+        remoteRecordEligible(this.#ledger, space, record, 'any', snapshot !== this.snapshotKey)
+      )
     }
     const row = recalledRemoteItem(this.#ledger.db, item.id)
     if (
@@ -81,7 +90,7 @@ export class LegendLore implements MemoryService {
     }
     const sources = decodeSources(row.sources)
     if (sources.length === 0) return false
-    if (isItemInvalid(this.#ledger.db, row.space, item.id, item.revision, sources)) return false
+    if (!remoteRecordEligible(this.#ledger, space, { ...row, sources })) return false
     return (
       row.kind !== 'observation' || !isCachedObservationProofInvalid(this.#ledger.db, row, space)
     )
@@ -169,9 +178,8 @@ export class LegendLore implements MemoryService {
       throw new MemoryError('scope_invalid', 'memory recall limit must be a positive safe integer')
     }
     try {
-      const enhance = request.automatic === true ? request.enhance : undefined
       const scope = request.match === undefined ? ctx : { ...ctx, match: request.match }
-      const result = await this.#primary.recall(scope, query, limit, enhance)
+      const result = await this.#primary.recall(scope, query, limit, request)
       const grounding = result.grounding
       if (grounding !== undefined) {
         delete result.grounding

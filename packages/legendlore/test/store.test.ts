@@ -182,7 +182,11 @@ function tempDirectory(): string {
 
 function open(directory: string, remote?: RemoteMemory): MemoryService {
   const store = remote
-    ? compose(new FactProvider(new Ledger(directory, { ...OPTIONS, client: remote })))
+    ? compose(
+        new FactProvider(new Ledger(directory, { ...OPTIONS, client: remote }), {
+          recallCacheMs: 0,
+        }),
+      )
     : createMemoryService(directory)
   stores.push(store)
   return store
@@ -206,7 +210,7 @@ function fact(
   source: SourceVersion,
   text = 'fact text',
   time = '2026-01-01T00:00:00.000Z',
-): RemoteRecord {
+): RemoteRecord & { revision: string } {
   return { id, revision, kind: 'fact', text, time, sources: [source] }
 }
 
@@ -229,13 +233,15 @@ function observation(
   }
 }
 
-function assertCredential(result: MemoryResult): asserts result is MemoryResult & SourceVersion {
-  assert(result.id && result.revision, 'expected a memory credential')
+function assertCredential(
+  result: MemoryResult | MemoryItem | undefined,
+): asserts result is (MemoryResult | MemoryItem) & SourceVersion {
+  assert(result?.id && result.revision, 'expected a memory credential')
 }
 
-function recalledItem({ items }: MemoryResult, id?: string): MemoryItem {
+function recalledItem({ items }: MemoryResult, id?: string): MemoryItem & { revision: string } {
   const item = id === undefined ? items?.[0] : items?.find((entry) => entry.id === id)
-  assert.isDefined(item, 'expected a recalled memory item')
+  assertCredential(item)
   return item
 }
 

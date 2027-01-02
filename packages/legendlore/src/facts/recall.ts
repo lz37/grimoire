@@ -5,6 +5,7 @@ import {
 } from '#legendlore/common/source-domain'
 import { matchesSpace, memoryTags } from '#legendlore/common/spaces'
 import {
+  conflictingFact,
   isUnresolvedObservationFactInvalid,
   saveObservationProof,
 } from '#legendlore/ledger/fact-claims'
@@ -12,230 +13,186 @@ import {
   bumpGeneration,
   findSource,
   isItemInvalid,
+  isSourceInvalid,
   rememberRemoteItems,
 } from '#legendlore/ledger/sqlite'
 
-import type { MemoryEnhancement, MemoryItem } from '#legendlore/common/memory'
-import type { ProviderRecall } from '#legendlore/common/provider'
-import type {
-  RemoteContext,
-  RemoteRecord,
-  RemoteReference,
-  SourceVersion,
-} from '#legendlore/common/remote'
+import type { MemoryItem } from '#legendlore/common/memory'
+import type { RemoteRecord } from '#legendlore/common/remote'
 import type { LegendContext } from '#legendlore/common/types'
 import type { Ledger } from '#legendlore/ledger/ledger'
 import type { RemoteItemRow } from '#legendlore/ledger/sqlite'
 
-function recordProofs(record: RemoteReference & Pick<RemoteRecord, 'proof'>): SourceVersion[] {
-  if (record.kind !== 'observation' || record.proof === undefined) return []
-  const proofs: SourceVersion[] = []
-  for (const proof of record.proof) {
-    if (typeof proof.id === 'string' && typeof proof.revision === 'string') {
-      proofs.push(proof)
-    }
-  }
-  return proofs
-}
+type Evidence = Omit<RemoteRecord, 'text' | 'time'>
 
-export async function recall(
-  ledger: Ledger,
-  ctx: LegendContext,
-  query: string | undefined,
-  limit: number,
-  enhance?: MemoryEnhancement,
-): Promise<ProviderRecall> {
-  const remote = ledger.remote()
-  const scope = ledger.remoteScope(ctx)
-  const accept = (record: RemoteRecord) =>
-    remoteRecordEligible(ledger, ctx.space, record, ctx.match)
-  const recalled: { records: RemoteRecord[]; context?: RemoteContext[] } =
-    enhance === undefined || remote.recallWithContext === undefined
-      ? { records: await remote.recall(scope, query, limit, accept) }
-      : await remote.recallWithContext(scope, { query, limit, enhance, accept })
-  await ctx.verify()
-  ctx.check()
-  ctx.signal.throwIfAborted()
-  const items = acceptRemoteRecall(ledger, ctx, recalled.records, query, limit)
-  const result: ProviderRecall = { source: ledger.remoteName, items }
-  if (recalled.context !== undefined) result.grounding = recalled.context
-  return result
-}
-
-function acceptRemoteRecall(
+export function acceptRemoteRecall(
   ledger: Ledger,
   ctx: LegendContext,
   records: readonly RemoteRecord[],
   query: string | undefined,
   limit: number,
+  snapshot: string,
+  manage: boolean,
+  disproved?: ReadonlySet<string>,
 ): MemoryItem[] {
-  const accepted: {
-    row: RemoteItemRow
-    sources: SourceVersion[]
-    proof: SourceVersion[]
-    unresolved: readonly string[]
-    text: string
-  }[] = []
+  const accepted: RemoteRecord[] = []
   const seen = new Set<string>()
+  const changed = snapshot !== ledger.snapshotKey
   for (const record of records) {
-    if (record.kind !== 'fact' && record.kind !== 'observation') continue
     if (seen.has(record.id)) continue
-    if (!remoteRecordEligible(ledger, ctx.space, record, ctx.match)) continue
-    const { sources } = record
+    if (
+      disproved &&
+      (disproved.has(record.id) ||
+        record.unresolvedFactIds?.some((id) => disproved.has(id)) ||
+        record.proof?.some(({ id }) => disproved.has(id)))
+    )
+      continue
+    if (!remoteRecordEligible(ledger, ctx.space, record, ctx.match, changed)) continue
     seen.add(record.id)
-    accepted.push({
-      row: {
-        space: record.space ?? ctx.space,
-        id: record.id,
-        revision: record.revision,
-        kind: record.kind,
-        time: record.time,
-        sources: JSON.stringify(sources),
-      },
-      sources,
-      proof: recordProofs(record),
-      unresolved: record.unresolvedFactIds ?? [],
-      text: record.text,
-    })
+    accepted.push(record)
   }
   if (query === undefined) {
     accepted.sort((left, right) => {
-      const leftMs = Date.parse(left.row.time)
-      const rightMs = Date.parse(right.row.time)
-      const leftTime = Number.isFinite(leftMs) ? leftMs : 0
-      const rightTime = Number.isFinite(rightMs) ? rightMs : 0
+      const leftTime = left.time ? Date.parse(left.time) || 0 : 0
+      const rightTime = right.time ? Date.parse(right.time) || 0 : 0
       if (leftTime !== rightTime) return rightTime - leftTime
-      return left.row.id < right.row.id ? -1 : left.row.id > right.row.id ? 1 : 0
+      return left.id < right.id ? -1 : left.id > right.id ? 1 : 0
     })
   }
   if (accepted.length > limit) accepted.length = limit
-  rememberResults(ledger, accepted)
-
-  return accepted.map(({ row, sources, unresolved, text }) => {
-    const single = sources.length === 1 && unresolved.length === 0 ? sources[0] : undefined
-    const item: MemoryItem = {
-      id: row.id,
-      revision: row.revision,
-      kind: row.kind,
-      text,
-      time: row.time,
-      actions:
-        row.kind === 'observation'
-          ? single === undefined
-            ? ['forget']
-            : ['forget', 'memory_delete']
-          : single === undefined
-            ? ['memory_edit', 'forget']
-            : ['memory_edit', 'forget', 'memory_delete'],
+  const references = rememberResults(ledger, ctx, accepted, manage)
+  const own =
+    ledger.domain && ctx.nodeId !== undefined ? originMarker(ledger.domain, ctx.nodeId) : undefined
+  return accepted.map((record) => {
+    const { id, revision, time, kind, text, sources } = record
+    const item: MemoryItem = { id, kind, text, actions: [] }
+    if (revision !== undefined) item.revision = revision
+    if (time !== undefined) item.time = time
+    const single =
+      sources.length === 1 && !record.unresolvedFactIds?.length ? sources[0] : undefined
+    if (references.has(record)) {
+      if (ledger.canMutate(ctx, sources)) {
+        if (kind === 'fact') item.actions.push('memory_edit')
+        item.actions.push('forget')
+        if (single) item.actions.push('memory_delete')
+      }
+    } else {
+      ledger.displays.set(item, { record, snapshot })
     }
-    if (row.space !== ctx.space || unresolved.length > 0 || !ledger.canMutate(ctx, sources))
-      item.actions = []
-    if (single !== undefined && single.externalDocument === undefined) {
+    if (single && single.externalDocument === undefined) {
       item.sourceId = single.id
       item.sourceRevision = single.revision
     }
-    if (ctx.nodeId !== undefined && sources.length > 0) {
-      if (ledger.domain !== undefined) {
-        const own = originMarker(ledger.domain, ctx.nodeId)
-        if (sources.some((source) => source.origin !== undefined && source.origin !== own))
-          item.differentEnvironment = true
-      } else {
-        for (const source of sources) {
-          const sourceRow = findSource(ledger.db, source.space ?? row.space, source.id)
-          const nodeId = sourceRow?.node_id ?? null
-          if (nodeId !== null && nodeId !== ctx.nodeId) {
-            item.differentEnvironment = true
-            break
-          }
-        }
-      }
-    }
+    if (
+      ctx.nodeId !== undefined &&
+      sources.some((source) => {
+        if (own !== undefined) return source.origin !== undefined && source.origin !== own
+        const other = findSource(
+          ledger.db,
+          source.space ?? record.space ?? ctx.space,
+          source.id,
+        )?.node_id
+        return other != null && other !== ctx.nodeId
+      })
+    )
+      item.differentEnvironment = true
     return item
   })
 }
 
-/**
- * One locally eligible remote record. The same synchronous predicate is passed
- * to the provider before it limits/pages results, so tombstoned or ineligible
- * candidates do not consume the caller's limit, and it is rechecked after the
- * provider returns before metadata or results are accepted.
- */
+/** Shared by pre-limit filtering, cache delivery and the host's last check before injection. */
 export function remoteRecordEligible(
   ledger: Ledger,
   selected: string,
-  record: RemoteReference & Pick<RemoteRecord, 'proof' | 'unresolvedFactIds'>,
+  record: Evidence,
   match?: 'any' | 'all',
+  changed = false,
 ): boolean {
   const space = record.space ?? selected
   if (space !== selected && !matchesSpace(selected, memoryTags(space), match)) return false
   if (record.kind !== 'fact' && record.kind !== 'observation') return false
-  if (record.sources.length === 0) return false
+  if (!record.sources.length && !record.displayOnly) return false
+  if (
+    record.externalDocument !== undefined &&
+    isSourceInvalid(ledger.db, space, record.externalDocument)
+  )
+    return false
   if (isItemInvalid(ledger.db, space, record.id, record.revision, record.sources)) return false
   if (
+    (changed || record.kind === 'observation') &&
+    record.revision === undefined &&
+    ledger.db
+      .prepare('SELECT 1 FROM invalid_versions WHERE space = ? AND item_id = ?')
+      .get(space, record.id)
+  )
+    return false
+  if (record.revision !== undefined && conflictingFact(ledger.db, record.id, record.revision))
+    return false
+  if (
     record.kind === 'observation' &&
-    (record.proof?.some((proof) =>
-      isItemInvalid(ledger.db, proof.space ?? space, proof.id, proof.revision, []),
+    (record.proof?.some(
+      (proof) =>
+        isItemInvalid(ledger.db, proof.space ?? space, proof.id, proof.revision, []) ||
+        conflictingFact(ledger.db, proof.id, proof.revision),
     ) ||
       record.unresolvedFactIds?.some((id) =>
-        isUnresolvedObservationFactInvalid(ledger.db, selected, id, record.revision, match),
+        isUnresolvedObservationFactInvalid(
+          ledger.db,
+          space,
+          id,
+          record.revision,
+          match,
+          !record.displayOnly,
+          record.id,
+        ),
       ))
-  ) {
+  )
     return false
-  }
   const domain = ledger.domain
-  if (domain !== undefined) {
-    return record.sources.every(
-      (source) =>
-        source.externalDocument !== undefined ||
-        verifySourceVersion(domain, source.space ?? space, source),
-    )
-  }
-  return remoteSourcesAllowed(ledger, space, record.sources)
-}
-
-/**
- * Require exact source ownership and revision from the local ledger. A provider
- * tag and metadata revision are only a wire assertion; every source a recalled
- * fact or observation cites must match an accepted local record or external
- * source row in this space.
- */
-function remoteSourcesAllowed(
-  ledger: Ledger,
-  space: string,
-  sources: readonly SourceVersion[],
-): boolean {
-  for (const source of sources) {
-    if (source.externalDocument !== undefined) continue
+  return record.sources.every((source) => {
+    if (source.externalDocument !== undefined) return true
+    if (domain) return verifySourceVersion(domain, source.space ?? space, source)
     const row = findSource(ledger.db, source.space ?? space, source.id)
-    if (row === undefined) return false
-    if (row.revision !== source.revision) return false
-    if (row.status === 'pending' || row.status === 'failed') return false
-  }
-  return true
+    if (row === undefined) return record.displayOnly === true
+    return row.revision === source.revision && row.status !== 'pending' && row.status !== 'failed'
+  })
 }
 
+/** Only exact-scope, versioned management evidence belongs in the durable ledger. */
 function rememberResults(
   ledger: Ledger,
-  items: readonly {
-    row: RemoteItemRow
-    sources: SourceVersion[]
-    proof: SourceVersion[]
-    unresolved: readonly string[]
-    text: string
-  }[],
-): void {
-  if (items.length === 0) return
-  ledger.write((db) => {
-    let changed = rememberRemoteItems(db, items)
-    for (const { row, sources, proof, unresolved } of items) {
-      for (const source of sources) saveSourceProvenance(db, source.space ?? row.space, source)
-      if (
-        row.kind === 'observation' &&
-        saveObservationProof(db, row.space, row.id, row.revision, proof, unresolved)
-      ) {
-        changed = true
+  ctx: LegendContext,
+  records: RemoteRecord[],
+  manage: boolean,
+): Map<RemoteRecord, RemoteItemRow> {
+  const rows = new Map<RemoteRecord, RemoteItemRow>()
+  for (const record of records) {
+    const { id, revision, time, kind, sources, space = ctx.space } = record
+    if (
+      !manage ||
+      space !== ctx.space ||
+      record.displayOnly ||
+      record.managementIncomplete ||
+      record.unresolvedFactIds?.length ||
+      !revision ||
+      !time
+    )
+      continue
+    rows.set(record, { space, id, revision, time, kind, sources: JSON.stringify(sources) })
+  }
+  if (rows.size)
+    ledger.write((db) => {
+      let changed = rememberRemoteItems(db, rows.values())
+      for (const [record, row] of rows) {
+        for (const source of record.sources)
+          saveSourceProvenance(db, source.space ?? row.space, source)
+        if (
+          row.kind === 'observation' &&
+          saveObservationProof(db, row.space, row.id, row.revision, record.proof ?? [], [])
+        )
+          changed = true
       }
-    }
-    if (changed) bumpGeneration(db)
-  })
+      if (changed) bumpGeneration(db, 'observed')
+    })
+  return rows
 }

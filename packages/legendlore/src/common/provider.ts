@@ -1,10 +1,5 @@
 import type { MemoryDelivery } from '#legendlore/common/delivery'
-import type {
-  MemoryCapabilities,
-  MemoryEnhancement,
-  MemoryRequest,
-  MemoryResult,
-} from '#legendlore/common/memory'
+import type { MemoryCapabilities, MemoryRequest, MemoryResult } from '#legendlore/common/memory'
 import type { RemoteContext } from '#legendlore/common/remote'
 import type { LegendContext } from '#legendlore/common/types'
 import type { Ledger } from '#legendlore/ledger/ledger'
@@ -20,11 +15,12 @@ export interface MemoryProvider {
   readonly ledger: Ledger
   readonly capabilities?: MemoryCapabilities
   readonly requestTimeoutMs?: number
+  close?(): void
   recall(
     ctx: LegendContext,
     query: string | undefined,
     limit: number,
-    enhance?: MemoryEnhancement,
+    options: Action<'recall'>,
   ): Result<ProviderRecall>
   retain(ctx: LegendContext, request: Action<'retain'>): Result
   edit(ctx: LegendContext, request: Action<'memory_edit'>): Result

@@ -2,10 +2,11 @@ import { sdk } from '@vectorize-io/hindsight-client'
 
 import { ProviderError, newer } from '#legendlore/common/remote'
 import { pathSegment } from '#legendlore/providers/hindsight/config'
+import { PAGE_SIZE, memoryPages } from '#legendlore/providers/hindsight/memory-pages'
 import { matchesTags } from '#legendlore/providers/hindsight/policy'
 import {
   count,
-  listedMemory,
+  listedFact,
   page,
   sameProvenance,
   sameSource,
@@ -18,6 +19,7 @@ import {
 import type { MentalModelResponse, ReflectResponse } from '@vectorize-io/hindsight-client'
 
 import type {
+  RecallReview,
   RecallWithContext,
   RemoteContext,
   RemoteRecord,
@@ -26,11 +28,11 @@ import type {
 import type { SourceDomain } from '#legendlore/common/source-domain'
 import type { BankSession } from '#legendlore/providers/hindsight/bank'
 import type { TagScope } from '#legendlore/providers/hindsight/policy'
-import type { ListedMemory } from '#legendlore/providers/hindsight/provenance'
+import type { ListedFact } from '#legendlore/providers/hindsight/provenance'
 
 type Raw = Record<string, unknown>
 type FactType = 'world' | 'experience'
-type Fact = Extract<ListedMemory, { kind: 'fact' }> & { edited: boolean; unsafeEdit: boolean }
+type Fact = ListedFact & { edited: boolean; unsafeEdit: boolean }
 type FactScope = Pick<Fact, 'type' | 'tags'>
 type Grounding = Map<string, Fact>
 type FactSweep = { facts: Grounding; unverified?: Map<string, FactScope> }
@@ -42,11 +44,15 @@ interface StoredModel {
 }
 interface Authority {
   verify(): Promise<void>
-  observeFacts: (facts: ReadonlyMap<string, Fact>, scope: TagScope) => void
+  observeFacts: (facts: Grounding, unverified?: ReadonlyMap<string, FactScope>) => void
   hasSource(source: SourceVersion, facts: readonly Fact[]): Promise<boolean>
 }
+type VerifyDocument = (
+  source: SourceVersion,
+  facts: readonly ListedFact[],
+  observe: (rows: ReadonlyMap<string, ListedFact>) => void,
+) => Promise<boolean>
 
-const PAGE_SIZE = 100
 const FACT_TYPES: FactType[] = ['world', 'experience']
 
 function object(value: unknown): value is Raw {
@@ -85,22 +91,15 @@ async function liveFacts(
   const facts: Grounding = new Map()
   let unverified: Map<string, FactScope> | undefined
   let expectedTotal: number | undefined
-  for (let offset = 0; ;) {
-    // oxlint-disable-next-line no-await-in-loop -- Continue from the actual page length within the same deadline.
-    const { data } = await sdk.listMemories({
-      ...call.read,
-      path: call.path,
-      query: { ...scope, limit: PAGE_SIZE, offset, state: 'valid', time_field: 'created_at' },
-    })
-    const { items, total } = page(data, PAGE_SIZE, offset)
+  for await (const { items, total } of memoryPages(call, PAGE_SIZE, { filter: scope })) {
     expectedTotal ??= total
-    if (total !== expectedTotal || offset + items.length > total) return undefined
+    if (total !== expectedTotal) return undefined
     for (const item of items) {
       if (item?.state !== 'valid') return undefined
       if (item.fact_type === 'observation') continue
       if (facts.has(item.id) || unverified?.has(item.id)) return undefined
-      const row = listedMemory(item, scope, call)
-      if (row?.kind !== 'fact') {
+      const row = listedFact(item, scope, call.domain)
+      if (row === undefined) {
         const { id, fact_type: type, tags } = item
         if (
           !allowUnverified ||
@@ -122,13 +121,9 @@ async function liveFacts(
         unsafeEdit: edited && hasEditMetadata(item.context, item.entities),
       })
     }
-    offset += items.length
-    if (offset === total) {
-      observe(facts, scope)
-      return { facts, unverified }
-    }
-    if (items.length === 0) return undefined
   }
+  observe(facts, unverified)
+  return { facts, unverified }
 }
 
 async function currentSources(facts: Iterable<Fact>, authority: Authority): Promise<boolean> {
@@ -334,6 +329,17 @@ async function reflect(
     : []
 }
 
+function sameFact(before: ListedFact, fresh: ListedFact | undefined): boolean {
+  return (
+    fresh !== undefined &&
+    fresh.revision === before.revision &&
+    fresh.type === before.type &&
+    fresh.text === before.text &&
+    sameSource(fresh.source, before.source) &&
+    sameProvenance(fresh.source, before.source)
+  )
+}
+
 function currentFacts(
   proof: Grounding,
   facts: Grounding,
@@ -346,11 +352,7 @@ function currentFacts(
       fresh === undefined ||
       fresh.unsafeEdit ||
       fresh.edited !== fact.edited ||
-      fresh.revision !== fact.revision ||
-      fresh.type !== fact.type ||
-      fresh.text !== fact.text ||
-      !sameSource(fresh.source, fact.source) ||
-      !sameProvenance(fresh.source, fact.source) ||
+      !sameFact(fact, fresh) ||
       (matches !== undefined && !matches(fresh)) ||
       !accept(factRecord(fresh))
     )
@@ -534,17 +536,8 @@ async function mentalModels(
         exclude_pages: true,
       },
     })
-    if (
-      !Array.isArray(data?.items) ||
-      !count(data.total) ||
-      !count(data.limit) ||
-      data.offset !== offset ||
-      data.items.length > Math.min(limit, data.limit) ||
-      offset + data.items.length > data.total ||
-      data.items.length === 0
-    )
-      break
-    for (const model of data.items) {
+    const { items, total } = page(data, limit, offset)
+    for (const model of items) {
       if (
         !pathSegment(model?.id) ||
         model.bank_id !== call.path.bank_id ||
@@ -581,8 +574,8 @@ async function mentalModels(
       const candidate = storedModel(full, full.tags, scope)
       if (candidate !== undefined) pending.push(candidate)
     }
-    offset += data.items.length
-    if (offset >= data.total) break
+    offset += items.length
+    if (offset >= total) break
     if (grounded.length + pending.length === request.limit) {
       // oxlint-disable-next-line no-await-in-loop -- Do not fetch further details if this batch fills the limit.
       if (!(await provePending())) return []
@@ -592,17 +585,88 @@ async function mentalModels(
   return grounded.map(({ model, proof }) => background('mental_model', model.text, proof.values()))
 }
 
+function matchesDisplay(item: RemoteRecord, current: ListedFact | undefined): boolean {
+  if (
+    current === undefined ||
+    item.space !== current.space ||
+    item.text !== current.text ||
+    (item.revision !== undefined && item.revision !== current.revision)
+  )
+    return false
+  const source = item.sources[0]
+  return source === undefined
+    ? item.externalDocument === current.source.externalDocument
+    : sameSource(source, current.source) && sameProvenance(source, current.source)
+}
+
+/** Use the sweeps and document reads synthesis already needs; never repeat ordinary search. */
+function evidenceAuthority(
+  request: RecallWithContext,
+  verify: Authority['verify'],
+  verifyDocument: VerifyDocument,
+): Authority {
+  // The model sweep is shared, but callers can have different ranked versions of the same ID.
+  const anchors = new Map<RecallReview, Map<string, ListedFact>>()
+  return {
+    verify,
+    observeFacts: (facts, unverified) => {
+      for (const { review } of request.readers) {
+        if (!review) continue
+        const known = anchors.get(review) ?? new Map<string, ListedFact>()
+        anchors.set(review, known)
+        const disproved: string[] = []
+        const inspect = (id: string, display?: RemoteRecord) => {
+          if (unverified?.has(id)) return
+          const current = facts.get(id)
+          const previous = known.get(id)
+          if (
+            (display && !matchesDisplay(display, current)) ||
+            (previous && !sameFact(previous, current))
+          )
+            disproved.push(id)
+          else if (current) known.set(id, current)
+        }
+        for (const item of review.records) {
+          if (item.kind === 'fact') inspect(item.id, item)
+          else {
+            for (const id of item.unresolvedFactIds ?? []) inspect(id)
+            for (const { id } of item.proof ?? []) inspect(id)
+          }
+        }
+        if (disproved.length) review.disprove(disproved)
+      }
+    },
+    hasSource: (source, facts) => {
+      if (source.externalDocument !== undefined) return Promise.resolve(true)
+      return verifyDocument(source, facts, (rows) => {
+        for (const [review, known] of anchors) {
+          const disproved: string[] = []
+          for (const [id, current] of known) {
+            if (
+              sameSource(current.source, source) &&
+              sameProvenance(current.source, source) &&
+              !sameFact(current, rows.get(id))
+            )
+              disproved.push(id)
+          }
+          if (disproved.length) review.disprove(disproved)
+        }
+      })
+    },
+  }
+}
+
 export async function synthesizeContext(
   call: BankSession,
   request: RecallWithContext,
-  authority: Authority,
+  verify: Authority['verify'],
+  verifyDocument: VerifyDocument,
 ): Promise<RemoteContext[]> {
   const scope = call.selection
+  const authority = evidenceAuthority(request, verify, verifyDocument)
   if (request.enhance === 'reflect' && request.query !== undefined) {
     return reflect(call, scope, request.query, request.accept, authority)
   }
-  if (request.enhance === 'mental_models' && request.query === undefined) {
-    return mentalModels(call, scope, request, authority)
-  }
+  if (request.enhance === 'mental_models') return mentalModels(call, scope, request, authority)
   return []
 }

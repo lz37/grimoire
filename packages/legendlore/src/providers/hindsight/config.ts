@@ -7,6 +7,13 @@ export interface HindsightConnection {
   bank: string
   apiKey?: string
   timeoutMs?: number
+  recallCacheMs?: number
+  mentalModelsCacheMs?: number
+  autoRecall?: {
+    budget?: 'low' | 'mid' | 'high'
+    maxTokens?: number
+    rerank?: { prune?: boolean; dedup?: boolean }
+  }
   /** Trusted cross-client domain: all three identity fields or none at all. */
   namespace?: string
   writer?: string
@@ -24,6 +31,36 @@ export function pathSegment(value: unknown): value is string {
   )
 }
 
+function cacheDuration(value: unknown): value is number | undefined {
+  return (
+    value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+  )
+}
+
+function automaticOptions(value: unknown): value is HindsightConnection['autoRecall'] {
+  if (value === undefined) return true
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  for (const [key, option] of Object.entries(value)) {
+    switch (key) {
+      case 'budget':
+        if (option !== 'low' && option !== 'mid' && option !== 'high') return false
+        break
+      case 'maxTokens':
+        if (!Number.isSafeInteger(option) || option < 1) return false
+        break
+      case 'rerank':
+        if (typeof option !== 'object' || option === null || Array.isArray(option)) return false
+        for (const [name, flag] of Object.entries(option)) {
+          if ((name !== 'dedup' && name !== 'prune') || typeof flag !== 'boolean') return false
+        }
+        break
+      default:
+        return false
+    }
+  }
+  return true
+}
+
 export function connection(options: Record<string, unknown> = {}): HindsightConnection {
   const removed = ['singleTagGuard', 'rawlessBankGuard', 'bankMode', 'provisionBanks'].filter(
     (key) => key in options,
@@ -34,7 +71,31 @@ export function connection(options: Record<string, unknown> = {}): HindsightConn
       `Remove ${removed.map((key) => `memory.options.${key}`).join(' and ')}; the options were removed.`,
     )
   }
-  const { url, bank, apiKey, timeoutMs, namespace, writer, sourceKey, ...unknown } = options
+  const {
+    url,
+    bank,
+    apiKey,
+    timeoutMs,
+    namespace,
+    writer,
+    sourceKey,
+    recallCacheMs,
+    mentalModelsCacheMs,
+    autoRecall,
+    ...unknown
+  } = options
+  if (!cacheDuration(recallCacheMs) || !cacheDuration(mentalModelsCacheMs)) {
+    throw new MemoryError(
+      'scope_invalid',
+      'Expected non-negative recallCacheMs and mentalModelsCacheMs in milliseconds',
+    )
+  }
+  if (!automaticOptions(autoRecall)) {
+    throw new MemoryError(
+      'scope_invalid',
+      'Invalid Hindsight autoRecall budget, maxTokens or rerank options',
+    )
+  }
   if (
     typeof url !== 'string' ||
     typeof bank !== 'string' ||
@@ -61,6 +122,9 @@ export function connection(options: Record<string, unknown> = {}): HindsightConn
     bank,
     apiKey,
     timeoutMs,
+    recallCacheMs,
+    mentalModelsCacheMs,
+    autoRecall,
     namespace,
     writer,
     sourceKey,

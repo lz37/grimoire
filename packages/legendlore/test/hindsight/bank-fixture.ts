@@ -35,6 +35,19 @@ export type TestFact = {
   invalidated_at?: string
   source_memory_ids?: string[]
 }
+export function rankedHit(row: TestFact) {
+  return {
+    id: row.id,
+    text: row.text,
+    type: row.fact_type,
+    document_id: row.document_id,
+    metadata: row.metadata,
+    tags: row.tags,
+    mentioned_at: row.mentioned_at,
+    source_fact_ids: row.fact_type === 'observation' ? (row.source_memory_ids ?? []) : undefined,
+  }
+}
+
 export type TestBank = {
   name: string
   facts: Map<string, TestFact>
@@ -49,6 +62,13 @@ export interface OpenConfig {
   namespace?: string
   writer?: string
   sourceKey?: string
+  recallCacheMs?: number
+  mentalModelsCacheMs?: number
+  autoRecall?: {
+    budget?: 'low' | 'mid' | 'high'
+    maxTokens?: number
+    rerank?: { prune?: boolean; dedup?: boolean }
+  }
 }
 
 export interface HindsightFixture {
@@ -236,7 +256,8 @@ export async function fixture(
       if (req.method === 'POST' && route === '/memories/recall') {
         const results = []
         for (const row of scoped()) {
-          if (row.state === 'valid') results.push({ ...row, type: row.fact_type })
+          if (row.state !== 'valid') continue
+          results.push(rankedHit(row))
         }
         reply(res, { results })
         return
@@ -329,7 +350,16 @@ export async function fixture(
   )
   resources.push(http.close)
   const open = (path: string, config: OpenConfig = {}): MemoryService => {
-    const { apiKey, timeoutMs, namespace, writer, sourceKey } = config
+    const {
+      apiKey,
+      timeoutMs,
+      namespace,
+      writer,
+      sourceKey,
+      recallCacheMs,
+      mentalModelsCacheMs,
+      autoRecall,
+    } = config
     const service = createMemoryService(path, {
       provider: 'hindsight',
       options: {
@@ -340,6 +370,9 @@ export async function fixture(
         ...(namespace === undefined ? {} : { namespace }),
         ...(writer === undefined ? {} : { writer }),
         ...(sourceKey === undefined ? {} : { sourceKey }),
+        ...(recallCacheMs === undefined ? {} : { recallCacheMs }),
+        ...(mentalModelsCacheMs === undefined ? {} : { mentalModelsCacheMs }),
+        ...(autoRecall === undefined ? {} : { autoRecall }),
       },
     })
     resources.push(() => service.close())

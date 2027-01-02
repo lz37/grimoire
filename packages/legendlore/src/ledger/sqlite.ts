@@ -84,12 +84,6 @@ export interface RemoteOpRetry {
   nextMs: number
 }
 
-export interface RememberedRemoteItem {
-  row: RemoteItemRow
-  sources: SourceVersion[]
-  text: string
-}
-
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -368,6 +362,8 @@ export function openLegendDatabase(path: string): { db: DatabaseSync; salt: stri
       }
       inner.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1')")
       inner.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('generation', '0')")
+      inner.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('mutation', '0')")
+      inner.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('invalidation', '0')")
       inner.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('seq', '0')")
       const existing = inner.prepare("SELECT value FROM meta WHERE key = 'store_salt'").get()
       if (existing === undefined) {
@@ -384,16 +380,24 @@ export function openLegendDatabase(path: string): { db: DatabaseSync; salt: stri
   }
 }
 
-export function readGeneration(db: DatabaseSync): number {
-  const row = db.prepare("SELECT value FROM meta WHERE key = 'generation'").get()
+export function readGeneration(
+  db: DatabaseSync,
+  key: 'generation' | 'mutation' | 'invalidation' = 'generation',
+): number {
+  const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(key)
   if (row === undefined) throw new Error('legend store: generation metadata is missing')
   return Number(asString(row, 'value'))
 }
 
-export function bumpGeneration(db: DatabaseSync): void {
+/** Learning a reference never flushes reads; retaining a new fact never revokes an accepted excerpt. */
+export function bumpGeneration(
+  db: DatabaseSync,
+  reason: 'invalidation' | 'addition' | 'observed' = 'invalidation',
+): void {
   db.prepare(
-    "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'generation'",
-  ).run()
+    `UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+     WHERE key = 'generation' OR (key = 'mutation' AND ? <> 'observed') OR (key = 'invalidation' AND ? = 'invalidation')`,
+  ).run(reason, reason)
 }
 
 export function nextSequence(db: DatabaseSync): number {
@@ -490,7 +494,7 @@ export function isItemInvalid(
   db: DatabaseSync,
   space: string,
   id: string,
-  revision: string,
+  revision: string | undefined,
   sources: readonly SourceVersion[],
 ): boolean {
   const invalid = db
@@ -499,13 +503,15 @@ export function isItemInvalid(
        UNION ALL SELECT 1 FROM invalid_versions
          WHERE space = $space AND item_id = $id AND revision = $revision
        UNION ALL SELECT 1 FROM fact_edit_dispatches
-         WHERE space = $space AND item_id = $id AND revision = $revision
+         WHERE space = $space AND item_id = $id AND ($revision IS NULL OR revision = $revision)
+       UNION ALL SELECT 1 FROM fact_receipts
+         WHERE $revision IS NULL AND space = $space AND item_id = $id AND status = 'pending_verify'
        UNION ALL SELECT 1 FROM observation_proofs p JOIN fact_edit_dispatches d
          ON d.item_id = p.fact_id AND d.revision = p.fact_revision
          WHERE p.space = $space AND p.observation_id = $id AND p.observation_revision = $revision
        LIMIT 1`,
     )
-    .get({ $space: space, $id: id, $revision: revision })
+    .get({ $space: space, $id: id, $revision: revision ?? null })
   return (
     invalid !== undefined ||
     sources.some((source) =>
@@ -514,11 +520,7 @@ export function isItemInvalid(
   )
 }
 
-export function rememberRemoteItems(
-  db: DatabaseSync,
-  items: readonly { row: RemoteItemRow }[],
-): boolean {
-  if (items.length === 0) return false
+export function rememberRemoteItems(db: DatabaseSync, items: Iterable<RemoteItemRow>): boolean {
   let changed = false
   const find = db.prepare('SELECT * FROM remote_items WHERE id = ?')
   const upsert = db.prepare(
@@ -530,7 +532,7 @@ export function rememberRemoteItems(
        time = excluded.time,
        sources = excluded.sources`,
   )
-  for (const { row } of items) {
+  for (const row of items) {
     const existingRaw = find.get(row.id)
     const existing = existingRaw === undefined ? undefined : decodeRemoteItem(existingRaw)
     if (existing !== undefined && existing.space !== row.space) {

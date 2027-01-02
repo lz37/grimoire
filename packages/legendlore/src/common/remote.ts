@@ -18,12 +18,17 @@ export interface RemoteScope {
   space?: string
   harness?: 'grimoire' | 'omp'
   match?: 'any' | 'all'
+  automatic?: boolean
+  manage?: boolean
+  owns?: (source: SourceVersion) => boolean
+  /** Dependency evidence only, including siblings not returned as hits. */
+  observe?: (record: RemoteRecord) => void
+  review?: RecallReview
   /** Trusted origin node marker for writes; empty when the caller is not node-bound. */
   origin?: string
   /** Writer identity that created the scope; mutations require the configured writer. */
   writer?: string
   signal: AbortSignal
-  enhancementSignal?: AbortSignal
   check: () => void
   verify: (signal?: AbortSignal) => Promise<void>
   /** Synchronous durable claim check immediately before sending a mutation. */
@@ -52,22 +57,34 @@ export interface RemoteRecord {
   /** Full semantic key; it can differ from the scope used to find the item. */
   space?: string
   id: string
-  revision: string
+  revision?: string
   kind: 'fact' | 'observation'
   text: string
-  time: string
+  time?: string
   sources: SourceVersion[]
+  /** Ranking or listing evidence that must never populate the mutation ledger. */
+  displayOnly?: true
+  externalDocument?: string
+  managementIncomplete?: true
   /** Current, exact-scope source facts; carried only for observations. */
   proof?: SourceVersion[]
   /** Opaque references outside the scoped proof, never usable as facts or source credentials. */
   unresolvedFactIds?: readonly string[]
 }
-export type RemoteReference = Pick<RemoteRecord, 'space' | 'id' | 'revision' | 'kind' | 'sources'>
+export type RemoteReference = Pick<RemoteRecord, 'space' | 'id' | 'kind' | 'sources'> & {
+  revision: string
+}
+
+export type RecallReview = {
+  records: readonly RemoteRecord[]
+  disprove: (ids: readonly string[]) => void
+}
 
 export type RecallWithContext = {
   query: string | undefined
   limit: number
   enhance: MemoryEnhancement
+  readers: Iterable<RemoteScope>
   accept: (record: RemoteRecord) => boolean
 }
 

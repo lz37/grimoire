@@ -100,7 +100,7 @@ export class LocalRecords {
         document.terms,
         document.phrase,
       )
-      bumpGeneration(db)
+      bumpGeneration(db, 'addition')
     })
     return { id, revision }
   }

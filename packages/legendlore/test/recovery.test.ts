@@ -140,7 +140,7 @@ function deleteRequest(source: SourceVersion): MemoryRequest {
   return { action: 'memory_delete', scope: 'source', ...source }
 }
 
-function fact(source: SourceVersion): RemoteRecord {
+function fact(source: SourceVersion): RemoteRecord & { revision: string } {
   return {
     id: 'external-fact',
     revision: 'r1',

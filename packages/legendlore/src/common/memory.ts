@@ -16,6 +16,8 @@ export type MemoryRequest =
       limit?: number
       receipt?: string
       automatic?: boolean
+      /** Reassemble automatic context after compaction, even with a warm cache. */
+      refresh?: boolean
       /** Host-only and only honored for automatic recall. */
       enhance?: MemoryEnhancement
     }
@@ -26,10 +28,11 @@ export type MemoryRequest =
 
 export type MemoryItem = {
   id: string
-  revision: string
+  /** Ranked hits can be displayed without a current mutation reference. */
+  revision?: string
   kind: 'record' | 'fact' | 'observation'
   text: string
-  time: string
+  time?: string
   sourceId?: string
   sourceRevision?: string
   differentEnvironment?: boolean
@@ -58,6 +61,8 @@ export type MemoryResult = {
 export interface MemoryService {
   readonly capabilities: MemoryCapabilities
   readonly generation: number
+  /** Host session discriminator; compare for equality, never use as a grant. */
+  readonly snapshotKey: string
   /** An explicitly configured provider request deadline, if present. */
   readonly requestTimeoutMs?: number
   execute(ctx: LegendContext, request: MemoryRequest): Promise<MemoryResult>

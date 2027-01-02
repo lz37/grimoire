@@ -3,12 +3,20 @@ import { assert, expect, it } from 'vitest'
 import { memorySpace, protocolTag, semanticTags } from '#legendlore/common/spaces'
 import { MemoryError } from '#legendlore/index'
 
-import { BANKS, REFRESHED, REVISION, context, directory, fixture } from './bank-fixture.js'
+import {
+  BANKS,
+  REFRESHED,
+  REVISION,
+  context,
+  directory,
+  fixture,
+  rankedHit,
+} from './bank-fixture.js'
 import { list, reply } from './http-fixture.js'
 
 import type { ServerResponse } from 'node:http'
 
-import type { TestFact } from './bank-fixture.js'
+import type { OpenConfig, TestFact } from './bank-fixture.js'
 
 const project = 'project:/github.com/fruit/orchard'
 const query = 'How should the synthetic orchard be watered?'
@@ -16,11 +24,12 @@ const factText = 'The synthetic orchard is watered only on Wednesdays.'
 const synthetic = 'Use Wednesday for the orchard, subject to verification.'
 const reflect = { action: 'recall', automatic: true, enhance: 'reflect', query, limit: 3 } as const
 const models = { action: 'recall', automatic: true, enhance: 'mental_models', limit: 3 } as const
+const UNCACHED = { recallCacheMs: 0, mentalModelsCacheMs: 0 }
 
-async function grounded(observations = false, space = project) {
+async function grounded(observations = false, space = project, options: OpenConfig = UNCACHED) {
   const remote = await fixture({ observations })
   const path = directory()
-  const store = remote.open(path)
+  const store = remote.open(path, options)
   const root = context({ space })
   await store.execute(root, { action: 'retain', text: factText })
   const sent = remote.retained[0]
@@ -135,6 +144,9 @@ it.each([true, false])(
     })
     expect(calls[0]?.body).not.toHaveProperty('budget')
     expect(calls[0]?.body).not.toHaveProperty('max_tokens')
+    expect(
+      remote.requests.filter(({ url }) => url.pathname === `${base}/memories/recall`),
+    ).toHaveLength(2)
     expect(remote.retained).toHaveLength(1)
   },
 )
@@ -265,6 +277,7 @@ it.each([
 ] as const)('keeps unrelated ordinary recall when Reflect encounters %s', async (change) => {
   const remote = await fixture()
   const options = {
+    ...UNCACHED,
     namespace: 'shared-enhancement',
     sourceKey: 'fixture-proof-key',
   } as const
@@ -298,7 +311,7 @@ it.each([
   remote.controls.before = ({ url }, res) => {
     if (change === 'forgotten support' && url.pathname.endsWith('/memories/recall')) {
       const ranked = [independent, sibling, derived]
-      reply(res, { results: Array.from(ranked, (row) => ({ ...row, type: row.fact_type })) })
+      reply(res, { results: ranked.map(rankedHit) })
       return true
     }
     if (url.pathname.endsWith('/reflect')) {
@@ -455,7 +468,7 @@ it.each([false, true])(
         return true
       }
     }
-    await store.execute(reader, { action: 'recall' })
+    await store.execute(root, { action: 'recall' })
     const text = 'The orchard is watered on Thursdays.'
     await store.execute(root, { action: 'memory_edit', ...evidence, text })
     const result = await store.execute(reader, reflect)
@@ -485,7 +498,7 @@ it.each(['edited fact', 'same-type sibling'] as const)(
     const { remote, root, store, reader, bank, fact, evidence, base } = await grounded()
     const sibling = { ...fact, id: 'sibling', text: 'The orchard has a fence.' }
     bank.facts.set(sibling.id, sibling)
-    await store.execute(reader, { action: 'recall' })
+    await store.execute(root, { action: 'recall' })
     const text = 'The orchard is watered on Thursdays.'
     expect((await store.execute(root, { action: 'memory_edit', ...evidence, text })).status).toBe(
       'edited',
@@ -681,6 +694,110 @@ it('fills the requested model limit across short pages after stale and invalid c
   ).toBe(false)
 })
 
+it('reuses a scoped model across automatic queries, but not after refresh or invalidation', async () => {
+  const { remote, store, root, reader, bank, fact, evidence, base } = await grounded(
+    true,
+    project,
+    {
+      recallCacheMs: 0,
+      mentalModelsCacheMs: 600_000,
+    },
+  )
+  const path = `${base}/mental-models`
+  const model = storedModel(base.slice(`${BANKS}/`.length), fact, 'reusable-model')
+  const globalText = 'The neighbouring plot is not irrigated.'
+  const globalFact = {
+    ...fact,
+    id: 'global-note',
+    document_id: 'global-journal',
+    metadata: {},
+    tags: ['global'],
+    text: globalText,
+  }
+  bank.facts.set(globalFact.id, globalFact)
+  let unavailable = true
+  remote.controls.before = (request, response) => {
+    const { url } = request
+    if (url.pathname === `${path}/${model.id}`) {
+      reply(response, model)
+      return true
+    }
+    if (url.pathname !== path) return false
+    if (!url.searchParams.getAll('tags').includes(project)) list(request, response, [])
+    else if (unavailable) reply(response, {}, 503)
+    else list(request, response, [model])
+    return true
+  }
+  const firstQuery = { ...models, query }
+  const anotherQuery = { ...models, query: 'Which day is the orchard irrigated?' }
+  const failed = await store.execute(reader, firstQuery)
+  expect(failed.items?.map(({ text }) => text)).toEqual([factText])
+  expect(failed.context).toBeUndefined()
+  unavailable = false
+  const first = await store.execute(reader, firstQuery)
+  const reused = await store.execute(reader, anotherQuery)
+  expect(first.context).toEqual([{ kind: 'mental_model', text: synthetic, evidence: [evidence] }])
+  expect(reused.context).toEqual(first.context)
+  expect(reused.items?.map(({ text }) => text)).toEqual([factText])
+  expect(
+    remote.requests.filter(({ url }) => url.pathname === `${base}/memories/recall`),
+  ).toHaveLength(3)
+  const modelLists = () => remote.requests.filter(({ url }) => url.pathname === path)
+  expect(modelLists()).toHaveLength(2) // Failed enhancement was not reused; successful evidence was.
+
+  const separate = await store.execute({ ...reader, space: 'global' }, anotherQuery)
+  expect(separate.items?.map(({ text }) => text)).toEqual([globalText])
+  expect(separate.context).toBeUndefined()
+  expect(modelLists().at(-1)?.url.searchParams.getAll('tags')).toEqual(['global'])
+
+  const refreshed = await store.execute(reader, { ...anotherQuery, refresh: true })
+  expect(refreshed.context).toEqual(first.context)
+  expect(modelLists()).toHaveLength(4)
+  expect(modelLists().at(-1)?.url.searchParams.getAll('tags')).toEqual([project])
+
+  const management = await store.execute(root, { action: 'recall', query })
+  const candidate = management.items?.[0]
+  assert(candidate?.revision)
+  expect(candidate.actions).toContain('memory_edit')
+  const corrected = 'The synthetic orchard is now watered on Thursdays.'
+  expect(
+    (
+      await store.execute(root, {
+        action: 'memory_edit',
+        id: candidate.id,
+        revision: candidate.revision,
+        text: corrected,
+      })
+    ).status,
+  ).toBe('edited')
+  const previous = refreshed.context?.[0]
+  assert(previous)
+  expect(store.currentContext(reader.space, previous)).toBe(false)
+
+  const reread = await store.execute(reader, anotherQuery)
+  expect(reread.items?.map(({ text }) => text)).toEqual([corrected])
+  expect(reread.context).toBeUndefined()
+  expect(modelLists()).toHaveLength(5)
+
+  const latest = await store.execute(root, { action: 'recall' })
+  const correctedItem = latest.items?.[0]
+  assert(correctedItem?.revision)
+  expect(
+    (
+      await store.execute(root, {
+        action: 'forget',
+        id: correctedItem.id,
+        revision: correctedItem.revision,
+      })
+    ).status,
+  ).toBe('forgotten')
+  const after = await store.execute(reader, anotherQuery)
+  expect(after.items).toEqual([])
+  expect(after.context).toBeUndefined()
+  expect(modelLists()).toHaveLength(6)
+  expect(remote.requests.some(({ url }) => url.pathname === `${base}/reflect`)).toBe(false)
+})
+
 it.each([true, false])(
   'reads an existing model only until its evidence changes (observations: %s)',
   async (observations) => {
@@ -755,12 +872,13 @@ it.each([true, false])(
     expect((await store.execute(reader, models)).context).toBeUndefined()
     stale = false
     store.close()
-    const reopened = remote.open(path)
+    const reopened = remote.open(path, UNCACHED)
     expect(reopened.currentContext(reader.space, proof)).toBe(false)
     const fresh = (await reopened.execute(reader, models)).context?.[0]
     assert(fresh)
     expect(reopened.currentContext(reader.space, fresh)).toBe(true)
 
+    await reopened.execute(root, { action: 'recall' })
     expect(
       (
         await reopened.execute(root, {
@@ -773,8 +891,8 @@ it.each([true, false])(
     expect(reopened.currentContext(reader.space, fresh)).toBe(false)
     const corrected = await reopened.execute(reader, models)
     expect(corrected.context).toBeUndefined()
-    const next = corrected.items?.[0]
-    assert(next)
+    const next = (await reopened.execute(root, { action: 'recall' })).items?.[0]
+    assert(next?.revision)
     await reopened.execute(root, { action: 'forget', id: next.id, revision: next.revision })
     const forgotten = await reopened.execute(reader, models)
     expect(forgotten.items).toEqual([])
