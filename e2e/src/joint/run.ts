@@ -37,6 +37,8 @@ const open = (dir: string, target = WORKSPACE) =>
 const recall = (query: string, target = WORKSPACE) =>
   call('recall', { targets: [target], query, selector: ['raw'] })
 const sourceTargets = [WORKSPACE, NODE, 'global']
+const recallSource = () =>
+  call('recall', { targets: sourceTargets, match: 'all', query: 'quartz', selector: ['raw'] })
 const status = (id: string) =>
   call('recall', { targets: sourceTargets, receipt: id, selector: ['raw'] })
 const retain = (text: string) => call('retain', { targets: sourceTargets, text })
@@ -65,6 +67,15 @@ function reference(text: string, expected: string) {
   assert.equal(item.text, expected)
   assert(typeof item.id === 'string' && typeof item.revision === 'string')
   return { id: item.id, revision: item.revision }
+}
+
+function sharedFact(text: string, expected: string, source: string) {
+  const item = row(text, 1)
+  assert.equal(item.text, expected)
+  assert.equal(item.sourceId, source)
+  assert.equal(item.differentEnvironment, true)
+  assert.deepEqual(item.actions, [])
+  assert.equal(item.revision, undefined)
 }
 
 function command(value: Record<string, unknown>) {
@@ -140,7 +151,7 @@ async function run(mode: 'strict' | 'auto', root: string, logDir: string): Promi
     memory.complete(source)
     const ready = await model.turn(writer.sdk, aid, 'Check the completed quartz extraction.', [
       status(source),
-      call('recall', { targets: sourceTargets, match: 'all', query: 'quartz', selector: ['raw'] }),
+      recallSource(),
     ])
     assert.equal(receipt(ready.results[0], 'ready'), source)
     const original = reference(ready.results[1], OLD)
@@ -172,8 +183,7 @@ async function run(mode: 'strict' | 'auto', root: string, logDir: string): Promi
       open(b.ws),
       recall('quartz'),
     ])
-    assert.equal(row(initial.results[1], 1).differentEnvironment, true)
-    reference(initial.results[1], OLD)
+    sharedFact(initial.results[1], OLD, source)
     const initialBlocks = memories(initial.requests.at(-1)!)
     assert.equal(initialBlocks.length, 1)
     assert(initialBlocks[0].includes(OLD))
@@ -359,10 +369,11 @@ async function run(mode: 'strict' | 'auto', root: string, logDir: string): Promi
 
     const edit = await model.turn(writer.sdk, aid, 'Correct the quartz inventory fact.', [
       call('memory_edit', { targets: sourceTargets, ...original, text: CORRECTED }),
-      recall('quartz'),
+      recallSource(),
     ])
     assert.equal(row(edit.results[0]).status, 'edited', edit.results[0])
-    reference(edit.results[1], CORRECTED)
+    const updated = reference(edit.results[1], CORRECTED)
+    assert.notEqual(updated.revision, original.revision)
     await writer.sdk.shutdown()
     await writer.close()
     clients.delete(writer)
@@ -519,7 +530,7 @@ async function run(mode: 'strict' | 'auto', root: string, logDir: string): Promi
     )
     assert.equal(row(independent.results[1]).source, 'hindsight')
     assert.equal(independent.results[1].trim().split('\n').length, 1)
-    reference(independent.results[3], CORRECTED)
+    sharedFact(independent.results[3], CORRECTED, source)
     assert(!JSON.stringify(independent.requests.at(-1)?.body).includes('J1_OLD_CANARY'))
     await fresh.sdk.shutdown()
     // The host registers tools before opening the queue. Check persistence after use, not at SDK init.

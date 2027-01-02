@@ -3,7 +3,7 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "recall"
   description =
-    "Retrieve relevant or recent long-term memories from authorized targets. Returned references identify records and their revisions. Check an earlier save with receipt; page stored results with `read` on target result without rerunning the query."
+    "Retrieve relevant or recent long-term memories from authorized targets. Read-only hits may lack revisions; use only the returned actions and references for changes. Check a save with receipt; page stored results with `read` on target result without rerunning the query."
   adapter = "memory.recall"
   resultable = true
 

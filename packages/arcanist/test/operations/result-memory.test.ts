@@ -66,10 +66,8 @@ function longItems(): NonNullable<MemoryResult['items']> {
     },
     {
       id: 'second',
-      revision: 'rev-2',
-      kind: 'record',
+      kind: 'fact',
       text: `second ${text}`,
-      time: '2026-01-01T00:00:00Z',
       actions: [],
     },
   ]
@@ -80,10 +78,8 @@ describe('recall result publication', () => {
     const result = recallResult([
       {
         id: 'one',
-        revision: 'rev-1',
-        kind: 'record',
+        kind: 'fact',
         text: 'small note',
-        time: '2026-01-02T00:00:00Z',
         actions: [],
       },
     ])
@@ -103,7 +99,8 @@ describe('recall result publication', () => {
     expect(publishMemorySnapshot).not.toHaveBeenCalled()
     expect(produced.value).not.toHaveProperty('next_selector')
     expect(produced.execution).toBeUndefined()
-    expect(produced.text).toContain('"id":"one"')
+    expect(produced.text).toContain('{"id":"one","kind":"fact","text":"small note","actions":[]}')
+    expect(produced.text).not.toMatch(/undefined|revision|time/u)
   })
 
   it('stores the complete UTF-8 recall document once and publishes a trusted result address', async () => {

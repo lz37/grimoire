@@ -1084,6 +1084,12 @@ function memoryHarness(capabilities?: MemoryPort['capabilities'], hostResults?: 
     async execute(call, request): Promise<MemoryResult> {
       executed.push({ agentId: call.agentId, binding: call, request })
       if (request.action === 'recall') {
+        if (capabilities?.sourceDelete) {
+          return {
+            source: 'external',
+            items: [{ id: 'prior', kind: 'observation', text: 'Use pnpm', actions: [] }],
+          }
+        }
         return {
           source: 'local',
           items: [
@@ -1432,6 +1438,20 @@ describe('program memory surface', () => {
       child.run('retain', { targets: ['ws:repo'], text: 'forbidden' }, standalone),
     ).rejects.toMatchObject({ code: 'target_denied' })
     expect(executed).toHaveLength(1)
+  })
+
+  it('keeps unversioned observations readable through a child program without inventing a write reference', async () => {
+    const { h } = memoryHarness({ sourceDelete: true })
+    await h.seed()
+    await h.access.registerManaged('child', {
+      permissions: { allow: [{ kind: 'workspace', workspace: 'repo' }] },
+    })
+    const child = memoryRunner(h.arcanist, 'child')
+    await child.table()
+    await expect(child.run('recall', { query: 'build' })).resolves.toEqual({
+      source: 'external',
+      items: [{ id: 'prior', kind: 'observation', text: 'Use pnpm', actions: [] }],
+    })
   })
 
   it('uses each active deletion contract in receiver discovery and standalone calls', async () => {

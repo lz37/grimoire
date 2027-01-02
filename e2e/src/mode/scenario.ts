@@ -51,7 +51,8 @@ export interface ScenarioTurn {
   readonly prompt: string
   readonly fresh?: true
   readonly compact?: true
-  readonly restart?: true
+  /** Reboot dsh, either resuming the SDK session or starting a new one. */
+  readonly restart?: 'resume' | 'fresh'
   /** At a process restart, provision a new trusted identity under this node's old alias. */
   readonly replaceNode?: NodeKey
 }

@@ -30,6 +30,7 @@ const state = vi.hoisted(() => ({
   context: undefined as MemoryResult['context'],
   contextChecks: [] as string[],
   currentContext: true,
+  snapshotKey: 'test-store:0',
   requestTimeoutMs: undefined as number | undefined,
   waitForAbort: false,
   aborted: false,
@@ -48,6 +49,9 @@ function memoryService(): MemoryService {
   return {
     capabilities: { sourceDelete: false },
     generation: 1,
+    get snapshotKey() {
+      return state.snapshotKey
+    },
     async execute(ctx, request) {
       state.requests.push({ space: ctx.space, request })
       state.lastContext = ctx
@@ -211,8 +215,13 @@ async function setup(config: MemoryConfig = {}, options: SetupOptions = {}) {
     nodeRoute,
     routes,
     memory,
-    step: (agentId: string, firstText: string, parent = signal) =>
-      memory.beforeStep(agentId, [{ user: true, partCount: 1, firstText }], parent),
+    async step(agentId: string, firstText: string, parent = signal) {
+      const messages = [{ user: true, partCount: 1, firstText }]
+      const attempt = await memory.beforeStep(agentId, messages, parent)
+      attempt?.settle(!parent.aborted)
+      if (!parent.aborted) memory.rememberTask(agentId, messages)
+      return attempt?.fragment?.text
+    },
     recall: (agentId: string, request: MemoryRequest) =>
       memory.execute({ ...globalRoute, agentId, signal, check: () => {} }, request),
     async close() {
@@ -230,6 +239,7 @@ beforeEach(() => {
   state.hangSpace = undefined
   state.context = undefined
   state.currentContext = true
+  state.snapshotKey = 'test-store:0'
   state.requestTimeoutMs = undefined
   state.waitForAbort = false
   state.aborted = false
@@ -276,11 +286,114 @@ describe('role-based automatic memory enhancement', () => {
             automatic: true,
             query: 'inspect release',
             limit: 10,
+            refresh: true,
             enhance: 'reflect',
           },
         },
       ])
       expect(state.contextChecks).toEqual(['synthesized background'])
+    } finally {
+      await fixture.close()
+    }
+  })
+
+  it('checks a restored snapshot without a second retrieval and rejects a changed ledger', async () => {
+    state.items = [item('qualified fact')]
+    state.context = [contextItem('mental_model', 'existing model')]
+    const fixture = await setup({ mentalModels: true })
+    try {
+      const signal = new AbortController().signal
+      const messages = [
+        { id: 'first-prompt', user: true, partCount: 1, firstText: 'inspect release' },
+      ]
+      const attempt = await fixture.memory.beforeStep('root', messages, signal)
+      const fragment = attempt?.fragment
+      if (attempt === undefined || fragment === undefined)
+        throw new Error('expected an initial fragment')
+      attempt.settle(true)
+      expect(fragment.text).toContain('existing model')
+      expect(state.requests[0]?.request).toMatchObject({
+        query: 'inspect release',
+        enhance: 'mental_models',
+      })
+
+      fixture.memory.release('root')
+      fixture.memory.claim('root')
+      fixture.memory.rememberTask('root', messages)
+      const restored = structuredClone(fragment.snapshot)
+      expect(await fixture.memory.verifySnapshot('root', restored, signal)).toBe(true)
+      expect(await fixture.memory.verifySnapshot('child', restored, signal)).toBe(false)
+      state.snapshotKey = 'test-store:1'
+      expect(await fixture.memory.verifySnapshot('root', restored, signal)).toBe(false)
+      expect(await fixture.step('root', 'inspect newer release')).toBeUndefined()
+      expect(state.requests).toHaveLength(1)
+    } finally {
+      await fixture.close()
+    }
+  })
+
+  it('resolves the current workspace once per replay even when several boxes used it', async () => {
+    const route: MemoryBinding = {
+      target: { kind: 'workspace', node: 'alpha', workspace: 'repo' },
+      nodeId: 'alpha-id',
+      root: '/work',
+      registration: 'unchanged',
+    }
+    let directory = 'original-directory'
+    const probe = vi.fn(() => ({ directory, remote: 'forge.example/Team/Repo' }))
+    state.items = [item('bound fact')]
+    const fixture = await setup({}, { routes: [route], probe })
+    try {
+      const signal = new AbortController().signal
+      const attempt = await fixture.memory.beforeStep(
+        'child',
+        [{ user: true, partCount: 1, firstText: 'inspect repo' }],
+        signal,
+      )
+      const fragment = attempt?.fragment
+      if (attempt === undefined || fragment === undefined) throw new Error('expected a bound box')
+      attempt.settle(true)
+      const candidates = [fragment.snapshot, structuredClone(fragment.snapshot)].map(
+        (snapshot) => ({ snapshot, recovered: true }),
+      )
+      probe.mockClear()
+      expect((await fixture.memory.verifySnapshots('child', candidates, signal)).size).toBe(2)
+      expect(probe).toHaveBeenCalledTimes(1)
+      directory = 'replaced-directory'
+      expect((await fixture.memory.verifySnapshots('child', candidates, signal)).size).toBe(0)
+      expect(probe).toHaveBeenCalledTimes(2)
+      expect(state.requests).toHaveLength(1)
+    } finally {
+      await fixture.close()
+    }
+  })
+
+  it('deduplicates an authorized restored box without treating a native ID as a revision', async () => {
+    const native = { id: 'native-id', kind: 'fact' as const, text: 'native original', actions: [] }
+    state.items = [item('versioned record'), native]
+    const fixture = await setup()
+    const signal = new AbortController().signal
+    try {
+      fixture.memory.opened('root', fixture.nodeRoute)
+      const attempt = await fixture.memory.beforeStep('root', [], signal)
+      const fragment = attempt?.fragment
+      if (attempt === undefined || fragment === undefined) throw new Error('expected a node box')
+      attempt.settle(true)
+      fixture.memory.release('root')
+      fixture.memory.claim('root')
+      const restored = structuredClone(fragment)
+      expect(await fixture.memory.verifySnapshot('root', restored.snapshot, signal)).toBe(true)
+      fixture.memory.restoreDedup('root', [restored])
+      fixture.memory.opened('root', fixture.nodeRoute)
+      expect(await fixture.step('root', 'continue')).toBeUndefined()
+      state.items = [{ ...native, revision: 'listed-revision', differentEnvironment: true }]
+      fixture.memory.opened('root', fixture.nodeRoute)
+      expect(await fixture.step('root', 'continue')).toBeUndefined()
+      state.items = [item('versioned record'), { ...native, text: 'native correction' }]
+      fixture.memory.opened('root', fixture.nodeRoute)
+      const next = await fixture.step('root', 'continue')
+      expect(next).toContain('native correction')
+      expect(next).not.toContain('versioned record')
     } finally {
       await fixture.close()
     }

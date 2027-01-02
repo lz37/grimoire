@@ -45,7 +45,10 @@ function item(id: string, text: string, index = 0): NonNullable<MemoryResult['it
 
 function longItems(): NonNullable<MemoryResult['items']> {
   const text = '\u754c'.repeat(8_000)
-  return [item('first', `first ${text}`, 1), item('second', `second ${text}`, 2)]
+  return [
+    item('first', `first ${text}`, 1),
+    { id: 'second', kind: 'fact', text: `second ${text}`, actions: [] },
+  ]
 }
 
 function pagedItems(count: number): NonNullable<MemoryResult['items']> {
@@ -233,6 +236,9 @@ describe('recall snapshots across participant bindings', () => {
     const firstRead = await harness.call('read', { target: 'result', path }, 'parent')
     expect(resultBody(firstRead)).toContain('"id":"first"')
     expect(host.read).toHaveBeenCalledTimes(1)
+    const second = await harness.call('read', { target: 'result', path, selector: ['3'] }, 'parent')
+    expect(resultBody(second)).toContain('"id":"second","kind":"fact"')
+    expect(resultBody(second)).not.toMatch(/revision|"time"|undefined/u)
 
     // Revoking one participant hides the whole snapshot and its listing before
     // asking the provider for bytes.
@@ -244,7 +250,7 @@ describe('recall snapshots across participant bindings', () => {
       code: 'gone',
       data: { reason: 'result_unavailable' },
     })
-    expect(host.read).toHaveBeenCalledTimes(1)
+    expect(host.read).toHaveBeenCalledTimes(2)
     const listing = await harness.call('read', { target: 'result', path: '.' }, 'parent')
     expect(listing.value).toMatchObject({ total: 0 })
     expect(listing.text).not.toContain(path)

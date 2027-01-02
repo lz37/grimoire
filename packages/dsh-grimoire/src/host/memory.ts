@@ -4,11 +4,16 @@ import z from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import type { MemoryMessage } from 'arcanist'
+import type { MemoryMessage, MemorySnapshot } from 'arcanist'
 
 declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
-    'grimoire-memory': { kind: 'grimoire-memory'; form: 'recall' }
+    'grimoire-memory': {
+      kind: 'grimoire-memory'
+      form: 'recall'
+      snapshot?: MemorySnapshot
+      taskId?: string
+    }
     'grimoire-notice': { kind: 'grimoire-notice'; form: 'notice' }
   }
 }
@@ -75,6 +80,15 @@ export const memoryConfig = strictObject(
   'memory',
 ).default({})
 
+/** dsh puts the parent attribution in its own block ahead of the delegated task. */
+export function initialRelay(message: UserMessage, parent: SessionId): boolean {
+  return (
+    message.source.kind === 'agent-message' &&
+    message.source.senderSessionId === parent &&
+    message.content.length === 2
+  )
+}
+
 /** Track only the first claimed task of a newly started child, never restored history. */
 export class InitialDelegationTasks {
   readonly #children = new WeakMap<Agent, { readonly parent: SessionId; task?: MessageId }>()
@@ -91,11 +105,7 @@ export class InitialDelegationTasks {
     if (initial === undefined || initial.task !== undefined) return initial?.task
     // dsh claims next-step messages first, then appends the single queued turn input.
     const task = messages.at(-1)
-    if (
-      task?.source.kind !== 'agent-message' ||
-      task.source.senderSessionId !== initial.parent ||
-      task.content.length !== 2
-    ) {
+    if (task === undefined || !initialRelay(task, initial.parent)) {
       this.#children.delete(agent)
       return undefined
     }
@@ -114,20 +124,36 @@ export function* memoryMessages(
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index]
     if (messages !== admitted && !admitted.includes(message)) continue
-    // dsh places the attribution in its own block before the caller's task.
-    const offset = message.id === delegatedTask ? 1 : 0
-    const first = message.content[offset]
-    yield {
-      user: offset === 1 || message.source.kind === 'user',
-      partCount: message.content.length - offset,
-      firstText: first?.type === 'text' ? first.text : undefined,
-    }
+    yield memoryMessage(message, delegatedTask)
   }
 }
 
-export function recallMessage(text: string): UserMessage {
+export function memoryMessage(
+  message: UserMessage,
+  delegatedTask: MessageId | undefined,
+): MemoryMessage {
+  const offset = message.id === delegatedTask ? 1 : 0
+  const first = message.content[offset]
+  return {
+    id: message.id,
+    user: offset === 1 || message.source.kind === 'user',
+    partCount: message.content.length - offset,
+    firstText: first?.type === 'text' ? first.text : undefined,
+  }
+}
+
+export function recallMessage(
+  text: string,
+  snapshot: MemorySnapshot,
+  taskId?: string,
+): UserMessage {
   return createUserMessage({
-    source: { kind: 'grimoire-memory', form: 'recall' },
+    source: {
+      kind: 'grimoire-memory',
+      form: 'recall',
+      snapshot,
+      ...(taskId === undefined ? {} : { taskId }),
+    },
     content: [{ type: 'text', text }],
   })
 }

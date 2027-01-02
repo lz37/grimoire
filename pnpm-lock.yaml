@@ -403,6 +403,9 @@ importers:
       '@types/react':
         specifier: ^19.2.0
         version: 19.3.4
+      dsh-modify-memory:
+        specifier: workspace:*
+        version: link:../dsh-modify-memory
       react:
         specifier: 19.3.1
         version: 19.3.1

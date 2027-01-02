@@ -88,8 +88,13 @@ async function setup(
     prepareAs: (route: Workspace, agent: string) => memory.prepare(route, agent, signal),
     identityAs: (route: Workspace, agent: string) => memory.identity(route, agent),
     availableAs: (route: Workspace, agent: string) => memory.available(route, agent),
-    step: (firstText: string, parent = signal) =>
-      memory.beforeStep(agentId, [{ user: true, partCount: 1, firstText }], parent),
+    async step(firstText: string, parent = signal) {
+      const messages = [{ user: true, partCount: 1, firstText }]
+      const attempt = await memory.beforeStep(agentId, messages, parent)
+      attempt?.settle(!parent.aborted)
+      if (!parent.aborted) memory.rememberTask(agentId, messages)
+      return attempt?.fragment?.text
+    },
     open: (route: Workspace) => memory.opened(agentId, route),
     compact: () => memory.compacted(agentId),
     role: (id: string) => memory.role(id),

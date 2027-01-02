@@ -60,11 +60,13 @@ export const s18MemoryContext: Scenario = {
   turns: [
     { prompt: 'Hello', fresh: true },
     { prompt: 'How do fulmars navigate?', fresh: true },
+    { prompt: 'Lantern routing', fresh: true },
+    { prompt: 'Continue the previous explanation.', restart: 'resume' },
     { prompt: 'Cedar inventory', fresh: true },
     { prompt: 'Lantern routing' },
     { prompt: 'Lantern routing', compact: true },
-    { prompt: 'Verify the persisted fixture state.', restart: true },
-    { prompt: 'Verify replacement node identity.', restart: true, replaceNode: 'b' },
+    { prompt: 'Verify the persisted fixture state.', restart: 'fresh' },
+    { prompt: 'Verify replacement node identity.', restart: 'fresh', replaceNode: 'b' },
   ],
   steps: [
     open,
@@ -78,6 +80,8 @@ return (await globalMemory.recall({query:'cedar',limit:100})).items.length;`),
     { text: 'Reference fixture seeded.' },
     { phase: 'greeting', text: 'Hello.' },
     { phase: 'unrelated', text: 'No relevant notes.' },
+    { phase: 'before-resume', text: 'The first route is recorded.' },
+    { phase: 'resumed', text: 'Continuing with the same route.' },
     { phase: 'cedar', ...getDefault },
     open,
     open,
@@ -169,6 +173,16 @@ return {direct:direct.items.map(({id,revision,text}) => ({id,revision,text})), s
       return memoryBlocks(entry.body.messages)
     }
     for (const phaseName of ['greeting', 'unrelated']) assert.deepEqual(blocks(phaseName, 0), [])
+    const initial = blocks('before-resume', 0)
+    assert.equal(initial.length, 1)
+    assert(initial[0].includes(lantern))
+    const resumed = phase('resumed')[0].body.messages ?? []
+    assert(resumed.some((message) => messageText(message).includes('The first route is recorded.')))
+    assert.deepEqual(
+      memoryBlocks(resumed),
+      initial,
+      'restart lost or duplicated the original excerpt',
+    )
     const [first, ...extra] = blocks('cedar', 0)
     assert.deepEqual(extra, [], 'first request exceeded its one memory delivery')
     assert(first.includes(cedar), 'relevant memory must reach the first model request')

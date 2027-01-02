@@ -198,6 +198,7 @@ export { isMemoryAdapter, memoryVisible } from '#arcanist/memory/visibility'
 export type { MemoryRole } from '#arcanist/memory/visibility'
 export type { MemoryMessage } from '#arcanist/memory/context'
 export type { MemoryConfig, MemoryRuntime } from '#arcanist/memory/runtime'
+export type { MemorySnapshot, MemoryStep } from '#arcanist/memory/snapshot'
 export type { MemoryBinding, MemoryCall, MemoryPort } from '#arcanist/ports/memory'
 export type { MemoryItem, MemoryRequest, MemoryResult } from 'legendlore'
 export type {

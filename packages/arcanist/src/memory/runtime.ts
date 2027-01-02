@@ -11,6 +11,7 @@ import { isRecord } from '#arcanist/domain/json'
 import { formatTarget } from '#arcanist/domain/target'
 import { ProjectBindings, unavailable } from '#arcanist/memory/binding'
 import { MemoryContext } from '#arcanist/memory/context'
+import { isMemorySnapshot } from '#arcanist/memory/snapshot'
 import { memoryRequestAccess } from '#arcanist/memory/visibility'
 
 import type {
@@ -26,6 +27,7 @@ import type {
 import type { AgentAccessStore } from '#arcanist/domain/access'
 import type { BindingPorts, ProjectBinding, ResolvedMemoryIdentity } from '#arcanist/memory/binding'
 import type { MemoryMessage, Selection } from '#arcanist/memory/context'
+import type { MemorySnapshot, MemoryStep } from '#arcanist/memory/snapshot'
 import type { MemoryRole } from '#arcanist/memory/visibility'
 import type { MemoryBinding, MemoryCall, MemoryPort } from '#arcanist/ports/memory'
 import type { Arcanist } from '#arcanist/runtime/types'
@@ -118,6 +120,10 @@ function coreError(error: unknown): CoreError {
   return new CoreError('upstream_error', FAILED, { reason: 'unknown' })
 }
 
+function identityToken(space: string, binding: string): string {
+  return JSON.stringify([space, binding])
+}
+
 function targetUnavailable(error: unknown): boolean {
   return (
     error instanceof CoreError &&
@@ -186,6 +192,124 @@ export class MemoryRuntime implements MemoryPort {
 
   compacted(agentId: string): void {
     this.#sessions.get(agentId)?.compacted()
+  }
+
+  /** Recover only task excerpts admitted on this branch, never a new query on restore. */
+  rememberTask(agentId: string, messages: Iterable<MemoryMessage>, coveredCompact = false): void {
+    if (this.#autoRecall) {
+      this.#sessions.get(agentId)?.remember(messages, !this.canWrite(agentId), coveredCompact)
+    }
+  }
+
+  taskRewritten(agentId: string): void {
+    this.#sessions.get(agentId)?.taskRewritten()
+  }
+
+  recallDropped(agentId: string, refresh: boolean): void {
+    this.#sessions.get(agentId)?.recallDropped(refresh)
+  }
+
+  #service(): MemoryService {
+    return (this.#store ??= createMemoryService(
+      this.#directory,
+      this.#options,
+      this.#host.delivery,
+    ))
+  }
+
+  /** Reauthorize the native history fragment without retrieving its body again. */
+  async verifySnapshot(
+    agentId: string,
+    snapshot: unknown,
+    signal: AbortSignal,
+    recovered = true,
+  ): Promise<boolean> {
+    const valid = await this.verifySnapshots(agentId, [{ snapshot, recovered }], signal)
+    return valid.size !== 0
+  }
+
+  /** Resolve each participant once at this replay boundary, not once per saved message. */
+  async verifySnapshots(
+    agentId: string,
+    proposed: readonly { readonly snapshot: unknown; readonly recovered: boolean }[],
+    signal: AbortSignal,
+  ): Promise<ReadonlySet<MemorySnapshot>> {
+    const valid = new Set<MemorySnapshot>()
+    const context = this.#sessions.get(agentId)
+    if (context === undefined || !this.#autoRecall || signal.aborted) return valid
+    const role = this.role(agentId)
+    const candidates = proposed.flatMap(({ snapshot, recovered }) =>
+      isMemorySnapshot(snapshot) && snapshot.agent === agentId && snapshot.role === role
+        ? [{ snapshot, recovered }]
+        : [],
+    )
+    if (!candidates.length) return valid
+    try {
+      const store = this.#service()
+      const hasRecovery = candidates.some(({ recovered }) => recovered)
+      const key = hasRecovery ? store.snapshotKey : undefined
+      const authorized = this.#host.arcanist()
+      const requested = new Set<string>()
+      for (const { snapshot, recovered } of candidates) {
+        if (!recovered || snapshot.key === key) {
+          for (const [target] of snapshot.bindings) requested.add(target)
+        }
+      }
+      if (!requested.size) return valid
+      const scope = AbortSignal.any([
+        signal,
+        this.#shutdown.signal,
+        AbortSignal.timeout(store.requestTimeoutMs ?? 900),
+      ])
+      const probes = authorized
+        .memoryTargets(agentId)
+        .filter(({ target }) => requested.has(formatTarget(target)))
+      const resolved = await this.#track(
+        Promise.all(
+          probes.map(async (route) => {
+            try {
+              const check = this.#check(agentId, route, scope)
+              const identity = await this.#bindings.resolve(route, agentId, scope, check)
+              return { route, token: identityToken(identity.space, identity.binding) }
+            } catch {
+              return undefined
+            }
+          }),
+        ),
+      )
+      if (signal.aborted || this.#sessions.get(agentId) !== context || role !== this.role(agentId))
+        return valid
+      const finalKey = hasRecovery ? store.snapshotKey : undefined
+      const bindings = new Map<string, string>()
+      for (const proof of resolved) {
+        if (proof === undefined) continue
+        const { route, token } = proof
+        try {
+          authorized.checkMemory(agentId, route)
+          if (this.#bindings.candidate(route)) bindings.set(formatTarget(route.target), token)
+        } catch {
+          // A departed or revoked participant doesn't invalidate unrelated boxes.
+        }
+      }
+      for (const { snapshot, recovered } of candidates) {
+        if (
+          (!recovered || (snapshot.key === key && snapshot.key === finalKey)) &&
+          snapshot.bindings.every(([target, identity]) => bindings.get(target) === identity)
+        ) {
+          valid.add(snapshot)
+        }
+      }
+    } catch {
+      // Unavailable local storage cannot authorize replay.
+    }
+    return valid
+  }
+
+  restoreDedup(
+    agentId: string,
+    fragments: readonly { readonly snapshot: MemorySnapshot; readonly text: string }[],
+  ): void {
+    this.#sessions.get(agentId)?.restoreDedup(fragments)
   }
 
   capture(agentId: string): () => void {
@@ -257,7 +381,7 @@ export class MemoryRuntime implements MemoryPort {
     route: MemoryBinding,
     identity: ResolvedMemoryIdentity,
   ): void {
-    const token = JSON.stringify([identity.space, identity.binding])
+    const token = identityToken(identity.space, identity.binding)
     if (route.target.kind === 'workspace') {
       for (const active of this.#sessions.values()) {
         if (active === session) continue
@@ -409,7 +533,7 @@ export class MemoryRuntime implements MemoryPort {
         const expected = call.identities.get(formatTarget(route.target))
         if (
           expected !== undefined &&
-          expected !== JSON.stringify([identity.space, identity.binding])
+          expected !== identityToken(identity.space, identity.binding)
         ) {
           if (session !== undefined) this.#rememberIdentity(session, route, identity)
           throw new CoreError(
@@ -446,7 +570,7 @@ export class MemoryRuntime implements MemoryPort {
             if (
               cached === undefined ||
               cached.registration !== route.registration ||
-              cached.token !== JSON.stringify([identity.space, identity.binding])
+              cached.token !== identityToken(identity.space, identity.binding)
             ) {
               unavailable()
             }
@@ -472,7 +596,7 @@ export class MemoryRuntime implements MemoryPort {
         check()
         if (scope?.aborted) throw new CoreError('cancelled', 'Memory verification cancelled.')
         if (route.target.kind !== 'workspace') continue
-        const expectedToken = JSON.stringify([identity.space, identity.binding])
+        const expectedToken = identityToken(identity.space, identity.binding)
         const probeCheck = () => {
           try {
             validate([route])
@@ -512,11 +636,7 @@ export class MemoryRuntime implements MemoryPort {
       }
       check()
     }
-    const store = (this.#store ??= createMemoryService(
-      this.#directory,
-      this.#options,
-      this.#host.delivery,
-    ))
+    const store = this.#service()
     const ctx: LegendContext = {
       space,
       binding,
@@ -575,6 +695,7 @@ export class MemoryRuntime implements MemoryPort {
     return {
       route,
       space,
+      binding: ctx.binding,
       result,
       check,
       verify,
@@ -624,7 +745,7 @@ export class MemoryRuntime implements MemoryPort {
     agentId: string,
     messages: Iterable<MemoryMessage>,
     parent: AbortSignal,
-  ): Promise<string | undefined> {
+  ): Promise<MemoryStep | undefined> {
     const context = this.#sessions.get(agentId)
     if (!context || !this.#autoRecall || parent.aborted) return undefined
     const child = !this.canWrite(agentId)
@@ -638,25 +759,22 @@ export class MemoryRuntime implements MemoryPort {
       },
     )
     if (!plan) return undefined
-    if (!plan.routes.length) {
-      plan.admit()
-      return undefined
+    const staged = {
+      taskId: plan.taskId,
+      settle: (kept: boolean) => {
+        if (!kept) plan.retry()
+      },
     }
+    if (!plan.routes.length) return staged
     const active = this.capture(agentId)
-    let timeoutMs = 900
+    let store: MemoryService
     try {
-      const store = (this.#store ??= createMemoryService(
-        this.#directory,
-        this.#options,
-        this.#host.delivery,
-      ))
-      const configured = store.requestTimeoutMs
-      if (typeof configured === 'number' && Number.isSafeInteger(configured) && configured > 0) {
-        timeoutMs = Math.min(configured, 2_147_483_647)
-      }
-    } catch {
-      // Automatic recall remains best effort; the worker reports provider failures.
+      store = this.#service()
+    } catch (error) {
+      plan.retry()
+      throw coreError(error)
     }
+    const timeoutMs = store.requestTimeoutMs ?? 900
     const signal = AbortSignal.any([parent, this.#shutdown.signal])
     const cleanups: (() => void)[] = []
     const request: MemoryRequest = {
@@ -664,9 +782,11 @@ export class MemoryRuntime implements MemoryPort {
       automatic: true,
       query: plan.query,
       limit: plan.limit,
+      ...(plan.refresh === undefined ? {} : { refresh: plan.refresh }),
       ...(plan.enhance === undefined ? {} : { enhance: plan.enhance }),
     }
     const resolved: (PreparedCall | undefined)[] = []
+    let incomplete: true | undefined
     let routeIndex = 0
     const resolveWorker = async () => {
       while (
@@ -708,13 +828,14 @@ export class MemoryRuntime implements MemoryPort {
             ),
           )
           resolved[position] = { ...value, close }
-        } catch {
+        } catch (error) {
           close()
-          // One unavailable scope must neither fail the step nor widen the search.
+          if (!targetUnavailable(error)) incomplete = true
         }
       }
     }
     const selections: Selection[] = []
+    let stagedForHost = false
     try {
       await Promise.all(Array.from({ length: Math.min(4, plan.routes.length) }, resolveWorker))
       if (signal.aborted || this.#sessions.get(agentId) !== context) return undefined
@@ -735,8 +856,8 @@ export class MemoryRuntime implements MemoryPort {
             // oxlint-disable-next-line no-await-in-loop -- Each of the four workers owns one in-flight recall.
             const value = await this.#track(this.#executeResolved(prepared, request))
             if (value.result.items?.length || value.result.context?.length) selections.push(value)
-          } catch {
-            // One unavailable scope must neither fail the step nor widen the search.
+          } catch (error) {
+            if (!targetUnavailable(error)) incomplete = true
           } finally {
             prepared.close?.()
           }
@@ -758,12 +879,38 @@ export class MemoryRuntime implements MemoryPort {
         }),
       )
       if (signal.aborted || this.#sessions.get(agentId) !== context) return undefined
+      const key = store.snapshotKey
       for (const selection of selections) this.#filterCurrent(selection)
-      return context.render(selections, plan.limit, plan.bytes)
+      const rendered = context.render(selections, plan.limit, plan.bytes)
+      stagedForHost = true
+      if (rendered === undefined) return incomplete ? { ...staged, incomplete } : staged
+      const bindings = [...rendered.selections].map(
+        ({ route, space, binding }) =>
+          [formatTarget(route.target), identityToken(space, binding)] as const,
+      )
+      return {
+        taskId: plan.taskId,
+        refresh: plan.refresh,
+        ...(incomplete ? { incomplete } : {}),
+        fragment: {
+          text: rendered.text,
+          snapshot: {
+            agent: agentId,
+            role: child ? 'reader' : 'writer',
+            key,
+            bindings,
+            dedup: rendered.dedup,
+          },
+        },
+        settle(kept) {
+          if (kept) return
+          rendered.discard()
+          plan.retry()
+        },
+      }
     } finally {
       for (const close of cleanups) close()
-      if (parent.aborted) plan.retry()
-      else if (this.#sessions.get(agentId) === context) plan.admit()
+      if (!stagedForHost) plan.retry()
     }
   }
 

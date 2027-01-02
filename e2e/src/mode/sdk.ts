@@ -212,7 +212,11 @@ export async function driveSdk(options: Options): Promise<DshEvent[]> {
         })
         // oxlint-disable-next-line no-await-in-loop -- Reconnect fixture nodes before prompting this host.
         await options.hostReady(boot)
-        sessionId = ''
+        if (turn.restart === 'resume') {
+          assert(sessionId && !turn.fresh, 'resume needs the previous Session')
+          // oxlint-disable-next-line no-await-in-loop -- The new SDK client must attach before issuing its prompt.
+          await sdk.request('session/resume', { sessionId })
+        } else sessionId = ''
       }
       if (turn.compact) {
         assert(sessionId && !turn.fresh, 'compact needs the previous live Session')

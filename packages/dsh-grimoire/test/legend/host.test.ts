@@ -2,8 +2,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { buildSessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import { createUserMessage, markAgentLoopRequest } from '@deepseek-ai/dsh-llm'
+import { buildSessionHeader, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { connectFakeNode, keypair, waitFor } from 'sigil/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -13,7 +13,8 @@ import { managedStorage } from '../support/agent-storage.js'
 import { asHostAgent, executeTool, startPlugin, toolExecution } from '../support/plugin.js'
 import { sessionFixture } from '../support/session.js'
 
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type { RequestMessage, UserMessage } from '@deepseek-ai/dsh-llm'
+import type { SessionEventInput, TurnEndReason } from '@deepseek-ai/dsh-session'
 import type { MemoryResult } from 'arcanist'
 import type { WorkspaceIdentityResult } from 'sigil'
 import type { FakeNode } from 'sigil/testing'
@@ -37,6 +38,7 @@ async function step(
   input?: string | UserMessage[],
   redact = false,
   beforeEnter?: () => Promise<void>,
+  outcome: { readonly reason?: TurnEndReason; readonly dropRecall?: boolean } = {},
 ) {
   const messages =
     typeof input === 'string'
@@ -49,13 +51,17 @@ async function step(
           ]
         : []
       : (input ?? [])
+  const session = agent.session
+  const previous = (await session.readEvents()).findLast((event) => event.type === 'turn/start')
+  const turn = (previous?.data.turn ?? 0) + 1
+  session.append('turn/start', { turn })
   const decision = await host.events.waterfall(
     'agent/pre-step',
     {
       agent: asHostAgent(agent),
       messages,
-      turn: 1,
-      step: messages.length ? 1 : 2,
+      turn,
+      step: 1,
       signal: new AbortController().signal,
       modelSelection: { provider: 'offline', model: 'scripted' },
     },
@@ -65,10 +71,59 @@ async function step(
     },
   )
   if (decision.kind !== 'enter') throw new Error('unexpected rejection')
-  return decision.messages
+  const admitted = outcome.dropRecall
+    ? decision.messages.filter(({ source }) => source.kind !== 'grimoire-memory')
+    : decision.messages
+  if (admitted.length > 0) {
+    session.append('step/start', { turn, step: 1 })
+    for (const message of admitted) session.append('user/message', message, { surfaceOp: 'append' })
+    session.append('step/end', { turn, step: 1 })
+  }
+  session.append('turn/end', { turn, reason: outcome.reason ?? { kind: 'completed' } })
+  return memoryText(admitted).join('')
+}
+
+function memoryText(
+  messages: readonly { source: UserMessage['source']; content: UserMessage['content'] }[],
+) {
+  return messages
     .filter((message) => message.source.kind === 'grimoire-memory')
-    .flatMap((message) => message.content.map((block) => (block.type === 'text' ? block.text : '')))
-    .join('')
+    .flatMap((message) =>
+      message.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])),
+    )
+}
+
+function compact(agent: FakeAgent, error?: string): void {
+  const data = { compactionId: `compaction-${agent.session.seq}`, turn: null }
+  const start: readonly [string, object] = ['compaction/start', data]
+  const end: readonly [string, object] = [
+    'compaction/end',
+    error === undefined ? data : { ...data, error },
+  ]
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Compaction is an optional host plugin; these are its pinned release event shapes.
+  agent.session.append([start as SessionEventInput, end as SessionEventInput])
+}
+
+function beforeCompact(
+  agent: FakeAgent,
+  options: {
+    readonly session?: FakeAgent['session']
+    readonly messages?: readonly RequestMessage[]
+    readonly signal?: AbortSignal
+  } = {},
+): Promise<void> {
+  return host.events.serial('modify-memory/before-compact', {
+    session: options.session ?? agent.session,
+    messages: options.messages ?? agent.session.deriveMessages(),
+    signal: options.signal ?? new AbortController().signal,
+    method: 'native',
+    trigger: 'manual',
+  })
+}
+
+async function expectVeto(request: Promise<void>, reason: string) {
+  await expect(request).rejects.toMatchObject({ code: 'INVALID_REQUEST' })
+  await expect(request).rejects.toThrow(reason)
 }
 
 function relay(sender: string, task: string): UserMessage {
@@ -179,7 +234,7 @@ describe('host memory', () => {
       ).toBe('')
       expect(await step(onlyWrongSender, [relay(root.id, 'orchard')])).toBe('')
 
-      child.emit('compaction/end')
+      compact(child)
       const refreshed = await step(child, [relay(root.id, 'river'), notice])
       expect(refreshed).toContain('orchard approved workflow')
       expect(refreshed).not.toContain('river unrelated workflow')
@@ -222,10 +277,13 @@ describe('host memory', () => {
       text: 'orchard new rule',
     })
     expect(updated.isError).toBe(false)
-    other.emit('compaction/end')
-    const refreshed = await step(other)
+    expect(await step(other, 'continue')).toBe('')
+    expect(memoryText(other.session.deriveMessages()).join('')).toContain('orchard old rule')
+    compact(other)
+    const refreshed = await step(other, 'continue')
     expect(refreshed).toContain('orchard new rule')
     expect(refreshed).not.toContain('old rule')
+    expect(memoryText(other.session.deriveMessages())).toEqual([refreshed])
     expect(other.wakes).toEqual([])
     expect(
       (
@@ -236,8 +294,9 @@ describe('host memory', () => {
         })
       ).isError,
     ).toBe(false)
-    other.emit('compaction/end')
-    expect(await step(other)).toBe('')
+    compact(other)
+    expect(await step(other, 'continue')).toBe('')
+    expect(memoryText(other.session.deriveMessages())).toEqual([])
   })
 
   it('skips private tasks and invalidates an old mode claim even if the same id returns', async () => {
@@ -266,6 +325,239 @@ describe('host memory', () => {
     expect(() => grant()).toThrow(/grant/u)
     expect(await stale).toBe('')
     expect(await step(back, 'orchard')).toContain('orchard password policy')
+  })
+
+  it('restores the same admitted box once, but will not restore it across a ledger change', async () => {
+    host = await startPlugin({ trusted: [] })
+    const agent = host.createAgent('root')
+    const saved = await call(agent, 'retain', {
+      targets: ['global'],
+      text: 'orchard original phrase',
+    })
+    const original = await step(agent, 'orchard')
+    expect(original).toContain('orchard original phrase')
+
+    const restart = async (from: FakeAgent) => {
+      const seed = await from.session.readEvents()
+      host.disposeAgent(from.id)
+      return host.createAgent(from.id, {
+        session: sessionFixture(from.session.header, { mode: 'restore', seed }),
+        source: 'resume',
+      })
+    }
+    const restored = await restart(agent)
+    compact(restored, 'summary did not land')
+    expect(await step(restored, 'orchard')).toBe('')
+    expect(memoryText(restored.session.deriveMessages())).toEqual([original])
+
+    const edit = await call(restored, 'memory_edit', {
+      targets: ['global'],
+      id: saved.value.id,
+      revision: saved.value.revision,
+      text: 'orchard corrected phrase',
+    })
+    expect(edit.isError).toBe(false)
+    const stale = await restart(restored)
+    const frozen = markAgentLoopRequest({
+      provider: 'offline',
+      model: 'scripted',
+      sessionId: stale.session.id,
+      messages: stale.session.deriveMessages(),
+    })
+    const provider = vi.fn(() => {
+      throw new Error('provider must not receive stale memory')
+    })
+    const stream = host.events.waterfall('llm/stream', frozen, provider)
+    await expect(stream[Symbol.asyncIterator]().next()).rejects.toMatchObject({
+      code: 'INVALID_REQUEST',
+    })
+    expect(provider).not.toHaveBeenCalled()
+    expect(
+      await step(stale, 'orchard', false, async () => {
+        // A downstream compactor can inspect the surface before it delegates.
+        expect(memoryText(stale.session.deriveMessages())).toEqual([])
+      }),
+    ).toBe('')
+    expect(memoryText(stale.session.deriveMessages())).toEqual([])
+    // The application only shadows the model-facing box; the audited input stays logged.
+    const log = await stale.session.readEvents()
+    const recorded = log.filter((event) => event.type === 'user/message').map(({ data }) => data)
+    expect(memoryText(recorded)).toEqual([original])
+    compact(stale)
+    const refreshed = await step(stale, 'continue')
+    expect(refreshed).toContain('orchard corrected phrase')
+    const again = await restart(stale)
+    expect(await step(again, 'orchard')).toBe('')
+    expect(memoryText(again.session.deriveMessages())).toEqual([refreshed])
+  })
+
+  it('authorizes compaction history memory and skips listeners without grimoire fragments', async () => {
+    host = await startPlugin({ trusted: [] })
+    const agent = host.createAgent('compact-valid')
+    const saved = await call(agent, 'retain', {
+      targets: ['global'],
+      text: 'orchard compaction policy',
+    })
+    expect(saved.isError).toBe(false)
+    const original = await step(agent, 'orchard')
+    expect(original).toContain('orchard compaction policy')
+    const before = agent.session.seq
+    const messages = agent.session.deriveMessages()
+    await beforeCompact(agent, { messages })
+    expect(agent.session.seq).toBe(before)
+    expect(memoryText(agent.session.deriveMessages())).toEqual([original])
+    const frozen = markAgentLoopRequest({
+      provider: 'offline',
+      model: 'scripted',
+      sessionId: agent.session.id,
+      messages,
+    })
+    const provider = vi.fn(async function* () {})
+    const stream = host.events.waterfall('llm/stream', frozen, provider)
+    await expect(stream[Symbol.asyncIterator]().next()).resolves.toMatchObject({ done: true })
+    expect(provider).toHaveBeenCalledOnce()
+    const missing = sessionFixture(buildSessionHeader(SessionId('missing-compact')))
+    const plain = createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'plain input' }],
+    })
+    await beforeCompact(agent, { session: missing, messages: [plain] })
+  })
+
+  it('rejects compaction history with stale restored memory without touching the session', async () => {
+    host = await startPlugin({ trusted: [] })
+    const agent = host.createAgent('compact-stale')
+    const saved = await call(agent, 'retain', {
+      targets: ['global'],
+      text: 'orchard original compaction phrase',
+    })
+    expect(saved.isError).toBe(false)
+    const original = await step(agent, 'orchard')
+    expect(original).toContain('orchard original compaction phrase')
+    const seed = await agent.session.readEvents()
+    const edit = await call(agent, 'memory_edit', {
+      targets: ['global'],
+      id: saved.value.id,
+      revision: saved.value.revision,
+      text: 'orchard corrected compaction phrase',
+    })
+    expect(edit.isError).toBe(false)
+    host.disposeAgent(agent.id)
+    const restored = host.createAgent(agent.id, {
+      session: sessionFixture(agent.session.header, { mode: 'restore', seed }),
+      source: 'resume',
+    })
+    const before = restored.session.seq
+    const messages = restored.session.deriveMessages()
+    expect(memoryText(messages)).toEqual([original])
+    await expectVeto(beforeCompact(restored, { messages }), 'Refresh the session memory')
+    expect(restored.session.seq).toBe(before)
+    expect(memoryText(restored.session.deriveMessages())).toEqual([original])
+  })
+
+  it('rejects compaction history for a disposed or replaced session before recall', async () => {
+    host = await startPlugin({ trusted: [] })
+    const agent = host.createAgent('compact-replaced')
+    await call(agent, 'retain', { targets: ['global'], text: 'orchard revoked policy' })
+    const original = await step(agent, 'orchard')
+    expect(original).toContain('orchard revoked policy')
+    const staleSession = agent.session
+    const staleMessages = staleSession.deriveMessages()
+    host.disposeAgent(agent.id)
+    await expectVeto(
+      beforeCompact(agent, { session: staleSession, messages: staleMessages }),
+      'unavailable or was replaced',
+    )
+    const replacement = host.createAgent(agent.id)
+    const before = replacement.session.seq
+    await expectVeto(
+      beforeCompact(replacement, { session: staleSession, messages: staleMessages }),
+      'unavailable or was replaced',
+    )
+    expect(replacement.session.seq).toBe(before)
+    expect(memoryText(replacement.session.deriveMessages())).toEqual([])
+  })
+
+  it('drops an unsuccessful or discarded proposal across restore and queries the next accepted prompt', async () => {
+    host = await startPlugin({ trusted: [] })
+    const agent = host.createAgent('root')
+    await call(agent, 'retain', { targets: ['global'], text: 'orchard first candidate' })
+    await call(agent, 'retain', { targets: ['global'], text: 'vineyard next candidate' })
+    const reason = {
+      kind: 'error',
+      error: { code: 'SERVER', message: 'offline test failure' },
+    } as const
+    expect(await step(agent, 'orchard', false, undefined, { reason })).toContain(
+      'orchard first candidate',
+    )
+    const dropped = await step(agent, 'orchard', false, undefined, { dropRecall: true })
+    expect(dropped).toBe('')
+    const seed = await agent.session.readEvents()
+    host.disposeAgent(agent.id)
+    const restored = host.createAgent(agent.id, {
+      session: sessionFixture(agent.session.header, { mode: 'restore', seed }),
+      source: 'resume',
+    })
+    const accepted = await step(restored, 'vineyard')
+    expect(accepted).toContain('vineyard next candidate')
+    expect(memoryText(restored.session.deriveMessages())).toEqual([accepted])
+    expect(seed.find((entry) => entry.type === 'turn/end')?.data.reason).toEqual(reason)
+  })
+
+  it('keeps covered history unchanged across a Native Responses checkpoint and avoids reinjecting it', async () => {
+    host = await startPlugin({ trusted: [] })
+    const agent = host.createAgent('native')
+    await call(agent, 'retain', { targets: ['global'], text: 'orchard native coverage' })
+    const original = await step(agent, 'orchard')
+    expect(original).toContain('orchard native coverage')
+    const { session } = agent
+    const covered = [...session.surface.nodes]
+    const owner = { turn: null, compactionId: 'native-window' }
+    const receipt: readonly [string, object] = [
+      'compaction/summary',
+      {
+        ...owner,
+        summary: [],
+        shadowedRange: { start: covered[0], end: covered.at(-1) },
+        shadowedSeqs: covered,
+        shadowedTokenCount: 50,
+        provider: 'offline',
+        model: 'scripted',
+      },
+    ]
+    const start: readonly [string, object] = ['compaction/start', owner]
+    const end: readonly [string, object] = ['compaction/end', owner]
+    const events = [start, receipt, end]
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The optional compaction plugin supplies these event types to the host.
+    session.append(events as SessionEventInput[])
+    expect(await step(agent, 'continue')).toBe('')
+    expect(session.surface.nodes.slice(0, covered.length)).toEqual(covered)
+    expect(memoryText(session.deriveMessages())).toEqual([original])
+  })
+
+  it('does not inherit the old box in a fork or an empty replacement of the original session', async () => {
+    host = await startPlugin({ trusted: [] })
+    const source = host.createAgent('root')
+    await call(source, 'retain', { targets: ['global'], text: 'orchard original branch' })
+    await call(source, 'retain', { targets: ['global'], text: 'vineyard changed prompt' })
+    const original = await step(source, 'orchard')
+    const seed = await source.session.readEvents()
+    const fork = host.createAgent('fork', {
+      session: sessionFixture(buildSessionHeader(SessionId('fork'), { isSeeded: true }), {
+        seed,
+        inheritedEventCount: SessionLogOffset(seed.length),
+      }),
+    })
+    const changed = await step(fork, 'vineyard')
+    expect(changed).toContain('vineyard changed prompt')
+    expect(memoryText(fork.session.deriveMessages())).toEqual([changed])
+    expect(memoryText(source.session.deriveMessages())).toEqual([original])
+
+    host.disposeAgent(source.id)
+    const cleared = host.createAgent(source.id, { source: 'clear' })
+    const fresh = await step(cleared, 'vineyard')
+    expect(fresh).toContain('vineyard changed prompt')
+    expect(memoryText(cleared.session.deriveMessages())).toEqual([fresh])
   })
 
   it('shares a project automatically across machines and fences identity changes', async () => {
@@ -396,8 +688,8 @@ describe('host memory', () => {
     const retained = await call(agent, 'retain', { targets: ['global'], text: 'orchard memo' })
     expect(retained.isError).toBe(false)
     expect(await step(agent, 'orchard')).toBe('')
-    agent.emit('compaction/end')
-    expect(await step(agent)).toBe('')
+    compact(agent)
+    expect(await step(agent, 'continue')).toBe('')
     expect((await call(agent, 'recall', { targets: ['global'] })).value.items).toMatchObject([
       { text: 'orchard memo' },
     ])

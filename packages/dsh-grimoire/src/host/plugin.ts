@@ -2,7 +2,7 @@ import { resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, isAgentLoopRequest, LlmError } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import z from '@deepseek-ai/schemastery'
 import {
@@ -27,12 +27,8 @@ import {
 import { GRIMOIRE_HOST, setGrimoireHost } from '#dsh-grimoire/contract'
 import { ShellCommands } from '#dsh-grimoire/host/commands'
 import { createDshHostTools } from '#dsh-grimoire/host/host-tools'
-import {
-  InitialDelegationTasks,
-  memoryConfig,
-  memoryMessages,
-  recallMessage,
-} from '#dsh-grimoire/host/memory'
+import { InitialDelegationTasks, memoryConfig, recallMessage } from '#dsh-grimoire/host/memory'
+import { compacted, MemorySession } from '#dsh-grimoire/host/memory-session'
 import { buildPorts } from '#dsh-grimoire/host/ports'
 import { DEFAULT_PRESET_CONFIG, grimoirePreset } from '#dsh-grimoire/host/preset'
 import { createAgentWorkspaceReleaser } from '#dsh-grimoire/host/release'
@@ -65,8 +61,10 @@ import { installExplorer } from '#dsh-grimoire/web/host'
 import type { Context, Logger } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
+import type { GenerateOptions, MessageId, RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Arcanist, HostMcpPort, MemoryConfig, MemoryRuntime, PushPort } from 'arcanist'
+import type { BeforeCompact } from 'dsh-modify-memory'
 import type { Sending } from 'sending'
 import type { HeartbeatBudget } from 'sigil'
 
@@ -779,6 +777,21 @@ function installMcpConfigUpdates(
   })
 }
 
+/** The Grimoire memory fragments carried by host messages or compaction history. */
+function memoryFragmentIds(messages: readonly RequestMessage[]): Set<MessageId> | undefined {
+  let ids: Set<MessageId> | undefined
+  for (const message of messages) {
+    if (
+      message.role === 'user' &&
+      message.id !== undefined &&
+      message.source?.kind === 'grimoire-memory'
+    ) {
+      ;(ids ??= new Set()).add(message.id)
+    }
+  }
+  return ids
+}
+
 interface ArcanistParts {
   readonly arcanist: Arcanist
   readonly memory?: MemoryRuntime
@@ -900,7 +913,6 @@ function installArcanist(
   )
   const initialTasks = memory === undefined ? undefined : new InitialDelegationTasks()
   if (memory) {
-    compactHooks.add((id) => memory.compacted(id))
     let closing: Promise<void> | undefined
     const closeMemory = (): Promise<void> =>
       (closing ??= (async () => {
@@ -998,37 +1010,175 @@ function installArcanist(
     commands.dispose()
     if (kernels !== undefined) await kernels.dispose()
   })
-  ctx.on('agent/pre-step', async ({ agent, messages, signal, step }, next) => {
+  const memorySessions = new WeakMap<Agent, { grant: symbol | undefined; journal: MemorySession }>()
+  const sessionMemory = (agent: Agent, signal: AbortSignal) => {
     const id = String(agent.id)
     const grant = host.modeAgents.get(id)
-    const delegatedTask = initialTasks?.claim(agent, messages)
-    const decision = await next()
+    const live = () =>
+      !signal.aborted && host.modeAgents.get(id) === grant && ctx.agents.get(agent.id) === agent
+    const activeMemory = grant === undefined ? undefined : memory
+    const { session } = agent
+    let entry = memorySessions.get(agent)
+    // A resumed/forked Standard Agent may carry old Grimoire history but cannot use it.
     if (
-      decision.kind !== 'enter' ||
-      signal.aborted ||
-      grant === undefined ||
-      host.modeAgents.get(id) !== grant
-    )
-      return decision
-    if (!decision.messages.length && (step === 1 || messages.length > 0)) return decision
-    const extra = []
-    const recalled = await memory
-      ?.beforeStep(id, memoryMessages(messages, decision.messages, delegatedTask), signal)
-      .catch(() => undefined)
-    if (signal.aborted || host.modeAgents.get(id) !== grant) return decision
-    if (recalled !== undefined) extra.push(recallMessage(recalled))
-    const environment = await explorer.stageNotice(agent, signal)
-    if (signal.aborted || host.modeAgents.get(id) !== grant) return decision
-    if (environment !== undefined) extra.push(environment)
-    const notice = kernels?.takeNotice(id)
-    if (notice)
-      extra.push(
-        createUserMessage({
-          content: [{ type: 'text', text: notice }],
-          source: { kind: 'grimoire-notice', form: 'notice' },
-        }),
+      (entry !== undefined || activeMemory !== undefined || session.firstLiveSeq > 0) &&
+      (entry === undefined || entry.grant !== grant)
+    ) {
+      entry = { grant, journal: new MemorySession(session, id, activeMemory) }
+      memorySessions.set(agent, entry)
+    }
+    const journal = entry?.journal
+    return {
+      id,
+      grant,
+      live,
+      activeMemory,
+      journal,
+      reconcile: async (turn: number, step: number) => {
+        if (journal === undefined || !live()) return
+        await journal.update(signal, live)
+        if (live()) await journal.redact(turn, step, signal, live)
+      },
+    }
+  }
+  ctx.on(
+    'agent/pre-step',
+    async ({ agent, messages, signal, step, turn }, next) => {
+      const { id, grant, live, activeMemory, journal, reconcile } = sessionMemory(agent, signal)
+      const delegatedTask = initialTasks?.claim(agent, messages)
+      // The basic compactor can read history before its downstream continuation.
+      await reconcile(turn, step)
+      const decision = await next()
+      if (decision.kind !== 'enter' || !live()) return decision
+      if (!decision.messages.length && (step === 1 || messages.length > 0)) return decision
+      const environment =
+        grant === undefined ? undefined : await explorer.stageNotice(agent, signal)
+      if (!live()) return decision
+      await reconcile(turn, step)
+      if (!live() || grant === undefined) return decision
+      const extra = []
+      if (activeMemory !== undefined && journal !== undefined) {
+        const attempt = await activeMemory
+          .beforeStep(id, journal.tasks(messages, decision.messages, delegatedTask), signal)
+          .catch(() => {
+            log.warn('Automatic memory recall could not be prepared.')
+            return undefined
+          })
+        if (attempt !== undefined) {
+          if (!live()) {
+            attempt.settle(false)
+            return decision
+          }
+          const { fragment, taskId, incomplete } = attempt
+          try {
+            // A separate read can outlast a participant's grant or binding.
+            const ready = await journal.redact(turn, step, signal, live, fragment?.snapshot)
+            if (!ready || !live()) {
+              attempt.settle(false)
+              return decision
+            }
+          } catch (error) {
+            attempt.settle(false)
+            throw error
+          }
+          if (incomplete)
+            log.warn('Automatic memory recall did not complete for every selected space.')
+          const recalled =
+            fragment === undefined
+              ? undefined
+              : recallMessage(fragment.text, fragment.snapshot, taskId)
+          if (journal.stage(turn, step, attempt, recalled) && recalled !== undefined)
+            extra.push(recalled)
+        }
+      }
+      if (environment !== undefined) extra.push(environment)
+      const notice = kernels?.takeNotice(id)
+      if (notice)
+        extra.push(
+          createUserMessage({
+            content: [{ type: 'text', text: notice }],
+            source: { kind: 'grimoire-notice', form: 'notice' },
+          }),
+        )
+      return extra.length ? { ...decision, messages: [...decision.messages, ...extra] } : decision
+    },
+    { prepend: true },
+  )
+  ctx.on(
+    'agent/request-finish',
+    async ({ agent, turn, step, signal, reason }, next) => {
+      const { reconcile, journal } = sessionMemory(agent, signal)
+      if (journal === undefined || signal.aborted) return next()
+      // Overflow recovery can compact before returning its retry decision.
+      if (reason.kind === 'error' || reason.kind === 'aborted' || reason.kind === 'max-tokens')
+        await reconcile(turn, step)
+      const action = await next()
+      if (action?.kind !== 'retry') return action
+      return {
+        ...action,
+        beforeResend: async () => {
+          if (action.beforeResend !== undefined) {
+            await reconcile(turn, step)
+            await action.beforeResend()
+          }
+          await reconcile(turn, step)
+        },
+      }
+    },
+    { prepend: true },
+  )
+  const authorizeMemory = async (
+    agent: Agent,
+    ids: ReadonlySet<MessageId>,
+    signal: AbortSignal,
+    conversation: boolean,
+  ): Promise<boolean> => {
+    const { journal, live } = sessionMemory(agent, signal)
+    if (journal === undefined) return false
+    return journal.authorizeRequest(ids, signal, live, conversation)
+  }
+  ctx.on(
+    'llm/stream',
+    (request, next) => {
+      const conversation = isAgentLoopRequest(request)
+      const envelope: GenerateOptions<string> = request
+      if ((!conversation && envelope.purpose !== 'compaction') || request.sessionId === undefined)
+        return next()
+      const selected = memoryFragmentIds(request.messages)
+      if (selected === undefined) return next()
+      const agent = ctx.agents.get(request.sessionId)
+      if (agent === undefined)
+        throw new LlmError('Memory session is unavailable.', 'INVALID_REQUEST')
+      const signal = request.signal ?? new AbortController().signal
+      return (async function* () {
+        if (!(await authorizeMemory(agent, selected, signal, conversation))) {
+          signal.throwIfAborted()
+          throw new LlmError(
+            'Request includes memory no longer authorized for this session.',
+            'INVALID_REQUEST',
+          )
+        }
+        yield* next()
+      })()
+    },
+    { prepend: true },
+  )
+  ctx.on('modify-memory/before-compact', async ({ session, messages, signal }: BeforeCompact) => {
+    const selected = memoryFragmentIds(messages)
+    if (selected === undefined) return
+    const agent = ctx.agents.get(session.id)
+    if (agent === undefined || agent.session !== session)
+      throw new LlmError(
+        'Compaction history includes memory, but its live session is unavailable or was replaced. Reopen the session and retry compaction.',
+        'INVALID_REQUEST',
       )
-    return extra.length ? { ...decision, messages: [...decision.messages, ...extra] } : decision
+    if (!(await authorizeMemory(agent, selected, signal, false))) {
+      signal.throwIfAborted()
+      throw new LlmError(
+        'Compaction history includes memory no longer authorized for this session. Refresh the session memory and retry compaction.',
+        'INVALID_REQUEST',
+      )
+    }
   })
   const releaseMirror = (nodeId: string, workspace: string, registration: string): void => {
     arcanist.forgetWorkspace(nodeId, workspace, registration)
@@ -1252,10 +1402,7 @@ function installAgentPlane(host: Host, arcanist: Arcanist): void {
       if (type === 'agent-preset/selected') {
         for (const hooks of agentPresetChanged) hooks.leave(agent)
         for (const hooks of agentPresetChanged) hooks.enter(agent)
-      } else if (
-        type === 'compaction/end' &&
-        !(event.data && 'error' in event.data && event.data.error !== undefined)
-      ) {
+      } else if (compacted(event)) {
         for (const listener of compactHooks) listener(String(agent.id))
       }
     })

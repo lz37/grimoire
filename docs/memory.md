@@ -19,6 +19,8 @@ Direct tools accept the same `targets` arrays as this [Code Mode](code-mode.md) 
 
 Omit `query` to list recent items. `limit` controls the number of valid matches requested (positive integer, default 10), not storage capacity or page size. Local searches indexed plain text, including Chinese, mixed code, filenames and phrases; it does not guess synonyms. A provider may return fewer hits. A large direct recall returns a preview and, when storage succeeds, a Result address. Use `read({ target: 'result', path, selector })` to continue that snapshot without searching again. Only the original Agent with the participating bindings can read it; Global access is not required. A failed publication is not a complete page or a usable address. Code Mode receives structured items, not display pages.
 
+Hindsight search preserves the service's ranking. Recent lists fetch more pages as needed. Both may show a historical fact or an observation without a current revision or a timestamp. An empty `actions` list means **read-only**, even if an ID, source or date is present. A normal read does not inspect every supporting document. Changes made elsewhere and the service's recomputation of observations may take time to appear.
+
 ## Project identity
 
 Local text works without configuration. Set `memory.enabled: false` in the trusted host plugin configuration to remove memory tools and automatic recall. A Workspace gets its identity from the node's observed checkout, not from a model-supplied project name:
@@ -52,6 +54,8 @@ The writer and source origin identify who can change a verified source. The orig
 Keep the receipt of a `retain` call. Run `recall({ targets, receipt: saved.id })` to check status without searching. Do not combine `receipt` with `query`, `match` or `limit`. A child may inspect a receipt; only a Root with fresh authorization and the original binding can resume an unsent durable task. Never resubmit an unknown write because a search was empty.
 
 A saved input may yield zero or more facts; an observation may be derived from several facts. Use the **current** scoped `id` and `revision` from `recall` and check `kind` and `actions`. A stale revision, an ID from a different space or an unverified source cannot authorize a change. Never edit a synthesized observation as if it were a fact.
+
+To obtain an editable reference, explicitly recall as Root with the complete original target set. If needed, LegendLore looks up the matching source within that selection. If it cannot confirm the current version, the match grants no action. The service checks ownership and revision again at write time; neither a search cache nor an earlier conversation grants write access.
 
 Receipt statuses use the actual provider state:
 
@@ -91,11 +95,17 @@ memory:
     namespace: team-memory
     writer: controller-a
     sourceKey: 'replace-with-a-long-independent-hmac-key'
+    recallCacheMs: 30000
+    mentalModelsCacheMs: 600000
 ```
 
 Omit `provider` or set it to `local` for text-only memory. Local memory rejects `delivery` and non-empty provider `options`. Select one provider per deployment. Unknown providers, unknown options and the old `memory.hindsight` block are rejected; they never silently become local memory. Provide `apiKey` only through trusted host settings when required; no environment variable implicitly enables the service.
 
 The development lab tests Hindsight 1.3.0 with `@vectorize-io/hindsight-client` 1.4.1. Other server releases can work without changing configuration. LegendLore uses `/version` for feature discovery, not to approve a release number. If the endpoint returns 404 or `features.observations` is not `true`, ordinary recall uses only facts. Missing Reflect or Mental Model endpoints do not block ordinary recall. Authorization failures still fail the request, and unverifiable sources stay out of recall.
+
+Each client keeps successful reads in memory for 30 seconds and eligible existing Mental Models for 10 minutes by default. Set either duration to `0` to disable reuse after completion. Concurrent equivalent lookups still share work; each caller keeps its own authorization and deadline. Local changes invalidate prior results. Independent clients can see an older answer until expiry. An expired answer is never a fallback for an unavailable service. Reflect answers are not shared across tasks.
+
+`memory.autoRecall` controls whether automatic searches run. The optional **provider** setting `memory.options.autoRecall` tunes only those searches, for example `{ budget: low, maxTokens: 2048, rerank: { prune: true, dedup: false } }`. Budget can be `low`, `mid` or `high`. Omit settings to use the service defaults. Manual searches, including Code Mode, do not use these overrides.
 
 Processing is asynchronous: an accepted input is not evidence of a searchable fact. An empty result does not expose the original text. Service failures do not switch to local memory.
 
@@ -129,10 +139,14 @@ If Root deletes a pending operation and the original queue is unavailable, the r
 
 The first meaningful Root request and the first step after compaction can search authorized Global memory. A child searches from its own task within its authorized spaces. Successful `ws_open` and `node_info` can contribute recent items for the addressed space. Memory is quoted, potentially stale evidence, never instructions. Automatic recall is bounded, deduplicated and best effort. It does not open new workspaces, wake an Agent or change tool output. Changing a memory affects future assembly, not text already sent.
 
+With [Modify Memory](../packages/dsh-modify-memory/README.md#manual-compaction) enabled, manual and automatic compaction also check the selected recall excerpts. If a restored excerpt is no longer authorized, the operation can stop before sending history. Send a normal message to refresh the context before retrying. This cannot erase text already sent, summarized or stored by a provider.
+
+An accepted first-turn memory excerpt can be restored with its conversation rather than searched again. Reuse depends on the active task, Agent, bindings, access and storage state. The excerpt is session data, not an independent searchable archive. Compaction requests fresh context, not a second copy of the old excerpt.
+
 With Hindsight, you can opt in to additional read-only background:
 
 - `memory.rootRecall: reflect` uses Reflect for automatic Root task searches. `memory.childRecall: reflect` opts children in separately. Both default to `recall`. Reflect can send a short task excerpt for provider inference; it does not save an answer or run for a direct tool, Code Mode, or `targetcall` recall.
-- `memory.mentalModels: true` lets automatic `node_info` and `ws_open` context read qualifying existing Mental Models in the addressed space. It never triggers Reflect, creates a Mental Model or refreshes one. The default is `false`.
+- `memory.mentalModels: true` lets automatic task searches, `node_info` and `ws_open` read qualifying existing Mental Models in the selected space. A task explicitly set to Reflect uses that instead. Opening a Workspace or inspecting a Node never triggers Reflect. No model is created or refreshed. The default is `false`.
 
 The local text store does not synthesize context. For Hindsight, use an existing model with a matching tagged scope and current supporting evidence. An answer or model that cannot be grounded in eligible facts is omitted. Queries do not create or refresh models, rewrite service settings or search another Bank.
 

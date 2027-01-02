@@ -1,11 +1,15 @@
+import { hash } from 'node:crypto'
+
 import { formatTarget } from '#arcanist/domain/target'
 
 import type { MemoryContextItem, MemoryItem, MemoryResult } from 'legendlore'
 
+import type { MemorySnapshot } from '#arcanist/memory/snapshot'
 import type { MemoryBinding } from '#arcanist/ports/memory'
 
 /** Facts from one message admitted for this step, not the session transcript. */
 export interface MemoryMessage {
+  readonly id?: string
   readonly user: boolean
   readonly partCount: number
   readonly firstText?: string
@@ -20,12 +24,17 @@ const PRIVATE =
   /(?:\b(?:authorization|cookie|bearer|credentials?|secrets?|password|passwd|private[ _-]?key|api[ _-]?key|access[ _-]?token|token)\b|口令|密钥|密码|令牌|[a-z][a-z\d+.-]*:\/\/|[\w.-]+@[\w.-]+|[a-z\d_+/-]{30}|```|<\/?[a-z][^>]*>|\$\$SEC\d+)/iu
 
 /** Only the task block, never the result-delivery guidance, attachments or session log. */
-function task(messages: Iterable<MemoryMessage>, child: boolean): string | undefined {
-  for (const { user, partCount, firstText } of messages) {
+function task(
+  messages: Iterable<MemoryMessage>,
+  child: boolean,
+): { readonly query: string; readonly id?: string } | undefined {
+  for (const { id, user, partCount, firstText } of messages) {
     if (!user || (!child && partCount !== 1) || firstText === undefined) continue
     if (PRIVATE.test(firstText) || /[\w.-]+\s*=/u.test(firstText)) continue
     const text = firstText.trim().split(/\r?\n/u, 1)[0].trim()
-    if (text && !EMPTY_TASK.test(text) && /[\p{L}\p{N}]{2}/u.test(text)) return text.slice(0, 256)
+    if (text && !EMPTY_TASK.test(text) && /[\p{L}\p{N}]{2}/u.test(text)) {
+      return { query: text.slice(0, 256), ...(id === undefined ? {} : { id }) }
+    }
   }
   return undefined
 }
@@ -33,6 +42,7 @@ function task(messages: Iterable<MemoryMessage>, child: boolean): string | undef
 export interface Selection {
   readonly route: MemoryBinding
   readonly space: string
+  readonly binding: string
   readonly result: MemoryResult
   readonly check: () => void
   readonly verify: () => Promise<void>
@@ -53,8 +63,16 @@ export interface ContextPlan {
   readonly limit: number
   readonly bytes: number
   readonly enhance?: AutoContextEnhancement
-  readonly admit: () => void
+  readonly refresh?: true
+  readonly taskId?: string
   readonly retry: () => void
+}
+
+interface RenderedContext {
+  readonly text: string
+  readonly selections: ReadonlySet<Selection>
+  readonly dedup: [string, string][]
+  readonly discard: () => void
 }
 
 interface Candidate {
@@ -87,7 +105,8 @@ function quote(prefix: string, text: string, bytes: number): string | undefined 
 function line({ item, selection }: Candidate, bytes: number): string | undefined {
   const label = formatTarget(selection.route.target)
   const warning = item.differentEnvironment ? ' (from another environment; verify here)' : ''
-  const prefix = `[${label}, ${item.time}, ${selection.result.source}]${warning} `
+  const time = item.time === undefined ? '' : `, ${item.time}`
+  const prefix = `[${label}${time}, ${selection.result.source}]${warning} `
   return quote(prefix, item.text.slice(0, bytes), bytes)
 }
 
@@ -97,12 +116,7 @@ function contextLine({ item, selection }: ContextCandidate, bytes: number): stri
   return quote(`[${origin}] `, item.text.slice(0, bytes), bytes)
 }
 
-interface TaskExcerpt {
-  readonly query: string
-  readonly order: number
-}
-
-/** One live mode claim. No record bodies survive a completed assembly here. */
+/** One live mode claim; the host owns the durable model-visible messages. */
 export class MemoryContext {
   readonly pending = new Map<string, MemoryBinding>()
   readonly verified = new Map<string, string>()
@@ -115,11 +129,11 @@ export class MemoryContext {
       readonly token: string
     }
   >()
-  readonly seen = new Map<string, string>()
+  #seen = new Map<string, string>()
+  #seenRows = new Set<string>()
   #first = true
   #refresh = false
-  #task?: TaskExcerpt
-  #taskOrder = 0
+  #task?: string
   #seenContext = new Set<string>()
 
   opened(binding: MemoryBinding): void {
@@ -127,13 +141,42 @@ export class MemoryContext {
   }
 
   compacted(): void {
-    this.seen.clear()
-    this.#seenContext.clear()
+    this.#seen = new Map()
+    this.#seenRows.clear()
+    this.#seenContext = new Set()
     this.#refresh = true
   }
 
-  #admit(excerpt?: TaskExcerpt): void {
-    if (excerpt && excerpt.order > (this.#task?.order ?? 0)) this.#task = excerpt
+  restoreDedup(
+    fragments: readonly { readonly snapshot: MemorySnapshot; readonly text: string }[],
+  ): void {
+    this.#seen = new Map()
+    this.#seenRows.clear()
+    this.#seenContext = new Set()
+    for (const { snapshot, text } of fragments) {
+      for (const [key, marker] of snapshot.dedup ?? []) this.#seen.set(key, marker)
+      const lines = text.split('\n')
+      for (let index = 2; index < lines.length - 1; index++) this.#seenRows.add(lines[index])
+    }
+  }
+
+  remember(messages: Iterable<MemoryMessage>, child: boolean, coveredCompact: boolean): void {
+    const accepted = task(messages, child)
+    if (accepted !== undefined) {
+      this.#first = false
+      this.#task = accepted.query
+    }
+    if (coveredCompact && this.#task !== undefined) this.#refresh = false
+  }
+
+  taskRewritten(): void {
+    this.#first = true
+    this.#task = undefined
+  }
+
+  recallDropped(refresh: boolean): void {
+    if (refresh) this.#refresh = true
+    else this.#first = true
   }
 
   select(
@@ -142,14 +185,13 @@ export class MemoryContext {
     candidates: () => MemoryBinding[],
     policy: AutoContextPolicy = { reflect: false, mentalModels: false },
   ): ContextPlan | undefined {
-    const query = task(messages, child)
-    const excerpt = query === undefined ? undefined : { query, order: ++this.#taskOrder }
-    const first = this.#first && query !== undefined
-    if (first) this.#first = false
+    const current = task(messages, child)
+    const first = this.#first && current !== undefined
     const refresh = this.#refresh
-    this.#refresh = false
-    const search = query ?? this.#task?.query
+    const search = current?.query ?? this.#task
     if ((first || refresh) && search !== undefined) {
+      this.#first = false
+      this.#refresh = false
       const allowed = candidates()
       // Root automatic context searches only authorized Global scope; children use their own grants.
       const routes = child ? allowed : allowed.filter((binding) => binding.target.kind === 'global')
@@ -159,8 +201,13 @@ export class MemoryContext {
         routes,
         limit: child ? 3 : 10,
         bytes: child ? 1024 : 4096,
-        ...(policy.reflect ? { enhance: 'reflect' as const } : {}),
-        admit: () => this.#admit(excerpt),
+        ...(policy.reflect
+          ? { enhance: 'reflect' as const }
+          : policy.mentalModels
+            ? { enhance: 'mental_models' as const }
+            : {}),
+        ...(refresh ? { refresh } : {}),
+        ...(current?.id === undefined || refresh ? {} : { taskId: current.id }),
         retry: () => {
           this.#first ||= first
           this.#refresh ||= refresh
@@ -176,7 +223,6 @@ export class MemoryContext {
         limit: 5,
         bytes: 2048,
         ...(policy.mentalModels ? { enhance: 'mental_models' as const } : {}),
-        admit: () => this.#admit(excerpt),
         retry: () => {
           for (const route of recent) {
             if (!this.pending.has(formatTarget(route.target))) this.opened(route)
@@ -184,11 +230,19 @@ export class MemoryContext {
         },
       }
     }
-    this.#admit(excerpt)
     return undefined
   }
 
-  render(selections: readonly Selection[], limit: number, bytes: number): string | undefined {
+  render(
+    selections: readonly Selection[],
+    limit: number,
+    bytes: number,
+  ): RenderedContext | undefined {
+    const seen = this.#seen
+    const seenContext = this.#seenContext
+    const used = new Set<Selection>()
+    const undo: (() => void)[] = []
+    const dedup: [string, string][] = []
     let remaining = bytes - Buffer.byteLength(INTRO + END)
     let body = ''
     let count = 0
@@ -221,7 +275,7 @@ export class MemoryContext {
           candidate.item.text,
           candidate.item.evidence,
         ])
-        if (this.#seenContext.has(key)) continue
+        if (seenContext.has(key)) continue
         try {
           selection.check()
         } catch {
@@ -235,8 +289,10 @@ export class MemoryContext {
         }
         if (!current) continue
         const row = contextLine(candidate, remaining)
-        if (!row) continue
-        this.#seenContext.add(key)
+        if (!row || this.#seenRows.has(row.slice(0, -1))) continue
+        seenContext.add(key)
+        undo.push(() => seenContext.delete(key))
+        used.add(selection)
         body += row
         remaining -= Buffer.byteLength(row)
         count++
@@ -244,7 +300,14 @@ export class MemoryContext {
       }
       const { item } = candidate
       const key = JSON.stringify([item.kind, item.id])
-      if (this.seen.get(key) === item.revision) continue
+      const previous = seen.get(key)
+      // Ranked facts can lack the revision present on a later listing. Compare content
+      // across both without storing a second copy of the full, possibly truncated, hit.
+      const marker =
+        item.kind === 'record' && item.revision !== undefined
+          ? item.revision
+          : hash('sha256', item.text, 'base64url')
+      if (previous === marker) continue
       try {
         selection.check()
       } catch {
@@ -252,11 +315,26 @@ export class MemoryContext {
       }
       const row = line(candidate, remaining)
       if (!row) continue
-      this.seen.set(key, item.revision)
+      seen.set(key, marker)
+      dedup.push([key, marker])
+      undo.push(() => {
+        if (previous === undefined) seen.delete(key)
+        else seen.set(key, previous)
+      })
+      used.add(selection)
       body += row
       remaining -= Buffer.byteLength(row)
       count++
     }
-    return body ? INTRO + body + END : undefined
+    return body
+      ? {
+          text: INTRO + body + END,
+          selections: used,
+          dedup,
+          discard: () => {
+            for (let index = undo.length - 1; index >= 0; index--) undo[index]()
+          },
+        }
+      : undefined
   }
 }
