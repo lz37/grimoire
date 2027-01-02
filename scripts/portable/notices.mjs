@@ -82,9 +82,9 @@ const byName = ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)
 
 class LicenseMaterialError extends Error {}
 
-function cargoJson(command, args) {
+function cargoJson(command, args, { offline = true } = {}) {
   return JSON.parse(
-    execFileSync('cargo', [command, '--locked', '--offline', ...args], {
+    execFileSync('cargo', [command, '--locked', ...(offline ? ['--offline'] : []), ...args], {
       cwd: root,
       env: cargoEnv,
       encoding: 'utf8',
@@ -100,16 +100,12 @@ function metadata(args = []) {
   return cargoJson('metadata', ['--no-deps', '--format-version', '1', ...args])
 }
 
-function unitGraph(command, target, args) {
-  const graph = cargoJson(command, [
-    '--release',
-    '--target',
-    target,
-    '-Z',
-    'unstable-options',
-    '--unit-graph',
-    ...args,
-  ])
+function unitGraph(command, target, args, options) {
+  const graph = cargoJson(
+    command,
+    ['--release', '--target', target, '-Z', 'unstable-options', '--unit-graph', ...args],
+    options,
+  )
   if (graph.version !== 1) throw new Error('Unsupported Cargo unit graph version')
   return graph
 }
@@ -139,7 +135,7 @@ function requireArtifact(stage, ...parts) {
   }
 }
 
-async function collectControllerWasm(workspace, units, stage) {
+async function collectControllerWasm(workspace, units, stage, options) {
   const { runtimePackages } = await import('./workspace.mjs')
   const libraries = new Map()
   for (const pkg of workspace) {
@@ -163,7 +159,12 @@ async function collectControllerWasm(workspace, units, stage) {
     if (!filename) continue
     const pkg = libraries.get(basename(filename, '_bg.wasm'))
     if (!pkg) throw new Error(`No workspace crate owns ${name}'s ${filename}`)
-    const graph = unitGraph('rustc', wasm, ['-p', pkg.name, '--lib', '--crate-type', 'cdylib'])
+    const graph = unitGraph(
+      'rustc',
+      wasm,
+      ['-p', pkg.name, '--lib', '--crate-type', 'cdylib'],
+      options,
+    )
     collectLinked(graph, pkg.id, wasm, units)
   }
 }
@@ -395,23 +396,24 @@ function render(input, units, { packages, material }, description, runtime) {
 }
 
 function toolchainNotices(stages, { includeZig = false } = {}) {
-  const sysroot = execFileSync('rustc', ['--print', 'sysroot'], {
-    cwd: root,
-    env: cargoEnv,
-    encoding: 'utf8',
-  }).trim()
-  const rustDocs = join(sysroot, 'share', 'doc', 'rust')
-  const rustNotice = 'COPYRIGHT-library.html'
-  const rustLicenses = join(rustDocs, 'licenses')
-  for (const stage of stages) {
-    const licenses = join(stage, 'licenses')
-    const rust = join(licenses, 'rust')
-    // Create product directories instead of importing the Nix store's read-only modes.
-    const licenseDir = join(rust, 'licenses')
-    mkdirSync(licenseDir, { recursive: true })
-    copyFileSync(join(rustDocs, rustNotice), join(rust, rustNotice))
-    for (const name of readdirSync(rustLicenses)) {
-      copyFileSync(join(rustLicenses, name), join(licenseDir, name))
+  if (stages.length) {
+    const sysroot = execFileSync('rustc', ['--print', 'sysroot'], {
+      cwd: root,
+      env: cargoEnv,
+      encoding: 'utf8',
+    }).trim()
+    const rustDocs = join(sysroot, 'share', 'doc', 'rust')
+    const rustNotice = 'COPYRIGHT-library.html'
+    const rustLicenses = join(rustDocs, 'licenses')
+    for (const stage of stages) {
+      const rust = join(stage, 'licenses', 'rust')
+      // Create product directories instead of importing the Nix store's read-only modes.
+      const licenseDir = join(rust, 'licenses')
+      mkdirSync(licenseDir, { recursive: true })
+      copyFileSync(join(rustDocs, rustNotice), join(rust, rustNotice))
+      for (const name of readdirSync(rustLicenses)) {
+        copyFileSync(join(rustLicenses, name), join(licenseDir, name))
+      }
     }
   }
   const lines = [
@@ -507,78 +509,110 @@ async function dependencyNotices(controller) {
 }
 
 async function main(args) {
-  if (args.length !== 2) {
+  if (args.length < 2 || args.length > 3) {
     throw new Error(
-      'Usage: node scripts/portable/notices.mjs <node-stage-path> <controller-stage-path>',
+      'Usage: node scripts/portable/notices.mjs <node stage|-> <controller stage|-> [plugin stage]',
     )
   }
-  const [node, controller] = args.map((dir) => realpathSync(dir))
-  if (node === controller) throw new Error('Expected two different staging directories')
+  const [node, controller, plugin] = args.map((dir) =>
+    dir === '-' ? undefined : realpathSync(dir),
+  )
+  const kernelStage = controller ?? plugin
+  if ((!node && !kernelStage) || (controller && plugin) || (node && node === kernelStage)) {
+    throw new Error('Expected distinct staging directories for the selected products')
+  }
   const platform = platforms[process.platform]
   if (!platform || process.arch !== 'x64') {
     throw new Error(`Unsupported portable notice platform: ${process.platform}-${process.arch}`)
   }
   const { target, suffix, label } = platform
-  requireArtifact(node, `weaved${suffix}`)
-  requireArtifact(
-    controller,
-    'node_modules',
-    'dsh-grimoire',
-    'lib',
-    'kernel',
-    `familiar-kernel${suffix}`,
-  )
-  requireArtifact(controller, 'LICENSE.node')
+  const roots = []
+  if (node) {
+    requireArtifact(node, `weaved${suffix}`)
+    roots.push('-p', 'weaved')
+  }
+  if (kernelStage) {
+    requireArtifact(
+      kernelStage,
+      'node_modules',
+      'dsh-grimoire',
+      'lib',
+      'kernel',
+      `familiar-kernel${suffix}`,
+    )
+    roots.push('-p', 'familiar-kernel')
+  }
+  if (controller) requireArtifact(controller, 'LICENSE.node')
 
   const { workspace_members: members, packages: workspace } = metadata()
-  const native = unitGraph('build', target, ['-p', 'weaved', '-p', 'familiar-kernel'])
+  const native = unitGraph('build', target, roots)
   const nodeUnits = new Map()
   const controllerUnits = new Map()
-  collectLinked(native, workspace.find((p) => p.name === 'weaved').id, target, nodeUnits)
-  collectLinked(
-    native,
-    workspace.find((p) => p.name === 'familiar-kernel').id,
-    target,
-    controllerUnits,
-  )
-  await collectControllerWasm(workspace, controllerUnits, controller)
+  if (node) collectLinked(native, workspace.find((p) => p.name === 'weaved').id, target, nodeUnits)
+  const windowsKernelOnly = plugin && process.platform === 'win32'
+  if (kernelStage) {
+    collectLinked(
+      native,
+      workspace.find((p) => p.name === 'familiar-kernel').id,
+      target,
+      controllerUnits,
+    )
+    // The package ships the Linux producer's WASM. Resolve its notices here
+    // without compiling any WASM or TypeScript for the Windows private ZIP.
+    await collectControllerWasm(
+      workspace,
+      controllerUnits,
+      windowsKernelOnly ? undefined : kernelStage,
+      {
+        offline: !windowsKernelOnly,
+      },
+    )
+  }
 
   const material = collectMaterials(new Map([...nodeUnits, ...controllerUnits]), members)
   const input = commonNotices()
-  const nativeNotices = toolchainNotices([node, controller], {
-    includeZig: process.platform === 'linux',
-  })
-  const controllerRuntime = [
-    ...nativeNotices,
-    '## Bundled Node.js and npm components',
-    '',
-    '- [Node.js license and attribution](LICENSE.node)',
-    '- dsh and its dependencies retain their original license files in `node_modules/`.',
-    '- ModifyMemory includes the Snap font; see',
-    '  [its upstream notices](node_modules/dsh-modify-memory/THIRD_PARTY_NOTICES.md).',
-    ...(await dependencyNotices(controller)),
-    '',
-  ]
-  writeNotices(
-    node,
-    render(
-      nodeCommonNotices(input),
-      nodeUnits,
-      material,
-      `weaved${suffix} (${label}).`,
-      nativeNotices,
-    ),
+  const nativeNotices = toolchainNotices(
+    [node, controller, windowsKernelOnly ? undefined : plugin].filter(Boolean),
+    {
+      includeZig: process.platform === 'linux',
+    },
   )
-  writeNotices(
-    controller,
-    render(
+  if (node) {
+    writeNotices(
+      node,
+      render(
+        nodeCommonNotices(input),
+        nodeUnits,
+        material,
+        `weaved${suffix} (${label}).`,
+        nativeNotices,
+      ),
+    )
+  }
+  if (kernelStage) {
+    const runtime = controller
+      ? [
+          ...nativeNotices,
+          '## Bundled Node.js and npm components',
+          '',
+          '- [Node.js license and attribution](LICENSE.node)',
+          '- dsh and its dependencies retain their original license files in `node_modules/`.',
+          '- ModifyMemory includes the Snap font; see',
+          '  [its upstream notices](node_modules/dsh-modify-memory/THIRD_PARTY_NOTICES.md).',
+          ...(await dependencyNotices(controller)),
+          '',
+        ]
+      : nativeNotices
+    const notice = render(
       input,
       controllerUnits,
       material,
       `Familiar kernel (${label}) and controller WebAssembly modules.`,
-      controllerRuntime,
-    ),
-  )
+      runtime,
+    )
+    if (controller) writeNotices(controller, notice)
+    else writeFileSync(join(kernelStage, 'THIRD_PARTY_NOTICES.md'), notice)
+  }
 }
 
 if (import.meta.main) {

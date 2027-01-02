@@ -136,12 +136,13 @@ function audit(stage, binaries, baseline) {
   for (const [key, { version, name }] of versions) console.log(`${key}_${version}: ${name}`)
 }
 
-const [node, controller, baseline] = process.argv.slice(2)
-if (!node || !controller || !baseline) {
+const [node, controller, baseline, plugin = '-', extra] = process.argv.slice(2)
+if (!node || !controller || !baseline || extra !== undefined) {
   throw new Error(
-    'Usage: node scripts/portable/linux-elf.mjs <node stage> <controller stage> <glibc baseline>',
+    'Usage: node scripts/portable/linux-elf.mjs <node stage|-> <controller stage|-> <glibc baseline> [plugin stage]',
   )
 }
-const stage = realpathSync(resolve(controller))
-audit(realpathSync(resolve(node)), ['weaved'], baseline)
-audit(stage, ['node', 'node_modules/dsh-grimoire/lib/kernel/familiar-kernel'], baseline)
+const kernel = 'node_modules/dsh-grimoire/lib/kernel/familiar-kernel'
+if (node !== '-') audit(realpathSync(resolve(node)), ['weaved'], baseline)
+if (controller !== '-') audit(realpathSync(resolve(controller)), ['node', kernel], baseline)
+if (plugin !== '-') audit(realpathSync(resolve(plugin)), [kernel], baseline)

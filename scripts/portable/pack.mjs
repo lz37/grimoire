@@ -17,7 +17,9 @@ import { basename, join, resolve } from 'node:path'
 
 import { candidate, writeJson } from '../ci/candidate.mjs'
 import products from '../ci/products.json' with { type: 'json' }
+import { readSelection } from '../ci/selection.mjs'
 
+import { portableInputs } from './inputs.mjs'
 import {
   packageEnvironment,
   pluginTarget,
@@ -25,7 +27,7 @@ import {
   readJson,
   requirePinnedPnpm,
 } from './plugin-package.mjs'
-import { collectWorkspacePackages, plugins, root, runtimePackages } from './workspace.mjs'
+import { collectWorkspacePackages, plugins, root } from './workspace.mjs'
 
 const PACKAGE_JSON = 'package.json'
 const NOTICES = 'THIRD_PARTY_NOTICES.md'
@@ -47,9 +49,13 @@ function unpackLinux(archive, destination, packages, identity, env, extras = [])
     const dir = `./node_modules/${name}`
     for (const item of [PACKAGE_JSON, ...manifest.files]) paths.push(`${dir}/${item}`)
   }
-  execFileSync('tar', ['-xzf', archive, '-C', destination, '--no-same-owner', '--', ...paths], {
-    env,
-  })
+  execFileSync(
+    'tar',
+    ['-xzf', regularFile(archive), '-C', destination, '--no-same-owner', '--', ...paths],
+    {
+      env,
+    },
+  )
   deepStrictEqual(
     readJson(regularFile(join(destination, 'build.json'))),
     identity,
@@ -57,27 +63,39 @@ function unpackLinux(archive, destination, packages, identity, env, extras = [])
   )
 }
 
-function unpack(artifacts, extensionArchive, scratch, identity, env) {
-  const [controller] = products.archives
-  const tar = join(artifacts, `${controller}-linux-x64.${products.platforms['linux-x64']}`)
-  const linux = join(scratch, 'linux')
-  unpackLinux(tar, linux, runtimePackages, identity, env, [NOTICES, ...NATIVE_LICENSES])
-
-  const extension = join(scratch, 'extension')
-  const extensionPackages = collectWorkspacePackages([products.extension])
-  unpackLinux(extensionArchive, extension, extensionPackages, identity, env)
-
-  const zip = join(artifacts, `${controller}-windows-x64.${products.platforms['windows-x64']}`)
-  const member = `node_modules/${GRIMOIRE}/${KERNEL}.exe`
-  const windows = join(scratch, 'windows')
-  mkdirSync(windows)
-  execFileSync('unzip', ['-q', zip, 'build.json', NOTICES, member, '-d', windows], { env })
-  deepStrictEqual(
-    readJson(regularFile(join(windows, 'build.json'))),
-    identity,
-    'Wrong Windows controller candidate',
-  )
-  return { linux, extension, extensionPackages, windows, windowsKernel: join(windows, member) }
+function unpack(artifacts, extensionArchive, scratch, identity, env, plan) {
+  const needsKernel = plan.targets.has(GRIMOIRE)
+  const inputs = {}
+  if (plan.dsh.length) {
+    const archive = join(artifacts, plan.linux.controller ?? plan.linux.pluginInput)
+    inputs.linux = join(scratch, 'linux')
+    inputs.linuxPackages = collectWorkspacePackages(plan.dsh)
+    const extras = needsKernel ? [NOTICES, ...NATIVE_LICENSES] : []
+    unpackLinux(archive, inputs.linux, inputs.linuxPackages, identity, env, extras)
+  }
+  if (plan.linux.extension) {
+    inputs.extension = join(scratch, 'extension')
+    inputs.extensionPackages = collectWorkspacePackages([products.extension])
+    unpackLinux(extensionArchive, inputs.extension, inputs.extensionPackages, identity, env)
+  }
+  if (needsKernel) {
+    const zip = join(artifacts, plan.windows.controller ?? plan.windows.kernelInput)
+    const member = `node_modules/${GRIMOIRE}/${KERNEL}.exe`
+    inputs.windows = join(scratch, 'windows')
+    mkdirSync(inputs.windows)
+    execFileSync(
+      'unzip',
+      ['-q', regularFile(zip), 'build.json', NOTICES, member, '-d', inputs.windows],
+      { env },
+    )
+    deepStrictEqual(
+      readJson(regularFile(join(inputs.windows, 'build.json'))),
+      identity,
+      `Wrong Windows candidate: ${basename(zip)}`,
+    )
+    inputs.windowsKernel = join(inputs.windows, member)
+  }
+  return inputs
 }
 
 function copyPayload(source, target, files) {
@@ -135,7 +153,7 @@ function mergeDependency(target, name, specifier) {
 function stagePlugin(name, from, inputs, identity) {
   const dsh = plugins.includes(name)
   const modules = join(dsh ? inputs.linux : inputs.extension, 'node_modules')
-  const packages = dsh ? runtimePackages : inputs.extensionPackages
+  const packages = dsh ? inputs.linuxPackages : inputs.extensionPackages
   const bundled = new Set()
   const dependencies = Object.create(null)
   const peerDependencies = Object.create(null)
@@ -266,19 +284,32 @@ function writePluginTarget(from, source, manifest, target, fresh) {
 }
 
 function pack(artifacts, extensionArchive) {
+  const selection = readSelection()
+  const plan = portableInputs(selection)
+  if (plan.targets.size === 0) return
   const identity = candidate()
+  if (selection && identity.commit !== selection.commit) {
+    throw new Error('Selection differs from the package candidate')
+  }
+  if (
+    selection &&
+    plan.linux.extension &&
+    extensionArchive !== join(artifacts, plan.linux.extension)
+  ) {
+    throw new Error(`Expected ${plan.linux.extension} in the artifact directory`)
+  }
   const pending = mkdtempSync(join(artifacts, '.plugin-pack-'))
   try {
     const scratch = mkdtempSync('/tmp/grimoire-plugin-pack-')
     try {
       const env = packageEnvironment(scratch)
       requirePinnedPnpm(scratch, env)
-      const inputs = unpack(artifacts, extensionArchive, scratch, identity, env)
+      const inputs = unpack(artifacts, extensionArchive, scratch, identity, env, plan)
       const outputs = []
-      for (const name of publishedPackages) {
+      for (const [name, registries] of plan.targets) {
         const from = join(scratch, name)
         const { manifest, bundled, source } = stagePlugin(name, from, inputs, identity)
-        for (const [index, registry] of ['github', 'npmjs'].entries()) {
+        for (const [index, registry] of registries.entries()) {
           const target = pluginTarget(name, registry)
           writePluginTarget(from, source, manifest, target, index === 0)
           const output = join(pending, target.file)
@@ -303,6 +334,11 @@ function pack(artifacts, extensionArchive) {
     }
   } finally {
     rmSync(pending, { recursive: true, force: true })
+  }
+  if (selection) {
+    for (const file of [plan.linux.pluginInput, plan.linux.extension, plan.windows.kernelInput]) {
+      if (file) rmSync(join(artifacts, file))
+    }
   }
 }
 

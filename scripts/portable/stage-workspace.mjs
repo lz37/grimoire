@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path'
 import { candidate } from '../ci/candidate.mjs'
 import products from '../ci/products.json' with { type: 'json' }
 
-import { collectWorkspacePackages, root } from './workspace.mjs'
+import { collectWorkspacePackages, root, workspaceDependencies } from './workspace.mjs'
 
 export function stageWorkspacePackages(packages, entrypoints, modules, version) {
   for (const name of entrypoints) packages.get(name).version = version
@@ -20,20 +20,26 @@ export function stageWorkspacePackages(packages, entrypoints, modules, version) 
     }
     delete manifest.devDependencies
     delete manifest.scripts
-    for (const [key, specifier] of Object.entries(manifest.dependencies ?? {})) {
-      if (specifier.startsWith('workspace:')) manifest.dependencies[key] = packages.get(key).version
+    for (const key of workspaceDependencies(manifest)) {
+      manifest.dependencies[key] = packages.get(key).version
     }
     writeFileSync(join(to, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')
   }
 }
 
 if (import.meta.main) {
-  const [directory, extra] = process.argv.slice(2)
-  if (!directory || extra !== undefined || process.platform !== 'linux') {
-    throw new Error('Usage (Linux): node scripts/portable/stage-workspace.mjs <extension stage>')
+  const [directory, ...plugins] = process.argv.slice(2)
+  if (
+    !directory ||
+    process.platform !== 'linux' ||
+    plugins.some((id) => !products.plugins.includes(id))
+  ) {
+    throw new Error(
+      'Usage (Linux): node scripts/portable/stage-workspace.mjs <stage> [dsh plugin IDs...]',
+    )
   }
   const destination = resolve(directory)
-  const entrypoints = [products.extension]
+  const entrypoints = plugins.length ? plugins : [products.extension]
   const modules = join(destination, 'node_modules')
   mkdirSync(destination)
   mkdirSync(modules)

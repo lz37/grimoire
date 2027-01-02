@@ -4,6 +4,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $root = (Resolve-Path -LiteralPath "$PSScriptRoot\..\..").Path
 Set-Location -LiteralPath $root
+$plan = node.exe scripts/portable/inputs.mjs windows | ConvertFrom-Json
+if (-not ($plan.node -or $plan.controller -or $plan.kernelInput)) { return }
 $dest = [IO.Path]::GetFullPath($OutputDirectory, $root)
 $stage = [IO.Directory]::CreateTempSubdirectory('grimoire-win-').FullName
 try {
@@ -24,30 +26,52 @@ try {
     # Apply static CRT linkage to the shipped binaries, not proc macros or WASM.
     $triple = 'x86_64-pc-windows-msvc'
     $release = Join-Path $target "$triple\release"
+    $native = @(
+        if ($plan.node) { '-p'; 'weaved' }
+        if ($plan.controller -or $plan.kernelInput) { '-p'; 'familiar-kernel' }
+    )
     $portableFlags = $env:CARGO_ENCODED_RUSTFLAGS
     try {
         $env:CARGO_ENCODED_RUSTFLAGS += "${separator}-Ctarget-feature=+crt-static"
-        cargo.exe build --locked --release --target $triple -p weaved -p familiar-kernel
+        cargo.exe build --locked --release --target $triple @native
     } finally {
         $env:CARGO_ENCODED_RUSTFLAGS = $portableFlags
     }
-    $env:GRIMOIRE_BUILD_KERNEL = Join-Path $release 'familiar-kernel.exe'
-    pnpm.cmd --filter 'dsh-grimoire...' --filter 'dsh-scribe...' --filter 'dsh-modify-memory...' run build
 
-    $node = Join-Path $stage 'weaved'
-    $controller = Join-Path $stage 'grimoire'
-    $null = New-Item -ItemType Directory -Path $node
-    Copy-Item -LiteralPath (Join-Path $release 'weaved.exe'), 'LICENSE', 'THIRD_PARTY_NOTICES.md' -Destination $node
-    node.exe scripts/portable/prepare.mjs $controller
-    pnpm.cmd --dir $controller install --frozen-lockfile --ignore-scripts --prefer-offline
-    node.exe scripts/portable/assemble.mjs $controller
-    node.exe scripts/portable/notices.mjs $node $controller
-    node.exe scripts/ci/candidate.mjs stamp $node $controller
+    $stages = [ordered]@{}
+    $node = '-'
+    $controller = '-'
+    $plugin = '-'
+    if ($plan.node) {
+        $node = Join-Path $stage 'weaved'
+        $null = New-Item -ItemType Directory -Path $node
+        Copy-Item -LiteralPath (Join-Path $release 'weaved.exe') -Destination $node
+        $stages[$plan.node] = $node
+    }
+    if ($plan.controller) {
+        $controller = Join-Path $stage 'grimoire'
+        $env:GRIMOIRE_BUILD_KERNEL = Join-Path $release 'familiar-kernel.exe'
+        $filters = @(foreach ($name in $plan.plugins) { '--filter'; "$name..." })
+        pnpm.cmd @filters run build
+        node.exe scripts/portable/prepare.mjs $controller
+        pnpm.cmd --dir $controller install --frozen-lockfile --ignore-scripts --prefer-offline
+        node.exe scripts/portable/assemble.mjs $controller
+        $stages[$plan.controller] = $controller
+    } elseif ($plan.kernelInput) {
+        $plugin = Join-Path $stage 'plugin'
+        $kernel = Join-Path $plugin 'node_modules\dsh-grimoire\lib\kernel'
+        $null = New-Item -ItemType Directory -Path $kernel
+        Copy-Item -LiteralPath (Join-Path $release 'familiar-kernel.exe') -Destination $kernel
+        $stages[$plan.kernelInput] = $plugin
+    }
+    node.exe scripts/portable/notices.mjs $node $controller $plugin
+    $directories = @($stages.Values)
+    node.exe scripts/ci/candidate.mjs stamp @directories
 
-    foreach ($product in 'weaved', 'grimoire') {
-        $archive = Join-Path $dest "$product-windows-x64.zip"
+    foreach ($file in $stages.Keys) {
+        $archive = Join-Path $dest $file
         [IO.Compression.ZipFile]::CreateFromDirectory(
-            (Join-Path $stage $product), $archive, [IO.Compression.CompressionLevel]::Fastest, $false
+            $stages[$file], $archive, [IO.Compression.CompressionLevel]::Fastest, $false
         )
         Get-FileHash -LiteralPath $archive -Algorithm SHA256
     }
