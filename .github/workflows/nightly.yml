@@ -31,81 +31,107 @@ jobs:
             experimental-features = nix-command flakes
       - run: bash scripts/ci/with-devshell.sh bash scripts/ci/verify-workspace.sh
 
-  linux:
-    name: Linux x64
+  select:
+    name: Select changed products
     runs-on: ubuntu-24.04
     outputs:
-      artifact: ${{ steps.upload.outputs.artifact-id }}
-      extension: ${{ steps.upload-extension.outputs.artifact-id }}
+      plan: ${{ steps.selection.outputs.plan }}
+      jobs: ${{ steps.selection.outputs.jobs }}
     steps:
       - *checkout
-      - *nix
       - &node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: package.json
           package-manager-cache: false
-      - name: Package Linux binaries and stage the OMP extension
+      - id: selection
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NPMJS_NIGHTLY: ${{ vars.NPMJS_NIGHTLY }}
+        run: node scripts/ci/nightly.mjs plan
+
+  linux:
+    name: Linux x64
+    needs: select
+    if: fromJSON(needs.select.outputs.jobs).linux
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - *checkout
+      - *node
+      - &prepare
+        name: Load Nightly selection
+        env:
+          NIGHTLY_PLAN: ${{ needs.select.outputs.plan }}
+        run: node scripts/ci/nightly.mjs prepare
+      - *nix
+      - name: Package selected Linux outputs
         env:
           GRIMOIRE_CANDIDATE: ${{ runner.temp }}/identity.json
+          LIGHTWEIGHT: ${{ fromJSON(needs.select.outputs.jobs).lightweight }}
         run: |
           node scripts/ci/candidate.mjs identity "$GRIMOIRE_CANDIDATE"
-          bash scripts/ci/with-devshell.sh bash scripts/ci/package-linux.sh "$RUNNER_TEMP/linux"
+          args=()
+          if [[ "$LIGHTWEIGHT" == true ]]; then args+=(--plugins); fi
+          bash scripts/ci/with-devshell.sh "${args[@]}" bash scripts/ci/package-linux.sh "$RUNNER_TEMP/linux"
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/linux/grimoire-linux-x64.tar.gz
-            ${{ runner.temp }}/linux/weaved-linux-x64.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 2
-      - id: upload-extension
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: omp-legendlore-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/linux/omp-legendlore-build-linux-x64.tar.gz
+          path: ${{ runner.temp }}/linux/*
           compression-level: 0
           if-no-files-found: error
           retention-days: 2
 
   windows:
     name: Windows x64 and native tests
+    needs: select
     runs-on: windows-2025
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - *checkout
       - *node
-      - name: Test and package Windows binaries
+      - *prepare
+      - name: Test and package selected Windows binaries
         env:
           GRIMOIRE_CANDIDATE: ${{ runner.temp }}\identity.json
         run: |
           node scripts/ci/candidate.mjs identity "$env:GRIMOIRE_CANDIDATE"
           ./scripts/ci/windows-ci.ps1 -OutputDirectory "$env:RUNNER_TEMP\windows"
       - id: upload
+        if: fromJSON(needs.select.outputs.jobs).windows
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/windows/*.zip
+          path: ${{ runner.temp }}/windows/*
           compression-level: 0
           if-no-files-found: error
           retention-days: 2
 
   images:
     name: OCI images and Cachix
+    needs: select
+    if: fromJSON(needs.select.outputs.jobs).images
     runs-on: ubuntu-24.04
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
+      receipt: ${{ steps.stamp.outputs.receipt }}
     steps:
       - *checkout
+      - *node
+      - *prepare
       - *nix
-      - name: Build and export images
+      - name: Build selected cache roots and images
         env:
           GRIMOIRE_CACHE_ROOTS: ${{ runner.temp }}/cache-roots
         run: bash scripts/ci/export-image.sh "$RUNNER_TEMP/images" --all
+      - id: stamp
+        if: fromJSON(needs.select.outputs.jobs).ghcr
+        run: node scripts/ci/images.mjs stamp "$RUNNER_TEMP/images"
       - id: upload
+        if: fromJSON(needs.select.outputs.jobs).ghcr
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: images-${{ github.run_attempt }}
@@ -114,7 +140,7 @@ jobs:
           if-no-files-found: error
           retention-days: 2
       - name: Sign and cache Nix outputs
-        if: github.repository == 'lz37/grimoire'
+        if: github.repository == 'lz37/grimoire' && fromJSON(needs.select.outputs.jobs).cache
         env:
           CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
           CACHIX_SIGNING_KEY: ${{ secrets.CACHIX_SIGNING_KEY }}
@@ -123,8 +149,11 @@ jobs:
           nix run "github:NixOS/nixpkgs/$rev#cachix" -- push zerozawa < "$RUNNER_TEMP/cache-roots"
 
   publish:
-    needs: [test, linux, windows, images]
-    if: github.repository == 'lz37/grimoire'
+    needs: [select, test, linux, windows, images]
+    if: >-
+      !cancelled() && !failure() && github.repository == 'lz37/grimoire' &&
+      needs.select.result == 'success' && fromJSON(needs.select.outputs.jobs).publish &&
+      needs.test.result == 'success' && needs.windows.result == 'success'
     runs-on: ubuntu-24.04
     environment: nightly
     permissions:
@@ -134,43 +163,43 @@ jobs:
     steps:
       - *checkout
       - *node
-      - *nix
-      - name: Require the current main commit
+      - id: inputs
+        name: Require exactly the planned producers
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-          test "$head" = "$GITHUB_SHA"
-      - name: Download this run's build outputs
+          NIGHTLY_PLAN: ${{ needs.select.outputs.plan }}
+          NIGHTLY_NEEDS: ${{ toJSON(needs) }}
+        run: node scripts/ci/nightly.mjs prepare
+      - name: Download selected build outputs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.linux.outputs.artifact }},${{ needs.windows.outputs.artifact }},${{ needs.images.outputs.artifact }}
+          artifact-ids: ${{ steps.inputs.outputs.ids }}
           merge-multiple: true
           digest-mismatch: error
           path: ${{ runner.temp }}/nightly
-      - name: Download this run's OMP build payload
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.linux.outputs.extension }}
-          merge-multiple: true
-          digest-mismatch: error
-          path: ${{ runner.temp }}/omp-build
-      - name: Pack plugins and the extension and generate the download manifest
+      - *nix
+      - name: Pack selected plugins and extension
+        if: fromJSON(needs.select.outputs.jobs).pack
         env:
           GRIMOIRE_CANDIDATE: ${{ runner.temp }}/identity.json
         run: |
           node scripts/ci/candidate.mjs identity "$GRIMOIRE_CANDIDATE"
           bash scripts/ci/with-devshell.sh --plugins node scripts/portable/pack.mjs "$RUNNER_TEMP/nightly" \
-            "$RUNNER_TEMP/omp-build/omp-legendlore-build-linux-x64.tar.gz"
-          node scripts/ci/manifest.mjs create "$RUNNER_TEMP/nightly"
+            "$RUNNER_TEMP/nightly/omp-legendlore-build-linux-x64.tar.gz"
+      - run: node scripts/ci/manifest.mjs create "$RUNNER_TEMP/nightly"
+      - name: Check main and record the last complete snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/release.mjs begin
       - name: Publish to GitHub Packages
+        if: fromJSON(needs.select.outputs.jobs).github
         env:
           NODE_AUTH_TOKEN: ${{ github.token }}
         run: node scripts/ci/publish-plugins.mjs "$RUNNER_TEMP/nightly" github
       - name: Publish to npmjs with OIDC
-        if: vars.NPMJS_NIGHTLY == 'true'
+        if: fromJSON(needs.select.outputs.jobs).npmjs
         run: node scripts/ci/publish-plugins.mjs "$RUNNER_TEMP/nightly" npmjs
       - name: Publish images to GHCR
+        if: fromJSON(needs.select.outputs.jobs).ghcr
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -181,24 +210,8 @@ jobs:
           trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
           printf '%s' "$GH_TOKEN" | "$skopeo" login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
           cd "$RUNNER_TEMP/nightly"
-          jq -r '.images[] | [.name,.file,.digest] | @tsv' manifest.json | while read -r name file digest; do
-            "$skopeo" copy --preserve-digests "oci-archive:$file:${name##*/}" "docker://$name:sha-${GITHUB_SHA:0:12}"
-            "$skopeo" copy --preserve-digests "docker://$name@$digest" "docker://$name:nightly"
-          done
+          node "$GITHUB_WORKSPACE/scripts/ci/images.mjs" "$skopeo"
       - name: Update the rolling prerelease
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          export GH_REPO="$GITHUB_REPOSITORY"
-          cd "$RUNNER_TEMP/nightly"
-          assets=(*.tar.gz *.zip dsh-grimoire.tgz dsh-scribe.tgz dsh-modify-memory.tgz omp-legendlore.tgz
-            manifest.json SHA256SUMS)
-          notes="Nightly build of $GITHUB_SHA"
-          if gh release view nightly >/dev/null; then
-            gh release upload nightly --clobber "${assets[@]}"
-            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" >/dev/null
-            gh release edit nightly --prerelease --latest=false --notes "$notes"
-          else
-            gh release create nightly --target "$GITHUB_SHA" --title 'Grimoire Nightly' \
-              --prerelease --latest=false --notes "$notes" "${assets[@]}"
-          fi
+        run: node scripts/ci/release.mjs finish "$RUNNER_TEMP/nightly"

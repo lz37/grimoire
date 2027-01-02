@@ -85,8 +85,8 @@ The Nightly Windows job also runs the [native code gates](ci.md#native-windows) 
 
 ### Plugin tarballs
 
-`scripts/portable/pack.mjs <artifact-directory> <omp-input>` packs three dsh plugins for two registries from the
-same `grimoire-linux-x64.tar.gz` and `grimoire-windows-x64.zip`. Linux also supplies
+For a full local build, `scripts/portable/pack.mjs <artifact-directory> <omp-input>` packs three dsh
+plugins for two registries from `grimoire-linux-x64.tar.gz` and `grimoire-windows-x64.zip`. Linux also supplies
 `omp-legendlore-build-linux-x64.tar.gz` as a private input outside the release directory. This
 extension includes its Node bridge and examples but is not part of either controller. Packing checks `build.json`, bundles
 private workspace dependencies, and records the same version, `gitHead`, repository and `nightly`
@@ -136,17 +136,18 @@ node scripts/ci/manifest.mjs create "$directory" "$run_id" "$attempt"
 node scripts/ci/manifest.mjs verify "$directory" "$run_id" "$attempt"
 ```
 
-Creation requires four archives, four plugin tarballs, and four `.oci.tar` images in one flat
-directory with no extra files. It checks each archive's `build.json` and expected executable,
-each plugin's package identity, version and `gitHead`, and each OCI archive's single-manifest
-digest. `manifest.json` catalogs GitHub Packages under `packages` and npmjs tarballs under `npmjs`
-even when npmjs publication is disabled. `SHA256SUMS` covers the four archives, GitHub plugin
-tarballs, and manifest. `manifest.mjs verify` checks the full set against the recorded metadata.
+A full local candidate requires four archives, both registry variants of all four packages, and
+four `.oci.tar` images in one flat directory. Verification checks the platform and `build.json`,
+package identity, version and `gitHead`, and the OCI manifest digest. Incremental Nightly takes
+only the selected files from the current candidate. All others must come from the previous
+complete manifest, without repacking or uploading unchanged bytes. Private staging inputs are
+never Release assets.
 
-The version is `0.0.0-nightly.<commit-epoch>.g<commit12>`, using the commit timestamp in seconds
-and the first 12 characters of its SHA. The manifest also records the full commit, Node
-24.24.0/dsh 0.4.0-rc.1 identities, workflow run/attempt, OCI digests, and
-capability notes. The public contract is:
+The top-level commit, version, runtime versions and workflow run/attempt describe the snapshot.
+Use the individual entry's `commit` and `version` for a product, not the snapshot's version. The
+version format is `0.0.0-nightly.<commit-epoch>.g<commit12>` (timestamp in seconds). `SHA256SUMS`
+covers the four archives, GitHub tarballs and manifest, including retained assets. The public
+contract is:
 
 - GitHub Release tag `nightly`, marked prerelease, with fixed assets
   `grimoire-linux-x64.tar.gz`, `grimoire-windows-x64.zip`, `weaved-linux-x64.tar.gz`,
@@ -155,7 +156,8 @@ capability notes. The public contract is:
 - All four packages under `@lz37` at `npm.pkg.github.com`, with the
   commit-derived version and the `nightly` dist-tag.
 - [When enabled](ci.md#enable-public-npm), the same four under `@grimoire-lab` at
-  `registry.npmjs.org`, with the same version and `nightly` dist-tag.
+  `registry.npmjs.org`, with the `nightly` dist-tag. Check each `npmjs` entry for its own
+  version and `published` status; it may differ from the corresponding `packages` entry.
   Until each plugin's first stable release, its `latest` tag points to that nightly too.
 - GHCR `ghcr.io/lz37/grimoire`, `ghcr.io/lz37/grimoire-docker`,
   `ghcr.io/lz37/grimoire-kubernetes`, and `ghcr.io/lz37/grimoire-kernel`, each

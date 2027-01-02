@@ -26,9 +26,10 @@ Public downloads live at
 [https://github.com/lz37/grimoire/releases/tag/nightly](https://github.com/lz37/grimoire/releases/tag/nightly)
 with fixed asset paths under
 `https://github.com/lz37/grimoire/releases/download/nightly/`. `manifest.json` records the commit,
-candidate version, runtime versions, sizes, SHA-256 checksums, package integrity, and OCI digests;
+snapshot version, runtime versions, sizes, SHA-256 checksums, package integrity, and OCI digests.
+Unchanged artifacts retain their original commit and version across snapshots.
 `SHA256SUMS` covers the archives, plugin tarballs, and `manifest.json`. Download all files from the
-same nightly and verify them before installing. The fixed names are replaced on publication;
+same completed nightly and verify them before installing. Updated assets replace the same names;
 keep copies of the files and checksums if you need to reinstall that build.
 
 ## Install a portable controller and node
@@ -205,8 +206,8 @@ install `@grimoire-lab/dsh-modify-memory@nightly` in a dedicated Headless profil
 Install [OMP LegendLore](../packages/omp-legendlore/README.md#install) separately from
 `@grimoire-lab/omp-legendlore@nightly`; it is an OMP extension, not a dsh plugin.
 
-`manifest.json` lists the npmjs tarball integrity under `npmjs`, not `packages`. An entry does
-not guarantee availability: npmjs publication is opt-in, and registry visibility can lag a
+Use the package's `version` and integrity under `npmjs` in `manifest.json`, not `packages` or
+the top-level version. Check `published`: public npm is opt-in, and registry visibility can lag a
 successful publish. If a version is unavailable, use a [Release tarball](#anonymous-release-tarballs)
 instead. If your mirror lags, set the `@grimoire-lab` registry to `https://registry.npmjs.org/` in
 the profile as shown below for GitHub Packages.
@@ -247,7 +248,7 @@ before starting the profile. For a pinned install replace `nightly` with the man
 ```
 
 The `nightly` dist-tag moves as new package versions are published. For a reproducible install,
-use the exact `version` from `manifest.json`; the profile's lockfile records the resolved version
+use that package's `version` under `packages` in `manifest.json`; the lockfile records the version
 and integrity. Recreate the temporary auth config for later GitHub Packages installs or upgrades;
 a running profile does not need the token after installation.
 
@@ -369,7 +370,8 @@ verify that no development package or source-tree link is in use.
 ## Public OCI images
 
 The nightly publishes four public Linux amd64 images on GitHub Container Registry. Each image is
-tagged `nightly` and `sha-<sha12>` (the commit's 12-character prefix); `nightly` is moving.
+tagged `nightly` and `sha-<sha12>` (the image entry's commit prefix, not necessarily the
+snapshot's). Only rebuilt images get new tags.
 Resolve an exact digest from `manifest.json`'s `images` entry and pull by digest for reproducible
 deployment. Public image pulls are anonymous:
 

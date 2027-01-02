@@ -6,33 +6,40 @@ checks before merging, and [Deployment](../deployment.md) to install a published
 
 ## Nightly jobs
 
-Four jobs run in parallel:
+Workspace tests and product selection start in parallel. Every push still runs the Linux
+workspace checks, packaging script tests and native Windows Cargo tests and Clippy. Test
+compilation does not mean a release archive will be built.
 
-- **Workspace tests:** run `scripts/ci/verify-workspace.sh` in the locked Linux devshell and the
-  fast tests for the packaging and CI scripts.
-- **Linux archives:** build the portable x64 controller and node archives, including the ELF
-  dependency and glibc baseline checks.
-- **Windows archives:** run native MSVC Cargo tests and Clippy, then build the portable x64
-  controller and node ZIPs. This job does not extract or smoke-test the ZIPs.
-- **OCI archives and Cachix:** export the four Linux amd64 OCI images listed in
-  [`products.json`](../../scripts/ci/products.json). Push the Nix runtime closures for the node,
-  controller, and four images to Cachix, not the runner's entire store.
+Selection compares the last completed `nightly` snapshot with the pushed commit, including
+both sides of moves and dependencies removed since that snapshot. The log lists the baseline,
+selected products, reasons and required jobs. The first release builds everything. An unreadable
+or inconsistent release is an error, not evidence of an empty change set.
 
-The publish job runs in the `nightly` environment after all four jobs succeed. It downloads the
-portable archives and images from the same run, plus a private Linux OMP build input, packs the packages in the
-`plugins` shell, and creates `manifest.json` and `SHA256SUMS` using the current workflow run ID
-and attempt. It publishes the four `@lz37` GitHub Packages and, [when enabled](#enable-public-npm),
-the four `@grimoire-lab` packages to npmjs. Both registries receive the commit-derived package
-version with `npm publish --tag nightly`. On npmjs only, `latest` follows `nightly` while the
-plugin's source `package.json` version is `0.0.0`. Bump that version before publishing the first
-stable release so Nightly stops moving `latest`. Only GHCR images get a `sha-<commit12>` tag.
-The job replaces the ten fixed-name assets of the rolling GitHub prerelease and moves only the
-`nightly` Git tag.
+- **Documentation or tests only:** no delivery when the changed files are not shipped. The root
+  README ships with `dsh-grimoire`, so changing it does affect a package.
+- **OMP extension only:** stage its Linux build input and pack the extension, with no controller,
+  node or image build. A change to the private `legendlore` library also affects `dsh-grimoire`
+  through `arcanist`, both controller archives and the three controller images, not the standalone
+  Scribe or ModifyMemory packages, weaved or the kernel image.
+- **Other products:** build only the required archives, private inputs and Linux amd64 images.
+  The cache job pushes selected Nix roots to Cachix. A cache-only job has no downloadable image.
 
-Nightly does not install the packaged plugins or read back public artifacts after publication.
-Registry visibility can lag a successful publish, and the registries and GitHub Release update
-independently. See [public references](packaging.md#manifest-and-public-references) for the exact
-names and pinning options.
+The publish job requires successful tests, the planned producers and their exact artifact IDs.
+It runs in the `nightly` environment only for a nonempty delivery from the current `main`.
+It updates the selected packages, images and fixed-name Release files, plus the complete
+`manifest.json` and `SHA256SUMS`. No post-publish installation or visibility polling runs.
+See [public references](packaging.md#manifest-and-public-references) for pinning by product.
+
+### Interrupted publication
+
+Registries and Release uploads are not one transaction. During a rolling update, the Release
+notes retain a recovery checkpoint for the previous complete catalog. If an upload fails,
+rerun the failed workflow or push the next change to `main`. The next selection also repairs
+interrupted products, even after a revert. Do not edit the checkpoint, move the tag by hand or
+install during a partial upload. A conflicting immutable version or digest must be investigated,
+not overwritten. An existing tag advances only after required channel and asset uploads succeed.
+On the first release, interrupted asset uploads leave an in-progress notice and require a full
+candidate on retry. Only the completed snapshot is a baseline.
 
 ### Enable public npm
 
@@ -40,8 +47,11 @@ Each `@grimoire-lab` package must exist on npmjs and have a
 [trusted publisher](https://docs.npmjs.com/trusted-publishers/) for GitHub owner `lz37`, repository
 `grimoire`, workflow `nightly.yml`, and environment `nightly`. Allow **npm publish** and
 **npm dist-tag** for each package. Set `NPMJS_NIGHTLY=true` in repository
-Actions variables to enable npmjs publication using GitHub Actions OIDC. Without it, Nightly still
-builds both variants for the manifest and publishes to GitHub Packages, GHCR, and the Release.
+Actions variables to enable npmjs publication using GitHub Actions OIDC. Without it, a changed
+package still gets both tarball variants, but only the GitHub variant is published. Enabling npmjs
+also selects missing public deliveries without republishing the other channels. Both registries use
+`nightly`; only public npm moves `latest` while that package's source version is `0.0.0`. Bump the
+source version before the first stable release.
 
 ### Nix binary caches
 
