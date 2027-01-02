@@ -5,22 +5,21 @@ import { ProviderError, newer } from '#legendlore/common/remote'
 import {
   parseSourceDomain,
   sourceMetadata,
-  verifySourceMetadata,
   verifySourceVersion,
 } from '#legendlore/common/source-domain'
+import { matchesSpace, memoryTags, protocolTag } from '#legendlore/common/spaces'
 import { configureBank } from '#legendlore/providers/hindsight/bank'
 import { pathSegment } from '#legendlore/providers/hindsight/config'
 import { synthesizeContext } from '#legendlore/providers/hindsight/context'
 import {
   HindsightAuthorizationError,
-  literalTag,
+  matchesTags,
   tagScope,
 } from '#legendlore/providers/hindsight/policy'
 import {
   REVISION_KEY,
   UUID,
   count,
-  exactTag,
   listedMemory,
   matchesRank,
   page,
@@ -28,7 +27,7 @@ import {
   sameProvenance,
   sameSource,
   sourceOf,
-  sourceRevision,
+  taggedSpace,
   timestamp,
 } from '#legendlore/providers/hindsight/provenance'
 
@@ -45,7 +44,7 @@ import type {
 } from '#legendlore/common/remote'
 import type { SourceDomain } from '#legendlore/common/source-domain'
 import type { RemoteMemory } from '#legendlore/common/types'
-import type { BankContinuity, BankSession, OpenBank } from '#legendlore/providers/hindsight/bank'
+import type { BankSession, OpenBank } from '#legendlore/providers/hindsight/bank'
 import type { HindsightConnection } from '#legendlore/providers/hindsight/config'
 import type { TagScope } from '#legendlore/providers/hindsight/policy'
 import type { ListedMemory, RankedMemory } from '#legendlore/providers/hindsight/provenance'
@@ -56,7 +55,7 @@ type VerifiedDocument = {
   provenance: SourceProvenance
 }
 type ListedFact = Extract<ListedMemory, { kind: 'fact' }>
-type RecallRow = ListedMemory | { kind: 'unusable'; otherTag?: string }
+type RecallRow = ListedMemory | { kind: 'unusable'; otherSpace?: string }
 type RecordVerifier = (
   record: RemoteRecord,
   rows: ReadonlyMap<string, RecallRow>,
@@ -90,18 +89,19 @@ function supportsFact(
   )
 }
 
-function unavailableProof(entry: ListMemoryUnitsResponse['items'][number], tag: string): RecallRow {
-  const tags = entry.tags
+function unavailableProof(
+  entry: ListMemoryUnitsResponse['items'][number],
+  filter: TagScope,
+): RecallRow {
   if (
     entry.state === 'valid' &&
-    (entry.fact_type === 'world' || entry.fact_type === 'experience') &&
-    Array.isArray(tags) &&
-    tags.length === 1 &&
-    literalTag(tags[0]) &&
-    tags[0] !== tag
+    (entry.fact_type === 'world' || entry.fact_type === 'experience')
   ) {
-    // A response can ignore our filter. Keep only the foreign tag, never its fact or metadata.
-    return { kind: 'unusable', otherTag: tags[0] }
+    const otherSpace = taggedSpace(entry.tags)
+    if (otherSpace !== undefined && !matchesTags(memoryTags(otherSpace), filter)) {
+      // A response can ignore the filter. Retain no text or provenance from foreign support.
+      return { kind: 'unusable', otherSpace }
+    }
   }
   return UNUSABLE_PROOF
 }
@@ -114,6 +114,7 @@ function materialize(
   const item: RemoteRecord = {
     id: row.id,
     revision: row.revision,
+    space: row.space,
     kind: row.kind,
     text: row.text,
     time: row.time,
@@ -129,11 +130,13 @@ async function collect(
   ranks: ReadonlyMap<string, RankedMemory> | undefined,
   limit: number,
   accept: ((record: RemoteRecord) => boolean) | undefined,
+  selection: TagScope,
   complete: boolean,
   verify?: RecordVerifier,
-): Promise<{ items: RemoteRecord[]; unresolved: boolean }> {
+): Promise<{ items: RemoteRecord[]; unresolved: boolean; missingEvidence: boolean }> {
   const items: RemoteRecord[] = []
   let unresolved = false
+  let missingEvidence = false
   for (const id of ids) {
     const row = rows.get(id)
     if (row === undefined) {
@@ -147,6 +150,7 @@ async function collect(
     if (row.kind === 'fact') {
       item = materialize(row, [row.source])
     } else {
+      const observationTags = memoryTags(row.space)
       const sources = new Map<string, SourceVersion>()
       const proof: NonNullable<RemoteRecord['proof']> = []
       let missing: string[] | undefined
@@ -156,8 +160,8 @@ async function collect(
         if (
           fact === undefined ||
           (fact.kind === 'unusable' &&
-            fact.otherTag !== undefined &&
-            row.tags.includes(fact.otherTag))
+            fact.otherSpace !== undefined &&
+            matchesSpace(fact.otherSpace, observationTags))
         ) {
           // A ranked in-scope row cannot become opaque foreign support.
           if (ranks?.has(sourceId) && (complete || fact !== undefined)) {
@@ -168,7 +172,11 @@ async function collect(
           missing.push(sourceId)
           continue
         }
-        if (fact.kind !== 'fact' || newer(fact.revision, row.revision)) {
+        if (
+          fact.kind !== 'fact' ||
+          !matchesSpace(fact.space, observationTags) ||
+          newer(fact.revision, row.revision)
+        ) {
           unsafe = true
           break
         }
@@ -181,14 +189,23 @@ async function collect(
           break
         }
         sources.set(fact.source.id, fact.source)
-        proof.push({ id: fact.id, revision: fact.revision })
+        proof.push({
+          id: fact.id,
+          revision: fact.revision,
+          space: fact.space,
+          sourceId: fact.source.externalDocument ?? fact.source.id,
+        })
       }
       if (unsafe) continue
       if (missing !== undefined) {
-        if (!complete) unresolved = true
-        // Only a mixed-tag observation with current in-scope grounding can
-        // depend on facts absent from a complete, strictly scoped listing.
-        if (!complete || row.tags.length === 1 || proof.length === 0) continue
+        if (!complete) {
+          unresolved = true
+          missingEvidence = true
+          continue
+        }
+        // Only semantic scopes outside the authorized union can supply opaque support.
+        if (proof.length === 0 || observationTags.every((tag) => selection.tags.includes(tag)))
+          continue
       }
       item = materialize(row, [...sources.values()], proof)
       if (missing !== undefined) item.unresolvedFactIds = missing
@@ -199,7 +216,7 @@ async function collect(
     items.push(item)
     if (items.length === limit) break
   }
-  return { items, unresolved }
+  return { items, unresolved, missingEvidence }
 }
 
 function factSource(item: RemoteReference): SourceVersion {
@@ -215,6 +232,25 @@ function factSource(item: RemoteReference): SourceVersion {
   return source
 }
 
+function requireSourceSpace(
+  scope: RemoteScope,
+  source: SourceVersion,
+  recordSpace?: string,
+): string {
+  const space = scope.space ?? scope.key
+  if (
+    source.externalDocument !== undefined ||
+    (source.space !== undefined && source.space !== space) ||
+    (recordSpace !== undefined && recordSpace !== space)
+  ) {
+    throw new ProviderError(
+      'rejected',
+      'Hindsight source operation requires its complete managed scope',
+    )
+  }
+  return space
+}
+
 // The SDK deliberately leaves the PATCH response untyped.
 function isDetail(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -225,27 +261,19 @@ export class HindsightClient implements RemoteMemory {
   readonly #open: OpenBank
   readonly #domain: SourceDomain | undefined
 
-  constructor(options: HindsightConnection, continuity?: BankContinuity) {
+  constructor(options: HindsightConnection) {
     this.#domain = parseSourceDomain(options)
-    this.#open = configureBank(options, continuity)
+    this.#open = configureBank(options)
   }
 
-  #requireSpace(scope: RemoteScope): { domain: SourceDomain; space: string } {
+  #writer(scope: RemoteScope): { domain: SourceDomain; origin: string } | undefined {
     const domain = this.#domain
-    if (domain === undefined)
-      throw new ProviderError('rejected', 'Hindsight shared domain is not configured')
-    if (typeof scope.space !== 'string' || scope.space.length === 0)
-      throw new ProviderError('rejected', 'Hindsight shared domain requires a logical space')
-    return { domain, space: scope.space }
-  }
-
-  #requireWriter(scope: RemoteScope): { domain: SourceDomain; space: string; origin: string } {
-    const { domain, space } = this.#requireSpace(scope)
+    if (domain === undefined) return undefined
     if (typeof scope.origin !== 'string')
       throw new ProviderError('rejected', 'Hindsight shared write requires an origin marker')
     if (scope.writer !== domain.writer)
       throw new ProviderError('rejected', 'Hindsight write is fenced to a different writer')
-    return { domain, space, origin: scope.origin }
+    return { domain, origin: scope.origin }
   }
 
   async retain(
@@ -258,18 +286,20 @@ export class HindsightClient implements RemoteMemory {
       throw new ProviderError('rejected', 'Invalid Hindsight operation reference')
     if (typeof source.id !== 'string' || source.id.length === 0)
       throw new ProviderError('rejected', 'Invalid Hindsight source reference')
-    const shared = this.#domain === undefined ? undefined : this.#requireWriter(scope)
+    const space = requireSourceSpace(scope, source)
+    const shared = this.#writer(scope)
     const metadata =
       shared === undefined
         ? { [REVISION_KEY]: source.revision }
         : sourceMetadata(shared.domain, {
-            space: shared.space,
+            space,
             id: source.id,
             origin: shared.origin,
             writer: shared.domain.writer,
             revision: source.revision,
           })
-    const call = await this.#open(scope, true)
+    const call = await this.#open(scope)
+    const { tags } = call.selection
     const { data: receipt } = await sdk.retainMemories({
       ...call.write,
       path: call.path,
@@ -280,9 +310,9 @@ export class HindsightClient implements RemoteMemory {
           {
             content: text,
             document_id: source.id,
-            tags: [scope.key],
+            tags: [...tags, `harness:${scope.harness ?? 'grimoire'}`, protocolTag],
             metadata,
-            observation_scopes: [[scope.key]],
+            observation_scopes: tags.map((tag) => [tag]),
           },
         ],
       },
@@ -303,21 +333,20 @@ export class HindsightClient implements RemoteMemory {
   }
 
   async status(scope: RemoteScope, source: SourceVersion, operationId?: string): Promise<Status> {
+    const space = requireSourceSpace(scope, source)
+    const domain = this.#domain
     if (operationId === undefined) {
       scope.signal.throwIfAborted()
       scope.check()
-      if (!this.#domain) return 'unknown'
+      if (domain === undefined) return 'unknown'
       // A fresh controller can own a verified source without its original retain receipt.
-      const shared = this.#requireSpace(scope)
       const call = await this.#open(scope)
-      if (!call.exists) return 'unknown'
-      const document = await this.#verifiedDocument(call, shared.domain, shared.space, source)
+      const document = await this.#verifiedDocument(call, domain, source)
       return document === undefined ? 'unknown' : document.rows.length ? 'ready' : 'no_facts'
     }
     if (!UUID.test(operationId))
       throw new ProviderError('rejected', 'Invalid Hindsight operation reference')
     const call = await this.#open(scope)
-    if (!call.exists) return 'unknown'
     // This receipt is bound to the source in the local ledger. Do not include the task's raw payload.
     const { data: operation } = await sdk.getOperationStatus({
       ...call.read,
@@ -339,30 +368,19 @@ export class HindsightClient implements RemoteMemory {
       case 'cancelled':
         return 'unknown' // A cancelled worker may still commit its current batch.
       case 'completed': {
-        if (this.#domain !== undefined) {
-          const shared = this.#requireSpace(scope)
-          const document = await this.#verifiedDocument(call, shared.domain, shared.space, source)
-          if (document === undefined) return 'unknown'
-          if (document.rows.length === 0) return 'no_facts'
-          return document.rows.some((row) => row.kind === 'fact' && sameSource(row.source, source))
-            ? 'ready'
-            : 'unknown'
+        if (domain !== undefined) {
+          const document = await this.#verifiedDocument(call, domain, source)
+          return document === undefined ? 'unknown' : document.rows.length ? 'ready' : 'no_facts'
         }
-        const facts = await this.#findDocument(call, source)
-        if (facts === undefined) return 'unknown'
-        if (facts === 0) return 'no_facts'
-        // The document count is not filtered by fact tags or source revision.
-        const filter = tagScope(call.tag, 'exact')
-        for await (const { items } of this.#memoryPages(call, PAGE_SIZE, {
-          filter,
-          documentId: source.id,
-        })) {
-          for (const entry of items) {
-            const row = listedMemory(entry, filter)
-            if (row?.kind === 'fact' && sameSource(row.source, source)) return 'ready'
-          }
-        }
-        return 'unknown'
+        const found = await this.#findDocument(call, source)
+        if (found === undefined) return 'unknown'
+        if (found === 0) return 'no_facts'
+        // Document counts are not filtered by fact tags or source revision.
+        const rows = await this.#documentFacts(call, tagScope(call.selection.tags, 'all'), {
+          ...source,
+          space,
+        })
+        return rows?.length === found ? 'ready' : 'unknown'
       }
       default:
         throw new ProviderError('contract', 'Hindsight returned an invalid operation status')
@@ -383,7 +401,6 @@ export class HindsightClient implements RemoteMemory {
     request: RecallWithContext,
   ): Promise<{ records: RemoteRecord[]; context?: RemoteContext[] }> {
     const call = await this.#open(scope)
-    if (!call.exists) return { records: [] }
     const signal =
       scope.enhancementSignal === undefined
         ? call.signal
@@ -398,7 +415,6 @@ export class HindsightClient implements RemoteMemory {
       signal,
     }
     const domain = this.#domain
-    const space = call.space
     const disproved = new Set<string>()
     let context: RemoteContext[] | undefined
     try {
@@ -407,32 +423,29 @@ export class HindsightClient implements RemoteMemory {
       scope.check()
       const synthesized = await synthesizeContext(enhancement, request, {
         verify: () => scope.verify(signal),
-        observeFacts: (current) => {
+        observeFacts: (current, selection) => {
           for (const fact of evidence.values()) {
-            if (!matchesFact(current.get(fact.id), fact, fact.source)) disproved.add(fact.id)
+            if (
+              !matchesFact(current.get(fact.id), fact, fact.source) &&
+              matchesTags(memoryTags(fact.space), selection)
+            )
+              disproved.add(fact.id)
           }
         },
         hasSource: async (source, facts) => {
           if (source.externalDocument !== undefined) return true
           if (domain === undefined)
             return (await this.#findDocument(enhancement, source)) !== undefined
-          if (space === undefined) return false
-          const document = await this.#verifyDocument(
-            enhancement,
-            domain,
-            space,
-            source,
-            (rows) => {
-              for (const fact of evidence.values()) {
-                if (
-                  sameSource(fact.source, source) &&
-                  sameProvenance(fact.source, source) &&
-                  !supportsFact(rows, fact, source)
-                )
-                  disproved.add(fact.id)
-              }
-            },
-          )
+          const document = await this.#verifyDocument(enhancement, domain, source, (rows) => {
+            for (const fact of evidence.values()) {
+              if (
+                sameSource(fact.source, source) &&
+                sameProvenance(fact.source, source) &&
+                !supportsFact(rows, fact, source)
+              )
+                disproved.add(fact.id)
+            }
+          })
           return (
             document !== undefined &&
             facts.every((fact) => supportsFact(document.rows, fact, source))
@@ -471,9 +484,7 @@ export class HindsightClient implements RemoteMemory {
     accept: ((record: RemoteRecord) => boolean) | undefined,
     evidence?: Map<string, ListedFact>,
   ): Promise<RemoteRecord[]> {
-    if (!call.exists) return []
-    const { domain, space } = call
-    const filter = tagScope(call.tag, call.isolated ? 'exact' : 'any_strict')
+    const { selection } = call
     let ranks: Map<string, RankedMemory> | undefined
     if (query !== undefined) {
       const { data } = await sdk.recallMemories({
@@ -482,13 +493,13 @@ export class HindsightClient implements RemoteMemory {
         body: {
           query,
           types: call.observations ? undefined : ['world', 'experience'],
-          ...filter,
+          ...selection,
           prefer_observations: false,
           // Prove source facts via the tagged list, not a bank-wide lookup by ID.
           include: { entities: null, chunks: null, source_facts: null },
         },
       })
-      ranks = rankedMemories(data, filter, call)
+      ranks = rankedMemories(data, selection, call)
       if (ranks.size === 0) return []
     }
     let needsObservationProof = call.observations && ranks === undefined
@@ -499,17 +510,61 @@ export class HindsightClient implements RemoteMemory {
         break
       }
     }
+    let scanned = await this.#scanRecall(
+      call,
+      selection,
+      ranks,
+      limit,
+      accept,
+      needsObservationProof,
+    )
+    if (scanned.needsUnion) {
+      // Keep the same ranked selection; only widen the supporting fact search.
+      scanned = await this.#scanRecall(
+        call,
+        tagScope(selection.tags),
+        ranks,
+        limit,
+        accept,
+        needsObservationProof,
+      )
+    }
+    const { rows, items } = scanned
+    if (evidence !== undefined) {
+      const remember = (id: string) => {
+        const row = rows.get(id)
+        if (row?.kind === 'fact') evidence.set(id, row)
+      }
+      for (const record of items) {
+        if (record.kind === 'fact') remember(record.id)
+        else for (const proof of record.proof ?? []) remember(proof.id)
+      }
+    }
+    return items
+  }
+
+  async #scanRecall(
+    call: BankSession,
+    filter: TagScope,
+    ranks: Map<string, RankedMemory> | undefined,
+    limit: number,
+    accept: ((record: RemoteRecord) => boolean) | undefined,
+    needsObservationProof: boolean,
+  ): Promise<{ items: RemoteRecord[]; rows: ReadonlyMap<string, RecallRow>; needsUnion: boolean }> {
+    const { domain, selection } = call
+    const canWiden = filter.tags_match === 'all_strict' && filter.tags.length > 1
     const rows = new Map<string, RecallRow>()
     const recent: string[] = []
     let items: RemoteRecord[] = []
+    let needsUnion = false
     let needsProofs = false
     let consistent = true
     let expectedTotal: number | undefined
-    const verified = new Map<string, Promise<VerifiedDocument | undefined>>()
-    const verify: RecordVerifier | undefined =
-      domain === undefined || space === undefined
-        ? undefined
-        : (record, facts) => this.#verifyRecord(call, domain, space, record, facts, verified)
+    let verify: RecordVerifier | undefined
+    if (domain !== undefined) {
+      const verified = new Map<string, Promise<VerifiedDocument | undefined>>()
+      verify = (record, facts) => this.#verifyRecord(call, domain, record, facts, verified)
+    }
     const pageLimit =
       ranks === undefined
         ? (offset: number) => (offset > 0 && needsProofs ? PAGE_SIZE : Math.min(limit, PAGE_SIZE))
@@ -520,16 +575,31 @@ export class HindsightClient implements RemoteMemory {
       expectedTotal ??= total
       consistent &&= total === expectedTotal
       for (const entry of entries) {
+        if (needsObservationProof) {
+          if (!pathSegment(entry?.id)) consistent = false
+          else if (rows.has(entry.id)) {
+            // Moving pages cannot certify absence or the revision of a repeated unit.
+            consistent = false
+            rows.set(entry.id, UNUSABLE_PROOF)
+            continue
+          }
+        }
         const row = listedMemory(entry, filter, call)
         if (row === undefined) {
-          if (needsObservationProof && pathSegment(entry.id) && !rows.has(entry.id)) {
-            rows.set(entry.id, unavailableProof(entry, call.tag))
+          if (needsObservationProof && pathSegment(entry.id)) {
+            rows.set(entry.id, unavailableProof(entry, filter))
           }
           continue
         }
         if (rows.has(row.id)) continue
-        if (ranks === undefined) recent.push(row.id)
-        else if (!ranks.has(row.id)) {
+        if (ranks === undefined) {
+          const selected = filter === selection || matchesTags(memoryTags(row.space), selection)
+          if (selected) recent.push(row.id)
+          else if (row.kind === 'observation') {
+            rows.set(row.id, UNUSABLE_PROOF)
+            continue
+          }
+        } else if (!ranks.has(row.id)) {
           if (!needsObservationProof) continue
           if (row.kind === 'observation') {
             rows.set(row.id, UNUSABLE_PROOF)
@@ -546,39 +616,30 @@ export class HindsightClient implements RemoteMemory {
         ranks,
         limit,
         accept,
-        complete,
+        filter,
+        complete && !canWiden,
         verify,
       )
       items = selected.items
       needsProofs = selected.unresolved
+      needsUnion = canWiden && complete && selected.missingEvidence
       if (!selected.unresolved && (ranks !== undefined || items.length === limit)) break
     }
-    if (evidence !== undefined) {
-      const remember = (id: string) => {
-        const row = rows.get(id)
-        if (row?.kind === 'fact') evidence.set(id, row)
-      }
-      for (const record of items) {
-        if (record.kind === 'fact') remember(record.id)
-        else for (const proof of record.proof ?? []) remember(proof.id)
-      }
-    }
-    return items
+    return { items, rows, needsUnion }
   }
 
   async #verifyRecord(
     call: BankSession,
     domain: SourceDomain,
-    space: string,
     record: RemoteRecord,
     rows: ReadonlyMap<string, RecallRow>,
     cache: Map<string, Promise<VerifiedDocument | undefined>>,
   ): Promise<boolean> {
     if (record.kind === 'fact') {
       const source = record.sources[0]
-      // Native facts are current, exact-tag memory units, not managed document claims.
+      // Native facts are current scoped units, not ownership claims over a document.
       if (source.externalDocument !== undefined) return true
-      const document = await this.#verifiedDocument(call, domain, space, source, cache)
+      const document = await this.#verifiedDocument(call, domain, source, cache)
       return document !== undefined && supportsFact(document.rows, record, source)
     }
     for (const proof of record.proof ?? []) {
@@ -586,7 +647,7 @@ export class HindsightClient implements RemoteMemory {
       if (fact?.kind !== 'fact' || fact.revision !== proof.revision) return false
       if (fact.source.externalDocument !== undefined) continue
       // oxlint-disable-next-line no-await-in-loop -- Each in-scope fact must still match its document before admission.
-      const document = await this.#verifiedDocument(call, domain, space, fact.source, cache)
+      const document = await this.#verifiedDocument(call, domain, fact.source, cache)
       if (document === undefined || !supportsFact(document.rows, fact, fact.source)) return false
     }
     return true
@@ -602,51 +663,35 @@ export class HindsightClient implements RemoteMemory {
 
   async isForgotten(scope: RemoteScope, item: RemoteReference): Promise<boolean> {
     const source = factSource(item)
+    const space = requireSourceSpace(scope, source, item.space)
     const domain = this.#domain
-    const shared = domain === undefined ? undefined : this.#requireSpace(scope)
     const call = await this.#open(scope)
-    if (shared === undefined) {
+    let provenance: SourceProvenance | undefined
+    if (domain === undefined) {
       if ((await this.#findDocument(call, source)) === undefined) return false
-      // Invalidation moves the live revision to the archive and stamps invalidated_at.
-      for await (const { items } of this.#memoryPages(call, PAGE_SIZE, {
-        documentId: source.id,
-        state: 'invalidated',
-      })) {
-        for (const row of items) {
-          if (row?.id !== item.id) continue
-          const archivedSource = sourceOf(row)
-          return (
-            row.state === 'invalidated' &&
-            (row.fact_type === 'world' || row.fact_type === 'experience') &&
-            exactTag(row.tags, scope.key) &&
-            archivedSource !== undefined &&
-            sameSource(archivedSource, source) &&
-            row.updated_at === item.revision &&
-            timestamp(row.invalidated_at) &&
-            newer(row.invalidated_at, item.revision)
-          )
-        }
-      }
-      return false
+    } else {
+      const document = await this.#verifiedDocument(call, domain, source)
+      if (document === undefined) return false
+      provenance = document.provenance
     }
-    const document = await this.#verifiedDocument(call, shared.domain, shared.space, source)
-    if (document === undefined) return false
+    // Invalidation moves the live revision to the archive and stamps invalidated_at.
     for await (const { items } of this.#memoryPages(call, PAGE_SIZE, {
+      filter: tagScope(call.selection.tags, 'all'),
       documentId: source.id,
       state: 'invalidated',
     })) {
       for (const row of items) {
         if (row?.id !== item.id) continue
-        const archivedSource = sourceOf(row, shared.domain, shared.space)
+        if (taggedSpace(row.tags) !== space) return false
+        const archivedSource = sourceOf(row, space, domain)
         return (
           row.state === 'invalidated' &&
           (row.fact_type === 'world' || row.fact_type === 'experience') &&
-          exactTag(row.tags, scope.key) &&
           archivedSource !== undefined &&
           sameSource(archivedSource, source) &&
-          archivedSource.origin === document.provenance.origin &&
-          archivedSource.writer === document.provenance.writer &&
-          archivedSource.proof === document.provenance.proof &&
+          archivedSource.origin === provenance?.origin &&
+          archivedSource.writer === provenance?.writer &&
+          archivedSource.proof === provenance?.proof &&
           row.updated_at === item.revision &&
           timestamp(row.invalidated_at) &&
           newer(row.invalidated_at, item.revision)
@@ -666,13 +711,13 @@ export class HindsightClient implements RemoteMemory {
   }
 
   async deleteSource(scope: RemoteScope, source: SourceVersion): Promise<void> {
-    const domain = this.#domain
-    const shared = domain === undefined ? undefined : this.#requireWriter(scope)
+    requireSourceSpace(scope, source)
+    const shared = this.#writer(scope)
     const call = await this.#open(scope)
     if (shared === undefined) {
       await this.#requireDocument(call, source)
     } else {
-      const document = await this.#verifiedDocument(call, shared.domain, shared.space, source)
+      const document = await this.#verifiedDocument(call, shared.domain, source)
       if (document === undefined)
         throw new ProviderError('not_found', 'Hindsight source is not present in this memory scope')
       if (
@@ -703,14 +748,13 @@ export class HindsightClient implements RemoteMemory {
     change: { text: string } | { state: 'invalidated' },
   ): Promise<void> {
     const source = factSource(item)
-    const domain = this.#domain
-    const shared = domain === undefined ? undefined : this.#requireWriter(scope)
+    const space = requireSourceSpace(scope, source, item.space)
+    const shared = this.#writer(scope)
     const call = await this.#open(scope)
     let current: ListedMemory | undefined
-    let provenance: SourceProvenance | undefined
     if (shared === undefined) {
       await this.#requireDocument(call, source)
-      const filter = tagScope(call.tag, 'exact')
+      const filter = tagScope(call.selection.tags, 'all')
       for await (const { items } of this.#memoryPages(call, PAGE_SIZE, {
         filter,
         documentId: source.id,
@@ -721,7 +765,7 @@ export class HindsightClient implements RemoteMemory {
         break
       }
     } else {
-      const document = await this.#verifiedDocument(call, shared.domain, shared.space, source)
+      const document = await this.#verifiedDocument(call, shared.domain, source)
       if (document === undefined)
         throw new ProviderError('not_found', 'Hindsight source is not present in this memory scope')
       if (
@@ -729,20 +773,13 @@ export class HindsightClient implements RemoteMemory {
         document.provenance.writer !== shared.domain.writer
       )
         throw new ProviderError('conflict', 'Hindsight source belongs to another writer')
-      provenance = document.provenance
       current = document.rows.find((row) => row.id === item.id)
     }
     if (
       current?.kind !== 'fact' ||
-      !sameSource(current.source, source) ||
-      (provenance !== undefined &&
-        !sameProvenance(current.source, {
-          id: source.id,
-          revision: source.revision,
-          origin: provenance.origin,
-          writer: provenance.writer,
-          proof: provenance.proof,
-        }))
+      current.space !== space ||
+      current.source.externalDocument !== undefined ||
+      !sameSource(current.source, source)
     ) {
       throw new ProviderError('not_found', 'Hindsight fact is not present in this memory scope')
     }
@@ -754,24 +791,16 @@ export class HindsightClient implements RemoteMemory {
       path: { ...call.path, memory_id: item.id },
       body: change,
     })
-    const returnedSource =
-      shared === undefined ? sourceOf(receipt) : sourceOf(receipt, shared.domain, shared.space)
+    const returnedSource = sourceOf(receipt, space, shared?.domain)
     const edited = 'text' in change
     if (
       !isDetail(receipt) ||
       receipt.id !== item.id ||
       receipt.type !== current.type ||
-      !exactTag(receipt.tags, scope.key) ||
+      taggedSpace(receipt.tags) !== space ||
       returnedSource === undefined ||
-      !sameSource(returnedSource, source) ||
-      (provenance !== undefined &&
-        !sameProvenance(returnedSource, {
-          id: source.id,
-          revision: source.revision,
-          origin: provenance.origin,
-          writer: provenance.writer,
-          proof: provenance.proof,
-        })) ||
+      !sameSource(returnedSource, current.source) ||
+      !sameProvenance(returnedSource, current.source) ||
       (edited
         ? receipt.state !== 'valid' ||
           receipt.text !== change.text ||
@@ -786,24 +815,13 @@ export class HindsightClient implements RemoteMemory {
     }
   }
 
-  async #documentsFor(
-    call: BankSession,
-    id: string,
-  ): Promise<ListDocumentsResponse['items'] | undefined> {
-    const search = await this.#scanDocuments(call, id)
-    if (search === undefined) return undefined
-    if (search.items.some((row) => row?.id === id)) return search.items
-    if (!search.estimated) return []
-    const complete = await this.#scanDocuments(call, undefined)
-    return complete?.items
-  }
-
   async #scanDocuments(
     call: BankSession,
-    q: string | undefined,
+    id: string,
+    filter: TagScope,
+    q?: string,
   ): Promise<{ items: ListDocumentsResponse['items']; estimated: boolean } | undefined> {
     const items: ListDocumentsResponse['items'] = []
-    const filter = tagScope(call.tag, 'exact')
     let offset = 0
     let total: number | undefined
     let estimated = false
@@ -823,7 +841,7 @@ export class HindsightClient implements RemoteMemory {
       if (total === undefined) total = parsed.total
       else if (parsed.total !== total) return undefined
       estimated ||= data.total_is_estimate === true
-      items.push(...parsed.items)
+      for (const row of parsed.items) if (row?.id === id) items.push(row)
       offset += parsed.items.length
       if (offset >= total) return offset === total ? { items, estimated } : undefined
     }
@@ -832,33 +850,32 @@ export class HindsightClient implements RemoteMemory {
   async #verifiedDocument(
     call: BankSession,
     domain: SourceDomain,
-    space: string,
     source: SourceVersion,
     cache?: Map<string, Promise<VerifiedDocument | undefined>>,
   ): Promise<VerifiedDocument | undefined> {
-    const key = [
+    if (cache === undefined) return this.#verifyDocument(call, domain, source)
+    const key = JSON.stringify([
+      source.space ?? call.space,
       source.id,
       source.revision,
-      source.origin ?? '',
-      source.writer ?? '',
-      source.proof ?? '',
-    ].join('\0')
-    if (cache !== undefined) {
-      const existing = cache.get(key)
-      if (existing !== undefined) return existing
-    }
-    const pending = this.#verifyDocument(call, domain, space, source)
-    cache?.set(key, pending)
+      source.origin,
+      source.writer,
+      source.proof,
+    ])
+    const existing = cache.get(key)
+    if (existing !== undefined) return existing
+    const pending = this.#verifyDocument(call, domain, source)
+    cache.set(key, pending)
     return pending
   }
 
   async #verifyDocument(
     call: BankSession,
     domain: SourceDomain,
-    space: string,
     source: SourceVersion,
     observe?: (rows: readonly ListedMemory[]) => void,
   ): Promise<VerifiedDocument | undefined> {
+    const space = source.space ?? call.space
     if (
       !pathSegment(source.id) ||
       typeof source.revision !== 'string' ||
@@ -870,36 +887,49 @@ export class HindsightClient implements RemoteMemory {
       !verifySourceVersion(domain, space, source)
     )
       return undefined
-    const documents = await this.#documentsFor(call, source.id)
-    if (documents === undefined) return undefined
+    const filter = tagScope(memoryTags(space), 'all')
     let found: { count: number; provenance: SourceProvenance } | undefined
-    // An unverified row for this ID makes absence of the expected version inconclusive.
-    let absent = true
-    for (const row of documents) {
-      if (row?.id !== source.id) continue
-      if (row.bank_id !== call.path.bank_id || !exactTag(row.tags, call.tag)) {
-        absent = false
-        continue
+    let absent = false
+    for (let q: string | undefined = source.id; ;) {
+      // oxlint-disable-next-line no-await-in-loop -- An estimated search cannot prove absence, even with same-ID decoys.
+      const documents = await this.#scanDocuments(call, source.id, filter, q)
+      if (documents === undefined) return undefined
+      absent = !documents.estimated
+      for (const row of documents.items) {
+        if (row.bank_id !== call.path.bank_id || taggedSpace(row.tags) !== space) {
+          absent = false
+          continue
+        }
+        if (!count(row.memory_unit_count))
+          throw new ProviderError('contract', 'Hindsight returned an invalid document count')
+        const verified = sourceOf(
+          { document_id: row.id, metadata: row.document_metadata, tags: row.tags },
+          space,
+          domain,
+        )
+        if (
+          verified?.origin === undefined ||
+          verified.writer === undefined ||
+          verified.proof === undefined
+        ) {
+          absent = false
+          continue
+        }
+        if (verified.revision !== source.revision) continue
+        if (
+          (source.origin !== undefined && verified.origin !== source.origin) ||
+          (source.writer !== undefined && verified.writer !== source.writer) ||
+          (source.proof !== undefined && verified.proof !== source.proof)
+        )
+          continue
+        if (found !== undefined) return undefined
+        found = {
+          count: row.memory_unit_count,
+          provenance: { origin: verified.origin, writer: verified.writer, proof: verified.proof },
+        }
       }
-      if (!count(row.memory_unit_count))
-        throw new ProviderError('contract', 'Hindsight returned an invalid document count')
-      const verified = verifySourceMetadata(domain, space, source.id, row.document_metadata)
-      if (verified === undefined) {
-        absent = false
-        continue
-      }
-      if (verified.revision !== source.revision) continue
-      if (
-        (source.origin !== undefined && verified.origin !== source.origin) ||
-        (source.writer !== undefined && verified.writer !== source.writer) ||
-        (source.proof !== undefined && verified.proof !== source.proof)
-      )
-        continue
-      if (found !== undefined) return undefined
-      found = {
-        count: row.memory_unit_count,
-        provenance: { origin: verified.origin, writer: verified.writer, proof: verified.proof },
-      }
+      if (found !== undefined || !documents.estimated || q === undefined) break
+      q = undefined
     }
     if (found === undefined) {
       if (absent) observe?.([])
@@ -907,11 +937,9 @@ export class HindsightClient implements RemoteMemory {
     }
     const rows = await this.#documentFacts(
       call,
+      filter,
+      { id: source.id, revision: source.revision, space, ...found.provenance },
       domain,
-      space,
-      source.id,
-      source.revision,
-      found.provenance,
     )
     if (rows === undefined) return undefined
     // A complete valid-fact listing can disprove a revision even if the earlier
@@ -922,21 +950,17 @@ export class HindsightClient implements RemoteMemory {
 
   async #documentFacts(
     call: BankSession,
-    domain: SourceDomain,
-    space: string,
-    id: string,
-    revision: string,
-    provenance: SourceProvenance,
+    filter: TagScope,
+    source: SourceVersion,
+    domain?: SourceDomain,
   ): Promise<ListedMemory[] | undefined> {
     const rows: ListedMemory[] = []
     const seen = new Set<string>()
-    const source = { id, revision, ...provenance }
-    const filter = tagScope(call.tag, 'exact')
-    const evidence = { domain, space }
+    const evidence = { domain }
     let expectedTotal: number | undefined
     for await (const { items, total } of this.#memoryPages(call, PAGE_SIZE, {
       filter,
-      documentId: id,
+      documentId: source.id,
     })) {
       expectedTotal ??= total
       if (total !== expectedTotal) return undefined
@@ -960,7 +984,7 @@ export class HindsightClient implements RemoteMemory {
     call: BankSession,
     limit: number | ((offset: number) => number),
     {
-      filter = tagScope(call.tag, 'exact'),
+      filter = call.selection,
       documentId,
       state = 'valid',
     }: {
@@ -998,18 +1022,22 @@ export class HindsightClient implements RemoteMemory {
   }
 
   async #findDocument(call: BankSession, source: SourceVersion): Promise<number | undefined> {
-    if (!call.exists) return undefined
     if (!pathSegment(source.id))
       throw new ProviderError('rejected', 'Invalid Hindsight document reference')
+    const space = source.space ?? call.space
     const match = (items: ListDocumentsResponse['items']): number | undefined => {
       for (const row of items) {
         if (
           row?.id !== source.id ||
           row.bank_id !== call.path.bank_id ||
-          !exactTag(row.tags, call.tag) ||
-          sourceRevision(row.document_metadata) !== source.revision
+          taggedSpace(row.tags) !== space
         )
           continue
+        const document = sourceOf(
+          { document_id: row.id, metadata: row.document_metadata, tags: row.tags },
+          space,
+        )
+        if (document?.revision !== source.revision) continue
         if (!count(row.memory_unit_count))
           throw new ProviderError('contract', 'Hindsight returned an invalid document count')
         return row.memory_unit_count
@@ -1017,7 +1045,7 @@ export class HindsightClient implements RemoteMemory {
       return undefined
     }
     // The by-id document route returns its original text and cannot be tag-filtered.
-    const filter = tagScope(call.tag, 'exact')
+    const filter = tagScope(memoryTags(space), 'all')
     let estimated = false
     for (let offset = 0; ;) {
       // oxlint-disable-next-line no-await-in-loop -- Stop on a match; advance by the number of documents returned.

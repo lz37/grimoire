@@ -1,20 +1,19 @@
 import { randomUUID } from 'node:crypto'
 
 import { MemoryError } from '#legendlore/common/errors'
+import { memorySpace, memoryTags } from '#legendlore/common/spaces'
+import { bumpGeneration, nextSequence, writeTransaction } from '#legendlore/ledger/sqlite'
+import { localFtsDocument } from '#legendlore/providers/local/search'
 import {
-  bumpGeneration,
-  findRecord,
-  nextSequence,
-  selectLocalRecords,
+  ensureLocalSchema,
+  searchLocalRecords,
   selectRecentLocalRecords,
-  writeTransaction,
-} from '#legendlore/ledger/sqlite'
-import { rankRecords } from '#legendlore/providers/local/search'
+} from '#legendlore/providers/local/store'
 
 import type { DatabaseSync } from 'node:sqlite'
 
 import type { LegendContext } from '#legendlore/common/types'
-import type { RecordRow } from '#legendlore/ledger/sqlite'
+import type { LocalRecordRow } from '#legendlore/providers/local/store'
 
 type LocalScope = Pick<LegendContext, 'space' | 'binding' | 'nodeId'>
 
@@ -24,10 +23,16 @@ function requireRecord(
   id: string,
   revision: string,
   allowForgotten = false,
-): void {
-  const row = findRecord(db, space, id)
+): number {
+  const row = db
+    .prepare('SELECT rowid AS rid, revision, state, space FROM records WHERE id = ?')
+    .get(id)
   if (
     row === undefined ||
+    typeof row.space !== 'string' ||
+    row.space !== space ||
+    typeof row.revision !== 'string' ||
+    typeof row.state !== 'string' ||
     (row.state !== 'active' && !(allowForgotten && row.state === 'forgotten'))
   ) {
     throw new MemoryError('gone', 'memory record was not found', { reason: 'not_found' })
@@ -37,50 +42,63 @@ function requireRecord(
       reason: 'stale_version',
     })
   }
+  return Number(row.rid)
 }
 
 export class LocalRecords {
   readonly #db: DatabaseSync
 
   constructor(db: DatabaseSync) {
+    ensureLocalSchema(db)
     this.#db = db
   }
 
-  *recall(space: string, query: string | undefined, limit: number): IterableIterator<RecordRow> {
+  *recall(
+    space: string,
+    match: 'any' | 'all' | undefined,
+    query: string | undefined,
+    limit: number,
+  ): IterableIterator<LocalRecordRow> {
     if (query === undefined) {
-      yield* selectRecentLocalRecords(this.#db, space, limit)
+      yield* selectRecentLocalRecords(this.#db, space, match, limit)
       return
     }
-    const records = selectLocalRecords(this.#db, space).map((row) => ({
-      id: row.id,
-      text: row.text,
-      timeMs: row.time_ms,
-      seq: row.seq,
-      row,
-    }))
-    for (const { row } of rankRecords(query, records, limit)) yield row
+    yield* searchLocalRecords(this.#db, space, match, query, limit)
   }
 
   retain(scope: LocalScope, text: string): { id: string; revision: string } {
+    const space = memorySpace(memoryTags(scope.space))
     const now = Date.now()
     const id = randomUUID()
     const revision = randomUUID()
     writeTransaction(this.#db, (db) => {
       const seq = nextSequence(db)
-      db.prepare(
-        `INSERT INTO records (
+      const inserted = db
+        .prepare(
+          `INSERT INTO records (
            id, space, binding, revision, text, time, time_ms, seq, node_id, state, fallback, remote_status
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, 'local')`,
-      ).run(
-        id,
-        scope.space,
-        scope.binding,
-        revision,
-        text,
-        new Date(now).toISOString(),
-        now,
-        seq,
-        scope.nodeId ?? null,
+        )
+        .run(
+          id,
+          space,
+          scope.binding,
+          revision,
+          text,
+          new Date(now).toISOString(),
+          now,
+          seq,
+          scope.nodeId ?? null,
+        )
+      const tagInsert = db.prepare(
+        'INSERT OR IGNORE INTO record_tags (record_id, tag) VALUES (?, ?)',
+      )
+      for (const tag of memoryTags(space)) tagInsert.run(id, tag)
+      const document = localFtsDocument(text)
+      db.prepare('INSERT INTO local_fts (rowid, terms, phrase) VALUES (?, ?, ?)').run(
+        inserted.lastInsertRowid,
+        document.terms,
+        document.phrase,
       )
       bumpGeneration(db)
     })
@@ -88,45 +106,48 @@ export class LocalRecords {
   }
 
   edit(scope: LocalScope, id: string, revision: string, text: string): string {
+    const space = memorySpace(memoryTags(scope.space))
     const newRevision = randomUUID()
     const now = Date.now()
     writeTransaction(this.#db, (db) => {
-      requireRecord(db, scope.space, id, revision)
+      const rowid = requireRecord(db, space, id, revision)
       const seq = nextSequence(db)
       db.prepare(
         `UPDATE records SET revision = ?, text = ?, time = ?, time_ms = ?, seq = ?, binding = ?
          WHERE space = ? AND id = ?`,
-      ).run(
-        newRevision,
-        text,
-        new Date(now).toISOString(),
-        now,
-        seq,
-        scope.binding,
-        scope.space,
-        id,
+      ).run(newRevision, text, new Date(now).toISOString(), now, seq, scope.binding, space, id)
+      db.prepare('DELETE FROM local_fts WHERE rowid = ?').run(rowid)
+      const document = localFtsDocument(text)
+      db.prepare('INSERT INTO local_fts (rowid, terms, phrase) VALUES (?, ?, ?)').run(
+        rowid,
+        document.terms,
+        document.phrase,
       )
       bumpGeneration(db)
     })
     return newRevision
   }
 
-  forget(space: string, id: string, revision: string): void {
+  forget(scope: LocalScope, id: string, revision: string): void {
+    const space = memorySpace(memoryTags(scope.space))
     writeTransaction(this.#db, (db) => {
-      requireRecord(db, space, id, revision)
+      const rowid = requireRecord(db, space, id, revision)
       db.prepare(
         "UPDATE records SET state = 'forgotten', fallback = 0 WHERE space = ? AND id = ?",
       ).run(space, id)
+      db.prepare('DELETE FROM local_fts WHERE rowid = ?').run(rowid)
       bumpGeneration(db)
     })
   }
 
-  delete(space: string, id: string, revision: string): void {
+  delete(scope: LocalScope, id: string, revision: string): void {
+    const space = memorySpace(memoryTags(scope.space))
     writeTransaction(this.#db, (db) => {
-      requireRecord(db, space, id, revision, true)
+      const rowid = requireRecord(db, space, id, revision, true)
       db.prepare(
         "UPDATE records SET state = 'deleted', fallback = 0, text = '' WHERE space = ? AND id = ?",
       ).run(space, id)
+      db.prepare('DELETE FROM local_fts WHERE rowid = ?').run(rowid)
       bumpGeneration(db)
     })
   }

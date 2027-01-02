@@ -4,7 +4,7 @@ Keep [the public service](src/index.ts) usable without Grimoire. No dependency o
 Arcanist, Sigil or other workspace packages. Callers use the factory, service contract,
 request and result types and safe errors, never a provider or database handle.
 
-- [Arcanist](../arcanist/AGENTS.md) supplies an opaque space, binding, authorization and
+- [Arcanist](../arcanist/AGENTS.md) supplies a semantic tag set, physical bindings, authorization and
   cancellation. Recheck these across I/O and before dispatch or replay. Never infer grants
   from saved rows or assume that a failed response means the write did not land.
 - Implement [the common provider interface](src/common/provider.ts) for local storage and

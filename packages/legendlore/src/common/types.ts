@@ -10,9 +10,9 @@ import type {
 /**
  * What one verified memory call may carry.
  *
- * `space` is the caller's opaque private logical space token. It is never sent to
- * an external provider or rendered to a model; the store derives a partition
- * key and keys every durable row by space. `binding` is the caller's opaque
+ * `space` is the canonical key of the selected semantic tags. Providers use the
+ * tags for retrieval; durable writes are always bound to the complete set.
+ * `binding` is the caller's opaque
  * physical binding captured with the call: a queued resubmission or cleanup only
  * replays while the caller still proves the same binding.
  *
@@ -28,6 +28,8 @@ import type {
  */
 export type LegendContext = {
   space: string
+  harness?: 'grimoire' | 'omp'
+  match?: 'any' | 'all'
   binding: string
   canWrite: boolean
   nodeId?: string

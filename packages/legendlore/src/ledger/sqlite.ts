@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { chmodSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 
+import { memoryTags } from '#legendlore/common/spaces'
 import { REMOTE_STATUSES } from '#legendlore/common/types'
 
 import type { SQLOutputValue } from 'node:sqlite'
@@ -10,16 +11,6 @@ import type { SourceVersion } from '#legendlore/common/remote'
 import type { LegendRemoteStatus } from '#legendlore/common/types'
 
 export type SqlRow = Record<string, SQLOutputValue>
-
-export interface RecordRow {
-  id: string
-  revision: string
-  text: string
-  time: string
-  time_ms: number
-  seq: number
-  node_id: string | null
-}
 
 export interface SourceRow {
   id: string
@@ -216,18 +207,6 @@ function remoteStatus(row: SqlRow, key: string): LegendRemoteStatus {
   throw new Error(`legend store: unknown remote status in ${key}`)
 }
 
-function decodeRecord(row: SqlRow): RecordRow {
-  return {
-    id: asString(row, 'id'),
-    revision: asString(row, 'revision'),
-    text: asString(row, 'text'),
-    time: asString(row, 'time'),
-    time_ms: asNumber(row, 'time_ms'),
-    seq: asNumber(row, 'seq'),
-    node_id: asOptionalString(row, 'node_id'),
-  }
-}
-
 function decodeSource(row: SqlRow): SourceRow {
   return {
     id: asString(row, 'id'),
@@ -303,6 +282,7 @@ function sourceList(value: unknown): SourceVersion[] {
     if (!('id' in entry) || typeof entry.id !== 'string') continue
     if (!('revision' in entry) || typeof entry.revision !== 'string') continue
     const source: SourceVersion = { id: entry.id, revision: entry.revision }
+    if ('space' in entry && typeof entry.space === 'string') source.space = entry.space
     if ('externalDocument' in entry && typeof entry.externalDocument === 'string')
       source.externalDocument = entry.externalDocument
     if ('origin' in entry && typeof entry.origin === 'string') source.origin = entry.origin
@@ -453,6 +433,30 @@ export function findRecord(
     : { revision: asString(row, 'revision'), state: asString(row, 'state') }
 }
 
+/** Whether a recalled local record is still current in one selected tag scope. */
+export function localRecordCurrent(
+  db: DatabaseSync,
+  space: string,
+  itemId: string,
+  revision: string,
+): boolean {
+  const tags = [...new Set(memoryTags(space))]
+  if (tags.length === 0) return false
+  const placeholders = tags.map(() => '?').join(', ')
+  const row = db
+    .prepare(
+      `SELECT 1 AS hit FROM records r
+       WHERE r.id = ? AND r.revision = ? AND r.state = 'active'
+         AND EXISTS (
+           SELECT 1 FROM record_tags rt
+           WHERE rt.record_id = r.id AND rt.tag IN (${placeholders})
+         )
+       LIMIT 1`,
+    )
+    .get(itemId, revision, ...tags)
+  return row !== undefined
+}
+
 export function findSource(db: DatabaseSync, space: string, id: string): SourceRow | undefined {
   const row = db.prepare('SELECT * FROM sources WHERE space = ? AND id = ?').get(space, id)
   return row === undefined ? undefined : decodeSource(row)
@@ -464,6 +468,12 @@ export function findRemoteItem(
   id: string,
 ): RemoteItemRow | undefined {
   const row = db.prepare('SELECT * FROM remote_items WHERE space = ? AND id = ?').get(space, id)
+  return row === undefined ? undefined : decodeRemoteItem(row)
+}
+
+/** A Bank's fact id is independent of the tags selected for this read. */
+export function recalledRemoteItem(db: DatabaseSync, id: string): RemoteItemRow | undefined {
+  const row = db.prepare('SELECT * FROM remote_items WHERE id = ?').get(id)
   return row === undefined ? undefined : decodeRemoteItem(row)
 }
 
@@ -491,43 +501,26 @@ export function isItemInvalid(
        UNION ALL SELECT 1 FROM fact_edit_dispatches
          WHERE space = $space AND item_id = $id AND revision = $revision
        UNION ALL SELECT 1 FROM observation_proofs p JOIN fact_edit_dispatches d
-         ON d.space = p.space AND d.item_id = p.fact_id AND d.revision = p.fact_revision
+         ON d.item_id = p.fact_id AND d.revision = p.fact_revision
          WHERE p.space = $space AND p.observation_id = $id AND p.observation_revision = $revision
        LIMIT 1`,
     )
     .get({ $space: space, $id: id, $revision: revision })
   return (
     invalid !== undefined ||
-    sources.some((source) => isSourceInvalid(db, space, source.externalDocument ?? source.id))
+    sources.some((source) =>
+      isSourceInvalid(db, source.space ?? space, source.externalDocument ?? source.id),
+    )
   )
-}
-
-const ACTIVE_LOCAL_RECORDS = `SELECT id, revision, text, time, time_ms, seq, node_id
-  FROM records WHERE space = ? AND state = 'active'`
-
-export function selectRecentLocalRecords(
-  db: DatabaseSync,
-  space: string,
-  limit: number,
-): RecordRow[] {
-  return db
-    .prepare(`${ACTIVE_LOCAL_RECORDS} ORDER BY time_ms DESC, seq DESC, id ASC LIMIT ?`)
-    .all(space, limit)
-    .map(decodeRecord)
-}
-
-export function selectLocalRecords(db: DatabaseSync, space: string): RecordRow[] {
-  return db.prepare(ACTIVE_LOCAL_RECORDS).all(space).map(decodeRecord)
 }
 
 export function rememberRemoteItems(
   db: DatabaseSync,
-  space: string,
   items: readonly { row: RemoteItemRow }[],
 ): boolean {
   if (items.length === 0) return false
   let changed = false
-  const find = db.prepare('SELECT * FROM remote_items WHERE space = ? AND id = ?')
+  const find = db.prepare('SELECT * FROM remote_items WHERE id = ?')
   const upsert = db.prepare(
     `INSERT INTO remote_items (space, id, revision, kind, time, sources)
      VALUES (?, ?, ?, ?, ?, ?)
@@ -538,9 +531,17 @@ export function rememberRemoteItems(
        sources = excluded.sources`,
   )
   for (const { row } of items) {
-    const existingRaw = find.get(space, row.id)
+    const existingRaw = find.get(row.id)
     const existing = existingRaw === undefined ? undefined : decodeRemoteItem(existingRaw)
-    if (
+    if (existing !== undefined && existing.space !== row.space) {
+      db.prepare('DELETE FROM remote_items WHERE id = ?').run(row.id)
+      if (existing.kind === 'observation') {
+        db.prepare('DELETE FROM observation_proofs WHERE space = ? AND observation_id = ?').run(
+          existing.space,
+          row.id,
+        )
+      }
+    } else if (
       existing !== undefined &&
       existing.revision === row.revision &&
       existing.kind === row.kind &&
@@ -549,7 +550,7 @@ export function rememberRemoteItems(
     ) {
       continue
     }
-    upsert.run(space, row.id, row.revision, row.kind, row.time, row.sources)
+    upsert.run(row.space, row.id, row.revision, row.kind, row.time, row.sources)
     changed = true
   }
   return changed

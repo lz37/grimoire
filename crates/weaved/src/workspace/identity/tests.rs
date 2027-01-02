@@ -13,6 +13,21 @@ fn observe_with_config(root: &Path, config: &str) -> WorkspaceIdentityResult {
 }
 
 #[test]
+fn remote_identity_matches_standalone_clients() {
+  #[derive(serde::Deserialize)]
+  struct Cases {
+    remotes: Vec<(String, Option<String>)>,
+  }
+  let cases: Cases = serde_json::from_str(include_str!(
+    "../../../../../conformance/memory-projects.json"
+  ))
+  .expect("memory project cases");
+  for (raw, expected) in cases.remotes {
+    assert_eq!(normalize_remote(&raw).ok(), expected, "{raw}");
+  }
+}
+
+#[test]
 fn static_git_config_normalizes_supported_remotes() {
   let root = temp_dir("ws-identity-remotes");
   let cases = [

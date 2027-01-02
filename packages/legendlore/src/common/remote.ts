@@ -14,8 +14,10 @@ export function newer(left: string, right: string): boolean {
 
 export interface RemoteScope {
   key: string
-  /** Opaque logical space token used for authenticated source proofs (shared domain). */
+  /** Complete semantic key for writes or selected tags for recall. */
   space?: string
+  harness?: 'grimoire' | 'omp'
+  match?: 'any' | 'all'
   /** Trusted origin node marker for writes; empty when the caller is not node-bound. */
   origin?: string
   /** Writer identity that created the scope; mutations require the configured writer. */
@@ -34,6 +36,9 @@ export interface SourceProvenance {
   proof: string
 }
 export type SourceVersion = {
+  space?: string
+  /** Backing document of a supporting fact, for cross-selection invalidation only. */
+  sourceId?: string
   id: string
   revision: string
   /** Native facts use the unit's own ID and revision, not a managed document revision. */
@@ -44,6 +49,8 @@ export type SourceVersion = {
   proof?: string
 }
 export interface RemoteRecord {
+  /** Full semantic key; it can differ from the scope used to find the item. */
+  space?: string
   id: string
   revision: string
   kind: 'fact' | 'observation'
@@ -55,7 +62,7 @@ export interface RemoteRecord {
   /** Opaque references outside the scoped proof, never usable as facts or source credentials. */
   unresolvedFactIds?: readonly string[]
 }
-export type RemoteReference = Pick<RemoteRecord, 'id' | 'revision' | 'kind' | 'sources'>
+export type RemoteReference = Pick<RemoteRecord, 'space' | 'id' | 'revision' | 'kind' | 'sources'>
 
 export type RecallWithContext = {
   query: string | undefined

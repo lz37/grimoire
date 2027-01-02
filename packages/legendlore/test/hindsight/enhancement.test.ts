@@ -1,5 +1,6 @@
 import { assert, expect, it } from 'vitest'
 
+import { memorySpace, protocolTag, semanticTags } from '#legendlore/common/spaces'
 import { MemoryError } from '#legendlore/index'
 
 import { BANKS, REFRESHED, REVISION, context, directory, fixture } from './bank-fixture.js'
@@ -9,17 +10,18 @@ import type { ServerResponse } from 'node:http'
 
 import type { TestFact } from './bank-fixture.js'
 
+const project = 'project:/github.com/fruit/orchard'
 const query = 'How should the synthetic orchard be watered?'
 const factText = 'The synthetic orchard is watered only on Wednesdays.'
 const synthetic = 'Use Wednesday for the orchard, subject to verification.'
 const reflect = { action: 'recall', automatic: true, enhance: 'reflect', query, limit: 3 } as const
 const models = { action: 'recall', automatic: true, enhance: 'mental_models', limit: 3 } as const
 
-async function grounded(bankMode: 'per-space' | 'shared' = 'per-space') {
-  const remote = await fixture({ observations: bankMode === 'shared' })
+async function grounded(observations = false, space = project) {
+  const remote = await fixture({ observations })
   const path = directory()
-  const store = remote.open(path, { bankMode })
-  const root = context()
+  const store = remote.open(path)
+  const root = context({ space })
   await store.execute(root, { action: 'retain', text: factText })
   const sent = remote.retained[0]
   assert(sent)
@@ -28,7 +30,7 @@ async function grounded(bankMode: 'per-space' | 'shared' = 'per-space') {
   const fact = bank.facts.values().next().value
   assert(fact)
   const evidence = { id: fact.id, revision: fact.updated_at }
-  const reader = context({ canWrite: false })
+  const reader = context({ space, canWrite: false })
   const base = `${BANKS}/${sent.bankId}`
   return { remote, path, store, root, reader, bank, fact, evidence, base }
 }
@@ -59,9 +61,9 @@ function reflection(fact: TestFact, text = synthetic) {
 
 function shortPage(url: URL, res: ServerResponse, entries: readonly unknown[], size: number) {
   const offset = Number(url.searchParams.get('offset'))
-  const limit = Number(url.searchParams.get('limit'))
+  const limit = Math.min(size, Number(url.searchParams.get('limit')))
   reply(res, {
-    items: entries.slice(offset, offset + Math.min(size, limit)),
+    items: entries.slice(offset, offset + limit),
     total: entries.length,
     offset,
     limit,
@@ -72,7 +74,7 @@ function storedModel(bankId: string, fact: TestFact, id: string, content = synth
   return {
     id,
     bank_id: bankId,
-    tags: fact.tags,
+    tags: semanticTags(fact.tags),
     last_refreshed_at: REFRESHED,
     last_full_refreshed_at: REFRESHED,
     last_refresh_failed_at: null,
@@ -82,7 +84,7 @@ function storedModel(bankId: string, fact: TestFact, id: string, content = synth
     content,
     trigger: {
       mode: 'full',
-      tags_match: 'exact',
+      tags_match: 'all_strict',
       fact_types: ['world', 'experience'],
       exclude_mental_models: true,
       include_chunks: false,
@@ -96,10 +98,10 @@ function storedModel(bankId: string, fact: TestFact, id: string, content = synth
   }
 }
 
-it.each(['shared', 'per-space'] as const)(
-  'gives only automatic Reflect a separate scoped context in %s',
-  async (bankMode) => {
-    const { remote, store, reader, fact, evidence, base } = await grounded(bankMode)
+it.each([true, false])(
+  'gives only automatic Reflect a scoped context (observations: %s)',
+  async (observations) => {
+    const { remote, store, reader, fact, evidence, base } = await grounded(observations)
     remote.controls.before = ({ url }, res) => {
       if (url.pathname !== `${base}/reflect`) return false
       reply(res, reflection(fact))
@@ -123,8 +125,8 @@ it.each(['shared', 'per-space'] as const)(
       method: 'POST',
       body: {
         query,
-        tags: fact.tags,
-        tags_match: 'exact',
+        tags: [reader.space],
+        tags_match: 'any_strict',
         fact_types: ['world', 'experience'],
         exclude_mental_models: true,
         apply_all_directives: false,
@@ -134,6 +136,38 @@ it.each(['shared', 'per-space'] as const)(
     expect(calls[0]?.body).not.toHaveProperty('budget')
     expect(calls[0]?.body).not.toHaveProperty('max_tokens')
     expect(remote.retained).toHaveLength(1)
+  },
+)
+
+it.each(['trace', 'citation'] as const)(
+  'rejects a Reflect %s that drops part of a fact scope even when both versions match recall',
+  async (retagged) => {
+    const full = memorySpace(['global', 'node:garden', project])
+    const { remote, store, reader, fact, evidence, base } = await grounded(true, full)
+    const ctx = { ...reader, space: memorySpace(['global', project]) }
+    const request = { ...reflect, match: 'all' } as const
+    let incorrect = false
+    remote.controls.before = ({ url }, res) => {
+      if (url.pathname !== `${base}/reflect`) return false
+      const result = reflection(fact)
+      if (incorrect) {
+        const tags = fact.tags.filter((tag) => tag !== 'node:garden')
+        if (retagged === 'trace') result.trace.tool_calls[0].output.memories[0].tags = tags
+        else result.based_on.memories[0].tags = tags
+      }
+      reply(res, result)
+      return true
+    }
+    expect((await store.execute(ctx, request)).context).toEqual([
+      { kind: 'reflect', text: synthetic, evidence: [evidence] },
+    ])
+    incorrect = true
+    const result = await store.execute(ctx, request)
+    expect(result.items?.map(({ text }) => text)).toEqual([factText])
+    expect(result.context).toBeUndefined()
+    expect(
+      remote.requests.find(({ url }) => url.pathname === `${base}/reflect`)?.body,
+    ).toMatchObject({ tags: ['global', project], tags_match: 'all_strict' })
   },
 )
 
@@ -233,9 +267,8 @@ it.each([
   const options = {
     namespace: 'shared-enhancement',
     sourceKey: 'fixture-proof-key',
-    bankMode: 'shared',
   } as const
-  const writer = remote.open(directory(), { ...options, writer: 'writer', provisionBanks: true })
+  const writer = remote.open(directory(), { ...options, writer: 'writer' })
   const independentText = 'The neighbouring plot needs no watering.'
   await writer.execute(context(), { action: 'retain', text: factText })
   await writer.execute(context(), { action: 'retain', text: independentText })
@@ -336,7 +369,7 @@ it.each([
   ['reflect', reflect],
   ['mental-models', models],
 ] as const)('keeps ordinary facts when %s is not supported', async (route, request) => {
-  const { remote, store, reader, base } = await grounded('shared')
+  const { remote, store, reader, base } = await grounded(true)
   remote.controls.before = ({ url }, res) => {
     if (url.pathname !== `${base}/${route}`) return false
     reply(res, {}, 404)
@@ -353,7 +386,7 @@ it.each([
 ] as const)(
   'does not turn an authorization error on %s into successful recall',
   async (route, request, status) => {
-    const { remote, store, reader, base } = await grounded('shared')
+    const { remote, store, reader, base } = await grounded(true)
     remote.controls.before = ({ url }, res) => {
       if (url.pathname !== `${base}/${route}`) return false
       reply(res, { detail: 'fixture authentication failure' }, status)
@@ -500,10 +533,9 @@ it.each(['cancel', 'revoke'] as const)(
   },
 )
 
-it('grounds Reflect and Mental Models in a current unsigned exact-tag fact', async () => {
+it('grounds Reflect and Mental Models in a current unsigned semantic fact', async () => {
   const remote = await fixture()
   const store = remote.open(directory(), {
-    bankMode: 'shared',
     namespace: 'shared-enhancement',
     sourceKey: 'fixture-proof-key',
     writer: 'writer',
@@ -520,6 +552,7 @@ it('grounds Reflect and Mental Models in a current unsigned exact-tag fact', asy
     id: '00000000-0000-4000-8000-000000000001',
     document_id: 'native-document',
     metadata: { source: 'synthetic fixture' },
+    tags: [context().space, 'history:imported'],
   }
   bank.facts.delete(signed.id)
   bank.facts.set(fact.id, fact)
@@ -548,6 +581,54 @@ it('grounds Reflect and Mental Models in a current unsigned exact-tag fact', asy
   expect((await store.execute(reader, models)).context).toEqual([
     { kind: 'mental_model', text: synthetic, evidence },
   ])
+})
+
+it('proves Mental Models against their own semantic refresh scope within a wider recall', async () => {
+  const space = memorySpace(['global', project])
+  const { remote, store, reader, bank, fact, evidence, base } = await grounded(true, space)
+  const modelPath = `${base}/mental-models`
+  const bankId = base.slice(`${BANKS}/`.length)
+  const newerOutsideModel = {
+    ...fact,
+    id: 'new-global-fact',
+    document_id: 'native-document',
+    text: 'An unrelated global fact was recorded.',
+    tags: ['global'],
+    metadata: {},
+    updated_at: REFRESHED,
+  }
+  bank.facts.set(newerOutsideModel.id, newerOutsideModel)
+  const legacy = {
+    ...newerOutsideModel,
+    id: 'legacy-global-fact',
+    document_id: 'legacy-document',
+    metadata: { grimoire_legend_revision: 'legacy-revision' },
+  }
+  bank.facts.set(legacy.id, legacy)
+  const groundedModel = { ...storedModel(bankId, fact, 'project-model'), tags: [project] }
+  const mismatchedModel = {
+    ...groundedModel,
+    id: 'wrong-refresh-scope',
+    tags: ['global', 'project:outside'],
+  }
+  const decoy = { ...groundedModel, id: 'protocol-only-model', tags: [protocolTag] }
+  const entries = [decoy, mismatchedModel, groundedModel]
+  remote.controls.before = (req, res) => {
+    if (req.url.pathname === modelPath) {
+      list(req, res, entries)
+      return true
+    }
+    const model = entries.find(({ id }) => req.url.pathname === `${modelPath}/${id}`)
+    if (model === undefined) return false
+    reply(res, model)
+    return true
+  }
+  const result = await store.execute(reader, models)
+  expect(result.context).toEqual([{ kind: 'mental_model', text: synthetic, evidence: [evidence] }])
+  expect(remote.requests.some(({ url }) => url.pathname === `${modelPath}/${decoy.id}`)).toBe(false)
+
+  legacy.tags = [project]
+  expect((await store.execute(reader, models)).context).toBeUndefined()
 })
 
 it('fills the requested model limit across short pages after stale and invalid candidates', async () => {
@@ -600,10 +681,10 @@ it('fills the requested model limit across short pages after stale and invalid c
   ).toBe(false)
 })
 
-it.each(['shared', 'per-space'] as const)(
-  'reads an existing, attributable %s model only until its evidence changes',
-  async (bankMode) => {
-    const { remote, path, store, root, reader, fact, evidence, base } = await grounded(bankMode)
+it.each([true, false])(
+  'reads an existing model only until its evidence changes (observations: %s)',
+  async (observations) => {
+    const { remote, path, store, root, reader, fact, evidence, base } = await grounded(observations)
     const modelPath = `${base}/mental-models`
     const manual = await store.execute(reader, { ...models, automatic: false })
     expect(manual.items?.map(({ text }) => text)).toEqual([factText])
@@ -650,7 +731,7 @@ it.each(['shared', 'per-space'] as const)(
       remote.requests
         .find(({ url }) => url.pathname === modelPath)
         ?.url.searchParams.getAll('tags'),
-    ).toEqual(fact.tags)
+    ).toEqual([reader.space])
     expect(remote.requests.some(({ url }) => url.pathname === `${modelPath}/foreign`)).toBe(false)
 
     model.content = `${synthetic}\n`
@@ -674,7 +755,7 @@ it.each(['shared', 'per-space'] as const)(
     expect((await store.execute(reader, models)).context).toBeUndefined()
     stale = false
     store.close()
-    const reopened = remote.open(path, { bankMode })
+    const reopened = remote.open(path)
     expect(reopened.currentContext(reader.space, proof)).toBe(false)
     const fresh = (await reopened.execute(reader, models)).context?.[0]
     assert(fresh)

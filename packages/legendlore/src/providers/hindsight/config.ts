@@ -5,15 +5,12 @@ import { parseSourceDomain } from '#legendlore/common/source-domain'
 export interface HindsightConnection {
   url: string
   bank: string
-  bankMode?: 'shared' | 'per-space'
   apiKey?: string
   timeoutMs?: number
   /** Trusted cross-client domain: all three identity fields or none at all. */
   namespace?: string
   writer?: string
   sourceKey?: string
-  /** Only the explicit configured owner may provision per-space Banks in a shared domain. */
-  provisionBanks?: boolean
 }
 
 // Neither a path delimiter nor a dot segment can be literal in a Hindsight route.
@@ -28,44 +25,33 @@ export function pathSegment(value: unknown): value is string {
 }
 
 export function connection(options: Record<string, unknown> = {}): HindsightConnection {
-  const removed = ['singleTagGuard', 'rawlessBankGuard'].filter((key) => key in options)
+  const removed = ['singleTagGuard', 'rawlessBankGuard', 'bankMode', 'provisionBanks'].filter(
+    (key) => key in options,
+  )
   if (removed.length > 0) {
     throw new MemoryError(
       'scope_invalid',
-      `Remove ${removed.map((key) => `memory.options.${key}`).join(' and ')}; the options were removed. Use bankMode: per-space for separate Banks.`,
+      `Remove ${removed.map((key) => `memory.options.${key}`).join(' and ')}; the options were removed.`,
     )
   }
-  const {
-    url,
-    bank,
-    bankMode,
-    apiKey,
-    timeoutMs,
-    namespace,
-    writer,
-    sourceKey,
-    provisionBanks,
-    ...unknown
-  } = options
+  const { url, bank, apiKey, timeoutMs, namespace, writer, sourceKey, ...unknown } = options
   if (
     typeof url !== 'string' ||
     typeof bank !== 'string' ||
-    (bankMode !== undefined && bankMode !== 'shared' && bankMode !== 'per-space') ||
     (apiKey !== undefined && typeof apiKey !== 'string') ||
     (timeoutMs !== undefined && typeof timeoutMs !== 'number') ||
     (namespace !== undefined && typeof namespace !== 'string') ||
     (writer !== undefined && typeof writer !== 'string') ||
     (sourceKey !== undefined && typeof sourceKey !== 'string') ||
-    (provisionBanks !== undefined && typeof provisionBanks !== 'boolean') ||
     Object.keys(unknown).length
   ) {
     throw new MemoryError(
       'scope_invalid',
-      'Invalid Hindsight options: expected url, bank and optional bankMode, apiKey, timeoutMs, namespace, writer, sourceKey, provisionBanks',
+      'Invalid Hindsight options: expected url, bank and optional apiKey, timeoutMs, namespace, writer, sourceKey',
     )
   }
   try {
-    parseSourceDomain({ namespace, writer, sourceKey, provisionBanks, apiKey })
+    parseSourceDomain({ namespace, writer, sourceKey, apiKey })
   } catch (error) {
     if (error instanceof ProviderError) throw new MemoryError('scope_invalid', error.message)
     throw error
@@ -73,12 +59,10 @@ export function connection(options: Record<string, unknown> = {}): HindsightConn
   return {
     url,
     bank,
-    bankMode,
     apiKey,
     timeoutMs,
     namespace,
     writer,
     sourceKey,
-    provisionBanks,
   }
 }

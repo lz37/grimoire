@@ -2,10 +2,17 @@ import type { LegendContext } from '#legendlore/common/types'
 
 export type MemoryEnhancement = 'reflect' | 'mental_models'
 
+export interface MemoryCapabilities {
+  readonly sourceDelete: boolean
+}
+
+export const recordCapabilities: MemoryCapabilities = { sourceDelete: false }
+
 export type MemoryRequest =
   | {
       action: 'recall'
       query?: string
+      match?: 'any' | 'all'
       limit?: number
       receipt?: string
       automatic?: boolean
@@ -49,6 +56,7 @@ export type MemoryResult = {
 
 /** One storage domain with one searchable provider. */
 export interface MemoryService {
+  readonly capabilities: MemoryCapabilities
   readonly generation: number
   /** An explicitly configured provider request deadline, if present. */
   readonly requestTimeoutMs?: number

@@ -1,5 +1,6 @@
 import { MemoryError } from '#legendlore/common/errors'
 import { newer } from '#legendlore/common/remote'
+import { matchesSpace, memoryTags } from '#legendlore/common/spaces'
 import { REMOTE_CLAIM_MS, bumpGeneration } from '#legendlore/ledger/sqlite'
 
 import type { DatabaseSync } from 'node:sqlite'
@@ -56,8 +57,15 @@ CREATE TABLE IF NOT EXISTS observation_proofs (
   fact_revision TEXT NOT NULL,
   PRIMARY KEY (space, observation_id, observation_revision, fact_id, fact_revision)
 );
-CREATE INDEX IF NOT EXISTS observation_proofs_fact
-  ON observation_proofs(space, fact_id, fact_revision);
+CREATE INDEX IF NOT EXISTS observation_proofs_by_fact
+  ON observation_proofs(fact_id, fact_revision);
+CREATE TABLE IF NOT EXISTS observed_facts (
+  fact_id TEXT NOT NULL,
+  revision TEXT NOT NULL,
+  space TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  PRIMARY KEY (fact_id, revision)
+);
 CREATE INDEX IF NOT EXISTS invalid_items_by_id ON invalid_items(item_id);
 CREATE INDEX IF NOT EXISTS invalid_versions_by_id ON invalid_versions(item_id);
 CREATE INDEX IF NOT EXISTS fact_edit_dispatches_by_id ON fact_edit_dispatches(item_id);
@@ -161,7 +169,7 @@ export function settleFactEditDispatch(
     db.prepare(
       'INSERT OR IGNORE INTO invalid_versions (space, item_id, revision) VALUES (?, ?, ?)',
     ).run(space, itemId, revision)
-    invalidateObservationsForFact(db, space, itemId, revision)
+    invalidateObservationsForFact(db, itemId, revision)
   }
   db.prepare(
     'DELETE FROM fact_edit_dispatches WHERE space = ? AND item_id = ? AND revision = ?',
@@ -178,6 +186,20 @@ export function saveObservationProof(
   proof: readonly SourceVersion[],
   unresolved: readonly string[],
 ): boolean {
+  // Another tag may expose the same observation without these facts. A later
+  // source deletion must still suppress it even if no fact was a standalone hit.
+  const evidence = db.prepare(`INSERT INTO observed_facts (fact_id, revision, space, source_id)
+    VALUES (?, ?, ?, ?) ON CONFLICT (fact_id, revision) DO UPDATE SET
+      space = excluded.space, source_id = excluded.source_id
+    WHERE space <> excluded.space OR source_id <> excluded.source_id`)
+  let changed = false
+  for (const fact of proof) {
+    if (
+      fact.sourceId !== undefined &&
+      evidence.run(fact.id, fact.revision, fact.space ?? space, fact.sourceId).changes
+    )
+      changed = true
+  }
   const stored = db
     .prepare(
       `SELECT fact_id, fact_revision FROM observation_proofs
@@ -185,12 +207,12 @@ export function saveObservationProof(
     )
     .all(space, observationId, observationRevision)
   if (stored.length === proof.length + unresolved.length && stored.length !== 0) {
-    const revisions = new Map(stored.map(({ fact_id, fact_revision }) => [fact_id, fact_revision]))
+    const byId = new Map(stored.map((row) => [row.fact_id, row.fact_revision]))
     if (
-      proof.every(({ id, revision }) => revisions.get(id) === revision) &&
-      unresolved.every((id) => revisions.get(id) === '')
+      proof.every((fact) => byId.get(fact.id) === fact.revision) &&
+      unresolved.every((id) => byId.get(id) === '')
     )
-      return false
+      return changed
   }
   dropObservationProofs(db, space, observationId)
   const insert = db.prepare(
@@ -229,6 +251,7 @@ export function isUnresolvedObservationFactInvalid(
   space: string,
   id: string,
   observationRevision: string,
+  match?: 'any' | 'all',
 ): boolean {
   // A shared Bank's fact IDs are scoped by the ledger's Bank namespace. Other
   // spaces may veto a known invalid reference, but never provide text or authority.
@@ -237,42 +260,60 @@ export function isUnresolvedObservationFactInvalid(
       `SELECT 1 FROM invalid_items WHERE item_id = $id
      UNION ALL SELECT 1 FROM invalid_versions WHERE item_id = $id
      UNION ALL SELECT 1 FROM fact_edit_dispatches WHERE item_id = $id
-     UNION ALL SELECT 1 FROM remote_items WHERE space = $space AND id = $id
-     UNION ALL SELECT 1 FROM observation_proofs
-       WHERE space = $space AND fact_id = $id AND fact_revision <> ''
      UNION ALL SELECT 1 FROM remote_items i JOIN json_each(i.sources) s
-       JOIN invalid_sources x ON x.space = i.space AND x.source_id = json_extract(s.value, '$.id')
+       JOIN invalid_sources x ON x.space = coalesce(json_extract(s.value, '$.space'), i.space)
+         AND x.source_id = json_extract(s.value, '$.id')
        WHERE i.id = $id AND i.kind = 'fact'
-     UNION ALL SELECT 1 FROM observation_proofs p
-       JOIN remote_items i
-         ON i.space = p.space AND i.id = p.observation_id AND i.revision = p.observation_revision
-       JOIN json_each(i.sources) s
-       JOIN invalid_sources x ON x.space = i.space AND x.source_id = json_extract(s.value, '$.id')
-       WHERE p.fact_id = $id AND p.fact_revision <> '' AND i.kind = 'observation'
+     UNION ALL SELECT 1 FROM observed_facts f
+       JOIN invalid_sources x ON x.space = f.space AND x.source_id = f.source_id
+       WHERE f.fact_id = $id
      LIMIT 1`,
     )
-    .get({ $space: space, $id: id })
+    .get({ $id: id })
   if (invalid !== undefined) return true
-  // Facts can be verified as support without ever appearing as standalone hits.
+  return conflictingFact(db, id, observationRevision, space, match)
+}
+
+// Support may have been seen only through another observation. A missing fact
+// is not opaque if it should have been visible to this particular selection.
+function conflictingFact(
+  db: DatabaseSync,
+  id: string,
+  revision: string,
+  missingFrom?: string,
+  match?: 'any' | 'all',
+): boolean {
   const known = db.prepare(
-    `SELECT revision FROM remote_items WHERE id = $id AND kind = 'fact'
-     UNION ALL SELECT fact_revision FROM observation_proofs
-       WHERE fact_id = $id AND fact_revision <> ''`,
+    `SELECT revision, space FROM remote_items WHERE id = $id AND kind = 'fact'
+     UNION ALL SELECT revision, space FROM observed_facts WHERE fact_id = $id`,
   )
-  for (const { revision } of known.iterate({ $id: id })) {
-    if (typeof revision === 'string' && newer(revision, observationRevision)) return true
+  for (const fact of known.iterate({ $id: id })) {
+    if (typeof fact.revision === 'string' && newer(fact.revision, revision)) return true
+    if (
+      missingFrom !== undefined &&
+      typeof fact.space === 'string' &&
+      matchesSpace(missingFrom, memoryTags(fact.space), match)
+    )
+      return true
   }
   return false
 }
 
-export function isCachedObservationProofInvalid(db: DatabaseSync, row: RemoteItemRow): boolean {
-  for (const { fact_id } of db.prepare(UNRESOLVED_PROOF).all(row.space, row.id, row.revision)) {
+export function isCachedObservationProofInvalid(
+  db: DatabaseSync,
+  row: RemoteItemRow,
+  selected: string,
+): boolean {
+  const proof = db.prepare(`SELECT fact_id, fact_revision FROM observation_proofs
+    WHERE space = ? AND observation_id = ? AND observation_revision = ?`)
+  for (const { fact_id, fact_revision } of proof.iterate(row.space, row.id, row.revision)) {
+    if (typeof fact_id !== 'string' || typeof fact_revision !== 'string') return true
     if (
-      typeof fact_id === 'string' &&
-      isUnresolvedObservationFactInvalid(db, row.space, fact_id, row.revision)
-    ) {
+      fact_revision === ''
+        ? isUnresolvedObservationFactInvalid(db, selected, fact_id, row.revision)
+        : conflictingFact(db, fact_id, fact_revision)
+    )
       return true
-    }
   }
   return false
 }
@@ -296,31 +337,24 @@ export function dropObservationProofs(
  */
 export function invalidateObservationsForFact(
   db: DatabaseSync,
-  space: string,
   factId: string,
   factRevision?: string,
 ): void {
-  const rows =
-    factRevision === undefined
-      ? db
-          .prepare(
-            `SELECT DISTINCT observation_id, observation_revision
-             FROM observation_proofs WHERE space = ? AND fact_id = ?`,
-          )
-          .all(space, factId)
-      : db
-          .prepare(
-            `SELECT DISTINCT observation_id, observation_revision
-             FROM observation_proofs
-             WHERE space = ? AND fact_id = ? AND fact_revision = ?`,
-          )
-          .all(space, factId, factRevision)
+  // Consolidation is per tag. A fact with several tags can support observations
+  // whose semantic key differs from the fact's full key.
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT space, observation_id, observation_revision FROM observation_proofs
+     WHERE fact_id = ? AND (? IS NULL OR fact_revision = ?)`,
+    )
+    .all(factId, factRevision ?? null, factRevision ?? null)
   const invalidate = db.prepare(
     'INSERT OR IGNORE INTO invalid_versions (space, item_id, revision) VALUES (?, ?, ?)',
   )
   const remove = db.prepare('DELETE FROM remote_items WHERE space = ? AND id = ? AND revision = ?')
   const drop = db.prepare('DELETE FROM observation_proofs WHERE space = ? AND observation_id = ?')
   for (const row of rows) {
+    const space = row.space
     const observationId = row.observation_id
     const observationRevision = row.observation_revision
     if (typeof observationId !== 'string' || typeof observationRevision !== 'string') continue

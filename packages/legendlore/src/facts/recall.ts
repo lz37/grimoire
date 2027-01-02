@@ -3,6 +3,7 @@ import {
   saveSourceProvenance,
   verifySourceVersion,
 } from '#legendlore/common/source-domain'
+import { matchesSpace, memoryTags } from '#legendlore/common/spaces'
 import {
   isUnresolvedObservationFactInvalid,
   saveObservationProof,
@@ -31,7 +32,7 @@ function recordProofs(record: RemoteReference & Pick<RemoteRecord, 'proof'>): So
   const proofs: SourceVersion[] = []
   for (const proof of record.proof) {
     if (typeof proof.id === 'string' && typeof proof.revision === 'string') {
-      proofs.push({ id: proof.id, revision: proof.revision })
+      proofs.push(proof)
     }
   }
   return proofs
@@ -46,7 +47,8 @@ export async function recall(
 ): Promise<ProviderRecall> {
   const remote = ledger.remote()
   const scope = ledger.remoteScope(ctx)
-  const accept = (record: RemoteRecord) => remoteRecordEligible(ledger, ctx.space, record)
+  const accept = (record: RemoteRecord) =>
+    remoteRecordEligible(ledger, ctx.space, record, ctx.match)
   const recalled: { records: RemoteRecord[]; context?: RemoteContext[] } =
     enhance === undefined || remote.recallWithContext === undefined
       ? { records: await remote.recall(scope, query, limit, accept) }
@@ -78,12 +80,12 @@ function acceptRemoteRecall(
   for (const record of records) {
     if (record.kind !== 'fact' && record.kind !== 'observation') continue
     if (seen.has(record.id)) continue
-    if (!remoteRecordEligible(ledger, ctx.space, record)) continue
+    if (!remoteRecordEligible(ledger, ctx.space, record, ctx.match)) continue
     const { sources } = record
     seen.add(record.id)
     accepted.push({
       row: {
-        space: ctx.space,
+        space: record.space ?? ctx.space,
         id: record.id,
         revision: record.revision,
         kind: record.kind,
@@ -107,7 +109,7 @@ function acceptRemoteRecall(
     })
   }
   if (accepted.length > limit) accepted.length = limit
-  rememberResults(ledger, ctx.space, accepted)
+  rememberResults(ledger, accepted)
 
   return accepted.map(({ row, sources, unresolved, text }) => {
     const single = sources.length === 1 && unresolved.length === 0 ? sources[0] : undefined
@@ -126,7 +128,8 @@ function acceptRemoteRecall(
             ? ['memory_edit', 'forget']
             : ['memory_edit', 'forget', 'memory_delete'],
     }
-    if (unresolved.length > 0 || !ledger.canMutate(ctx, sources)) item.actions = []
+    if (row.space !== ctx.space || unresolved.length > 0 || !ledger.canMutate(ctx, sources))
+      item.actions = []
     if (single !== undefined && single.externalDocument === undefined) {
       item.sourceId = single.id
       item.sourceRevision = single.revision
@@ -138,7 +141,7 @@ function acceptRemoteRecall(
           item.differentEnvironment = true
       } else {
         for (const source of sources) {
-          const sourceRow = findSource(ledger.db, ctx.space, source.id)
+          const sourceRow = findSource(ledger.db, source.space ?? row.space, source.id)
           const nodeId = sourceRow?.node_id ?? null
           if (nodeId !== null && nodeId !== ctx.nodeId) {
             item.differentEnvironment = true
@@ -159,17 +162,22 @@ function acceptRemoteRecall(
  */
 export function remoteRecordEligible(
   ledger: Ledger,
-  space: string,
+  selected: string,
   record: RemoteReference & Pick<RemoteRecord, 'proof' | 'unresolvedFactIds'>,
+  match?: 'any' | 'all',
 ): boolean {
+  const space = record.space ?? selected
+  if (space !== selected && !matchesSpace(selected, memoryTags(space), match)) return false
   if (record.kind !== 'fact' && record.kind !== 'observation') return false
   if (record.sources.length === 0) return false
   if (isItemInvalid(ledger.db, space, record.id, record.revision, record.sources)) return false
   if (
     record.kind === 'observation' &&
-    (record.proof?.some((proof) => isItemInvalid(ledger.db, space, proof.id, proof.revision, [])) ||
+    (record.proof?.some((proof) =>
+      isItemInvalid(ledger.db, proof.space ?? space, proof.id, proof.revision, []),
+    ) ||
       record.unresolvedFactIds?.some((id) =>
-        isUnresolvedObservationFactInvalid(ledger.db, space, id, record.revision),
+        isUnresolvedObservationFactInvalid(ledger.db, selected, id, record.revision, match),
       ))
   ) {
     return false
@@ -178,7 +186,8 @@ export function remoteRecordEligible(
   if (domain !== undefined) {
     return record.sources.every(
       (source) =>
-        source.externalDocument !== undefined || verifySourceVersion(domain, space, source),
+        source.externalDocument !== undefined ||
+        verifySourceVersion(domain, source.space ?? space, source),
     )
   }
   return remoteSourcesAllowed(ledger, space, record.sources)
@@ -196,7 +205,8 @@ function remoteSourcesAllowed(
   sources: readonly SourceVersion[],
 ): boolean {
   for (const source of sources) {
-    const row = findSource(ledger.db, space, source.id)
+    if (source.externalDocument !== undefined) continue
+    const row = findSource(ledger.db, source.space ?? space, source.id)
     if (row === undefined) return false
     if (row.revision !== source.revision) return false
     if (row.status === 'pending' || row.status === 'failed') return false
@@ -206,7 +216,6 @@ function remoteSourcesAllowed(
 
 function rememberResults(
   ledger: Ledger,
-  space: string,
   items: readonly {
     row: RemoteItemRow
     sources: SourceVersion[]
@@ -217,12 +226,12 @@ function rememberResults(
 ): void {
   if (items.length === 0) return
   ledger.write((db) => {
-    let changed = rememberRemoteItems(db, space, items)
+    let changed = rememberRemoteItems(db, items)
     for (const { row, sources, proof, unresolved } of items) {
-      for (const source of sources) saveSourceProvenance(db, space, source)
+      for (const source of sources) saveSourceProvenance(db, source.space ?? row.space, source)
       if (
         row.kind === 'observation' &&
-        saveObservationProof(db, space, row.id, row.revision, proof, unresolved)
+        saveObservationProof(db, row.space, row.id, row.revision, proof, unresolved)
       ) {
         changed = true
       }

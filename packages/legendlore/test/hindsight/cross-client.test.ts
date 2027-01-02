@@ -6,9 +6,9 @@ import {
   originMarker,
   parseSourceDomain,
   sourceMetadata,
-  sourceTag,
   verifySourceMetadata,
 } from '#legendlore/common/source-domain'
+import { memorySpace, memoryTags, protocolTag } from '#legendlore/common/spaces'
 import { HindsightClient } from '#legendlore/providers/hindsight/client'
 
 import { BANKS, LEGACY_BANK, REFRESHED, context, directory, fixture } from './bank-fixture.js'
@@ -20,12 +20,11 @@ import type { HindsightFixture, TestFact } from './bank-fixture.js'
 
 const NAMESPACE = 'atlas-team'
 const SOURCE_KEY = 'isolated-source-domain-key'
-const SPACE = 'project:atlas'
+const SPACE = 'project:/github.com/synthetic/atlas'
 const recall = { action: 'recall' } as const
-const rejected = { code: 'upstream_error', data: { reason: 'rejected' } }
 
-function domainFor(writer = 'writer-a', sourceKey = SOURCE_KEY, provisionBanks = false) {
-  const domain = parseSourceDomain({ namespace: NAMESPACE, writer, sourceKey, provisionBanks })
+function domainFor(writer = 'writer-a', sourceKey = SOURCE_KEY) {
+  const domain = parseSourceDomain({ namespace: NAMESPACE, writer, sourceKey })
   assert(domain)
   return domain
 }
@@ -33,200 +32,97 @@ function domainFor(writer = 'writer-a', sourceKey = SOURCE_KEY, provisionBanks =
 function shared(
   remote: HindsightFixture,
   writer: string,
-  bankMode: 'per-space' | 'shared',
   options: {
-    provisionBanks?: boolean
     apiKey?: string
     namespace?: string
     sourceKey?: string
   } = {},
 ): MemoryService {
   return remote.open(directory(), {
-    bankMode,
     namespace: options.namespace ?? NAMESPACE,
     writer,
     sourceKey: options.sourceKey ?? SOURCE_KEY,
-    provisionBanks: options.provisionBanks,
     apiKey: options.apiKey,
   })
 }
 
-it.each(['per-space', 'shared'] as const)(
-  'reads and writes across three fresh roots with independent directories (%s Bank)',
-  async (bankMode) => {
-    const remote = await fixture()
-    const a = shared(remote, 'writer-a', bankMode, {
-      provisionBanks: bankMode === 'per-space',
-    })
-    const b = shared(remote, 'writer-b', bankMode)
-    const c = shared(remote, 'writer-c', bankMode)
-    const ctxA = context({ space: SPACE, binding: 'a-binding', nodeId: 'node-a' })
-    const ctxB = context({ space: SPACE, binding: 'b-binding', nodeId: 'node-b' })
-    const ctxC = context({ space: SPACE, binding: 'c-binding', nodeId: 'node-c' })
-    const readerC = { ...ctxC, canWrite: false }
-
-    expect((await c.execute(readerC, recall)).items).toEqual([])
-    if (bankMode === 'per-space') {
-      expect(remote.requests.filter(({ method }) => method === 'PUT')).toEqual([])
-    }
-
-    expect((await a.execute(ctxA, { action: 'retain', text: 'alpha fact' })).status).toBe(
-      'accepted',
-    )
-    const seenByC = await c.execute(readerC, recall)
-    expect(seenByC.items?.map(({ text }) => text)).toEqual(['alpha fact'])
-    const seenItem = seenByC.items?.[0]
-    assert(seenItem)
-    expect(seenItem.differentEnvironment).toBe(true)
-    expect(typeof seenItem.sourceId).toBe('string')
-    expect(typeof seenItem.sourceRevision).toBe('string')
-
-    expect((await b.execute(ctxB, { action: 'retain', text: 'beta fact' })).status).toBe('accepted')
-    expect((await a.execute(ctxA, recall)).items?.map(({ text }) => text).toSorted()).toEqual([
-      'alpha fact',
-      'beta fact',
-    ])
-    const allByC = await c.execute(readerC, recall)
-    expect(allByC.items?.map(({ text }) => text).toSorted()).toEqual(['alpha fact', 'beta fact'])
-    const betaByC = allByC.items?.find(({ text }) => text === 'beta fact')
-    expect(betaByC?.differentEnvironment).toBe(true)
-
-    const byA = await a.execute(ctxA, recall)
-    const alphaForA = byA.items?.find(({ text }) => text === 'alpha fact')
-    const betaForA = byA.items?.find(({ text }) => text === 'beta fact')
-    expect(alphaForA?.differentEnvironment).toBeUndefined()
-    expect(betaForA?.differentEnvironment).toBe(true)
-
-    if (bankMode === 'per-space') {
-      expect(remote.requests.filter(({ method }) => method === 'PUT')).toHaveLength(1)
-      expect(new Set(remote.retained.map(({ bankId }) => bankId)).size).toBe(1)
-      const bankId = remote.retained[0]?.bankId
-      assert(bankId)
-      expect(remote.banks.get(bankId)?.name).toMatch(/^Grimoire [0-9a-f]{32}$/u)
-    } else {
-      expect(remote.retained.every(({ bankId }) => bankId === LEGACY_BANK)).toBe(true)
-    }
-
-    const retainBodies = remote.requests
-      .filter(({ method, url }) => method === 'POST' && url.pathname.endsWith('/memories'))
-      .map(({ body }) => JSON.stringify(body))
-    expect(retainBodies).toHaveLength(2)
-    for (const body of retainBodies) {
-      expect(body).not.toContain('node-a')
-      expect(body).not.toContain('node-b')
-      expect(body).not.toContain('a-binding')
-      expect(body).not.toContain('b-binding')
-    }
-    const metadata: Array<Record<string, string> | undefined> = []
-    for (const request of remote.requests) {
-      if (request.method !== 'POST' || !request.url.pathname.endsWith('/memories')) continue
-      const body = request.body
-      if (body === null || typeof body !== 'object' || !('items' in body)) continue
-      const items = body.items
-      if (!Array.isArray(items) || items.length === 0) continue
-      const item: unknown = items[0]
-      if (item === null || typeof item !== 'object' || !('metadata' in item)) continue
-      const itemMetadata = item.metadata
-      if (
-        itemMetadata !== null &&
-        typeof itemMetadata === 'object' &&
-        !Array.isArray(itemMetadata)
-      ) {
-        const record: Record<string, string> = {}
-        for (const [key, value] of Object.entries(itemMetadata)) {
-          if (typeof value === 'string') record[key] = value
-        }
-        metadata.push(record)
-      }
-    }
-    const writerA = domainFor('writer-a')
-    const writerB = domainFor('writer-b')
-    expect(metadata).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          grimoire_legend_origin: originMarker(writerA, 'node-a'),
-          grimoire_legend_writer: 'writer-a',
-        }),
-        expect.objectContaining({
-          grimoire_legend_origin: originMarker(writerB, 'node-b'),
-          grimoire_legend_writer: 'writer-b',
-        }),
-      ]),
-    )
-
-    // Credential rotation for the same trusted data domain keeps the same remote identity.
-    a.close()
-    const rotated = shared(remote, 'writer-a', bankMode, {
-      apiKey: 'rotated-api-credential',
-      provisionBanks: bankMode === 'per-space',
-    })
-    expect((await rotated.execute(ctxA, recall)).items?.map(({ text }) => text).toSorted()).toEqual(
-      ['alpha fact', 'beta fact'],
-    )
-
-    // A different mapping space does not see another project's shared facts.
-    const otherSpace = context({
-      space: 'project:other',
-      binding: 'other-binding',
-      canWrite: false,
-      nodeId: 'node-a',
-    })
-    expect((await rotated.execute(otherSpace, recall)).items).toEqual([])
-  },
-)
-
-it('requires explicit owner creation for per-space Banks and rejects foreign owners', async () => {
+it('shares a full semantic space across independent Grimoire and OMP writers', async () => {
   const remote = await fixture()
-  const ctx = context({ space: SPACE, binding: 'a-binding', nodeId: 'node-a' })
-  const reader = shared(remote, 'writer-reader', 'per-space')
-  await expect(
-    reader.execute(ctx, { action: 'retain', text: 'not allowed' }),
-  ).rejects.toMatchObject(rejected)
-  expect(remote.requests.filter(({ method }) => method === 'PUT')).toEqual([])
+  const a = shared(remote, 'writer-a')
+  const b = shared(remote, 'writer-b')
+  const c = shared(remote, 'writer-c')
+  const space = memorySpace(['node:app-host', SPACE, 'global'])
+  const tags = memoryTags(space)
+  const ctxA = context({ space, binding: 'a-binding', nodeId: 'node-a', harness: 'grimoire' })
+  const ctxB = context({ space, binding: 'b-binding', nodeId: 'node-b', harness: 'omp' })
+  const reader = context({ space: SPACE, binding: 'c-binding', nodeId: 'node-c', canWrite: false })
+  expect((await c.execute(reader, recall)).items).toEqual([])
 
-  const owner = shared(remote, 'writer-owner', 'per-space', { provisionBanks: true })
-  expect((await owner.execute(ctx, { action: 'retain', text: 'owned fact' })).status).toBe(
-    'accepted',
-  )
-  const created = remote.retained[0]
-  assert(created)
-  expect(remote.requests.filter(({ method }) => method === 'PUT')).toHaveLength(1)
-
-  expect((await reader.execute({ ...ctx, canWrite: false }, recall)).items).toEqual([
-    expect.objectContaining({ text: 'owned fact' }),
+  expect((await a.execute(ctxA, { action: 'retain', text: 'alpha fact' })).status).toBe('accepted')
+  expect((await c.execute(reader, recall)).items).toMatchObject([
+    { text: 'alpha fact', differentEnvironment: true },
   ])
-  expect((await reader.execute(ctx, { action: 'retain', text: 'reused fact' })).status).toBe(
-    'accepted',
-  )
-  expect(remote.requests.filter(({ method }) => method === 'PUT')).toHaveLength(1)
-  expect(remote.retained.every(({ bankId }) => bankId === created.bankId)).toBe(true)
+  expect((await b.execute(ctxB, { action: 'retain', text: 'beta fact' })).status).toBe('accepted')
+  expect((await c.execute(reader, recall)).items?.map(({ text }) => text).toSorted()).toEqual([
+    'alpha fact',
+    'beta fact',
+  ])
+  const byA = (await a.execute(ctxA, recall)).items
+  const alphaForA = byA?.find(({ text }) => text === 'alpha fact')
+  const betaForA = byA?.find(({ text }) => text === 'beta fact')
+  assert(alphaForA?.sourceId && alphaForA.sourceRevision)
+  expect(alphaForA.differentEnvironment).toBeUndefined()
+  expect(betaForA).toMatchObject({ differentEnvironment: true, actions: [] })
+  expect(remote.retained.map(({ bankId }) => bankId)).toEqual([LEGACY_BANK, LEGACY_BANK])
 
-  const bank = remote.banks.get(created.bankId)
-  assert(bank)
-  bank.name = 'foreign owner'
-  await expect(
-    reader.execute(ctx, { action: 'retain', text: 'must not reclaim' }),
-  ).rejects.toMatchObject(rejected)
-  await expect(owner.execute(ctx, recall)).rejects.toMatchObject(rejected)
-  expect(remote.requests.filter(({ method }) => method === 'PUT')).toHaveLength(1)
+  const writes = remote.requests
+    .filter(({ method, url }) => method === 'POST' && url.pathname.endsWith('/memories'))
+    .map(({ body }) => body)
+  expect(writes).toMatchObject(
+    [ctxA, ctxB].map(({ harness, nodeId }, index) => {
+      const writer = index === 0 ? 'writer-a' : 'writer-b'
+      return {
+        items: [
+          {
+            tags: [...tags, `harness:${harness}`, protocolTag],
+            observation_scopes: tags.map((tag) => [tag]),
+            metadata: {
+              grimoire_legend_origin: originMarker(domainFor(writer), nodeId),
+              grimoire_legend_writer: writer,
+            },
+          },
+        ],
+      }
+    }),
+  )
+  expect(JSON.stringify(writes)).not.toMatch(/node-a|node-b|a-binding|b-binding/u)
+
+  // Credential rotation preserves the domain, whereas semantic selection still isolates projects.
+  a.close()
+  const rotated = shared(remote, 'writer-a', { apiKey: 'rotated-api-credential' })
+  expect((await rotated.execute(ctxA, recall)).items?.map(({ text }) => text).toSorted()).toEqual([
+    'alpha fact',
+    'beta fact',
+  ])
+  expect((await rotated.execute({ ...reader, space: 'project:other' }, recall)).items).toEqual([])
 })
 
 it('separates namespaces, credential rotation and unverified source keys', async () => {
   const remote = await fixture()
   const ctx = context({ space: SPACE, binding: 'a-binding', nodeId: 'node-a' })
   const reader = { ...ctx, canWrite: false }
-  const writer = shared(remote, 'writer-a', 'shared')
+  const writer = shared(remote, 'writer-a')
   await writer.execute(ctx, { action: 'retain', text: 'tenant one fact' })
 
-  const rotated = shared(remote, 'writer-a', 'shared', { apiKey: 'rotated-credential' })
+  const rotated = shared(remote, 'writer-a', { apiKey: 'rotated-credential' })
   expect((await rotated.execute(reader, recall)).items?.map(({ text }) => text)).toEqual([
     'tenant one fact',
   ])
 
-  const otherTenant = shared(remote, 'writer-a', 'shared', { namespace: 'tenant-two' })
+  const otherTenant = shared(remote, 'writer-a', { namespace: 'tenant-two' })
   expect((await otherTenant.execute(reader, recall)).items).toEqual([])
 
-  const wrongKey = shared(remote, 'writer-a', 'shared', { sourceKey: 'different-source-key' })
+  const wrongKey = shared(remote, 'writer-a', { sourceKey: 'different-source-key' })
   expect((await wrongKey.execute(reader, recall)).items).toEqual([])
 
   const wrongProject = {
@@ -243,12 +139,12 @@ it('separates namespaces, credential rotation and unverified source keys', async
 
 it('recalls native facts by their current tag across pages without assigning a writer', async () => {
   const remote = await fixture()
-  const store = shared(remote, 'reader', 'shared')
+  const store = shared(remote, 'reader')
   const ctx = context({ space: SPACE, nodeId: 'laptop' })
   const bank = remote.banks.get(LEGACY_BANK)
   assert(bank)
-  const tag = sourceTag(domainFor(), SPACE)
-  const other = sourceTag(domainFor(), 'node:laptop')
+  const tag = SPACE
+  const other = 'node:laptop'
   const native: TestFact = {
     id: randomUUID(),
     text: 'release branch is stable',
@@ -298,9 +194,13 @@ it('recalls native facts by their current tag across pages without assigning a w
   native.tags = [other]
   expect((await store.execute(ctx, query)).items).toEqual([])
   const node = context({ space: 'node:laptop' })
+  const retagged = (await store.execute(node, recall)).items
+  expect(retagged?.map(({ id }) => id)).toEqual([native.id])
+  assert(retagged?.[0])
+  expect(store.current(node.space, retagged[0])).toBe(true)
+  expect(store.current(SPACE, item)).toBe(false)
+  native.tags = [tag, other, 'history:imported']
   expect((await store.execute(node, recall)).items?.map(({ id }) => id)).toEqual([native.id])
-  native.tags = [tag, other]
-  expect((await store.execute(node, recall)).items).toEqual([])
   native.tags = [other]
   native.state = 'invalidated'
   expect((await store.execute(node, recall)).items).toEqual([])
@@ -309,10 +209,11 @@ it('recalls native facts by their current tag across pages without assigning a w
   )
 })
 
-it('never admits same-tag metadata spoofs, missing documents, or mismatched document versions', async () => {
+it('never admits retagged managed facts, mismatched documents, or damaged provenance', async () => {
   const remote = await fixture()
-  const writer = shared(remote, 'writer-a', 'shared', { provisionBanks: true })
-  const ctx = context({ space: SPACE, binding: 'a-binding', nodeId: 'node-a' })
+  const writer = shared(remote, 'writer-a')
+  const space = memorySpace(['global', SPACE])
+  const ctx = context({ space, binding: 'a-binding', nodeId: 'node-a' })
   const reader = {
     ...context({ space: SPACE, binding: 'c-binding', nodeId: 'node-c' }),
     canWrite: false,
@@ -325,8 +226,7 @@ it('never admits same-tag metadata spoofs, missing documents, or mismatched docu
   const genuine = [...bank.facts.values()][0]
   assert(genuine)
   const domain = domainFor('writer-a')
-  const tag = sourceTag(domain, SPACE)
-  assert(genuine.tags[0] === tag)
+  expect(genuine.tags).toContain(SPACE)
   const documentId = genuine.document_id
   assert(documentId)
   const genuineRevision = genuine.metadata?.grimoire_legend_revision
@@ -365,6 +265,40 @@ it('never admits same-tag metadata spoofs, missing documents, or mismatched docu
   bank.facts.delete(legacyRow.id)
   bank.facts.delete(copiedProof.id)
 
+  const originallyTagged = genuine.tags
+  const subsetTags = originallyTagged.filter((tag) => tag !== 'global')
+  genuine.tags = subsetTags
+  expect((await writer.execute(reader, recall)).items).toEqual([])
+  genuine.tags = originallyTagged
+
+  // The original metadata cannot prove a document retagged to a subset.
+  let estimated = false
+  remote.controls.before = (req, res) => {
+    if (req.url.pathname !== `${BANKS}/${LEGACY_BANK}/documents`) return false
+    if (estimated && !req.url.searchParams.has('q')) return false
+    reply(res, {
+      items: [
+        {
+          id: documentId,
+          bank_id: LEGACY_BANK,
+          tags: subsetTags,
+          document_metadata: genuine.metadata,
+          memory_unit_count: 1,
+        },
+      ],
+      total: 1,
+      offset: 0,
+      limit: Number(req.url.searchParams.get('limit')),
+      total_is_estimate: estimated,
+    })
+    return true
+  }
+  expect((await writer.execute(reader, recall)).items).toEqual([])
+  estimated = true
+  expect((await writer.execute(reader, recall)).items?.map(({ text }) => text)).toEqual([
+    'genuine fact',
+  ])
+
   // A valid proof whose document is absent is not admitted.
   remote.controls.before = (req, res) => {
     if (req.url.pathname !== `${BANKS}/${LEGACY_BANK}/documents`) return false
@@ -373,7 +307,7 @@ it('never admits same-tag metadata spoofs, missing documents, or mismatched docu
   }
   expect((await writer.execute(reader, recall)).items).toEqual([])
 
-  // The document count and the exact valid fact listing must agree.
+  // The document count and its valid fact listing must agree.
   remote.controls.before = (req, res) => {
     if (req.url.pathname !== `${BANKS}/${LEGACY_BANK}/documents`) return false
     reply(res, {
@@ -397,7 +331,7 @@ it('never admits same-tag metadata spoofs, missing documents, or mismatched docu
 
   // A different authenticated document revision is not the listed fact's source version.
   const alternateMetadata = sourceMetadata(domain, {
-    space: SPACE,
+    space,
     id: documentId,
     origin: originMarker(domain, 'node-a'),
     writer: 'writer-a',
@@ -431,7 +365,7 @@ it('never admits same-tag metadata spoofs, missing documents, or mismatched docu
 
 it('checks all in-scope observation support for current fact and document evidence', async () => {
   const remote = await fixture()
-  const writer = shared(remote, 'writer-a', 'shared', { provisionBanks: true })
+  const writer = shared(remote, 'writer-a')
   const ctx = context({ space: SPACE, binding: 'a-binding', nodeId: 'node-a' })
   const reader = {
     ...context({ space: SPACE, binding: 'c-binding', nodeId: 'node-c' }),
@@ -465,7 +399,7 @@ it('checks all in-scope observation support for current fact and document eviden
     id: randomUUID(),
     document_id: randomUUID(),
     text: 'foreign tag fact',
-    tags: ['other-tag'],
+    tags: ['project:foreign', protocolTag],
   }
   bank.facts.set(foreignRow.id, foreignRow)
 
@@ -474,7 +408,7 @@ it('checks all in-scope observation support for current fact and document eviden
     id: observationId,
     text: 'derived observation',
     fact_type: 'observation',
-    tags: [sourceTag(domain, SPACE)],
+    tags: [SPACE],
     state: 'valid',
     updated_at: '2026-06-04T10:01:04.123450+00:00',
     source_memory_ids: [firstRow.id, secondId],
@@ -492,7 +426,7 @@ it('checks all in-scope observation support for current fact and document eviden
   expect(
     (await writer.execute(reader, recall)).items?.some(({ kind }) => kind === 'observation'),
   ).toBe(false)
-  bank.facts.set(observationId, observation({ tags: [sourceTag(domain, SPACE), 'other-tag'] }))
+  bank.facts.set(observationId, observation({ tags: [SPACE, 'project:other'] }))
   expect(
     (await writer.execute(reader, recall)).items?.some(({ kind }) => kind === 'observation'),
   ).toBe(true)
@@ -506,7 +440,7 @@ it('checks all in-scope observation support for current fact and document eviden
   ).toBe(false)
 
   // Losing a previously verified scoped fact does not turn it into an opaque foreign reference.
-  bank.facts.set(observationId, observation({ tags: [sourceTag(domain, SPACE), 'other-tag'] }))
+  bank.facts.set(observationId, observation({ tags: [SPACE, 'project:other'] }))
   bank.facts.delete(secondId)
   expect(
     (await writer.execute(reader, recall)).items?.some(({ kind }) => kind === 'observation'),
@@ -528,18 +462,17 @@ it('checks all in-scope observation support for current fact and document eviden
 
 it('refuses cross-owner and cross-origin mutations while a fresh root owner can still correct', async () => {
   const remote = await fixture()
-  const writerA = shared(remote, 'writer-a', 'shared', { provisionBanks: true })
-  const writerB = shared(remote, 'writer-b', 'shared')
+  const writerA = shared(remote, 'writer-a')
+  const writerB = shared(remote, 'writer-b')
   const freshRoot = directory()
   const reopen = () =>
     remote.open(freshRoot, {
-      bankMode: 'shared',
       writer: 'writer-a',
       namespace: NAMESPACE,
       sourceKey: SOURCE_KEY,
     })
   const writerAFresh = reopen()
-  const writerAOtherOrigin = shared(remote, 'writer-a', 'shared')
+  const writerAOtherOrigin = shared(remote, 'writer-a')
   const ctxA = context({ space: SPACE, binding: 'a-binding', nodeId: 'node-a' })
   const ctxB = context({ space: SPACE, binding: 'b-binding', nodeId: 'node-b' })
   await writerA.execute(ctxA, { action: 'retain', text: 'owned by writer A' })
@@ -625,7 +558,7 @@ it('refuses cross-owner and cross-origin mutations while a fresh root owner can 
   expect(removed.status).toBe('deleted')
   expect((await restarted.status(ctxAFresh, source.sourceId)).status).toBe('deleted')
   expect((await writerB.execute(ctxB, recall)).items).toEqual([])
-  expect((await shared(remote, 'writer-c', 'shared').execute(ctxB, recall)).items).toEqual([])
+  expect((await shared(remote, 'writer-c').execute(ctxB, recall)).items).toEqual([])
 })
 
 it('fences side-effecting provider calls by trusted writer and scope', async () => {
@@ -634,15 +567,15 @@ it('fences side-effecting provider calls by trusted writer and scope', async () 
   const client = new HindsightClient({
     url: remote.url,
     bank: LEGACY_BANK,
-    bankMode: 'shared',
     namespace: NAMESPACE,
     writer: 'writer-a',
     sourceKey: SOURCE_KEY,
   })
   const signal = new AbortController().signal
+  const fullSpace = memorySpace(['global', SPACE])
   const wrongWriter = {
-    key: sourceTag(domain, SPACE),
-    space: SPACE,
+    key: fullSpace,
+    space: fullSpace,
     origin: originMarker(domain, 'node-a'),
     writer: 'writer-b',
     signal,
@@ -660,7 +593,7 @@ it('fences side-effecting provider calls by trusted writer and scope', async () 
   expect(remote.requests).toEqual([])
 
   const missingWriter = {
-    key: sourceTag(domain, SPACE),
+    key: SPACE,
     space: SPACE,
     origin: originMarker(domain, 'node-a'),
     signal,
@@ -674,8 +607,8 @@ it('fences side-effecting provider calls by trusted writer and scope', async () 
 
   // Read-only recall does not require a current writer, only an authenticated space.
   const owner = {
-    key: sourceTag(domain, SPACE),
-    space: SPACE,
+    key: fullSpace,
+    space: fullSpace,
     origin: originMarker(domain, 'node-a'),
     writer: 'writer-a',
     signal,
@@ -689,14 +622,23 @@ it('fences side-effecting provider calls by trusted writer and scope', async () 
     randomUUID(),
   )
   const reader = {
-    key: sourceTag(domain, SPACE),
+    key: SPACE,
     space: SPACE,
     signal,
     check: () => {},
     verify: async () => {},
   }
-  expect((await client.recall(reader, undefined, 5)).map(({ text }) => text)).toEqual([
-    'owned through client',
+  const rows = await client.recall(reader, undefined, 5)
+  expect(rows).toMatchObject([
+    { text: 'owned through client', space: fullSpace, sources: [{ space: fullSpace }] },
+  ])
+  await expect(
+    client.edit({ ...owner, key: SPACE, space: SPACE }, rows[0], 'subset mutation'),
+  ).rejects.toMatchObject({ kind: 'rejected' })
+  expect(remote.requests.some(({ method }) => method === 'PATCH')).toBe(false)
+  await client.edit(owner, rows[0], 'authorized correction')
+  expect(await client.recall(reader, undefined, 5)).toMatchObject([
+    { text: 'authorized correction', space: fullSpace },
   ])
 })
 
@@ -704,22 +646,14 @@ it('binds managed sources to an explicitly configured sharing domain', () => {
   const base = { namespace: NAMESPACE, writer: 'writer-a', sourceKey: SOURCE_KEY }
   expect(parseSourceDomain({})).toBeUndefined()
   expect(() => parseSourceDomain({ namespace: NAMESPACE })).toThrow()
-  expect(() => parseSourceDomain({ provisionBanks: true })).toThrow()
   expect(() => parseSourceDomain({ namespace: NAMESPACE, writer: 'w' })).toThrow()
   expect(() =>
     parseSourceDomain({ ...base, sourceKey: 'api-credential', apiKey: 'api-credential' }),
   ).toThrow()
   const domain = parseSourceDomain({ ...base })
   assert(domain)
-  expect(domain.provisionBanks).toBe(false)
-  expect(parseSourceDomain({ ...base, provisionBanks: true })?.provisionBanks).toBe(true)
-
-  expect(sourceTag(domain, SPACE)).toBe(sourceTag(domainFor(), SPACE))
-  expect(sourceTag(domain, SPACE)).not.toBe(sourceTag(domain, 'project:other'))
   const otherNamespace = parseSourceDomain({ ...base, namespace: 'other-team' })
   assert(otherNamespace)
-  expect(sourceTag(otherNamespace, SPACE)).not.toBe(sourceTag(domain, SPACE))
-  expect(sourceTag(domain, SPACE)).toMatch(/^lore-[0-9a-f]{64}$/u)
 
   const marker = originMarker(domain, 'node-a')
   expect(marker).not.toContain('node-a')

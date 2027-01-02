@@ -1,5 +1,10 @@
 import type { MemoryDelivery } from '#legendlore/common/delivery'
-import type { MemoryEnhancement, MemoryRequest, MemoryResult } from '#legendlore/common/memory'
+import type {
+  MemoryCapabilities,
+  MemoryEnhancement,
+  MemoryRequest,
+  MemoryResult,
+} from '#legendlore/common/memory'
 import type { RemoteContext } from '#legendlore/common/remote'
 import type { LegendContext } from '#legendlore/common/types'
 import type { Ledger } from '#legendlore/ledger/ledger'
@@ -10,12 +15,11 @@ export type ProviderRecall = MemoryResult & { grounding?: RemoteContext[] }
 
 type Result<T = MemoryResult> = T | Promise<T>
 
-/** One authorized space. Providers do not call one another. */
+/** One authorized selection. Providers do not call one another. */
 export interface MemoryProvider {
   readonly ledger: Ledger
+  readonly capabilities?: MemoryCapabilities
   readonly requestTimeoutMs?: number
-  /** Whether a manual root recall may also resume a previously authorized write. */
-  readonly recoverDuringRecall?: boolean
   recall(
     ctx: LegendContext,
     query: string | undefined,

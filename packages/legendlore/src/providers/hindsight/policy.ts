@@ -2,6 +2,7 @@ import { createClient, sdk } from '@vectorize-io/hindsight-client'
 
 import { ProviderError } from '#legendlore/common/remote'
 import { parseSourceDomain } from '#legendlore/common/source-domain'
+import { memoryTags } from '#legendlore/common/spaces'
 import { pathSegment } from '#legendlore/providers/hindsight/config'
 
 import type { Client } from '@vectorize-io/hindsight-client'
@@ -73,44 +74,31 @@ function unavailable(): ProviderError {
   )
 }
 
-export function literalTag(value: unknown): value is string {
-  return typeof value === 'string' && value.trim() !== '' && !value.includes('*')
+export type TagScope = { tags: string[]; tags_match: 'any_strict' | 'all_strict' }
+
+export function tagScope(tags: string[], match: 'any' | 'all' = 'any'): TagScope {
+  return { tags, tags_match: match === 'all' ? 'all_strict' : 'any_strict' }
 }
 
-export type TagScope<Match extends 'exact' | 'any_strict' = 'exact' | 'any_strict'> = {
-  tags: [string]
-  tags_match: Match
-}
-
-export function tagScope<Match extends TagScope['tags_match']>(
-  tag: string,
-  match: Match,
-): TagScope<Match> {
-  return { tags: [tag], tags_match: match }
+export function matchesTags(tags: readonly string[], scope: TagScope): boolean {
+  return scope.tags_match === 'all_strict'
+    ? scope.tags.every((tag) => tags.includes(tag))
+    : scope.tags.some((tag) => tags.includes(tag))
 }
 
 type SdkCall = { client: Client; throwOnError: true; fetch: typeof fetch }
 type CheckedCall = SdkCall & { signal?: AbortSignal; responseValidator: () => Promise<void> }
-interface ProvisionFence {
-  reserve(): void
-  releaseUnsent(): void
-}
 export type HindsightSession = {
   read: CheckedCall
   write: SdkCall
-  provision(fence?: ProvisionFence): CheckedCall
+  provision(): CheckedCall
   probe: CheckedCall
   signal: AbortSignal
-  tag: string
+  space: string
+  selection: TagScope
   observations: boolean
   /** Trusted cross-client domain; absent in standalone mode. */
   domain?: SourceDomain
-  /** Opaque logical space token for authenticated proofs. */
-  space?: string
-  /** Opaque origin marker of the caller; empty when not node-bound. */
-  origin: string
-  /** Writer the scope was created under. */
-  writer?: string
 }
 
 export function configureHindsight(
@@ -148,11 +136,10 @@ export function configureHindsight(
   // A scope owns its SDK hooks and one deadline across discovery, proof pages and mutation.
   return async (scope: RemoteScope) => {
     scope.signal.throwIfAborted()
-    if (!literalTag(scope.key)) {
-      throw new ProviderError('rejected', 'Hindsight requires a nonempty, literal scope tag')
-    }
-    if (domain !== undefined && (typeof scope.space !== 'string' || scope.space.length === 0)) {
-      throw new ProviderError('rejected', 'Hindsight shared domain requires a logical space')
+    const space = scope.space ?? scope.key
+    const tags = memoryTags(space)
+    if (tags.length === 0 || tags.some((tag) => tag.trim() === '' || tag.includes('*'))) {
+      throw new ProviderError('rejected', 'Hindsight requires nonempty, literal scope tags')
     }
     const deadline = AbortSignal.timeout(timeoutMs)
     const signal = AbortSignal.any([scope.signal, deadline])
@@ -171,10 +158,11 @@ export function configureHindsight(
     // The SDK prepares the request asynchronously. Check the durable claim at
     // dispatch, not during serialization. Recall is also a POST, but read-only.
     const dispatch =
-      (mode: 'read' | 'write' | 'provision', fence?: ProvisionFence): typeof fetch =>
+      (mode: 'read' | 'write' | 'provision'): typeof fetch =>
       async (request, init) => {
         if (mode !== 'read') {
           if (
+            mode === 'write' &&
             domain !== undefined &&
             (typeof scope.origin !== 'string' || scope.writer !== domain.writer)
           ) {
@@ -185,12 +173,10 @@ export function configureHindsight(
         check()
         if (deadline.aborted) throw unavailable()
         if (mode === 'write') scope.beforeWrite?.()
-        fence?.reserve()
         try {
           return await fetch(request, init)
         } catch (error) {
           const fault = networkFault(error)
-          if (fault === 'unsent') fence?.releaseUnsent()
           if (mode !== 'write') scope.signal.throwIfAborted()
           if (mode === 'write' && (signal.aborted || fault !== 'unsent')) throw unknownWrite()
           if (deadline.aborted || fault) throw unavailable()
@@ -208,10 +194,7 @@ export function configureHindsight(
     }
     const write = { client, throwOnError: true as const, fetch: dispatch('write') }
     // Bank creation can affect an empty bank, not the source's dispatch claim.
-    const provision = (fence?: ProvisionFence): CheckedCall => ({
-      ...read,
-      fetch: dispatch('provision', fence),
-    })
+    const provision = (): CheckedCall => ({ ...read, fetch: dispatch('provision') })
     const probe = { ...read, fetch: dispatch('read') }
     client.interceptors.response.use(async (response, _, request) => {
       if (response.ok) return response
@@ -252,12 +235,10 @@ export function configureHindsight(
       provision,
       probe,
       signal,
-      tag: scope.key,
+      space,
+      selection: tagScope(tags, scope.match),
       observations,
       ...(domain === undefined ? {} : { domain }),
-      ...(scope.space === undefined ? {} : { space: scope.space }),
-      origin: scope.origin ?? '',
-      ...(scope.writer === undefined ? {} : { writer: scope.writer }),
     }
   }
 }

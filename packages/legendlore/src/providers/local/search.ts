@@ -1,11 +1,3 @@
-/** One local original record as the ranker needs it. */
-export interface SearchRecord {
-  readonly id: string
-  readonly text: string
-  readonly timeMs: number
-  readonly seq: number
-}
-
 /** English function words a natural task query can carry without naming content. */
 const STOPWORDS = new Set(
   (
@@ -18,175 +10,190 @@ const STOPWORDS = new Set(
 
 const SEGMENTER = new Intl.Segmenter('zh', { granularity: 'word' })
 const ASCII = /^\p{ASCII}+$/u
-const CODE_EDGE_START = /^[A-Za-z0-9]/u
-const CODE_EDGE_END = /[A-Za-z0-9]$/u
-const ASCII_ALNUM = /^[A-Za-z0-9]$/u
+const RAW_SEPARATOR = /[^\p{L}\p{N}_./#$-]+/u
+const HAN_RUN = /\p{Script=Han}+/gu
+const ASCII_PART = /[A-Za-z0-9_./#$-]+/gu
+const ASCII_WORD = /^[a-z0-9]+$/u
+const ASCII_WORD_CHAR = /^[a-z0-9]$/u
+const WORD_CHAR = /^[\p{L}\p{N}]$/u
 
 function normalize(value: string): string {
   return value.toLowerCase().replace(/\s+/gu, ' ').trim()
 }
 
 /**
- * Split a query into searchable terms while keeping code identifiers together.
- * Drop English function words. Use overlapping pairs for Han runs and
- * segment other non-ASCII tokens at word boundaries.
+ * Plain safe word tokens stay readable (and short); the reserved q-prefix is
+ * punctuation escapes and w-prefix keeps q/w-starting words collision-free.
  */
-function terms(query: string): string[] {
-  const result: string[] = []
-  const seen = new Set<string>()
-  const add = (term: string): void => {
-    if (term.length === 0 || seen.has(term)) return
-    if (STOPWORDS.has(term)) return
-    seen.add(term)
-    result.push(term)
-  }
-
-  const rawTokens = query.split(/[^\p{L}\p{N}_./#$-]+/u)
-  for (const raw of rawTokens) {
-    if (raw.length === 0) continue
-    if (ASCII.test(raw)) {
-      add(raw)
-      continue
-    }
-    const hanRuns = raw.match(/\p{Script=Han}+/gu) ?? []
-    if (hanRuns.length > 0) {
-      for (const run of hanRuns) {
-        if (run.length === 1) {
-          add(run)
-          continue
-        }
-        for (let index = 0; index < run.length - 1; index += 1) {
-          add(run.slice(index, index + 2))
-        }
-      }
-      for (const part of raw.match(/[A-Za-z0-9_./#$-]+/gu) ?? []) add(part)
-    } else {
-      let segmented = false
-      for (const part of SEGMENTER.segment(raw)) {
-        if (!part.isWordLike) continue
-        if (part.segment.length >= 2) {
-          add(part.segment)
-          segmented = true
-        }
-      }
-      if (!segmented) add(raw)
-    }
-  }
-  return result
+function encodeWord(value: string): string {
+  if (value.startsWith('q') || value.startsWith('w')) return `w${value}`
+  return value
 }
 
-function boundedAt(
-  haystack: string,
-  needle: string,
-  index: number,
-  checkStart: boolean,
-  checkEnd: boolean,
-): boolean {
-  if (checkStart && index > 0 && ASCII_ALNUM.test(haystack[index - 1])) return false
-  const after = index + needle.length
-  if (checkEnd && after < haystack.length && ASCII_ALNUM.test(haystack[after])) {
-    return false
-  }
-  return true
-}
-
-function occurrences(haystack: string, needle: string, bounded: boolean): number {
-  if (needle.length === 0) return 0
-  let count = 0
-  let from = 0
-  for (;;) {
-    const at = haystack.indexOf(needle, from)
-    if (at < 0) break
-    if (!bounded || boundedAt(haystack, needle, at, true, true)) {
-      count += 1
-      if (count >= 8) break
-    }
-    from = at + needle.length
-  }
-  return count
-}
-
-function phraseOccurrences(haystack: string, phrase: string): number {
-  if (phrase.length === 0) return 0
-  const checkStart = CODE_EDGE_START.test(phrase)
-  const checkEnd = CODE_EDGE_END.test(phrase)
-  let count = 0
-  let from = 0
-  for (;;) {
-    const at = haystack.indexOf(phrase, from)
-    if (at < 0) break
-    if (boundedAt(haystack, phrase, at, checkStart, checkEnd)) {
-      count += 1
-      if (count >= 3) break
-    }
-    from = at + phrase.length
-  }
-  return count
-}
-
-export interface RankedSearch<T extends SearchRecord> {
-  readonly record: T
-  readonly score: number
+function escapePunctuation(character: string): string {
+  const code = character.codePointAt(0) ?? 0
+  return `q${code.toString(16).padStart(4, '0')}`
 }
 
 /**
- * Rank records for one query, or list them newest-first when no query is given.
- *
- * Exact phrase hits outrank scattered term hits. English terms need word
- * boundaries (so `is` does not match `this` and `build` does not match
- * `rebuilding`, while `build_cache` still counts at the underscore boundary);
- * identifiers containing code punctuation and Chinese fragments match as
- * substrings. Ties break on recency, durable sequence and id, so the order is
- * stable. A query that shares no meaningful term with a record excludes it.
+ * Linear ordered token sequence for exact normalized phrase matching: ASCII
+ * words stay whole, Han/other Unicode letters are single tokens, whitespace
+ * and punctuation are escaped tokens.
  */
-export function rankRecords<T extends SearchRecord>(
-  query: string | undefined,
-  records: readonly T[],
-  limit: number,
-): T[] {
-  const ranked: RankedSearch<T>[] = []
-  const normalizedQuery = query === undefined ? undefined : normalize(query)
-  const queryTerms = normalizedQuery === undefined ? [] : terms(normalizedQuery)
-  if (normalizedQuery !== undefined && queryTerms.length === 0) return []
-
-  for (const record of records) {
-    const haystack = normalize(record.text)
-    if (normalizedQuery === undefined) {
-      ranked.push({ record, score: 0 })
+function phraseSequence(text: string): string[] {
+  const tokens: string[] = []
+  let word = ''
+  const flushWord = (): void => {
+    if (word.length === 0) return
+    tokens.push(encodeWord(word))
+    word = ''
+  }
+  for (const character of text) {
+    if (ASCII_WORD_CHAR.test(character)) {
+      word += character
       continue
     }
+    flushWord()
+    tokens.push(WORD_CHAR.test(character) ? encodeWord(character) : escapePunctuation(character))
+  }
+  flushWord()
+  return tokens
+}
 
-    let score = 0
-    const phraseHits = phraseOccurrences(haystack, normalizedQuery)
-    if (phraseHits > 0) score += 1_000_000 + phraseHits * 100
+function termExpression(token: string): string {
+  return `terms : "${encodeWord(token)}"`
+}
 
-    let matched = 0
-    for (const term of queryTerms) {
-      const bounded = /^[A-Za-z0-9]+$/u.test(term)
-      const hits = occurrences(haystack, term, bounded)
-      if (hits === 0) continue
-      matched += 1
-      score += Math.min(hits, 8) * 10
+function phraseExpression(tokens: readonly string[]): string {
+  return `phrase : "${tokens.join(' ')}"`
+}
+
+/**
+ * Index terms are linear: word segments (including identifier pieces and path
+ * components), Han unigrams/bigrams and segmented non-Han words. Identifier
+ * punctuation/substrings are matched via the ordered phrase column instead of
+ * enumerating all contiguous subranges.
+ */
+function indexTermsToken(raw: string, result: string[]): void {
+  if (ASCII.test(raw)) {
+    for (const match of raw.matchAll(/[a-z0-9]+/g)) result.push(encodeWord(match[0]))
+    return
+  }
+  const hanRuns = raw.match(HAN_RUN) ?? []
+  if (hanRuns.length > 0) {
+    for (const run of hanRuns) {
+      const characters = Array.from(run)
+      for (const character of characters) result.push(encodeWord(character))
+      for (let index = 0; index < characters.length - 1; index += 1) {
+        result.push(encodeWord(characters[index] + characters[index + 1]))
+      }
     }
-    if (matched === 0 || (queryTerms.length >= 4 && matched < 2)) continue
-    score += matched * 1_000
-    ranked.push({ record, score })
+    for (const part of raw.match(ASCII_PART) ?? []) indexTermsToken(part, result)
+    return
   }
+  let segmented = false
+  for (const part of SEGMENTER.segment(raw)) {
+    if (!part.isWordLike) continue
+    if (part.segment.length >= 2) {
+      result.push(encodeWord(part.segment))
+      segmented = true
+    }
+  }
+  if (!segmented) {
+    for (const character of raw) {
+      if (WORD_CHAR.test(character)) result.push(encodeWord(character))
+    }
+  }
+}
 
-  ranked.sort((left, right) => {
-    if (left.score !== right.score) return right.score - left.score
-    if (left.record.timeMs !== right.record.timeMs) return right.record.timeMs - left.record.timeMs
-    if (left.record.seq !== right.record.seq) return right.record.seq - left.record.seq
-    return left.record.id < right.record.id ? -1 : left.record.id > right.record.id ? 1 : 0
-  })
+export interface LocalFtsDocument {
+  /** Repeated term tokens, so BM25 sees real term frequencies. */
+  readonly terms: string
+  /** Linear ordered token sequence for quoted phrase matching. */
+  readonly phrase: string
+}
 
+export interface LocalFtsQuery {
+  /** FTS5 MATCH expression covering effective clauses and the exact phrase. */
+  readonly match: string
+  /** Effective clause MATCH expressions, for JSON-table coverage counting. */
+  readonly clauses: readonly string[]
+  /** Exact normalized query phrase expression on the ordered phrase column. */
+  readonly phrase: string
+}
+
+/** Build the indexed token columns for one original record body. */
+export function localFtsDocument(text: string): LocalFtsDocument {
+  const normalized = normalize(text)
+  const indexed: string[] = []
+  for (const raw of normalized.split(RAW_SEPARATOR)) {
+    if (raw.length > 0) indexTermsToken(raw, indexed)
+  }
+  return {
+    terms: indexed.join(' '),
+    phrase: phraseSequence(normalized).join(' '),
+  }
+}
+
+/**
+ * Build the FTS5 query for one user query. Returns undefined when the query has
+ * no meaningful content term (empty, whitespace or stopwords only).
+ */
+export function localFtsQuery(query: string): LocalFtsQuery | undefined {
+  const normalized = normalize(query)
+  const clauses: string[] = []
   const seen = new Set<string>()
-  const result: T[] = []
-  for (const entry of ranked) {
-    if (seen.has(entry.record.id)) continue
-    seen.add(entry.record.id)
-    result.push(entry.record)
-    if (result.length >= limit) break
+  const add = (expression: string): void => {
+    if (seen.has(expression)) return
+    seen.add(expression)
+    clauses.push(expression)
   }
-  return result
+  const addRaw = (raw: string): void => {
+    if (ASCII.test(raw)) {
+      if (ASCII_WORD.test(raw)) {
+        if (!STOPWORDS.has(raw)) add(termExpression(raw))
+        return
+      }
+      const tokens = phraseSequence(raw)
+      if (tokens.length > 0) add(phraseExpression(tokens))
+      return
+    }
+    const hanRuns = raw.match(HAN_RUN) ?? []
+    if (hanRuns.length > 0) {
+      for (const run of hanRuns) {
+        const characters = Array.from(run)
+        if (characters.length === 1) {
+          add(termExpression(characters[0]))
+          continue
+        }
+        for (let index = 0; index < characters.length - 1; index += 1) {
+          const bigram = characters[index] + characters[index + 1]
+          if (!STOPWORDS.has(bigram)) add(termExpression(bigram))
+        }
+      }
+      for (const part of raw.match(ASCII_PART) ?? []) addRaw(part)
+      return
+    }
+    let segmented = false
+    for (const part of SEGMENTER.segment(raw)) {
+      if (!part.isWordLike) continue
+      if (part.segment.length >= 2) {
+        if (!STOPWORDS.has(part.segment)) add(termExpression(part.segment))
+        segmented = true
+      }
+    }
+    if (!segmented) {
+      const tokens = phraseSequence(raw)
+      if (tokens.length > 0) add(phraseExpression(tokens))
+    }
+  }
+  for (const raw of normalized.split(RAW_SEPARATOR)) {
+    if (raw.length > 0) addRaw(raw)
+  }
+  if (clauses.length === 0) return undefined
+
+  const expressions = [...clauses]
+  const phrase = phraseExpression(phraseSequence(normalized))
+  if (!expressions.includes(phrase)) expressions.push(phrase)
+  return { match: expressions.join(' OR '), clauses, phrase }
 }

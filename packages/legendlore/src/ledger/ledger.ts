@@ -9,7 +9,6 @@ import {
   readSourceProvenance,
   saveSourceProvenance,
   sourceProof,
-  sourceTag,
   verifySourceVersion,
 } from '#legendlore/common/source-domain'
 import { ensureFactClaims } from '#legendlore/ledger/fact-claims'
@@ -55,8 +54,12 @@ export class Ledger {
             .digest('hex')
             .slice(0, 16)}`
     const { db, salt } = openLegendDatabase(join(directory, `legend-${domain}.sqlite`))
-    ensureFactClaims(db)
-    ensureSourceProvenance(db)
+    if (config !== undefined) {
+      writeTransaction(db, (inner) => {
+        ensureFactClaims(inner)
+        ensureSourceProvenance(inner)
+      })
+    }
     this.db = db
     this.#salt = salt
     this.domain = config?.domain
@@ -98,17 +101,12 @@ export class Ledger {
   }
 
   remoteScope(ctx: LegendContext, beforeWrite?: () => void): RemoteScope {
-    let key: string
-    if (this.domain === undefined) {
-      const digest = createHash('sha256').update(ctx.space).digest('hex').slice(0, 16)
-      key = `lore-${this.#salt}-${digest}`
-    } else {
-      key = sourceTag(this.domain, ctx.space)
-    }
     const domain = this.domain
     return {
-      key,
+      key: ctx.space,
       space: ctx.space,
+      harness: ctx.harness ?? 'grimoire',
+      match: ctx.match ?? 'any',
       ...(domain === undefined
         ? {}
         : { origin: originMarker(domain, ctx.nodeId), writer: domain.writer }),
@@ -160,15 +158,22 @@ export class Ledger {
 
   /**
    * Whether the current trusted origin marker and writer own every source.
-   * Standalone mode preserves the legacy unowned mutation path.
+   * Native historical documents are readable but have no managed writer.
    */
   canMutate(ctx: LegendContext, sources: readonly SourceVersion[]): boolean {
     const domain = this.domain
+    if (
+      !sources.length ||
+      sources.some(
+        (source) =>
+          source.externalDocument !== undefined ||
+          (source.space !== undefined && source.space !== ctx.space),
+      )
+    )
+      return false
     if (domain === undefined) return true
-    if (sources.length === 0) return false
     const origin = originMarker(domain, ctx.nodeId)
     return sources.every((source) => {
-      if (source.externalDocument !== undefined) return false
       const stored = readSourceProvenance(this.db, ctx.space, source.id, source.revision)
       if (stored === undefined) return false
       if (stored.origin !== origin || stored.writer !== domain.writer) return false

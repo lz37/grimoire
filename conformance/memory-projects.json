@@ -1,0 +1,26 @@
+{
+  "remotes": [
+    ["git@github.com:Team/App.git", "github.com/Team/App"],
+    ["https://user:secret@GitHub.COM:443/Team/App/", "github.com/Team/App"],
+    ["https://user:a%2Fb@forge.example/Team/App.git", "forge.example/Team/App"],
+    ["ssh://git@GitHub.COM:22/Team/App.git", "github.com/Team/App"],
+    ["ssh://git@code.test:2222/Team/Sub/global.git", "code.test:2222/Team/Sub/global"],
+    ["https://code.test:8443/other/%41pp", "code.test:8443/other/App"],
+    ["https://code.test/team/app?token=secret", null],
+    ["https://code.test/team/app#default", null],
+    ["https://code.test/team/a%2Fb", null],
+    ["https://code.test/team/../other/app", null],
+    ["file:///home/u/app", null],
+    ["D:/work/app", null]
+  ],
+  "paths": [
+    ["dev", "/home/user/app", "project:/-/dev/home/user/app"],
+    ["other", "/home/user/app", "project:/-/other/home/user/app"],
+    ["desk", "c:\\Work\\This App", "project:/-/desk/C%3A/Work/This%20App"],
+    ["desk", "C:/Work/This App", "project:/-/desk/C%3A/Work/This%20App"],
+    ["desk", "\\\\?\\C:\\Work\\This App", "project:/-/desk/C%3A/Work/This%20App"],
+    ["desk", "\\\\server\\share\\App", "project:/-/desk//server/share/App"],
+    ["dev", "/x/a%2Fb/*", "project:/-/dev/x/a%252Fb/%2A"],
+    ["dev", "/a/b\\c", "project:/-/dev/a/b%5Cc"]
+  ]
+}

@@ -2,16 +2,17 @@ import { sdk } from '@vectorize-io/hindsight-client'
 
 import { ProviderError, newer } from '#legendlore/common/remote'
 import { pathSegment } from '#legendlore/providers/hindsight/config'
-import { tagScope } from '#legendlore/providers/hindsight/policy'
+import { matchesTags } from '#legendlore/providers/hindsight/policy'
 import {
   count,
-  exactTag,
   listedMemory,
   page,
   sameProvenance,
   sameSource,
   sourceOf,
+  taggedSpace,
   timestamp,
+  wireTags,
 } from '#legendlore/providers/hindsight/provenance'
 
 import type { MentalModelResponse, ReflectResponse } from '@vectorize-io/hindsight-client'
@@ -30,17 +31,18 @@ import type { ListedMemory } from '#legendlore/providers/hindsight/provenance'
 type Raw = Record<string, unknown>
 type FactType = 'world' | 'experience'
 type Fact = Extract<ListedMemory, { kind: 'fact' }> & { edited: boolean; unsafeEdit: boolean }
+type FactScope = Pick<Fact, 'type' | 'tags'>
 type Grounding = Map<string, Fact>
-type ExactScope = TagScope<'exact'>
+type FactSweep = { facts: Grounding; unverified?: Map<string, FactScope> }
 interface StoredModel {
   text: string
   watermark: string
-  types: readonly FactType[]
+  matches(this: void, fact: FactScope): boolean
   cited: ReadonlyMap<string, { type: FactType; text: string }>
 }
 interface Authority {
   verify(): Promise<void>
-  observeFacts: (facts: ReadonlyMap<string, Fact>) => void
+  observeFacts: (facts: ReadonlyMap<string, Fact>, scope: TagScope) => void
   hasSource(source: SourceVersion, facts: readonly Fact[]): Promise<boolean>
 }
 
@@ -67,6 +69,7 @@ function factRecord(row: Fact): RemoteRecord {
     id: row.id,
     kind: 'fact',
     revision: row.revision,
+    space: row.space,
     text: row.text,
     time: row.time,
     sources: [row.source],
@@ -75,10 +78,12 @@ function factRecord(row: Fact): RemoteRecord {
 
 async function liveFacts(
   call: BankSession,
-  scope: ExactScope,
+  scope: TagScope,
   observe: Authority['observeFacts'],
-): Promise<Grounding | undefined> {
+  allowUnverified = false,
+): Promise<FactSweep | undefined> {
   const facts: Grounding = new Map()
+  let unverified: Map<string, FactScope> | undefined
   let expectedTotal: number | undefined
   for (let offset = 0; ;) {
     // oxlint-disable-next-line no-await-in-loop -- Continue from the actual page length within the same deadline.
@@ -91,10 +96,25 @@ async function liveFacts(
     expectedTotal ??= total
     if (total !== expectedTotal || offset + items.length > total) return undefined
     for (const item of items) {
-      if (!exactTag(item?.tags, call.tag) || item.state !== 'valid') return undefined
+      if (item?.state !== 'valid') return undefined
       if (item.fact_type === 'observation') continue
+      if (facts.has(item.id) || unverified?.has(item.id)) return undefined
       const row = listedMemory(item, scope, call)
-      if (row?.kind !== 'fact' || facts.has(row.id)) return undefined
+      if (row?.kind !== 'fact') {
+        const { id, fact_type: type, tags } = item
+        if (
+          !allowUnverified ||
+          !pathSegment(id) ||
+          (type !== 'world' && type !== 'experience') ||
+          !wireTags(tags) ||
+          taggedSpace(tags, scope) === undefined
+        )
+          return undefined
+        // An unreadable tagged fact can only invalidate models whose refresh could see it.
+        unverified ??= new Map()
+        unverified.set(id, { type, tags })
+        continue
+      }
       const edited = item.edited_at != null
       facts.set(row.id, {
         ...row,
@@ -104,8 +124,8 @@ async function liveFacts(
     }
     offset += items.length
     if (offset === total) {
-      observe(facts)
-      return facts
+      observe(facts, scope)
+      return { facts, unverified }
     }
     if (items.length === 0) return undefined
   }
@@ -137,9 +157,10 @@ function background(
   return {
     kind,
     text: answer,
-    proof: Array.from(facts, ({ id, revision, source }) => ({
+    proof: Array.from(facts, ({ id, revision, space, source }) => ({
       id,
       revision,
+      space,
       kind: 'fact',
       sources: [source],
     })),
@@ -169,9 +190,7 @@ async function reflectConfigured(call: BankSession): Promise<boolean> {
 function reflectFacts(
   response: ReflectResponse,
   facts: Grounding,
-  tag: string,
   domain?: SourceDomain,
-  space?: string,
 ): Grounding | undefined {
   const based = response.based_on
   const calls = response.trace?.tool_calls
@@ -203,7 +222,7 @@ function reflectFacts(
         fact === undefined ||
         candidate.fact_type !== fact.type ||
         candidate.text !== fact.text ||
-        !exactTag(candidate.tags, tag) ||
+        taggedSpace(candidate.tags) !== fact.space ||
         candidate.attachments != null ||
         (fact.edited && hasEditMetadata(candidate.context, candidate.entities))
       )
@@ -215,10 +234,11 @@ function reflectFacts(
               id: fact.id,
               document_id: fact.source.externalDocument ?? fact.source.id,
               metadata: candidate.metadata,
+              tags: candidate.tags,
             }
           : candidate,
+        fact.space,
         domain,
-        space,
         fact.revision,
       )
       if (
@@ -232,17 +252,20 @@ function reflectFacts(
   }
   for (const row of based.memories) {
     const fact = typeof row?.id === 'string' ? seen.get(row.id) : undefined
-    const source = sourceOf(row, domain, space, fact?.revision)
     if (
       fact === undefined ||
       row.type !== fact.type ||
       row.text !== fact.text ||
-      !exactTag(row.tags, tag) ||
-      source === undefined ||
-      !sameSource(fact.source, source) ||
-      !sameProvenance(fact.source, source) ||
+      taggedSpace(row.tags) !== fact.space ||
       row.attachments?.length ||
       (fact.edited && hasEditMetadata(row.context))
+    )
+      return undefined
+    const source = sourceOf(row, fact.space, domain, fact.revision)
+    if (
+      source === undefined ||
+      !sameSource(fact.source, source) ||
+      !sameProvenance(fact.source, source)
     )
       return undefined
   }
@@ -251,13 +274,13 @@ function reflectFacts(
 
 async function reflect(
   call: BankSession,
-  scope: ExactScope,
+  scope: TagScope,
   query: string,
   accept: RecallWithContext['accept'],
   authority: Authority,
 ): Promise<RemoteContext[]> {
   if (!(await reflectConfigured(call))) return []
-  const before = await liveFacts(call, scope, authority.observeFacts)
+  const before = (await liveFacts(call, scope, authority.observeFacts))?.facts
   if (before === undefined || before.size === 0) return []
   // Reflect can filter by fact type but not by ID. Text-only edits can leave
   // old entity names or context in its recall input even when the text is current.
@@ -301,9 +324,9 @@ async function reflect(
     },
   })
   if (!text(response?.text)) return []
-  const grounds = reflectFacts(response, before, call.tag, call.domain, call.space)
+  const grounds = reflectFacts(response, before, call.domain)
   if (grounds === undefined) return []
-  const after = await liveFacts(call, scope, authority.observeFacts)
+  const after = (await liveFacts(call, scope, authority.observeFacts))?.facts
   if (after === undefined) return []
   if (!currentFacts(grounds, after, accept)) return []
   return (await currentSources(grounds.values(), authority))
@@ -315,6 +338,7 @@ function currentFacts(
   proof: Grounding,
   facts: Grounding,
   accept: RecallWithContext['accept'],
+  matches?: StoredModel['matches'],
 ): boolean {
   for (const fact of proof.values()) {
     const fresh = facts.get(fact.id)
@@ -327,6 +351,7 @@ function currentFacts(
       fresh.text !== fact.text ||
       !sameSource(fresh.source, fact.source) ||
       !sameProvenance(fresh.source, fact.source) ||
+      (matches !== undefined && !matches(fresh)) ||
       !accept(factRecord(fresh))
     )
       return false
@@ -334,10 +359,19 @@ function currentFacts(
   return true
 }
 
-function storedModel(model: MentalModelResponse): StoredModel | undefined {
+function sameTagSet(left: readonly string[], right: readonly string[]): boolean {
+  return left.every((tag) => right.includes(tag)) && right.every((tag) => left.includes(tag))
+}
+
+function storedModel(
+  model: MentalModelResponse,
+  tags: string[],
+  selection: TagScope,
+): StoredModel | undefined {
   const response = model.reflect_response
   const trigger = model.trigger
   const watermark = model.last_memory_seen_at
+  const match = trigger?.tags_match ?? 'all_strict'
   if (
     model.is_stale !== false ||
     model.last_refresh_failed_at != null ||
@@ -346,7 +380,9 @@ function storedModel(model: MentalModelResponse): StoredModel | undefined {
     model.last_refreshed_at !== model.last_full_refreshed_at ||
     model.is_page !== false ||
     trigger?.mode !== 'full' ||
-    trigger.tags_match !== 'exact' ||
+    (match !== 'all_strict' && match !== 'any_strict' && match !== 'exact') ||
+    // Any-match must not let a descriptive or unauthorized tag select the model's inputs.
+    (match === 'any_strict' && tags.some((tag) => !matchesTags([tag], selection))) ||
     trigger.tag_groups != null ||
     trigger.exclude_mental_models !== true ||
     trigger.include_chunks !== false ||
@@ -399,14 +435,27 @@ function storedModel(model: MentalModelResponse): StoredModel | undefined {
     }
   }
   if (cited.size === 0 || cited.size !== retrieved) return undefined
-  return { text: model.content, watermark, types: trigger.fact_types, cited }
+  const types = trigger.fact_types
+  return {
+    text: model.content,
+    watermark,
+    cited,
+    matches(fact) {
+      if (!types.includes(fact.type)) return false
+      if (match === 'exact') return sameTagSet(fact.tags, tags)
+      if (match === 'all_strict') return tags.every((tag) => fact.tags.includes(tag))
+      return tags.some((tag) => fact.tags.includes(tag))
+    },
+  }
 }
 
-function currentWatermark(model: StoredModel, latest: ReadonlyMap<Fact['type'], string>): boolean {
-  // A newer uncited fact may have arrived since the server sampled is_stale.
-  for (const type of model.types) {
-    const revision = latest.get(type)
-    if (revision !== undefined && newer(revision, model.watermark)) return false
+function currentWatermark(model: StoredModel, sweep: FactSweep): boolean {
+  if (sweep.unverified !== undefined) {
+    for (const fact of sweep.unverified.values()) if (model.matches(fact)) return false
+  }
+  // A newer uncited fact in this model's own refresh scope can predate the stale flag.
+  for (const fact of sweep.facts.values()) {
+    if (newer(fact.revision, model.watermark) && model.matches(fact)) return false
   }
   return true
 }
@@ -425,6 +474,7 @@ function storedFacts(
       fact.edited ||
       fact.type !== citation.type ||
       fact.text !== citation.text ||
+      !model.matches(fact) ||
       !accept(factRecord(fact))
     )
       return undefined
@@ -435,7 +485,7 @@ function storedFacts(
 
 async function mentalModels(
   call: BankSession,
-  scope: ExactScope,
+  scope: TagScope,
   request: RecallWithContext,
   authority: Authority,
 ): Promise<RemoteContext[]> {
@@ -446,22 +496,20 @@ async function mentalModels(
     if (pending.length === 0) return true
     // Stored citations have fact IDs and text, not document IDs. Share one
     // scoped sweep across a batch; only verify sources the models actually cite.
-    const facts = await liveFacts(call, scope, authority.observeFacts)
-    if (facts === undefined) return false
-    const latest = new Map<Fact['type'], string>()
-    for (const fact of facts.values()) {
-      const revision = latest.get(fact.type)
-      if (revision === undefined || newer(fact.revision, revision))
-        latest.set(fact.type, fact.revision)
-    }
+    const sweep = await liveFacts(call, scope, authority.observeFacts, true)
+    if (sweep === undefined) return false
+    const { facts } = sweep
     let current = 0
     for (const entry of grounded) {
-      if (currentWatermark(entry.model, latest) && currentFacts(entry.proof, facts, request.accept))
+      if (
+        currentWatermark(entry.model, sweep) &&
+        currentFacts(entry.proof, facts, request.accept, entry.model.matches)
+      )
         grounded[current++] = entry
     }
     grounded.length = current
     for (const model of pending) {
-      if (!currentWatermark(model, latest)) continue
+      if (!currentWatermark(model, sweep)) continue
       const proof = storedFacts(model, facts, request.accept)
       // oxlint-disable-next-line no-await-in-loop -- Verify only the current documents cited by the model.
       if (proof === undefined || !(await currentSources(proof.values(), authority))) continue
@@ -476,14 +524,22 @@ async function mentalModels(
     const { data } = await sdk.listMentalModels({
       ...call.read,
       path: call.path,
-      query: { ...scope, detail: 'metadata', limit, offset, exclude_pages: true },
+      query: {
+        tags: scope.tags,
+        // Model discovery exposes only non-strict modes; recheck before reading details.
+        tags_match: scope.tags_match === 'all_strict' ? 'all' : 'any',
+        detail: 'metadata',
+        limit,
+        offset,
+        exclude_pages: true,
+      },
     })
     if (
       !Array.isArray(data?.items) ||
       !count(data.total) ||
-      data.limit !== limit ||
+      !count(data.limit) ||
       data.offset !== offset ||
-      data.items.length > limit ||
+      data.items.length > Math.min(limit, data.limit) ||
       offset + data.items.length > data.total ||
       data.items.length === 0
     )
@@ -492,9 +548,10 @@ async function mentalModels(
       if (
         !pathSegment(model?.id) ||
         model.bank_id !== call.path.bank_id ||
-        !exactTag(model.tags, call.tag) ||
         model.is_stale !== false ||
-        seen.has(model.id)
+        seen.has(model.id) ||
+        !wireTags(model.tags) ||
+        taggedSpace(model.tags, scope) === undefined
       )
         continue
       seen.add(model.id)
@@ -516,11 +573,12 @@ async function mentalModels(
       if (
         full?.id !== model.id ||
         full.bank_id !== call.path.bank_id ||
-        !exactTag(full.tags, call.tag) ||
+        !wireTags(full.tags) ||
+        !sameTagSet(full.tags, model.tags) ||
         full.last_refreshed_at !== model.last_refreshed_at
       )
         continue
-      const candidate = storedModel(full)
+      const candidate = storedModel(full, full.tags, scope)
       if (candidate !== undefined) pending.push(candidate)
     }
     offset += data.items.length
@@ -539,8 +597,7 @@ export async function synthesizeContext(
   request: RecallWithContext,
   authority: Authority,
 ): Promise<RemoteContext[]> {
-  // Unlike derived recall, synthesis is grounded only in exact-scope facts.
-  const scope = tagScope(call.tag, 'exact')
+  const scope = call.selection
   if (request.enhance === 'reflect' && request.query !== undefined) {
     return reflect(call, scope, request.query, request.accept, authority)
   }

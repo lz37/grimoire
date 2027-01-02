@@ -45,7 +45,7 @@ export function suppressRemoteItem(db: DatabaseSync, space: string, item: Remote
     'INSERT OR IGNORE INTO invalid_versions (space, item_id, revision) VALUES (?, ?, ?)',
   ).run(space, item.id, item.revision)
   if (item.kind === 'fact') {
-    invalidateObservationsForFact(db, space, item.id)
+    invalidateObservationsForFact(db, item.id)
   } else {
     dropObservationProofs(db, space, item.id)
   }

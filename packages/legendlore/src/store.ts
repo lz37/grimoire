@@ -1,14 +1,22 @@
 import { MemoryError } from '#legendlore/common/errors'
+import { recordCapabilities } from '#legendlore/common/memory'
+import { matchesSpace, memoryTags } from '#legendlore/common/spaces'
 import { resumeDelivery, retainDurably } from '#legendlore/facts/delivery'
 import { remoteRecordEligible } from '#legendlore/facts/recall'
 import { isCachedObservationProofInvalid } from '#legendlore/ledger/fact-claims'
 import { assertWrite, requireText } from '#legendlore/ledger/mutation'
 import { readReceipt } from '#legendlore/ledger/receipts'
-import { decodeSources, findRecord, findRemoteItem, isItemInvalid } from '#legendlore/ledger/sqlite'
+import {
+  decodeSources,
+  localRecordCurrent,
+  recalledRemoteItem,
+  isItemInvalid,
+} from '#legendlore/ledger/sqlite'
 import { translateError } from '#legendlore/ledger/transitions'
 
 import type { MemoryDelivery } from '#legendlore/common/delivery'
 import type {
+  MemoryCapabilities,
   MemoryContextItem,
   MemoryItem,
   MemoryRequest,
@@ -28,11 +36,13 @@ export class LegendLore implements MemoryService {
     MemoryContextItem,
     { space: string; proof: RemoteContext['proof'] }
   >()
+  readonly capabilities: MemoryCapabilities
   readonly requestTimeoutMs?: number
 
   constructor(primary: MemoryProvider, delivery?: MemoryDelivery) {
     this.#ledger = primary.ledger
     this.#primary = primary
+    this.capabilities = primary.capabilities ?? recordCapabilities
     this.#delivery = delivery
     if (primary.requestTimeoutMs !== undefined) this.requestTimeoutMs = primary.requestTimeoutMs
   }
@@ -58,17 +68,23 @@ export class LegendLore implements MemoryService {
     if (this.#ledger.closed || space.length === 0) return false
     if (item.kind === 'record') {
       if (this.#ledger.mode !== 'local') return false
-      const row = findRecord(this.#ledger.db, space, item.id)
-      return row?.state === 'active' && row.revision === item.revision
+      return localRecordCurrent(this.#ledger.db, space, item.id, item.revision)
     }
-    const row = findRemoteItem(this.#ledger.db, space, item.id)
-    if (row === undefined || row.revision !== item.revision || row.kind !== item.kind) {
+    const row = recalledRemoteItem(this.#ledger.db, item.id)
+    if (
+      row === undefined ||
+      row.revision !== item.revision ||
+      row.kind !== item.kind ||
+      !matchesSpace(space, memoryTags(row.space))
+    ) {
       return false
     }
     const sources = decodeSources(row.sources)
     if (sources.length === 0) return false
-    if (isItemInvalid(this.#ledger.db, space, item.id, item.revision, sources)) return false
-    return row.kind !== 'observation' || !isCachedObservationProofInvalid(this.#ledger.db, row)
+    if (isItemInvalid(this.#ledger.db, row.space, item.id, item.revision, sources)) return false
+    return (
+      row.kind !== 'observation' || !isCachedObservationProofInvalid(this.#ledger.db, row, space)
+    )
   }
 
   currentContext(space: string, item: MemoryContextItem): boolean {
@@ -96,8 +112,7 @@ export class LegendLore implements MemoryService {
     if (
       ledger.client &&
       ctx.canWrite &&
-      (request.action !== 'recall' ||
-        (request.automatic !== true && this.#primary.recoverDuringRecall !== false))
+      (request.action !== 'recall' || request.automatic !== true)
     ) {
       void ledger.replay.recoverOne(ctx).catch(() => undefined)
     }
@@ -155,7 +170,8 @@ export class LegendLore implements MemoryService {
     }
     try {
       const enhance = request.automatic === true ? request.enhance : undefined
-      const result = await this.#primary.recall(ctx, query, limit, enhance)
+      const scope = request.match === undefined ? ctx : { ...ctx, match: request.match }
+      const result = await this.#primary.recall(scope, query, limit, enhance)
       const grounding = result.grounding
       if (grounding !== undefined) {
         delete result.grounding

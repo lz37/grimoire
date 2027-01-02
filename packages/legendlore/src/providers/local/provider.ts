@@ -1,3 +1,5 @@
+import { MemoryError } from '#legendlore/common/errors'
+import { memorySpace, memoryTags } from '#legendlore/common/spaces'
 import { LocalRecords } from '#legendlore/providers/local/records'
 
 import type { MemoryItem, MemoryResult } from '#legendlore/common/memory'
@@ -16,20 +18,26 @@ export class LocalProvider implements MemoryProvider {
   }
 
   recall(ctx: LegendContext, query: string | undefined, limit: number): MemoryResult {
-    const items = Array.from(this.#records.recall(ctx.space, query, limit), (row): MemoryItem => {
-      const item: MemoryItem = {
-        id: row.id,
-        revision: row.revision,
-        kind: 'record',
-        text: row.text,
-        time: row.time,
-        actions: ['memory_edit', 'forget', 'memory_delete'],
-      }
-      if (ctx.nodeId !== undefined && row.node_id !== null && row.node_id !== ctx.nodeId) {
-        item.differentEnvironment = true
-      }
-      return item
-    })
+    const space = memorySpace(memoryTags(ctx.space))
+    const match = ctx.match ?? 'any'
+    const items = Array.from(
+      this.#records.recall(ctx.space, match, query, limit),
+      (row): MemoryItem => {
+        const item: MemoryItem = {
+          id: row.id,
+          revision: row.revision,
+          kind: 'record',
+          text: row.text,
+          time: row.time,
+          actions:
+            ctx.canWrite && row.space === space ? ['memory_edit', 'forget', 'memory_delete'] : [],
+        }
+        if (ctx.nodeId !== undefined && row.node_id !== null && row.node_id !== ctx.nodeId) {
+          item.differentEnvironment = true
+        }
+        return item
+      },
+    )
     return { source: 'local', items }
   }
 
@@ -46,13 +54,16 @@ export class LocalProvider implements MemoryProvider {
 
   forget(ctx: LegendContext, request: Action<'forget'>): MemoryResult {
     const { id, revision } = request
-    this.#records.forget(ctx.space, id, revision)
+    this.#records.forget(ctx, id, revision)
     return { source: 'local', id, revision, status: 'forgotten' }
   }
 
   delete(ctx: LegendContext, request: Action<'memory_delete'>): MemoryResult {
+    if (request.scope === 'source') {
+      throw new MemoryError('scope_invalid', 'Local memory supports record deletion only')
+    }
     const { id, revision } = request
-    this.#records.delete(ctx.space, id, revision)
+    this.#records.delete(ctx, id, revision)
     return { source: 'local', id, revision, status: 'deleted' }
   }
 }

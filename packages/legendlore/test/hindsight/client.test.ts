@@ -4,6 +4,7 @@ import { join } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
+import { memorySpace, protocolTag } from '#legendlore/common/spaces'
 import { createMemoryService, MemoryError } from '#legendlore/index'
 import { HindsightClient } from '#legendlore/providers/hindsight/client'
 
@@ -16,16 +17,17 @@ import type { MemoryService } from '#legendlore/index'
 
 import type { Handler, Request } from './http-fixture.js'
 
-// Wire fixtures use Hindsight's public v1.3.0 REST schema, not a fake provider client.
+// Wire fixtures exercise the SDK's REST requests, not a fake provider client.
 const API = '/v1/default/banks/test-bank'
-const TAG = 'legend-test-project'
-const OTHER = 'legend-test-node'
+const TAG = 'project:/github.com/team/app'
+const OTHER = 'node:test-machine'
+const MANAGED_TAGS = [TAG, 'harness:grimoire', protocolTag]
 const AUTH = 'fixture-token'
 const BEFORE = '2026-06-04T10:01:02.123450+00:00'
 const AFTER = '2026-06-04T10:01:02.123451+00:00'
 const LATEST = '2026-06-04T10:01:02.123452+00:00'
-const SOURCE: SourceVersion = { id: 'source-one', revision: 'input-1' }
-const SECOND: SourceVersion = { id: 'source-two', revision: 'input-2' }
+const SOURCE: SourceVersion = { id: 'source-one', revision: 'input-1', space: TAG }
+const SECOND: SourceVersion = { id: 'source-two', revision: 'input-2', space: TAG }
 
 function uuid(n: number): string {
   return `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`
@@ -42,7 +44,16 @@ afterEach(async () => {
 })
 
 async function listen(handle: Handler, version?: (() => unknown) | null, features?: () => unknown) {
-  const fixture = await loopback(handle, version, features)
+  const fixture = await loopback(
+    (request, response) => {
+      const bank = /^\/v1\/default\/banks\/([^/]+)\/config$/u.exec(request.url.pathname)?.[1]
+      if (request.method === 'GET' && bank !== undefined) {
+        reply(response, { bank_id: bank, config: {} })
+      } else handle(request, response)
+    },
+    version,
+    features,
+  )
   stops.push(fixture.close)
   const client = (timeoutMs?: number) =>
     new HindsightClient({
@@ -65,7 +76,7 @@ function fact(n: number, source: SourceVersion, text: string, updatedAt = BEFORE
     fact_type: 'world',
     document_id: source.id,
     metadata: { grimoire_legend_revision: source.revision },
-    tags: [TAG],
+    tags: MANAGED_TAGS,
     state: 'valid',
     updated_at: updatedAt,
     mentioned_at: BEFORE,
@@ -90,7 +101,7 @@ function document(source: SourceVersion, facts: number, matchedFields?: readonly
   return {
     id: source.id,
     bank_id: 'test-bank',
-    tags: [TAG],
+    tags: MANAGED_TAGS,
     document_metadata: { grimoire_legend_revision: source.revision },
     memory_unit_count: facts,
     matched_fields: matchedFields,
@@ -112,8 +123,6 @@ describe('configured memory service', () => {
         { options },
         { provider: 'hindsight' },
         { provider: 'hindsight', options: { ...options, bank: '../invalid' } },
-        { provider: 'hindsight', options: { ...options, bankMode: 'tag' } },
-        { provider: 'hindsight', options: { ...options, bankMode: 'bank' } },
         { provider: 'hindsight', options: { ...options, fallback: false } },
       ]) {
         expect(() => createMemoryService(directory, config)).toThrow(MemoryError)
@@ -123,7 +132,7 @@ describe('configured memory service', () => {
     }
   })
 
-  it.each(['singleTagGuard', 'rawlessBankGuard'])(
+  it.each(['singleTagGuard', 'rawlessBankGuard', 'bankMode', 'provisionBanks'])(
     'tells operators to remove even a disabled %s',
     (field) => {
       const directory = mkdtempSync(join(tmpdir(), 'legend-retired-option-'))
@@ -167,7 +176,7 @@ describe('configured memory service', () => {
       options: { url: fixture.url, bank: 'test-bank' },
     }
     const ctx = {
-      space: 'project',
+      space: TAG,
       binding: 'directory',
       canWrite: true,
       signal: new AbortController().signal,
@@ -264,7 +273,7 @@ describe('Hindsight HTTP adapter', () => {
                   id: sourceFact.id,
                   text: sourceFact.text,
                   type: 'world',
-                  tags: [TAG],
+                  tags: sourceFact.tags,
                   document_id: SOURCE.id,
                   metadata: sourceFact.metadata,
                 },
@@ -299,14 +308,25 @@ describe('Hindsight HTTP adapter', () => {
     expect(fixture.requests).toEqual([])
   })
 
-  it('keeps exact fact provenance in ranked and recent Tag results', async () => {
+  it('keeps full fact provenance in ranked and recent semantic results', async () => {
     const owned = fact(1, SOURCE, 'one fact')
     const second = fact(2, SECOND, 'another fact', AFTER)
-    const foreign = { ...fact(3, SECOND, 'foreign signal'), tags: [OTHER] }
-    const mixed = { ...fact(4, SECOND, 'mixed signal'), tags: [TAG, OTHER] }
+    const foreign = { ...fact(3, SECOND, 'foreign signal'), tags: [OTHER, protocolTag] }
+    const mixedSource = {
+      id: 'mixed-source',
+      revision: 'input-3',
+      space: memorySpace([TAG, OTHER]),
+    }
+    const mixed = {
+      ...fact(4, mixedSource, 'mixed signal'),
+      tags: [TAG, 'harness:omp', OTHER, 'description:shared', protocolTag],
+    }
     const untagged = { ...fact(5, SECOND, 'untagged signal'), tags: [] }
     const invalid = { ...fact(6, SECOND, 'invalid signal'), state: 'invalidated' }
-    const unknown = { ...fact(7, SECOND, 'unknown source'), metadata: {} }
+    const unknown = {
+      ...fact(7, SECOND, 'unknown source'),
+      metadata: { grimoire_legend_writer: 'unverified' },
+    }
     const cross = observation(8, 'cross-space observation', [owned.id, foreign.id])
     const stale = observation(
       9,
@@ -355,7 +375,11 @@ describe('Hindsight HTTP adapter', () => {
             id: row.id,
             type: row.fact_type,
             text: row.text,
-            tags: row.tags,
+            // Description labels may change without changing the semantic scope or source.
+            tags:
+              row.id === mixed.id
+                ? row.tags.filter((tag) => !tag.startsWith('description:'))
+                : row.tags,
             document_id: 'document_id' in row ? row.document_id : undefined,
             metadata: 'metadata' in row ? row.metadata : undefined,
           })),
@@ -373,18 +397,29 @@ describe('Hindsight HTTP adapter', () => {
         id: proven.id,
         kind: 'observation',
         revision: LATEST,
+        space: TAG,
         time: BEFORE,
         text: proven.text,
         sources: [SOURCE, SECOND],
         proof: [
-          { id: owned.id, revision: BEFORE },
-          { id: second.id, revision: AFTER },
+          { id: owned.id, revision: BEFORE, space: TAG, sourceId: SOURCE.id },
+          { id: second.id, revision: AFTER, space: TAG, sourceId: SECOND.id },
         ],
+      },
+      {
+        id: mixed.id,
+        kind: 'fact',
+        revision: BEFORE,
+        space: mixedSource.space,
+        time: BEFORE,
+        text: mixed.text,
+        sources: [mixedSource],
       },
       {
         id: second.id,
         kind: 'fact',
         revision: AFTER,
+        space: TAG,
         time: BEFORE,
         text: second.text,
         sources: [SECOND],
@@ -393,12 +428,14 @@ describe('Hindsight HTTP adapter', () => {
         id: owned.id,
         kind: 'fact',
         revision: BEFORE,
+        space: TAG,
         time: BEFORE,
         text: owned.text,
         sources: [SOURCE],
       },
     ])
     expect((await client.recall(scope(), undefined, 5)).map(({ id }) => id)).toEqual([
+      mixed.id,
       proven.id,
       owned.id,
       second.id,
@@ -464,6 +501,117 @@ describe('Hindsight HTTP adapter', () => {
       expect(result.map(({ text }) => text)).toEqual([valid.text])
     },
   )
+
+  it('never recalls a damaged managed fact as native in standalone mode', async () => {
+    const native = {
+      ...fact(61, SOURCE, 'tagged native note'),
+      document_id: 'history/native-notes',
+      metadata: { category: 'history' },
+      tags: [TAG, OTHER, 'harness:omp'],
+    }
+    const stripped = { ...fact(62, SECOND, 'stripped managed source'), metadata: undefined }
+    const wrongProtocol = {
+      ...fact(63, SECOND, 'unrecognized managed source'),
+      tags: [TAG, 'protocol:legendlore:v2'],
+    }
+    const rows = [stripped, wrongProtocol, native]
+    const fixture = await listen((req, res) => {
+      if (req.url.pathname === `${API}/memories/recall`) {
+        reply(res, { results: rows.map((row) => ({ ...row, type: row.fact_type })) })
+      } else if (req.url.pathname === `${API}/memories/list`) {
+        list(req, res, rows)
+      } else unavailableRoute(req, res)
+    })
+    const client = fixture.client()
+    const full = memorySpace([TAG, OTHER])
+    const recent = await client.recall(scope(), undefined, 3)
+    expect(recent).toMatchObject([
+      {
+        id: native.id,
+        text: native.text,
+        space: full,
+        sources: [{ id: native.id, space: full, externalDocument: native.document_id }],
+      },
+    ])
+    expect(await client.recall(scope(), 'native note', 3)).toEqual(recent)
+    await expect(client.forget(scope(full), recent[0])).rejects.toMatchObject({ kind: 'rejected' })
+    expect(fixture.requests.some(({ method }) => method === 'PATCH')).toBe(false)
+  })
+
+  it.each([undefined, 'ranked union evidence'])(
+    'uses the authorized union only for missing intersection proof (query: %s)',
+    async (query) => {
+      const both = { ...fact(64, SOURCE, 'matches both tags'), tags: [...MANAGED_TAGS, OTHER] }
+      const subset = fact(65, SECOND, 'additional support')
+      const synthesis = {
+        ...observation(66, 'shared synthesis', [both.id], AFTER),
+        tags: [TAG, OTHER],
+      }
+      const fixture = await listen((req, res) => {
+        if (req.url.pathname === `${API}/memories/recall`) {
+          const results = [synthesis, both, subset].map((row) =>
+            Object.assign({}, row, { type: row.fact_type }),
+          )
+          reply(res, { results })
+        } else if (req.url.pathname === `${API}/memories/list`) {
+          const rows = [synthesis, both]
+          const all = req.url.searchParams.get('tags_match') === 'all_strict'
+          list(req, res, all ? rows : [...rows, subset])
+        } else unavailableRoute(req, res)
+      })
+      const client = fixture.client()
+      const selected = { ...scope(memorySpace([TAG, OTHER])), match: 'all' as const }
+      expect((await client.recall(selected, query, 2)).map(({ id }) => id)).toEqual([
+        synthesis.id,
+        both.id,
+      ])
+      const scopedLists = fixture.requests.filter(({ url }) =>
+        url.pathname.endsWith('/memories/list'),
+      )
+      expect(scopedLists.map(({ url }) => url.searchParams.get('tags_match'))).toEqual([
+        'all_strict',
+      ])
+
+      synthesis.source_memory_ids.push(subset.id)
+      expect(await client.recall(selected, query, 2)).toMatchObject([
+        {
+          id: synthesis.id,
+          proof: [
+            { id: both.id, sourceId: SOURCE.id },
+            { id: subset.id, sourceId: SECOND.id },
+          ],
+        },
+        { id: both.id },
+      ])
+      expect(
+        fixture.requests.some(
+          ({ url }) =>
+            url.pathname.endsWith('/memories/list') &&
+            url.searchParams.get('tags_match') === 'any_strict' &&
+            url.searchParams.getAll('tags').join(',') === `${OTHER},${TAG}`,
+        ),
+      ).toBe(true)
+
+      subset.updated_at = LATEST
+      expect((await client.recall(selected, query, 2)).map(({ id }) => id)).toEqual([both.id])
+    },
+  )
+
+  it('does not certify opaque support when a proof listing repeats an unrelated row', async () => {
+    const supporting = fact(67, SOURCE, 'current supporting fact')
+    const repeated = fact(68, SECOND, 'unrelated repeated fact')
+    const synthesis = {
+      ...observation(69, 'unproven mixed synthesis', [supporting.id, uuid(70)]),
+      tags: [TAG, OTHER],
+    }
+    const fixture = await listen((req, res) => {
+      if (req.url.pathname === `${API}/memories/list`) {
+        list(req, res, [synthesis, supporting, repeated, repeated])
+      } else unavailableRoute(req, res)
+    })
+    const records = await fixture.client().recall(scope(), undefined, 2)
+    expect(records.map(({ id }) => id)).toEqual([supporting.id])
+  })
 
   it('continues recent recall when the service lowers the requested page size', async () => {
     const rows = [fact(65, SOURCE, 'first'), fact(66, SECOND, 'second')]
@@ -546,10 +694,11 @@ describe('Hindsight HTTP adapter', () => {
         id: recent.id,
         kind: 'observation',
         revision: LATEST,
+        space: TAG,
         time: BEFORE,
         text: recent.text,
         sources: [SOURCE],
-        proof: [{ id: supporting.id, revision: BEFORE }],
+        proof: [{ id: supporting.id, revision: BEFORE, space: TAG, sourceId: SOURCE.id }],
       },
     ])
     const listed = fixture.requests.filter(({ url }) => url.pathname === `${API}/memories/list`)
@@ -572,7 +721,8 @@ describe('Hindsight HTTP adapter', () => {
     let state = 'pending'
     let docs: unknown[] = [document(SOURCE, 0)]
     const stored = fact(14, SOURCE, 'searchable fact')
-    let facts = [{ ...stored, tags: [TAG, OTHER] }]
+    const sibling = fact(15, SOURCE, 'searchable sibling')
+    let facts = [stored, { ...sibling, tags: [...MANAGED_TAGS, OTHER] }]
     const fixture = await listen((req, res) => {
       if (req.url.pathname === `${API}/memories` && req.method === 'POST') {
         reply(res, {
@@ -600,7 +750,7 @@ describe('Hindsight HTTP adapter', () => {
           content: 'synthetic input',
           document_id: SOURCE.id,
           metadata: { grimoire_legend_revision: SOURCE.revision },
-          tags: [TAG],
+          tags: MANAGED_TAGS,
           observation_scopes: [[TAG]],
         },
       ],
@@ -609,9 +759,9 @@ describe('Hindsight HTTP adapter', () => {
     expect(fixture.requests.some(({ url }) => url.pathname === `${API}/documents`)).toBe(false)
     state = 'completed'
     expect(await client.status(scope(), SOURCE, OP)).toBe('no_facts')
-    docs = [document(SOURCE, 1)]
+    docs = [document(SOURCE, 2)]
     expect(await client.status(scope(), SOURCE, OP)).toBe('unknown')
-    facts = [stored]
+    facts = [stored, sibling]
     expect(await client.status(scope(), SOURCE, OP)).toBe('ready')
     docs = [
       { ...document(SOURCE, 2), tags: [OTHER] },
@@ -627,19 +777,19 @@ describe('Hindsight HTTP adapter', () => {
     }
     expect(fixture.requests.filter(({ method }) => method === 'POST')).toHaveLength(1)
     for (const req of fixture.requests.filter(({ url }) => url.pathname === `${API}/documents`)) {
-      expect(params(req)).toMatchObject({ tags: TAG, tags_match: 'exact', q: SOURCE.id })
+      expect(params(req)).toMatchObject({ tags: TAG, tags_match: 'all_strict', q: SOURCE.id })
     }
     expect(fixture.requests.some(({ url }) => url.searchParams.has('include_payload'))).toBe(false)
   })
 
-  it('proves a document from the exact-tag list when a capped search omits it', async () => {
+  it('proves a document from the scoped list when a capped search omits it', async () => {
     const OP = uuid(110)
     const mentions = [1, 2].map((n) =>
       document({ id: `mention-${n}`, revision: 'other' }, 0, ['original_text']),
     )
     const decoys = [
       { ...document(SOURCE, 0), bank_id: 'other-bank' },
-      { ...document(SOURCE, 0), tags: [OTHER] },
+      { ...document(SOURCE, 0), tags: [...MANAGED_TAGS, OTHER] },
       { ...document({ ...SOURCE, revision: 'stale' }, 0) },
     ]
     const stored = fact(120, SOURCE, 'stored fact')
@@ -679,7 +829,7 @@ describe('Hindsight HTTP adapter', () => {
       [null, '0', '100'],
     ])
     for (const request of documents) {
-      expect(params(request)).toMatchObject({ tags: TAG, tags_match: 'exact' })
+      expect(params(request)).toMatchObject({ tags: TAG, tags_match: 'all_strict' })
     }
   })
 
@@ -783,7 +933,7 @@ describe('Hindsight HTTP adapter', () => {
     await expect(client.forget(scope(), item)).rejects.toMatchObject({ kind: 'unknown' })
     expect(await client.isForgotten(scope(), item)).toBe(true)
     for (const other of [
-      { ...archived, tags: [TAG, OTHER] },
+      { ...archived, tags: [...MANAGED_TAGS, OTHER] },
       { ...archived, updated_at: AFTER },
       { ...archived, metadata: { grimoire_legend_revision: SECOND.revision } },
       { ...archived, state: 'valid' },
@@ -802,7 +952,7 @@ describe('Hindsight HTTP adapter', () => {
       expect(proof.url.pathname).toBe(`${API}/memories/list`)
       expect(params(proof)).toMatchObject({
         tags: TAG,
-        tags_match: 'exact',
+        tags_match: 'all_strict',
         document_id: SOURCE.id,
       })
     }
@@ -821,8 +971,8 @@ describe('Hindsight HTTP adapter', () => {
       revision: BEFORE,
       sources: [SOURCE],
     }
-    let docTags = [OTHER]
-    let factTags = [OTHER]
+    let docTags = [...MANAGED_TAGS, OTHER]
+    let factTags = [...MANAGED_TAGS, OTHER]
     const fixture = await listen((req, res) => {
       if (req.url.pathname === `${API}/documents` && req.method === 'GET') {
         list(req, res, [{ ...document(SOURCE, 1), tags: docTags }])
@@ -832,9 +982,9 @@ describe('Hindsight HTTP adapter', () => {
     })
     const client = fixture.client()
     await expect(client.deleteSource(scope(), SOURCE)).rejects.toMatchObject({ kind: 'not_found' })
-    docTags = [TAG]
+    docTags = MANAGED_TAGS
     await expect(client.forget(scope(), item)).rejects.toMatchObject({ kind: 'not_found' })
-    factTags = [TAG]
+    factTags = MANAGED_TAGS
     const bindingLost = new Error('project binding changed')
     const revoked = {
       ...scope(),
@@ -854,7 +1004,9 @@ describe('Hindsight HTTP adapter', () => {
       fixture.requests.every(
         ({ method, url }) =>
           method === 'GET' &&
-          ['/version', `${API}/documents`, `${API}/memories/list`].includes(url.pathname),
+          ['/version', `${API}/config`, `${API}/documents`, `${API}/memories/list`].includes(
+            url.pathname,
+          ),
       ),
     ).toBe(true)
   })
@@ -886,9 +1038,9 @@ describe('Hindsight HTTP adapter', () => {
   })
 
   it('round-trips reserved characters through scoped document proof and deletion URLs', async () => {
-    const tag = 'legend test %#?'
+    const tag = 'project:test %#?'
     const source: SourceVersion = { id: 'source id %#? & one', revision: 'input-1' }
-    const scoped = { ...document(source, 1), tags: [tag] }
+    const scoped = { ...document(source, 1), tags: [tag, protocolTag] }
     const fixture = await listen((req, res) => {
       if (req.method === 'GET' && req.url.pathname === `${API}/documents`) {
         if (
@@ -921,7 +1073,7 @@ describe('Hindsight HTTP adapter', () => {
       unavailableRoute(req, res)
     })
     await fixture.client().deleteSource(scope(tag), source)
-    const calls = fixture.requests.filter(({ url }) => url.pathname !== '/version')
+    const calls = fixture.requests.filter(({ url }) => url.pathname.startsWith(`${API}/documents`))
     expect(calls.map(({ method }) => method)).toEqual(['GET', 'DELETE'])
     expect(calls[0]?.url.searchParams.get('q')).toBe(source.id)
     expect(calls[0]?.url.searchParams.get('tags')).toBe(tag)
@@ -942,7 +1094,7 @@ describe('Hindsight provider faults', () => {
         kind: 'rejected',
         message: `Hindsight request failed (HTTP ${code})`,
       })
-      expect(fixture.requests.filter(({ url }) => url.pathname !== '/version')).toHaveLength(1)
+      expect(fixture.requests.filter(({ method }) => method === 'POST')).toHaveLength(1)
     },
   )
 
@@ -1078,7 +1230,7 @@ describe('Hindsight provider faults', () => {
     await reached.promise
     writing.abort(reason)
     await evidence
-    expect(fixture.requests.map(({ method }) => method)).toEqual(['GET', 'POST'])
+    expect(fixture.requests.map(({ method }) => method)).toEqual(['GET', 'GET', 'POST'])
   })
 
   it('preserves external-only write uncertainty on a committed 303 redirect without following it', async () => {
@@ -1098,7 +1250,7 @@ describe('Hindsight provider faults', () => {
         options: { url: fixture.url, bank: 'test-bank', apiKey: AUTH },
       })
       const ctx = {
-        space: 'project',
+        space: TAG,
         binding: 'directory',
         canWrite: true,
         signal: new AbortController().signal,
@@ -1115,6 +1267,7 @@ describe('Hindsight provider faults', () => {
       ])
       expect(fixture.requests.map(({ method, url }) => [method, url.pathname])).toEqual([
         ['GET', '/version'],
+        ['GET', `${API}/config`],
         ['POST', `${API}/memories`],
       ])
     } finally {

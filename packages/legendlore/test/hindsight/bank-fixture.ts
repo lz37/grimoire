@@ -19,7 +19,6 @@ export const BANKS = '/v1/default/banks'
 export const LEGACY_BANK = 'test-bank'
 export const REVISION = '2026-06-04T10:01:02.123450+00:00'
 export const REFRESHED = '2026-06-04T10:01:03.123450+00:00'
-const REVISION_KEY = 'grimoire_legend_revision'
 
 export type TestSource = { id: string; revision: string }
 export type TestFact = {
@@ -36,15 +35,20 @@ export type TestFact = {
   invalidated_at?: string
   source_memory_ids?: string[]
 }
-export type TestBank = { name: string; facts: Map<string, TestFact>; operations: Set<string> }
+export type TestBank = {
+  name: string
+  facts: Map<string, TestFact>
+  operations: Set<string>
+  mission?: string
+  config?: Record<string, unknown>
+}
 
 export interface OpenConfig {
-  bankMode?: 'per-space' | 'shared'
   apiKey?: string
+  timeoutMs?: number
   namespace?: string
   writer?: string
   sourceKey?: string
-  provisionBanks?: boolean
 }
 
 export interface HindsightFixture {
@@ -53,7 +57,6 @@ export interface HindsightFixture {
   close: () => Promise<void>
   open: (path: string, config?: OpenConfig) => MemoryService
   banks: Map<string, TestBank>
-  aliases: Map<string, string>
   controls: {
     before?: (request: Request, response: ServerResponse) => boolean
     loseRetain?: boolean
@@ -66,6 +69,27 @@ export interface HindsightFixture {
 
 export function bank(name: string): TestBank {
   return { name, facts: new Map(), operations: new Set() }
+}
+
+function matchesTags(
+  rowTags: readonly string[],
+  query: readonly string[],
+  match: string | undefined,
+): boolean {
+  if (match === undefined) {
+    if (query.length === 0) return true
+    return rowTags.length === 0 || rowTags.some((tag) => query.includes(tag))
+  }
+  if (match === 'exact') {
+    if (rowTags.length === 0) return false
+    const unique = new Set(rowTags)
+    return unique.size === query.length && query.every((tag) => unique.has(tag))
+  }
+  const strict = match === 'any_strict' || match === 'all_strict'
+  if (rowTags.length === 0) return !strict
+  if (query.length === 0) return false
+  if (match === 'all' || match === 'all_strict') return query.every((tag) => rowTags.includes(tag))
+  return query.some((tag) => rowTags.includes(tag))
 }
 
 const resources: Array<() => void | Promise<void>> = []
@@ -86,7 +110,7 @@ export function directory(): string {
 
 export function context(overrides: Partial<LegendContext> = {}): LegendContext {
   return {
-    space: 'private-project-identity',
+    space: 'project:/github.com/team/app',
     binding: 'left-machine/work/private-project',
     canWrite: true,
     signal: new AbortController().signal,
@@ -108,10 +132,9 @@ function field(input: unknown, key: string): unknown {
 }
 
 export async function fixture(
-  defaults: { bankMode?: OpenConfig['bankMode']; observations?: boolean } = {},
+  defaults: { observations?: boolean } = {},
 ): Promise<HindsightFixture> {
   const banks = new Map([[LEGACY_BANK, bank(LEGACY_BANK)]])
-  const aliases = new Map<string, string>()
   const retained: Array<{ bankId: string; sourceId: string; operationId: string }> = []
   const deleted: string[] = []
   const controls: {
@@ -122,43 +145,20 @@ export async function fixture(
   const http = await loopback(
     (req, res) => {
       if (controls.before?.(req, res)) return
-      if (req.url.pathname === BANKS && req.method === 'GET') {
-        const q = req.url.searchParams.get('q') ?? ''
-        const limit = Number(req.url.searchParams.get('limit'))
-        const offset = Number(req.url.searchParams.get('offset'))
-        const found = [...banks].flatMap(([bankId, data]) => {
-          const matched = [...aliases].filter(
-            ([alias, target]) => target === bankId && alias.includes(q),
-          )
-          return bankId.includes(q) || data.name.includes(q) || matched.length > 0
-            ? [
-                {
-                  bank_id: bankId,
-                  name: data.name,
-                  matched_aliases: matched.map(([alias]) => alias),
-                },
-              ]
-            : []
-        })
-        reply(res, {
-          banks: found.slice(offset, offset + limit),
-          total: found.length,
-          offset,
-          limit,
-        })
-        return
-      }
       const [, named, route = ''] =
         /^\/v1\/default\/banks\/([^/]+)(.*)$/u.exec(req.url.pathname) ?? []
-      const bankId = aliases.get(named) ?? named
-      const entry = banks.get(bankId)
-      if (req.method === 'PUT' && !route && bankId) {
+      const bankId = named
+      const entry = bankId === undefined ? undefined : banks.get(bankId)
+      if (req.method === 'PUT' && !route && bankId !== undefined) {
         const name = field(req.body, 'name')
-        assert(typeof name === 'string')
-        const value = entry ?? bank(name)
-        value.name = name
+        assert(name === undefined || name === null || typeof name === 'string')
+        const mission = field(req.body, 'mission')
+        assert(mission === undefined || mission === null || typeof mission === 'string')
+        const value = entry ?? bank(typeof name === 'string' && name !== '' ? name : bankId)
+        if (typeof name === 'string') value.name = name
+        if (typeof mission === 'string') value.mission = mission
         banks.set(bankId, value)
-        reply(res, { bank_id: bankId, name })
+        reply(res, { bank_id: bankId, name: value.name })
         return
       }
       if (!entry) {
@@ -166,7 +166,11 @@ export async function fixture(
         return
       }
       if (req.method === 'GET' && route === '/config') {
-        reply(res, { bank_id: bankId, config: { store_document_text: true }, overrides: {} })
+        reply(res, {
+          bank_id: bankId,
+          config: entry.config ?? { store_document_text: true },
+          overrides: {},
+        })
         return
       }
       const tags = req.url.searchParams.getAll('tags')
@@ -174,16 +178,9 @@ export async function fixture(
       if (Array.isArray(bodyTags)) tags.push(...bodyTags)
       const match = req.url.searchParams.get('tags_match') ?? field(req.body, 'tags_match')
       const scoped = () =>
-        [...entry.facts.values()].filter((row) => {
-          if (match === 'exact') {
-            return row.tags.length === tags.length && tags.every((tag) => row.tags.includes(tag))
-          }
-          if (tags.length === 0) return true
-          return (
-            (match !== 'any_strict' && row.tags.length === 0) ||
-            row.tags.some((tag) => tags.includes(tag))
-          )
-        })
+        [...entry.facts.values()].filter((row) =>
+          matchesTags(row.tags, tags, typeof match === 'string' ? match : undefined),
+        )
       if (req.method === 'POST' && route === '/memories') {
         const operationId = field(req.body, 'operation_id')
         const items = field(req.body, 'items')
@@ -191,39 +188,37 @@ export async function fixture(
         const input: unknown = items[0]
         const sourceId = field(input, 'document_id')
         const rawMetadata = field(input, 'metadata')
-        assert(
-          rawMetadata !== null && typeof rawMetadata === 'object' && !Array.isArray(rawMetadata),
-        )
-        const metadata: Record<string, string> = {}
-        for (const [key, value] of Object.entries(rawMetadata)) {
-          assert(typeof value === 'string')
-          metadata[key] = value
+        let metadata: Record<string, string> | undefined
+        if (rawMetadata !== undefined && rawMetadata !== null) {
+          assert(typeof rawMetadata === 'object' && !Array.isArray(rawMetadata))
+          metadata = {}
+          for (const [key, value] of Object.entries(rawMetadata)) {
+            assert(typeof value === 'string')
+            metadata[key] = value
+          }
         }
-        const revision = field(metadata, REVISION_KEY)
         const content = field(input, 'content')
         const inputTags = field(input, 'tags')
+        assert(typeof sourceId === 'string' && typeof content === 'string')
         assert(
-          typeof sourceId === 'string' &&
-            typeof revision === 'string' &&
-            typeof content === 'string',
-        )
-        assert(
-          Array.isArray(inputTags) && inputTags.length === 1 && typeof inputTags[0] === 'string',
+          Array.isArray(inputTags) &&
+            inputTags.length > 0 &&
+            inputTags.every((tag) => typeof tag === 'string'),
         )
         const fact: TestFact = {
           id: randomUUID(),
           text: content,
           fact_type: 'world',
           document_id: sourceId,
-          metadata,
-          tags: [inputTags[0]],
+          ...(metadata === undefined ? {} : { metadata }),
+          tags: [...inputTags],
           state: 'valid',
           updated_at: REVISION,
           mentioned_at: REVISION,
         }
         entry.facts.set(fact.id, fact)
         entry.operations.add(operationId)
-        retained.push({ bankId, sourceId, operationId })
+        retained.push({ bankId: bankId ?? '', sourceId, operationId })
         if (controls.loseRetain) {
           controls.loseRetain = false
           res.destroy()
@@ -282,7 +277,7 @@ export async function fixture(
           if (q !== null && fact.document_id !== q) continue
           const doc = documents.get(fact.document_id) ?? {
             id: fact.document_id,
-            bank_id: bankId,
+            bank_id: bankId ?? '',
             tags: fact.tags,
             document_metadata: fact.metadata ?? {},
             memory_unit_count: 0,
@@ -334,25 +329,17 @@ export async function fixture(
   )
   resources.push(http.close)
   const open = (path: string, config: OpenConfig = {}): MemoryService => {
-    const {
-      bankMode = defaults.bankMode,
-      apiKey,
-      namespace,
-      writer,
-      sourceKey,
-      provisionBanks,
-    } = config
+    const { apiKey, timeoutMs, namespace, writer, sourceKey } = config
     const service = createMemoryService(path, {
       provider: 'hindsight',
       options: {
         url: http.url,
         bank: LEGACY_BANK,
-        ...(bankMode === undefined ? {} : { bankMode }),
         apiKey,
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
         ...(namespace === undefined ? {} : { namespace }),
         ...(writer === undefined ? {} : { writer }),
         ...(sourceKey === undefined ? {} : { sourceKey }),
-        ...(provisionBanks === undefined ? {} : { provisionBanks }),
       },
     })
     resources.push(() => service.close())
@@ -364,7 +351,6 @@ export async function fixture(
     close: http.close,
     open,
     banks,
-    aliases,
     controls,
     retained,
     deleted,

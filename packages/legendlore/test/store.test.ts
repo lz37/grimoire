@@ -7,6 +7,7 @@ import { afterEach, assert, describe, expect, it, vi } from 'vitest'
 
 import { MemoryError } from '#legendlore/common/errors'
 import { ProviderError } from '#legendlore/common/remote'
+import { memorySpace } from '#legendlore/common/spaces'
 import { compose, createMemoryService } from '#legendlore/factory'
 import { FactProvider } from '#legendlore/facts/provider'
 import { Ledger } from '#legendlore/ledger/ledger'
@@ -444,7 +445,6 @@ describe('local LegendLore', () => {
 
   it('reopens and scrubs a forgotten record from the existing Local layout', async () => {
     const directory = tempDirectory()
-    open(directory).close()
     const ctx = context()
     const id = 'legacy-local-record'
     const revision = 'local-revision'
@@ -452,6 +452,29 @@ describe('local LegendLore', () => {
     const file = join(directory, 'legend-local.sqlite')
     const raw = new DatabaseSync(file)
     try {
+      raw.exec(`
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE records (
+          id TEXT PRIMARY KEY,
+          space TEXT NOT NULL,
+          binding TEXT NOT NULL,
+          revision TEXT NOT NULL,
+          text TEXT NOT NULL,
+          time TEXT NOT NULL,
+          time_ms INTEGER NOT NULL,
+          seq INTEGER NOT NULL,
+          node_id TEXT,
+          state TEXT NOT NULL,
+          fallback INTEGER NOT NULL,
+          remote_doc_id TEXT,
+          remote_revision TEXT,
+          remote_status TEXT NOT NULL,
+          remote_operation_id TEXT,
+          remote_attempts INTEGER NOT NULL DEFAULT 0,
+          remote_next_ms INTEGER NOT NULL DEFAULT 0,
+          verify_attempts INTEGER NOT NULL DEFAULT 0
+        );
+      `)
       raw
         .prepare(
           `INSERT INTO records (id, space, binding, revision, text, time, time_ms, seq, state,
@@ -476,7 +499,7 @@ describe('local LegendLore', () => {
       reopened.execute(ctx, { ...request, revision: 'stale' }),
       'precondition_failed',
     )
-    await expectCode(reopened.execute(context({ space: 'other-space' }), request), 'gone')
+    await expectCode(reopened.execute(context({ space: 'project:other' }), request), 'gone')
     expect(await reopened.execute(ctx, request)).toMatchObject({
       source: 'local',
       status: 'deleted',
@@ -523,8 +546,8 @@ describe('local LegendLore', () => {
     const directory = tempDirectory()
     const one = open(directory)
     const two = open(directory)
-    const a = context({ space: 'ws:a' })
-    const b = context({ space: 'ws:b' })
+    const a = context({ space: 'project:a' })
+    const b = context({ space: 'project:b' })
     await Promise.all([
       one.execute(a, { action: 'retain', text: 'alpha one' }),
       two.execute(a, { action: 'retain', text: 'alpha two' }),
@@ -574,6 +597,42 @@ describe('local LegendLore', () => {
 })
 
 describe('external LegendLore with fact extraction', () => {
+  it('keeps a shared fact bound to its complete source and invalidates derived results on every tag', async () => {
+    const remote = new FakeRemote()
+    const store = open(tempDirectory(), remote)
+    const project = 'project:/example.test/Team/global'
+    const full = context({ space: memorySpace(['node:dev', project, 'global']) })
+    const subset = context({ space: project })
+    const saved = await store.execute(full, { action: 'retain', text: 'shared origin' })
+    assertCredential(saved)
+    const source = { id: saved.id, revision: saved.revision, space: full.space }
+    const hit = { ...fact('a', '1', source), space: full.space }
+    const sibling = { ...fact('b', '1', source), space: full.space }
+    const summary = {
+      ...observation('summary', '2', [source], 'derived'),
+      space: project,
+      proof: [{ id: hit.id, revision: hit.revision, space: full.space }],
+    }
+    remote.records = [hit, summary, sibling, hit]
+    const result = await store.execute(subset, { action: 'recall' })
+    expect(sortedItemKeys(result.items)).toEqual(['a', 'b', 'summary'])
+    const shared = recalledItem(result, 'a')
+    const derived = recalledItem(result, 'summary')
+    expect(shared.actions).toEqual([])
+    expect(JSON.stringify(result)).not.toContain('node:dev')
+    expect(store.current(project, shared)).toBe(true)
+    expect(store.current('node:elsewhere', shared)).toBe(false)
+    const mutation = { action: 'forget', id: 'a', revision: '1' } as const
+    await expectCode(store.execute(subset, mutation), 'gone')
+    const all = context({ space: memorySpace([project, 'node:dev', 'global', project]) })
+    const matched = await store.execute(all, { action: 'recall', match: 'all' })
+    expect(sortedItemKeys(matched.items)).toEqual(['a', 'b'])
+    await store.execute(all, mutation)
+    expect(store.current(project, shared)).toBe(false)
+    expect(store.current(project, derived)).toBe(false)
+    expect(sortedItemKeys((await store.execute(subset, { action: 'recall' })).items)).toEqual(['b'])
+  })
+
   it('scopes remote retains and distinguishes a healthy empty result from provider failures', async () => {
     const directory = tempDirectory()
     const remote = new FakeRemote()
@@ -587,7 +646,7 @@ describe('external LegendLore with fact extraction', () => {
     const call = remote.retains[0]
     expect(call.source).toEqual({ id: saved.id, revision: saved.revision })
     expect(call.text).toBe('external input body')
-    expect(call.tag).not.toContain(ctx.space)
+    expect(call.tag).toBe(ctx.space)
 
     remote.records = [fact('fact-1', 'r1', call.source, 'computed fact')]
     const healthy = await store.execute(ctx, { action: 'recall', query: 'computed' })

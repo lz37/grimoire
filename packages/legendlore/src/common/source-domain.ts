@@ -1,4 +1,4 @@
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
+import { createHmac, timingSafeEqual } from 'node:crypto'
 
 import { ProviderError } from '#legendlore/common/remote'
 
@@ -16,14 +16,12 @@ export interface SourceDomain {
   readonly namespace: string
   readonly writer: string
   readonly sourceKey: string
-  readonly provisionBanks: boolean
 }
 
 export interface SourceDomainInput {
   readonly namespace?: unknown
   readonly writer?: unknown
   readonly sourceKey?: unknown
-  readonly provisionBanks?: unknown
   readonly apiKey?: unknown
 }
 
@@ -48,59 +46,34 @@ function field(value: unknown): value is string {
  * are required together; without them the provider stays in standalone mode.
  */
 export function parseSourceDomain(input: SourceDomainInput): SourceDomain | undefined {
-  const { namespace, writer, sourceKey, provisionBanks } = input
-  const present = namespace !== undefined || writer !== undefined || sourceKey !== undefined
-  if (!present) {
-    if (provisionBanks !== undefined) {
-      if (typeof provisionBanks !== 'boolean') {
-        throw new ProviderError('rejected', 'Invalid Hindsight provisionBanks configuration')
-      }
-      throw new ProviderError(
-        'rejected',
-        'Hindsight provisionBanks requires an explicit shared namespace, writer and sourceKey',
-      )
-    }
-    return undefined
-  }
+  const { namespace, writer, sourceKey } = input
+  if (namespace === undefined && writer === undefined && sourceKey === undefined) return undefined
   if (
     !field(namespace) ||
     !field(writer) ||
     typeof sourceKey !== 'string' ||
     sourceKey.length === 0 ||
-    sourceKey.includes('\0') ||
-    (provisionBanks !== undefined && typeof provisionBanks !== 'boolean')
+    sourceKey.includes('\0')
   ) {
     throw new ProviderError(
       'rejected',
-      'Hindsight shared domain requires non-empty namespace, writer and sourceKey',
+      'Shared memory requires non-empty namespace, writer and sourceKey',
     )
   }
   if (typeof input.apiKey === 'string' && input.apiKey === sourceKey) {
     throw new ProviderError(
       'rejected',
-      'Hindsight sourceKey must be independent of the Hindsight API credential',
+      'sourceKey must be independent of the provider API credential',
     )
   }
   return Object.freeze({
     namespace,
     writer,
     sourceKey,
-    provisionBanks: provisionBanks === true,
   })
 }
 
-/** Stable, literal Hindsight tag for one logical space in a trusted namespace. */
-export function sourceTag(domain: Pick<SourceDomain, 'namespace'>, space: string): string {
-  if (typeof space !== 'string' || space.length === 0 || space.includes('\0')) {
-    throw new ProviderError('rejected', 'Invalid memory space for Hindsight shared domain')
-  }
-  const digest = createHash('sha256')
-    .update(`grimoire-source-v1\0${domain.namespace}\0${space}`)
-    .digest('hex')
-  return `lore-${digest}`
-}
-
-/** Opaque, domain-bound origin marker; the raw node identity is never sent. */
+/** Opaque, domain-bound origin marker, separate from any semantic Node tag. */
 export function originMarker(
   domain: Pick<SourceDomain, 'namespace' | 'sourceKey'>,
   nodeId: string | undefined,
