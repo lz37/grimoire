@@ -92,8 +92,18 @@ inputs: {
     };
   notices = import ./notices.nix {inherit pkgs rust node;};
   controller = mkController [];
-  controllerDocker = mkController [pkgs.docker-client];
-  controllerKubernetes = mkController [pkgs.kubectl];
+  mkVariant = file: let
+    variant = import file pkgs;
+    runtime = mkController variant.extraRuntimeInputs;
+  in {
+    controller = runtime;
+    image = mkImage {
+      inherit (variant) name description;
+      controller = runtime;
+    };
+  };
+  docker = mkVariant ./docker-image.nix;
+  kubernetes = mkVariant ./kubernetes-image.nix;
   mkImage = args:
     import ./image.nix (
       {
@@ -108,19 +118,11 @@ in {
   dsh-scribe = scribe;
   dsh-modify-memory = modifyMemory false;
   grimoire-controller = controller;
-  grimoire-controller-docker = controllerDocker;
-  grimoire-controller-kubernetes = controllerKubernetes;
+  grimoire-controller-docker = docker.controller;
+  grimoire-controller-kubernetes = kubernetes.controller;
   grimoire-image = mkImage {inherit controller;};
-  grimoire-image-docker = mkImage {
-    name = "grimoire-docker";
-    controller = controllerDocker;
-    description = "OCI image of the Grimoire controller with the Docker CLI";
-  };
-  grimoire-image-kubernetes = mkImage {
-    name = "grimoire-kubernetes";
-    controller = controllerKubernetes;
-    description = "OCI image of the Grimoire controller with the kubectl CLI";
-  };
+  grimoire-image-docker = docker.image;
+  grimoire-image-kubernetes = kubernetes.image;
   grimoire-kernel-image = import ./kernel-image.nix {
     inherit pkgs nix2container;
     kernel = rust.familiarKernel;
