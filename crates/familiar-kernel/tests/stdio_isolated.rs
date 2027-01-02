@@ -29,6 +29,14 @@ fn methods() -> Value {
   })
 }
 
+fn init_frame() -> Value {
+  json!({
+    "kind": "stdio_isolated_init",
+    "concurrency": 16,
+    "methods": methods(),
+  })
+}
+
 struct Worker {
   child: Child,
   stdin: ChildStdin,
@@ -56,11 +64,7 @@ impl Worker {
       stdin,
       stdout,
     };
-    worker.send(json!({
-      "kind": "stdio_isolated_init",
-      "concurrency": 16,
-      "methods": methods(),
-    }));
+    worker.send(init_frame());
     let proof = worker.read_line();
     assert_eq!(proof, format!("{}\n", stdio_proof()));
     worker
@@ -377,16 +381,7 @@ fn run_parent_controller() {
   let worker_pid = worker.id();
   let mut stdin = worker.stdin.take().unwrap();
   let mut stdout = BufReader::new(worker.stdout.take().unwrap());
-  writeln!(
-    stdin,
-    "{}",
-    json!({
-      "kind": "stdio_isolated_init",
-      "concurrency": 16,
-      "methods": methods(),
-    })
-  )
-  .unwrap();
+  writeln!(stdin, "{}", init_frame()).unwrap();
   stdin.flush().unwrap();
   let mut proof = String::new();
   stdout.read_line(&mut proof).unwrap();
@@ -558,30 +553,19 @@ fn stdio_isolated_launch_fails_closed_without_pipe_stdio_or_valid_args() {
   assert!(!null_stdin.status.success(), "non-pipe stdin was accepted");
   assert!(null_stdin.stdout.is_empty());
 
-  let mut null_stdout = Command::new(env!("CARGO_BIN_EXE_familiar-kernel"))
+  // The kernel rejects stdout before reading stdin, so queue the valid frame before spawn.
+  let (stdin, mut writer) = std::io::pipe().unwrap();
+  writeln!(writer, "{}", init_frame()).unwrap();
+  drop(writer);
+  let output = Command::new(env!("CARGO_BIN_EXE_familiar-kernel"))
     .args(["--stdio-isolated", "--memory-bytes", "67108864"])
     .env_clear()
-    .stdin(Stdio::piped())
+    .stdin(stdin)
     .stdout(Stdio::null())
-    .stderr(Stdio::piped())
-    .spawn()
+    .output()
     .unwrap();
-  {
-    let stdin = null_stdout.stdin.as_mut().unwrap();
-    writeln!(
-      stdin,
-      "{}",
-      json!({
-        "kind": "stdio_isolated_init",
-        "concurrency": 16,
-        "methods": methods(),
-      })
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-  }
-  let output = null_stdout.wait_with_output().unwrap();
   assert!(!output.status.success(), "non-pipe stdout was accepted");
+  assert!(String::from_utf8_lossy(&output.stderr).contains("requires pipes or sockets"));
 
   let stderr_path =
     std::env::temp_dir().join(format!("familiar-stdio-stderr-{}.log", std::process::id()));
