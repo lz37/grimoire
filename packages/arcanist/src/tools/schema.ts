@@ -23,7 +23,12 @@ export type JsonSchema =
       readonly properties?: Readonly<Record<string, JsonSchema>>
       readonly required?: readonly string[]
     }
-  | { readonly type: 'array'; readonly items?: JsonSchema; readonly description?: string }
+  | {
+      readonly type: 'array'
+      readonly items?: JsonSchema
+      readonly description?: string
+      readonly minItems?: number
+    }
 
 /** One tool's object schema. */
 export interface JsonSchemaObject {

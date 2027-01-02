@@ -106,8 +106,16 @@ interface TaskExcerpt {
 export class MemoryContext {
   readonly pending = new Map<string, MemoryBinding>()
   readonly verified = new Map<string, string>()
+  readonly identities = new Map<
+    string,
+    {
+      readonly nodeId?: string
+      readonly root?: string
+      readonly registration?: string
+      readonly token: string
+    }
+  >()
   readonly seen = new Map<string, string>()
-  readonly active = new Set<string>()
   #first = true
   #refresh = false
   #task?: TaskExcerpt
@@ -115,9 +123,7 @@ export class MemoryContext {
   #seenContext = new Set<string>()
 
   opened(binding: MemoryBinding): void {
-    const name = formatTarget(binding.target)
-    this.active.add(name)
-    this.pending.set(name, binding)
+    this.pending.set(formatTarget(binding.target), binding)
   }
 
   compacted(): void {
@@ -145,24 +151,8 @@ export class MemoryContext {
     const search = query ?? this.#task?.query
     if ((first || refresh) && search !== undefined) {
       const allowed = candidates()
-      // The first valid task keeps its role scope even when a prior compaction also set refresh.
-      const routes = child
-        ? first
-          ? allowed
-          : allowed.filter(
-              (binding) =>
-                !refresh ||
-                !this.active.size ||
-                binding.target.kind === 'global' ||
-                this.active.has(formatTarget(binding.target)),
-            )
-        : first
-          ? allowed.filter((binding) => binding.target.kind === 'global')
-          : allowed.filter(
-              (binding) =>
-                binding.target.kind === 'global' ||
-                (refresh && this.active.has(formatTarget(binding.target))),
-            )
+      // Root automatic context searches only authorized Global scope; children use their own grants.
+      const routes = child ? allowed : allowed.filter((binding) => binding.target.kind === 'global')
       // Keep simultaneous open events pending until their own recent-list delivery.
       return {
         query: search,
@@ -227,7 +217,6 @@ export class MemoryContext {
       const { selection } = candidate
       if (candidate.kind === 'context') {
         const key = JSON.stringify([
-          selection.space,
           candidate.item.kind,
           candidate.item.text,
           candidate.item.evidence,
@@ -248,14 +237,13 @@ export class MemoryContext {
         const row = contextLine(candidate, remaining)
         if (!row) continue
         this.#seenContext.add(key)
-        this.active.add(formatTarget(selection.route.target))
         body += row
         remaining -= Buffer.byteLength(row)
         count++
         continue
       }
       const { item } = candidate
-      const key = JSON.stringify([selection.space, item.id])
+      const key = JSON.stringify([item.kind, item.id])
       if (this.seen.get(key) === item.revision) continue
       try {
         selection.check()
@@ -265,7 +253,6 @@ export class MemoryContext {
       const row = line(candidate, remaining)
       if (!row) continue
       this.seen.set(key, item.revision)
-      this.active.add(formatTarget(selection.route.target))
       body += row
       remaining -= Buffer.byteLength(row)
       count++

@@ -3,17 +3,25 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "recall"
   description =
-    "Retrieve relevant or recent long-term memories from one authorized target. Returned references identify records and their revisions. Use receipt to check an earlier save without retrieving memory text, and selector to page the results."
+    "Retrieve relevant or recent long-term memories from authorized targets. Returned references identify records and their revisions. Check an earlier save with receipt; page stored results with `read` on target result without rerunning the query."
   adapter = "memory.recall"
-  next_selectable = true
+  resultable = true
 
   parameters {
-    ["target"] = Tool.target
+    ["targets"] =
+      Tool.memoryTargets(
+        "Non-empty list of authorized memory targets: global, node:<node>, or ws:<workspace>; omit to use the current default target",
+      )
+    ["match"] =
+      Tool.enumeration("Match any selected target (default), or require all selected targets", new Listing {
+        "any"
+        "all"
+      })
     ["query"] = Tool.string("Non-blank search query; omit for recent memories")
     ["limit"] = Tool.integer("Maximum number of memories to return", 1)
     ["receipt"] =
       Tool.string(
-        "Non-blank id returned by `retain` on this target; check status only, without query or limit",
+        "Non-blank id returned by `retain`; use the original targets to check status without query, match, or limit",
       )
     ["selector"] = Tool.selector
   }

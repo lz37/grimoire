@@ -46,6 +46,7 @@ vi.mock('legendlore', async (importOriginal) => {
 
 function memoryService(): MemoryService {
   return {
+    capabilities: { sourceDelete: false },
     generation: 1,
     async execute(ctx, request) {
       state.requests.push({ space: ctx.space, request })
@@ -342,9 +343,11 @@ describe('role-based automatic memory enhancement', () => {
       await fixture.step('root', 'inspect release')
       state.requests.length = 0
       state.contextChecks.length = 0
+      state.items = [{ ...item('node recent fact'), id: 'item-2' }]
+      state.context = [contextItem('mental_model', 'open event mental model')]
       fixture.memory.opened('root', fixture.nodeRoute)
       const delivered = await fixture.step('root', 'continue')
-      expect(delivered).toContain('existing mental model')
+      expect(delivered).toContain('open event mental model')
       expect(state.requests).toEqual([
         {
           space: 'node:alpha-id',
@@ -527,7 +530,7 @@ describe('role-based automatic memory enhancement', () => {
   })
 
   it('deduplicates enhanced recall by resolved space and bounds optional verify', async () => {
-    const remote = 'forge.example/Team/Atlas'
+    const remote = 'forge.example/Fork/Atlas'
     const project = 'atlas'
     const routeA: MemoryBinding = {
       target: { kind: 'workspace', node: 'alpha', workspace: 'atlas-a' },
@@ -548,8 +551,8 @@ describe('role-based automatic memory enhancement', () => {
       {
         childRecall: 'reflect',
         projects: [
-          { node: 'alpha', path: '/work/a', project, remote },
-          { node: 'alpha', path: '/work/b', project, remote },
+          { node: 'alpha', path: '/work/a', project },
+          { node: 'alpha', path: '/work/b', project },
         ],
       },
       {

@@ -37,7 +37,7 @@ describe('memory event assembly', () => {
     const output = context.render(
       [
         source('one', row(1, 'one'), row(2, 'two'), row(3, 'three')),
-        source('other', row(1, 'other'), row(2, 'late')),
+        source('other', row(4, 'other'), row(5, 'late')),
       ],
       plan.limit,
       plan.bytes,
@@ -188,6 +188,44 @@ describe('memory event assembly', () => {
     expect(
       denied.select([], false, () => [nodeRoute], { reflect: true, mentalModels: true })?.routes,
     ).toEqual([])
+  })
+
+  it('keeps post-compaction Root search on Global and deduplicates records across dimensions', () => {
+    const nodeRoute: MemoryBinding = {
+      target: { kind: 'node', node: 'builder' },
+      nodeId: 'builder-id',
+    }
+    const context = new MemoryContext()
+    context.select([message('inspect widgets')], false, () => [globalRoute, nodeRoute])?.admit()
+    context.opened(nodeRoute)
+    context.compacted()
+    expect(context.select([], false, () => [globalRoute, nodeRoute])?.routes).toEqual([globalRoute])
+
+    const shared = row(1, 'shared across dimensions')
+    const entry = {
+      kind: 'reflect' as const,
+      text: 'shared background',
+      evidence: [{ id: 'evidence-1', revision: 'evidence-rev' }],
+    }
+    const output = context.render(
+      [
+        {
+          ...source('global', shared),
+          result: { source: 'local', items: [shared], context: [entry] },
+          currentContext: () => true,
+        },
+        {
+          ...source('project:/team/app', shared),
+          result: { source: 'local', items: [shared], context: [entry] },
+          currentContext: () => true,
+        },
+      ],
+      5,
+      2048,
+    )
+    if (!output) throw new Error('expected deduplicated context')
+    expect(output.match(/shared across dimensions/gu)).toHaveLength(1)
+    expect(output.match(/shared background/gu)).toHaveLength(1)
   })
 
   it('gives the first valid task precedence over an earlier compaction', () => {

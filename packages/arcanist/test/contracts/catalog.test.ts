@@ -8,11 +8,15 @@ import { build } from 'esbuild'
 import Macros from 'unplugin-macros/esbuild'
 import { describe, expect, it } from 'vitest'
 
-import { CONTRACTS } from '#arcanist/contracts/catalog'
+import { CONTRACTS, withSourceDelete } from '#arcanist/contracts/catalog'
 import { normalizeTools } from '#arcanist/contracts/normalize'
+import { MemoryAgentAccessStore } from '#arcanist/domain/access'
 import { validateArguments } from '#arcanist/tools/pipeline'
 
+import { composedRuntime } from '../runtime/target-stages-fixture.js'
+
 import type { ContractSchema, ToolContract } from '#arcanist/contracts/types'
+import type { MemoryPort } from '#arcanist/ports/memory'
 
 const REPOSITORY = fileURLToPath(new URL('../../../..', import.meta.url))
 const TOOLS_DIRECTORY = path.join(REPOSITORY, 'conformance', 'tools')
@@ -92,6 +96,7 @@ function expectRawSchema(
       return
     }
     case 'array':
+      expect(schema.minItems).toBe(raw.minItems ?? undefined)
       expect(schema).not.toHaveProperty('profile')
       if (raw.profile != null) {
         metadata.selectorProfiles.push({ path: schemaPath, profile: raw.profile })
@@ -180,11 +185,11 @@ describe('tool contract catalog', () => {
   it('checks the active execution and result contracts', () => {
     expect(new Set(CONTRACTS.map((entry) => entry.name)).size).toBe(CONTRACTS.length)
     expect(new Set(CONTRACTS.map((entry) => entry.adapter)).size).toBe(CONTRACTS.length)
-    expect(CONTRACTS.filter((entry) => entry.nextSelectable)).toHaveLength(24)
     expect(CONTRACTS.filter((entry) => entry.resultable).map((entry) => entry.name)).toEqual([
       'code_mode',
       'lsp_request',
       'mcp_tool_call',
+      'recall',
       'shell',
       'transfer',
     ])
@@ -424,6 +429,9 @@ describe('tool contract catalog', () => {
     expect(contract('wait').targetKinds).toEqual([
       { path: ['jobs', '[]', 'target'], kinds: ['node', 'workspace'] },
     ])
+    expect(contract('recall').targetKinds).toEqual([
+      { path: ['targets', '[]'], kinds: ['global', 'node', 'workspace'] },
+    ])
 
     for (const entry of CONTRACTS) {
       for (const { path: schemaPath, kinds } of entry.targetKinds) {
@@ -470,6 +478,29 @@ describe('tool contract catalog', () => {
       }
       expect(entry.targetKinds).toEqual(metadata.targetKinds)
       expect(entry.selectorProfiles).toEqual(metadata.selectorProfiles)
+      if (value.source_delete != null) {
+        const active = withSourceDelete(entry)
+        const extension = expectRecord(value.source_delete, `${entry.name} source delete`)
+        expect(active.description).toBe(extension.description)
+        if (!(extension.parameters instanceof Map)) throw new Error('missing extension parameters')
+        if (!Array.isArray(extension.required)) throw new Error('missing extension requirements')
+        const required: readonly unknown[] = extension.required
+        expect(active.parameters.required).toEqual([...entry.parameters.required, ...required])
+        expect(Object.keys(active.parameters.properties)).toEqual([
+          ...Object.keys(entry.parameters.properties),
+          ...extension.parameters.keys(),
+        ])
+        for (const [name, parameter] of extension.parameters) {
+          expectRawSchema(
+            expectRecord(parameter, `${entry.name}.source_delete.${String(name)}`),
+            active.parameters.properties[String(name)],
+            [String(name)],
+            metadata,
+          )
+        }
+        expect(active.targetKinds).toEqual(metadata.targetKinds)
+        expect(active.selectorProfiles).toEqual(metadata.selectorProfiles)
+      }
 
       if (!Array.isArray(value.advisories)) throw new Error(`${entry.name} has no advisories`)
       expect(entry.advisories).toEqual(
@@ -489,11 +520,75 @@ describe('tool contract catalog', () => {
     }
   })
 
+  it('validates off, record-only and source-capable runtimes independently', () => {
+    const access = new MemoryAgentAccessStore()
+    const recordOnly: MemoryPort = {
+      canWrite: () => true,
+      available: () => true,
+      async execute() {
+        throw new Error('schema inspection must not invoke the memory port')
+      },
+    }
+    const local = composedRuntime(access, { memory: recordOnly }).arcanist
+    const external = composedRuntime(access, {
+      memory: { ...recordOnly, capabilities: { sourceDelete: true } },
+    }).arcanist
+    const off = composedRuntime(access).arcanist
+    const offNames = off.toolSpecs.map(({ name }) => name)
+    for (const name of ['retain', 'recall', 'memory_edit', 'forget', 'memory_delete']) {
+      expect(offNames).not.toContain(name)
+    }
+    const localDelete = local.toolSpecs.find(({ name }) => name === 'memory_delete')?.contract
+    const externalDelete = external.toolSpecs.find(({ name }) => name === 'memory_delete')?.contract
+    if (!localDelete || !externalDelete) throw new Error('memory deletion missing from catalog')
+
+    const args = { targets: ['global', 'ws:repo'], id: 'reference', revision: 'rev' }
+    expect(validateArguments(localDelete.parameters, args)).toEqual(args)
+    expect(() => validateArguments(localDelete.parameters, { ...args, scope: 'record' })).toThrow(
+      /scope/u,
+    )
+    expect(() => validateArguments(externalDelete.parameters, args)).toThrow(/scope/u)
+    for (const scope of ['record', 'source']) {
+      expect(validateArguments(externalDelete.parameters, { ...args, scope })).toEqual({
+        ...args,
+        scope,
+      })
+    }
+    expect(() => validateArguments(externalDelete.parameters, { ...args, scope: 'all' })).toThrow(
+      /scope/u,
+    )
+    expect(localDelete.parameters.properties).not.toHaveProperty('scope')
+    expect(externalDelete.parameters.required).toContain('scope')
+    expect(localDelete.description).not.toContain('input source')
+    expect(externalDelete.description).toContain('input source')
+
+    const recall = local.toolSpecs.find(({ name }) => name === 'recall')?.contract
+    if (!recall) throw new Error('recall missing from catalog')
+    expect(validateArguments(recall.parameters, { receipt: 'save' })).toEqual({ receipt: 'save' })
+    expect(
+      validateArguments(recall.parameters, { targets: args.targets, match: 'all' }).match,
+    ).toBe('all')
+    for (const invalid of [
+      { target: 'global' },
+      { targets: [] },
+      { targets: [17] },
+      { match: 'some' },
+    ]) {
+      expect(() => validateArguments(recall.parameters, invalid)).toThrow()
+    }
+    const enabledRead = local.toolSpecs.find(({ name }) => name === 'read')
+    const disabledRead = off.toolSpecs.find(({ name }) => name === 'read')
+    expect(enabledRead?.parameters).toBeDefined()
+    expect(disabledRead?.parameters).toEqual(enabledRead?.parameters)
+  })
+
   it('matches the built catalog and ships no Pkl runtime', async () => {
     // The built catalog cannot be a static import: this test asserts the
     // artifact boundary, so it must resolve lib/ only after pretest built it.
     const built = await import('../../lib/contracts/catalog.js')
     expect(built.CONTRACTS).toEqual(CONTRACTS)
+    const deletion = contract('memory_delete')
+    expect(built.withSourceDelete(deletion)).toEqual(withSourceDelete(deletion))
 
     const artifact = await readFile(
       new URL('../../lib/contracts/catalog.js', import.meta.url),

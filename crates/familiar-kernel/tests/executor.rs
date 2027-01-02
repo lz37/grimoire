@@ -664,6 +664,62 @@ fn host_and_transfer_use_their_own_bindings_without_receivers() {
 }
 
 #[test]
+fn standalone_memory_uses_explicit_targets_and_current_visibility() {
+  let mut worker = Worker::start(256, 16);
+  worker.send(json!({
+    "kind": "run", "run": 1, "timeout": 3000,
+    "code": "\
+      const savedWrite = retain;\
+      const savedRead = recall;\
+      const saved = await savedWrite({targets:['ws:demo','global'],text:'note'});\
+      return await target('ws:demo').recall({query:saved.id});",
+    "methods": {
+      "ws": [], "node": [], "global": [], "result": [],
+      "targets": {"ws:demo": ["recall"]},
+      "tokens": {"ws:demo": "prepared-ws"},
+      "memory": ["recall", "retain", "memory_edit", "forget", "memory_delete"]
+    }
+  }));
+  let saved = worker.call(
+    1,
+    "memory",
+    "retain",
+    json!({"targets": ["ws:demo", "global"], "text": "note"}),
+  );
+  worker.reply(&saved, json!({"id": "saved-id"}));
+  let recalled = worker.call(1, "ws:demo", "recall", json!({"query": "saved-id"}));
+  assert_eq!(recalled["generation"], "prepared-ws");
+  worker.reply(&recalled, json!({"items": ["note"]}));
+  assert_eq!(worker.done(1)["value"], json!({"items": ["note"]}));
+  worker.ready(1);
+
+  worker.send(json!({
+    "kind": "run", "run": 2, "timeout": 3000,
+    "code": "\
+      let denied = false;\
+      try { await savedWrite({targets:['global'],text:'forbidden'}); }\
+      catch (error) { denied = error instanceof TypeError; }\
+      const visible = await savedRead({targets:['global','ws:demo'],match:'all'});\
+      return [typeof retain, denied, visible];",
+    "methods": {
+      "ws": [], "node": [], "global": [], "result": [], "memory": ["recall"]
+    }
+  }));
+  let recalled = worker.call(
+    2,
+    "memory",
+    "recall",
+    json!({"targets": ["global", "ws:demo"], "match": "all"}),
+  );
+  worker.reply(&recalled, json!({"items": ["note"]}));
+  assert_eq!(
+    worker.done(2)["value"],
+    json!(["undefined", true, {"items": ["note"]}])
+  );
+  worker.ready(2);
+}
+
+#[test]
 fn tool_call_count_does_not_limit_a_cell_or_session() {
   let mut worker = Worker::start(256, 2);
   worker.start_run(1, "const w = target('ws:demo'); let sum = 0; for (let i = 0; i < 260; ++i) sum += await w.shell({command:String(i)}); return sum;", 5000);

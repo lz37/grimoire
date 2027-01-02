@@ -95,6 +95,26 @@ export interface ResultReadInput {
 }
 
 /**
+ * One complete host-produced body stored under the calling Agent.
+ *
+ * The address is the provider's own id; the facts let the caller refuse to
+ * publish a body the store could not keep whole. `bytes` and `lines` describe
+ * what was retained, and the completeness flags describe whether that is the
+ * entire body the producer wrote.
+ */
+export interface StoredHostResult {
+  readonly id: string
+  readonly bytes: number
+  readonly lines: number
+  readonly closed: boolean
+  readonly source_complete: boolean
+  readonly head_dropped: boolean
+  readonly partial_first_line: boolean
+  readonly incomplete_reason?: string
+  readonly createdMs?: number
+}
+
+/**
  * The host's own stored execution results, when this deployment has them.
  *
  * One provider per process holds the results a global call produced. The port is
@@ -107,6 +127,12 @@ export interface ResultReadInput {
 export interface HostResultPort {
   list(agentId: string, selector?: readonly string[]): Promise<ResultListResult>
   read(agentId: string, id: string, input: ResultReadInput): Promise<ResultReadResult>
+  /**
+   * Store one complete UTF-8 body under `agentId` and always allocate an
+   * address for it, even when it is smaller than an inline budget. A provider
+   * without this method cannot publish controller-authored snapshots.
+   */
+  store?(agentId: string, body: string): Promise<StoredHostResult>
 }
 
 /**

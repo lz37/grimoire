@@ -1,4 +1,10 @@
-import { MemoryError, createMemoryService, pendingMemoryReceipts } from 'legendlore'
+import {
+  MemoryError,
+  createMemoryService,
+  memoryCapabilities,
+  memorySpace,
+  pendingMemoryReceipts,
+} from 'legendlore'
 
 import { CoreError } from '#arcanist/domain/errors'
 import { isRecord } from '#arcanist/domain/json'
@@ -9,6 +15,7 @@ import { memoryRequestAccess } from '#arcanist/memory/visibility'
 
 import type {
   LegendContext,
+  MemoryCapabilities,
   MemoryDelivery,
   MemoryOptions,
   MemoryRequest,
@@ -17,7 +24,7 @@ import type {
 } from 'legendlore'
 
 import type { AgentAccessStore } from '#arcanist/domain/access'
-import type { BindingPorts, ProjectBinding } from '#arcanist/memory/binding'
+import type { BindingPorts, ProjectBinding, ResolvedMemoryIdentity } from '#arcanist/memory/binding'
 import type { MemoryMessage, Selection } from '#arcanist/memory/context'
 import type { MemoryRole } from '#arcanist/memory/visibility'
 import type { MemoryBinding, MemoryCall, MemoryPort } from '#arcanist/ports/memory'
@@ -42,9 +49,15 @@ interface MemoryHost extends BindingPorts {
   isRoot(agentId: string): boolean
 }
 
+interface ResolvedBinding {
+  readonly route: MemoryBinding
+  readonly identity: ResolvedMemoryIdentity
+}
+
 interface PreparedCall {
-  readonly call: MemoryCall
+  readonly route: MemoryBinding
   readonly space: string
+  readonly partial?: { readonly unavailable: number; readonly total: number }
   readonly check: () => void
   readonly verify: (scope?: AbortSignal) => Promise<void>
   readonly canWrite: boolean
@@ -105,6 +118,15 @@ function coreError(error: unknown): CoreError {
   return new CoreError('upstream_error', FAILED, { reason: 'unknown' })
 }
 
+function targetUnavailable(error: unknown): boolean {
+  return (
+    error instanceof CoreError &&
+    error.code === 'target_denied' &&
+    isRecord(error.data) &&
+    error.data.reason === 'memory_unavailable'
+  )
+}
+
 export function createMemoryRuntime(
   host: MemoryHost,
   directory: string,
@@ -115,6 +137,7 @@ export function createMemoryRuntime(
 
 /** One lifetime per plugin. Only host-confirmed live claims can start or finish work. */
 export class MemoryRuntime implements MemoryPort {
+  readonly capabilities: MemoryCapabilities
   readonly #host: MemoryHost
   readonly #options: MemoryOptions
   readonly #autoRecall: boolean
@@ -145,11 +168,12 @@ export class MemoryRuntime implements MemoryPort {
     }
     const { provider, options } = config
     this.#options = { provider, options }
+    this.capabilities = memoryCapabilities(this.#options)
     this.#autoRecall = config.autoRecall !== false
     this.#rootReflect = config.rootRecall === 'reflect'
     this.#childReflect = config.childRecall === 'reflect'
     this.#mentalModels = config.mentalModels === true
-    this.#bindings = new ProjectBindings(host, directory, config.projects ?? [], config.machines)
+    this.#bindings = new ProjectBindings(host, config.projects ?? [], config.machines)
   }
 
   claim(agentId: string): void {
@@ -195,13 +219,99 @@ export class MemoryRuntime implements MemoryPort {
     )
   }
 
+  identity(route: MemoryBinding, agentId: string): string | undefined {
+    const session = this.#sessions.get(agentId)
+    if (session === undefined) return undefined
+    const key = formatTarget(route.target)
+    const cached = session.identities.get(key)
+    // Direct calls also pin Results. Only SDK discovery requires a prepared receiver.
+    if (
+      cached === undefined ||
+      cached.registration !== route.registration ||
+      cached.nodeId !== route.nodeId ||
+      cached.root !== route.root
+    )
+      return undefined
+    return cached.token
+  }
+
+  #invalidatePhysical(route: MemoryBinding): void {
+    if (route.target.kind !== 'workspace') return
+    for (const active of this.#sessions.values()) {
+      for (const [key, cached] of active.identities) {
+        if (
+          cached.nodeId !== route.nodeId ||
+          cached.root !== route.root ||
+          cached.registration !== route.registration
+        ) {
+          continue
+        }
+        active.identities.delete(key)
+        if (active.verified.get(key) === route.registration) active.verified.delete(key)
+      }
+    }
+  }
+
+  #rememberIdentity(
+    session: MemoryContext,
+    route: MemoryBinding,
+    identity: ResolvedMemoryIdentity,
+  ): void {
+    const token = JSON.stringify([identity.space, identity.binding])
+    if (route.target.kind === 'workspace') {
+      for (const active of this.#sessions.values()) {
+        if (active === session) continue
+        for (const [key, cached] of active.identities) {
+          if (
+            cached.nodeId !== route.nodeId ||
+            cached.root !== route.root ||
+            cached.registration !== route.registration ||
+            cached.token === token
+          ) {
+            continue
+          }
+          active.identities.delete(key)
+          if (active.verified.get(key) === route.registration) {
+            active.verified.delete(key)
+          }
+        }
+      }
+    }
+    session.identities.set(formatTarget(route.target), {
+      ...(route.nodeId === undefined ? {} : { nodeId: route.nodeId }),
+      ...(route.root === undefined ? {} : { root: route.root }),
+      ...(route.registration === undefined ? {} : { registration: route.registration }),
+      token,
+    })
+  }
+
+  #forgetIdentity(agentId: string, route: MemoryBinding, expectedToken?: string): void {
+    const session = this.#sessions.get(agentId)
+    if (session === undefined) return
+    const key = formatTarget(route.target)
+    const cached = session.identities.get(key)
+    if (expectedToken !== undefined) {
+      if (
+        cached === undefined ||
+        cached.registration !== route.registration ||
+        cached.token !== expectedToken
+      ) {
+        return
+      }
+      session.identities.delete(key)
+      if (session.verified.get(key) === route.registration) session.verified.delete(key)
+      return
+    }
+    if (cached?.registration === route.registration) session.identities.delete(key)
+    if (session.verified.get(key) === route.registration) session.verified.delete(key)
+  }
+
   #check(agentId: string, route: MemoryBinding, signal: AbortSignal): () => void {
     const active = this.capture(agentId)
     return () => {
       active()
       if (signal.aborted) throw new CoreError('cancelled', 'Memory call cancelled.')
       this.#host.arcanist().checkMemory(agentId, route)
-      if (!this.#bindings.candidate(route)) unavailable()
     }
   }
 
@@ -209,15 +319,19 @@ export class MemoryRuntime implements MemoryPort {
     const session = this.#sessions.get(agentId)
     if (!session) return false
     const key = formatTarget(route.target)
-    try {
-      const check = this.#check(agentId, route, signal)
-      const identity = await this.#bindings.resolve(route, agentId, signal, check)
+    const check = this.#check(agentId, route, signal)
+    const authorize = () => {
       check()
-      identity.check?.()
+      if (!this.#bindings.candidate(route)) unavailable()
+    }
+    try {
+      const identity = await this.#bindings.resolve(route, agentId, signal, authorize)
+      authorize()
       if (route.registration) session.verified.set(key, route.registration)
+      this.#rememberIdentity(session, route, identity)
       return true
     } catch {
-      if (session.verified.get(key) === route.registration) session.verified.delete(key)
+      this.#forgetIdentity(agentId, route)
       return false
     }
   }
@@ -229,11 +343,11 @@ export class MemoryRuntime implements MemoryPort {
   ): Promise<PreparedCall> {
     const { agentId } = call
     const signal = AbortSignal.any([call.signal, this.#shutdown.signal])
-    const validate = this.#check(agentId, call, signal)
+    const routes = call.bindings?.length ? [...call.bindings] : [call]
+    const checks = routes.map((route) => this.#check(agentId, route, signal))
     const canWrite = this.canWrite(agentId)
-    const authorize = () => {
-      validate()
-      call.check()
+    let fatal: CoreError | undefined
+    const denyWrite = () => {
       if (
         (canWrite || memoryRequestAccess(request.action) === 'write') &&
         !this.canWrite(agentId)
@@ -241,10 +355,110 @@ export class MemoryRuntime implements MemoryPort {
         throw new CoreError('target_denied', 'Only the root can change memory.')
       }
     }
-    const identity = await this.#bindings.resolve(call, agentId, signal, authorize)
+    const validate = (candidateRoutes: readonly MemoryBinding[] = []) => {
+      for (const check of checks) check()
+      call.check()
+      for (const route of candidateRoutes) {
+        if (!this.#bindings.candidate(route)) unavailable()
+      }
+      denyWrite()
+    }
+    // Every selected target is authorized before any probe or work.
+    try {
+      validate()
+    } catch (error) {
+      fatal ??= coreError(error)
+      throw error
+    }
+    const resolved: ResolvedBinding[] = []
+    let failed: unknown
+    for (const [index, route] of routes.entries()) {
+      const check = checks[index]
+      const authorizeRoute = () => {
+        try {
+          check()
+          call.check()
+          if (!this.#bindings.candidate(route)) unavailable()
+          denyWrite()
+        } catch (error) {
+          if (!targetUnavailable(error)) fatal ??= coreError(error)
+          throw error
+        }
+      }
+      try {
+        // oxlint-disable-next-line no-await-in-loop -- each selected target has an independent bounded probe.
+        const identity = await this.#bindings.resolve(route, agentId, signal, authorizeRoute)
+        resolved.push({ route, identity })
+      } catch (error) {
+        if (fatal !== undefined) throw fatal
+        if (signal.aborted) throw new CoreError('cancelled', 'Memory call cancelled.')
+        if (!targetUnavailable(error)) throw coreError(error)
+        this.#forgetIdentity(agentId, route)
+        this.#invalidatePhysical(route)
+        if (call.identities?.has(formatTarget(route.target))) throw error
+        failed ??= error
+      }
+    }
+    if (!resolved.length) {
+      if (failed !== undefined) throw failed
+      return unavailable()
+    }
+    const session = this.#sessions.get(agentId)
+    if (call.identities !== undefined) {
+      for (const { route, identity } of resolved) {
+        const expected = call.identities.get(formatTarget(route.target))
+        if (
+          expected !== undefined &&
+          expected !== JSON.stringify([identity.space, identity.binding])
+        ) {
+          if (session !== undefined) this.#rememberIdentity(session, route, identity)
+          throw new CoreError(
+            'precondition_failed',
+            'memory target identity changed; resolve it again',
+            { reason: 'memory_binding_changed' },
+          )
+        }
+      }
+    }
+    const partialAllowed =
+      request.action === 'recall' && request.receipt === undefined && request.match !== 'all'
+    if (failed !== undefined && !partialAllowed) throw failed
+    const partial =
+      failed === undefined
+        ? undefined
+        : { unavailable: routes.length - resolved.length, total: routes.length }
+    const spaces = resolved.map(({ identity }) => identity.space)
+    const space = memorySpace(spaces)
+    const bindings = resolved.map(({ identity }) => identity.binding).toSorted()
+    const binding = bindings.length === 1 ? bindings[0] : JSON.stringify(bindings)
+    const machineNames = new Set(
+      resolved
+        .map(({ identity }) => identity.nodeId)
+        .filter((nodeId): nodeId is string => nodeId !== undefined),
+    )
+    const nodeId = machineNames.size === 1 ? machineNames.values().next().value : undefined
     const check = () => {
-      authorize()
-      identity.check?.()
+      try {
+        validate(resolved.map(({ route }) => route))
+        if (session !== undefined) {
+          for (const { route, identity } of resolved) {
+            const cached = session.identities.get(formatTarget(route.target))
+            if (
+              cached === undefined ||
+              cached.registration !== route.registration ||
+              cached.token !== JSON.stringify([identity.space, identity.binding])
+            ) {
+              unavailable()
+            }
+          }
+        }
+      } catch (error) {
+        fatal ??= coreError(error)
+        throw error
+      }
+    }
+    if (session !== undefined) {
+      for (const { route, identity } of resolved) this.#rememberIdentity(session, route, identity)
     }
     check()
     const verify = async (scope?: AbortSignal) => {
@@ -253,17 +467,45 @@ export class MemoryRuntime implements MemoryPort {
         check()
         throw new CoreError('cancelled', 'Memory verification cancelled.')
       }
-      if (call.target.kind === 'workspace') {
-        const probeSignal = scope === undefined ? signal : AbortSignal.any([signal, scope])
+      const probeSignal = scope === undefined ? signal : AbortSignal.any([signal, scope])
+      for (const { route, identity } of resolved) {
+        check()
+        if (scope?.aborted) throw new CoreError('cancelled', 'Memory verification cancelled.')
+        if (route.target.kind !== 'workspace') continue
+        const expectedToken = JSON.stringify([identity.space, identity.binding])
+        const probeCheck = () => {
+          try {
+            validate([route])
+            const current = this.#sessions.get(agentId)?.identities.get(formatTarget(route.target))
+            if (
+              current === undefined ||
+              current.registration !== route.registration ||
+              current.token !== expectedToken
+            ) {
+              unavailable()
+            }
+          } catch (error) {
+            fatal ??= coreError(error)
+            throw error
+          }
+        }
         try {
-          const now = await this.#bindings.resolve(call, agentId, probeSignal, check)
+          // oxlint-disable-next-line no-await-in-loop -- each target probe re-observes its own binding.
+          const now = await this.#bindings.resolve(route, agentId, probeSignal, probeCheck)
           if (scope?.aborted && !signal.aborted) {
             throw new CoreError('cancelled', 'Memory verification cancelled.')
           }
-          if (now.binding !== identity.binding) unavailable()
+          if (now.binding !== identity.binding || now.space !== identity.space) {
+            const active = this.#sessions.get(agentId)
+            if (active !== undefined) this.#rememberIdentity(active, route, now)
+            unavailable()
+          }
         } catch (error) {
           if (scope?.aborted && !signal.aborted) {
             throw new CoreError('cancelled', 'Memory verification cancelled.')
+          }
+          if (targetUnavailable(error)) {
+            this.#forgetIdentity(agentId, route, expectedToken)
           }
           throw error
         }
@@ -276,9 +518,15 @@ export class MemoryRuntime implements MemoryPort {
       this.#host.delivery,
     ))
     const ctx: LegendContext = {
-      ...identity,
-      signal,
+      space,
+      binding,
+      ...(nodeId === undefined ? {} : { nodeId }),
       canWrite,
+      harness: 'grimoire',
+      ...(request.action === 'recall' && request.match !== undefined
+        ? { match: request.match }
+        : {}),
+      signal,
       ...(enhancementSignal === undefined ? {} : { enhancementSignal }),
       check: () => {
         try {
@@ -295,15 +543,29 @@ export class MemoryRuntime implements MemoryPort {
         }
       },
     }
-    return { call, space: identity.space, check, verify, canWrite, store, ctx }
+    return {
+      route: routes[0],
+      space,
+      ...(partial === undefined ? {} : { partial }),
+      check,
+      verify,
+      canWrite,
+      store,
+      ctx,
+    }
   }
 
   async #executeResolved(prepared: PreparedCall, request: MemoryRequest): Promise<Selection> {
-    const { call, space, check, verify, canWrite, store, ctx } = prepared
+    const { route, space, check, verify, canWrite, store, ctx } = prepared
     const result =
       request.action === 'recall' && request.receipt !== undefined
         ? await store.status(ctx, request.receipt)
         : await store.execute(ctx, request)
+    if (prepared.partial !== undefined && request.action === 'recall') {
+      const note = `${prepared.partial.unavailable} of ${prepared.partial.total} selected memory targets were unavailable.`
+      result.status = 'partial'
+      result.note = result.note === undefined ? note : `${result.note} ${note}`
+    }
     if (request.action === 'recall' && !request.automatic) await verify()
     else check()
     // A read-only recipient does not receive write affordances from a root's record.
@@ -311,7 +573,7 @@ export class MemoryRuntime implements MemoryPort {
       for (const item of result.items) item.actions = []
     }
     return {
-      route: call,
+      route,
       space,
       result,
       check,
@@ -513,7 +775,6 @@ export class MemoryRuntime implements MemoryPort {
     this.#sessions.clear()
     this.#shutdown.abort()
     await Promise.allSettled(this.#inFlight)
-    this.#bindings.close()
     this.#store?.close()
   }
 }

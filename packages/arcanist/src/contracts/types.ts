@@ -75,6 +75,7 @@ export interface ArraySchema {
   readonly type: 'array'
   readonly description?: string
   readonly items: ContractSchema
+  readonly minItems?: number
 }
 
 export type ContractSchema =
@@ -106,4 +107,10 @@ export interface ToolContract {
   readonly advisories: readonly ToolAdvisory[]
   readonly targetKinds: readonly TargetKinds[]
   readonly selectorProfiles: readonly SelectorProfile[]
+}
+
+/** The baseline catalog and only those declarations changed by source deletion. */
+export interface CompiledCatalog {
+  readonly contracts: readonly ToolContract[]
+  readonly sourceDelete: readonly ToolContract[]
 }

@@ -141,6 +141,7 @@ export interface WireMethods {
   readonly host?: readonly string[]
   readonly hostGeneration?: string
   readonly transfer?: boolean
+  readonly memory?: readonly string[]
 }
 
 export type WireMessage =

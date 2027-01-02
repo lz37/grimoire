@@ -9,10 +9,10 @@ import type {
 
 import type { Scope } from '#arcanist/domain/scope'
 import type { Window } from '#arcanist/domain/window'
+import type { MemoryBinding } from '#arcanist/ports/memory'
 import type {
   HostMcpCallOptions,
   HostMcpResourceOptions,
-  ResultReadInput,
   WorkspaceCloseOptions,
   WorkspaceOpenOptions,
 } from '#arcanist/ports/types'
@@ -294,10 +294,21 @@ export interface HostResultPlace {
  */
 export type ResultPlace = Scope | HostResultPlace
 
+/** Per-call snapshot authority and cancellation carried beside result reads. */
+export interface ResultSourceOptions {
+  readonly signal?: AbortSignal
+  /** Recheck the current call's authority for memory snapshot entries only. */
+  readonly checkSnapshot?: (bindings: readonly MemoryBinding[]) => void
+}
+
+export interface ResultSourceReadInput extends ResultSourceOptions {
+  readonly selector?: readonly string[]
+}
+
 /** Stored results: the ones `shell`, a job or a global call produced. */
 export interface ResultSource {
-  list(selector?: readonly string[]): Promise<Produced>
-  read(path: string, input: ResultReadInput): Promise<Produced>
+  list(selector?: readonly string[], options?: ResultSourceOptions): Promise<Produced>
+  read(path: string, input: ResultSourceReadInput): Promise<Produced>
 }
 
 /** Remote shell. */

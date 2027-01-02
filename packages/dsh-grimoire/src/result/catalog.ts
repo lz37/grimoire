@@ -42,6 +42,22 @@ const RESULT_PATH_PATTERN = /^[0-9a-f]{32}$/u
 const CATALOG_ERROR = 'result index catalog is not a real directory'
 
 const nonNegativeInt = z.number().int().min(0)
+const SnapshotTargetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('global') }),
+  z.strictObject({ kind: z.literal('node'), node: z.string().min(1) }),
+  z.strictObject({
+    kind: z.literal('workspace'),
+    node: z.string().min(1),
+    workspace: z.string().min(1),
+  }),
+])
+const SnapshotBindingSchema = z.strictObject({
+  target: SnapshotTargetSchema,
+  nodeId: z.string().min(1).optional(),
+  root: z.string().optional(),
+  registration: z.string().optional(),
+  identity: z.string().min(1).optional(),
+})
 const EntrySchema = z.strictObject({
   path: z.string().regex(RESULT_PATH_PATTERN),
   source: z.string().min(1),
@@ -59,6 +75,7 @@ const EntrySchema = z.strictObject({
   retired: z.boolean().optional(),
   idleMs: nonNegativeInt.optional(),
   lifetimeMs: nonNegativeInt.optional(),
+  snapshot: z.strictObject({ bindings: z.array(SnapshotBindingSchema).min(1) }).optional(),
 })
 const EnvelopeSchema = z.strictObject({
   format: z.literal(INDEX_FORMAT),

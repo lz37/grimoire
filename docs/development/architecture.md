@@ -30,7 +30,7 @@ flowchart LR
   A program can receive structured data instead of model-facing text without acquiring a second
   authorization path. No policy depends on dsh internals.
 - **Memory.** Arcanist calls [LegendLore](../../packages/legendlore/AGENTS.md) with an authorized
-  logical space and a way to recheck its binding. LegendLore owns provider selection, records,
+  set of semantic tags and a way to recheck each physical binding. LegendLore owns provider selection, records,
   receipts and the decision to reconcile rather than resend. It has no dependency on other
   Grimoire packages. The host supplies the directory and, for durable delivery, a narrow port
   backed by [Sending](../../packages/sending/README.md). Only the optional OMP adapter knows OMP roles.

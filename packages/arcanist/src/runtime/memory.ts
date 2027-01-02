@@ -18,26 +18,46 @@ export function memoryUnavailable(): CoreError {
 }
 
 export interface MemoryAdmission {
-  readonly binding: MemoryBinding
+  readonly bindings: readonly [MemoryBinding, ...MemoryBinding[]]
   readonly port: MemoryPort
   readonly write: boolean
   readonly checkSession?: () => void
+  identities?: ReadonlyMap<string, string>
   dispatched: boolean
 }
 
 /** Pin the session and registration before the call can enter a queue. */
 export function admitMemory(
-  port: MemoryPort | undefined,
+  ports: RuntimePorts,
+  catalog: WorkspaceCatalog,
   agentId: string,
   adapter: string,
-  target: ResolvedTarget | undefined,
+  targets: readonly ResolvedTarget[] | undefined,
   origin: Origin | undefined,
 ): MemoryAdmission | undefined {
   if (!isMemoryAdapter(adapter)) return undefined
-  if (!port || !target || !origin) throw memoryUnavailable()
+  const port = ports.memory
+  if (port === undefined || targets === undefined || origin === undefined) throw memoryUnavailable()
   const { nodeId, root, registration } = origin
+  const bindings: [MemoryBinding, ...MemoryBinding[]] = [
+    { target: targets[0], nodeId, root, registration },
+  ]
+  for (let index = 1; index < targets.length; index += 1) {
+    const target = targets[index]
+    if (target.kind === 'global') bindings.push({ target })
+    else {
+      const fence =
+        target.kind === 'workspace' ? catalog.fence(target.node, target.workspace) : undefined
+      bindings.push({
+        target,
+        nodeId: ports.registry.nodeId(target.node),
+        root: fence?.path,
+        registration: fence?.registration,
+      })
+    }
+  }
   return {
-    binding: { target, nodeId, root, registration },
+    bindings,
     port,
     write: isMemoryWriteAdapter(adapter),
     checkSession: port.capture?.(agentId),

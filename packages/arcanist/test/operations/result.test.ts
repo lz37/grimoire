@@ -104,7 +104,7 @@ describe('read on the result target', () => {
     const produced = await readStored({ target: 'result', path: '.', selector: ['1-5'] }, ctx)
 
     expect(produced).toBe(listed)
-    expect(list.mock.calls).toEqual([[['1-5']]])
+    expect(list.mock.calls).toEqual([[['1-5'], { signal: ctx.signal }]])
     expect(read).not.toHaveBeenCalled()
   })
 
@@ -114,7 +114,26 @@ describe('read on the result target', () => {
     await readStored({ target: 'result', path: '.' }, ctx)
     await readStored({ target: 'result', path: '.', selector: ['raw'] }, ctx)
 
-    expect(list.mock.calls).toEqual([[undefined], [['raw']]])
+    expect(list.mock.calls).toEqual([
+      [undefined, { signal: ctx.signal }],
+      [['raw'], { signal: ctx.signal }],
+    ])
+  })
+
+  it('forwards the per-call snapshot guard with its selector and cancellation', async () => {
+    const base = context()
+    const checkMemorySnapshot = vi.fn()
+    const ctx: OperationContext = { ...base.ctx, checkMemorySnapshot }
+
+    await readStored({ target: 'result', path: '.', selector: ['1-5'] }, ctx)
+    await readStored({ target: 'result', path: storedPath, selector: ['raw'] }, ctx)
+
+    expect(base.list.mock.calls).toEqual([
+      [['1-5'], { signal: ctx.signal, checkSnapshot: checkMemorySnapshot }],
+    ])
+    expect(base.read.mock.calls).toEqual([
+      [storedPath, { selector: ['raw'], signal: ctx.signal, checkSnapshot: checkMemorySnapshot }],
+    ])
   })
 
   it('reads one issued logical path and forwards its logical selector unchanged', async () => {
@@ -126,7 +145,7 @@ describe('read on the result target', () => {
     )
 
     expect(produced).toBe(page)
-    expect(read.mock.calls).toEqual([[storedPath, { selector: ['raw'] }]])
+    expect(read.mock.calls).toEqual([[storedPath, { selector: ['raw'], signal: ctx.signal }]])
     expect(list).not.toHaveBeenCalled()
   })
 
@@ -135,7 +154,7 @@ describe('read on the result target', () => {
 
     await readStored({ target: 'result', path: storedPath }, ctx)
 
-    expect(read.mock.calls).toEqual([[storedPath, { selector: undefined }]])
+    expect(read.mock.calls).toEqual([[storedPath, { selector: undefined, signal: ctx.signal }]])
   })
 
   it('forwards a folded continuation selector to the same logical path', async () => {
@@ -143,7 +162,9 @@ describe('read on the result target', () => {
 
     await readStored({ target: 'result', path: storedPath, selector: ['folded:2001-4000'] }, ctx)
 
-    expect(read.mock.calls).toEqual([[storedPath, { selector: ['folded:2001-4000'] }]])
+    expect(read.mock.calls).toEqual([
+      [storedPath, { selector: ['folded:2001-4000'], signal: ctx.signal }],
+    ])
   })
 
   it('rejects every malformed path before asking a provider, with correction and no echo', async () => {

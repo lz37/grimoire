@@ -48,8 +48,6 @@ const project = strictObject(
     node: z.string().required(),
     path: z.string().required(),
     project: z.string().required(),
-    remote: z.string(),
-    confirmation: z.string(),
   },
   'memory.projects',
 ).required()

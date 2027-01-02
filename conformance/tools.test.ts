@@ -18,6 +18,7 @@ type Parameter = {
   properties?: Record<string, Parameter>
   required?: string[]
   items?: Parameter
+  minItems?: number | null
   kinds?: string[]
   profile?: 'logical' | 'image'
 }
@@ -44,6 +45,11 @@ type Contract = {
   resultable: boolean
   next_selectable: boolean
   advisories: Advisory[]
+  source_delete?: {
+    description: string
+    parameters: Record<string, Parameter>
+    required: string[]
+  } | null
 }
 
 function isContract(value: unknown): value is Contract {
@@ -99,7 +105,7 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   code_mode: ['code_mode.run', null, null, false, true],
   delete: ['fs.delete', ALL_TARGETS, null, false, false],
   edit: ['fs.edit', ALL_TARGETS, null, false, false],
-  forget: ['memory.forget', ALL_TARGETS, null, false, false],
+  forget: ['memory.forget', null, null, false, false],
   get_default_target: ['default_target.get', null, null, false, false],
   glob: ['fs.glob', NODE_WORKSPACE_TARGETS, 'logical', true, false],
   grep: ['fs.grep', NODE_WORKSPACE_TARGETS, 'logical', true, false],
@@ -124,15 +130,15 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
   mcp_res_ls: ['mcp.resources', ALL_TARGETS, 'logical', true, false],
   mcp_tool_call: ['mcp.tool_call', ALL_TARGETS, null, false, true],
   mcp_tool_describe: ['mcp.tool_describe', ALL_TARGETS, 'logical', true, false],
-  memory_delete: ['memory.delete', ALL_TARGETS, null, false, false],
-  memory_edit: ['memory.edit', ALL_TARGETS, null, false, false],
+  memory_delete: ['memory.delete', null, null, false, false],
+  memory_edit: ['memory.edit', null, null, false, false],
   node_info: ['node.info', GLOBAL_NODE_TARGETS, 'logical', true, false],
   node_ls: ['node.list', null, 'logical', true, false],
   read: ['fs.read', ALL_TARGETS, 'image', true, false],
-  recall: ['memory.recall', ALL_TARGETS, 'logical', true, false],
+  recall: ['memory.recall', null, 'logical', false, true],
   reload: ['target.reload', ALL_TARGETS, null, false, false],
   reload_reply: ['reload.reply', null, null, false, false],
-  retain: ['memory.retain', ALL_TARGETS, null, false, false],
+  retain: ['memory.retain', null, null, false, false],
   set_default_target: ['default_target.set', ALL_TARGETS, null, false, false],
   shell: ['shell.run', NODE_WORKSPACE_TARGETS, null, false, true],
   subagent: ['subagent.start', null, null, false, false],
@@ -145,7 +151,12 @@ const EXPECTED_TOOLS: Record<string, ExpectedTool> = {
 }
 
 const EXPECTED_TARGET_KINDS: Record<string, readonly TargetKind[]> = {
+  'forget.targets[]': ALL_TARGETS,
   'job_ls.targets[]': NODE_WORKSPACE_TARGETS,
+  'memory_delete.targets[]': ALL_TARGETS,
+  'memory_edit.targets[]': ALL_TARGETS,
+  'recall.targets[]': ALL_TARGETS,
+  'retain.targets[]': ALL_TARGETS,
   'subagent.default_target': ALL_TARGETS,
   'subagent.permissions.allow[]': ALL_TARGETS,
   'subagent.permissions.deny[]': ALL_TARGETS,
@@ -172,7 +183,7 @@ const EXPECTED_REQUIRED_FIELDS: Record<string, readonly string[]> = {
   code_mode: ['code'],
   delete: ['path'],
   edit: ['new_string', 'old_string', 'path'],
-  forget: ['id', 'revision', 'target'],
+  forget: ['id', 'revision', 'targets'],
   get_default_target: [],
   glob: ['pattern'],
   grep: ['pattern'],
@@ -197,15 +208,15 @@ const EXPECTED_REQUIRED_FIELDS: Record<string, readonly string[]> = {
   mcp_res_ls: ['server'],
   mcp_tool_call: ['server', 'tool'],
   mcp_tool_describe: ['server', 'tool'],
-  memory_delete: ['id', 'revision', 'scope', 'target'],
-  memory_edit: ['id', 'revision', 'target', 'text'],
+  memory_delete: ['id', 'revision', 'targets'],
+  memory_edit: ['id', 'revision', 'targets', 'text'],
   node_info: [],
   node_ls: [],
   read: ['path'],
   recall: [],
   reload: [],
   reload_reply: ['decision', 'request'],
-  retain: ['target', 'text'],
+  retain: ['targets', 'text'],
   set_default_target: [],
   shell: ['command'],
   subagent: ['description', 'permissions', 'prompt'],
@@ -274,6 +285,7 @@ function validateParameter(parameter: Parameter, path: string) {
         'properties',
         'required',
         'items',
+        'minItems',
         'kinds',
         'profile',
       ].includes(key),
@@ -305,6 +317,10 @@ function validateParameter(parameter: Parameter, path: string) {
     }
   }
   if (parameter.type === 'array') assert.ok(parameter.items, `${path}: array items are required`)
+  if (parameter.minItems != null) {
+    assert.equal(parameter.type, 'array', `${path}: minItems belongs only to arrays`)
+    assert.ok(Number.isSafeInteger(parameter.minItems) && parameter.minItems >= 0, path)
+  }
   if (parameter.kinds) {
     assert.equal(parameter.type, 'string', `${path}: kinds belong only to target strings`)
     assert.ok(parameter.kinds.length > 0, `${path}: target kinds cannot be empty`)
@@ -336,7 +352,7 @@ void test('the Pkl catalog is unique by name and adapter with valid nested schem
     assert.equal(item.adapter, expected[0], item.name)
     assert.equal(item.next_selectable, expected[3], item.name)
     assert.equal(item.resultable, expected[4], item.name)
-    assert.equal(item.next_selectable, Boolean(item.parameters.selector), item.name)
+    if (item.next_selectable) assert.equal(item.parameters.selector?.type, 'array', item.name)
     assert.equal(item.resultable && item.next_selectable, false, item.name)
     assert.equal(typeof item.description, 'string', item.name)
     assert.ok(item.description.length > 0, item.name)
@@ -388,24 +404,38 @@ void test('get_default_target is a no-argument Agent state read, not a target me
   }
 })
 
-void test('memory parameters cannot name host roles, providers, or automatic recall', () => {
+void test('memory declares non-empty target lists and extends deletion only with source capability', () => {
   const fields = {
-    forget: ['id', 'revision', 'target'],
-    memory_delete: ['id', 'revision', 'scope', 'target'],
-    memory_edit: ['id', 'revision', 'target', 'text'],
-    recall: ['limit', 'query', 'receipt', 'selector', 'target'],
-    retain: ['target', 'text'],
+    forget: ['id', 'revision', 'targets'],
+    memory_delete: ['id', 'revision', 'targets'],
+    memory_edit: ['id', 'revision', 'targets', 'text'],
+    recall: ['limit', 'match', 'query', 'receipt', 'selector', 'targets'],
+    retain: ['targets', 'text'],
   }
   for (const [name, expected] of Object.entries(fields)) {
-    assert.deepEqual(Object.keys(getContract(name).parameters).toSorted(), expected, name)
+    const { parameters } = getContract(name)
+    assert.deepEqual(Object.keys(parameters).toSorted(), expected, name)
+    assert.equal(parameters.targets.type, 'array', name)
+    assert.equal(parameters.targets.minItems, 1, name)
+    assert.equal(parameters.targets.items?.type, 'string', name)
   }
-  const limit = getContract('recall').parameters.limit
+  const { limit, match, receipt } = getContract('recall').parameters
   assert.equal(limit.type, 'integer')
   assert.equal(limit.minimum, 1)
   assert.equal(limit.maximum ?? null, null)
   assert.equal(limit.default ?? null, null)
-  assert.equal(getContract('recall').parameters.receipt.type, 'string')
-  assert.deepEqual(getContract('memory_delete').parameters.scope.enum, ['record', 'source'])
+  assert.equal(receipt.type, 'string')
+  assert.deepEqual(match.enum, ['any', 'all'])
+  assert.deepEqual(
+    contracts.filter(({ source_delete }) => source_delete != null).map(({ name }) => name),
+    ['memory_delete'],
+  )
+  const extension = getContract('memory_delete').source_delete
+  assert.ok(extension)
+  assert.deepEqual(Object.keys(extension.parameters), ['scope'])
+  assert.deepEqual(extension.required, ['scope'])
+  assert.deepEqual(extension.parameters.scope.enum, ['record', 'source'])
+  validateParameter(extension.parameters.scope, 'memory_delete.source_delete.scope')
 })
 
 void test('execution, result, next, and interruption sets match the frozen contract', () => {
@@ -413,14 +443,13 @@ void test('execution, result, next, and interruption sets match the frozen contr
     .filter(([, expected]) => expected[3])
     .map(([name]) => name)
     .toSorted()
-  assert.equal(expectedNext.length, 24)
   assert.deepEqual(
     contracts.filter(({ next_selectable }) => next_selectable).map(({ name }) => name),
     expectedNext,
   )
   assert.deepEqual(
     contracts.filter(({ resultable }) => resultable).map(({ name }) => name),
-    ['code_mode', 'lsp_request', 'mcp_tool_call', 'shell', 'transfer'],
+    ['code_mode', 'lsp_request', 'mcp_tool_call', 'recall', 'shell', 'transfer'],
   )
   assert.deepEqual(
     contracts.filter(({ interruptible }) => interruptible).map(({ name }) => name),

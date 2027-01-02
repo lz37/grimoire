@@ -6,11 +6,15 @@ import {
 } from 'sigil'
 
 import { CoreError } from '#arcanist/domain/errors'
+import { evaluateTarget } from '#arcanist/domain/permissions'
 import { parseTarget } from '#arcanist/domain/target'
 
 import type { ResultInfo, ResultListResult } from 'sigil'
 
+import type { Permissions } from '#arcanist/domain/permissions'
 import type { ResolvedTarget, WorkspaceLocator } from '#arcanist/domain/target'
+import type { MemoryBinding } from '#arcanist/ports/memory'
+import type { StoredHostResult } from '#arcanist/ports/types'
 import type { Dispatch } from '#arcanist/runtime/dispatch'
 import type { RuntimePorts } from '#arcanist/runtime/types'
 import type { ResultPlace } from '#arcanist/sources/types'
@@ -32,6 +36,12 @@ export interface Origin {
   readonly registration?: string
 }
 
+/** A participant binding plus the physical memory identity token captured with it. */
+export interface ResultSnapshotBinding extends MemoryBinding {
+  /** `memory.identity(binding, agent)` from the successful producing call. */
+  readonly identity?: string
+}
+
 export interface ResultEntry extends Origin, ResultFacts {
   readonly path: string
   readonly source: string
@@ -41,6 +51,35 @@ export interface ResultEntry extends Origin, ResultFacts {
   readonly idleMs?: number
   readonly lifetimeMs?: number
   readonly retired?: boolean
+  /**
+   * A controller-authored snapshot lives in the host result store for its
+   * owner, but remains readable only while every participant binding and the
+   * owner's access stay valid.
+   */
+  readonly snapshot?: { readonly bindings: readonly ResultSnapshotBinding[] }
+}
+
+/** Recheck one call's authority for snapshot entries only; throw or deny to hide them. */
+export type SnapshotCheck = (bindings: readonly MemoryBinding[]) => void
+
+/** Per-call snapshot access: caller authority, cancellation, and identity refresh mode. */
+export interface SnapshotAccess {
+  readonly check?: SnapshotCheck
+  readonly signal?: AbortSignal
+  /** Refresh physical identities through memory.prepare before comparing tokens. */
+  readonly refresh?: boolean
+}
+
+export interface PublishSnapshotOptions extends SnapshotAccess {
+  /** Revalidate the captured activation after storage and before registration. */
+  readonly recheck?: () => void
+}
+
+/** The logical address and stored extent of one published recall snapshot. */
+export interface PublishedMemorySnapshot {
+  readonly path: string
+  readonly bytes: number
+  readonly lines: number
 }
 
 export interface ResultIndexStore {
@@ -51,6 +90,7 @@ export interface ResultIndexStore {
 const IDLE_MS = 60 * 60 * 1000
 const LIFETIME_MS = 24 * IDLE_MS
 const MAX_ENTRIES = 4096
+const NEVER_ABORTED = new AbortController().signal
 
 interface PendingShell {
   readonly instance: WeakRef<object>
@@ -137,12 +177,201 @@ export class ResultIndex {
     }
   }
 
+  /** Every captured participant must remain authorized and unchanged. */
+  #bindingValid(permissions: Permissions, binding: MemoryBinding): boolean {
+    const { target, nodeId, root, registration } = binding
+    const node = target.kind === 'workspace' ? target.node : undefined
+    if (evaluateTarget(permissions, target, node) !== 'allow') return false
+    if (target.kind === 'global') return true
+    if (nodeId === undefined || this.#ports.registry.nodeId(target.node) !== nodeId) return false
+    if (target.kind === 'node') return true
+    if (root === undefined || registration === undefined) return false
+    const location = this.#catalog.locate(target.workspace)
+    return (
+      location.kind === 'unique' &&
+      location.node === target.node &&
+      location.path === root &&
+      location.registration === registration &&
+      (location.nodeId === undefined || location.nodeId === nodeId)
+    )
+  }
+
+  #snapshotStaticValid(
+    agent: string,
+    bindings: readonly MemoryBinding[],
+    check?: SnapshotCheck,
+  ): boolean {
+    if (bindings.length === 0) return false
+    const access = this.#ports.access.get(agent)
+    if (access === undefined) return false
+    for (const binding of bindings) {
+      if (!this.#bindingValid(access.permissions, binding)) return false
+    }
+    if (check !== undefined) {
+      const plain: MemoryBinding[] = bindings.map(({ target, nodeId, root, registration }) => ({
+        target,
+        ...(nodeId === undefined ? {} : { nodeId }),
+        ...(root === undefined ? {} : { root }),
+        ...(registration === undefined ? {} : { registration }),
+      }))
+      try {
+        check(plain)
+      } catch {
+        return false
+      }
+    }
+    return true
+  }
+
+  #snapshotIdentities(
+    agent: string,
+    bindings: readonly MemoryBinding[],
+  ): readonly (string | undefined)[] | undefined {
+    const memory = this.#ports.memory
+    if (memory?.identity === undefined) return undefined
+    return bindings.map((binding) => memory.identity?.(binding, agent))
+  }
+
+  #snapshotIdentityValid(agent: string, bindings: readonly ResultSnapshotBinding[]): boolean {
+    const memory = this.#ports.memory
+    if (memory?.identity === undefined) return true
+    for (const binding of bindings) {
+      if (binding.identity === undefined) continue
+      let current: string | undefined
+      try {
+        current = memory?.identity?.(binding, agent)
+      } catch {
+        return false
+      }
+      if (current !== binding.identity) return false
+    }
+    return true
+  }
+
+  async #snapshotValid(
+    agent: string,
+    bindings: readonly ResultSnapshotBinding[],
+    access?: SnapshotAccess,
+    preparations?: Map<string, Promise<boolean>>,
+  ): Promise<boolean> {
+    if (!this.#snapshotStaticValid(agent, bindings, access?.check)) return false
+    const memory = this.#ports.memory
+    if (memory?.identity === undefined) return true
+    if (access?.refresh !== false && memory.prepare !== undefined) {
+      const signal = access?.signal ?? NEVER_ABORTED
+      for (const binding of bindings) {
+        if (binding.identity === undefined) continue
+        const key = snapshotBindingKey(binding)
+        let pending = preparations?.get(key)
+        if (pending === undefined) {
+          pending = Promise.resolve()
+            .then(() => memory?.prepare?.(binding, agent, signal) ?? Promise.resolve(false))
+            .catch(() => false)
+          preparations?.set(key, pending)
+        }
+        // oxlint-disable-next-line no-await-in-loop -- each participant probe guards the snapshot independently
+        if (!(await pending)) return false
+      }
+      // Revalidate authority after the identity probes; grants or layers may change while awaiting.
+      if (!this.#snapshotStaticValid(agent, bindings, access?.check)) return false
+    }
+    return this.#snapshotIdentityValid(agent, bindings)
+  }
+
+  /**
+   * Store one complete controller-authored body for `agent` and bind the
+   * logical result to every participant. The body lives in the host result
+   * store owned by the Agent; no target, and in particular not `global`, grants
+   * access to it. Any participant that loses its grant or binding makes the
+   * snapshot unreadable.
+   */
+  async publishSnapshot(
+    agent: string,
+    bindings: readonly MemoryBinding[],
+    body: string,
+    options: PublishSnapshotOptions = {},
+  ): Promise<PublishedMemorySnapshot | undefined> {
+    if (this.#store === null) return undefined
+    const port = this.#ports.hostResults
+    if (port?.store === undefined || !this.#snapshotStaticValid(agent, bindings, options.check))
+      return undefined
+    const identities = this.#snapshotIdentities(agent, bindings)
+    let stored: StoredHostResult
+    try {
+      stored = await port.store(agent, body)
+    } catch {
+      return undefined
+    }
+    if (!completeStoredHostResult(stored)) return undefined
+    // Recheck the captured activation and authority after the storage await:
+    // a replaced activation or queued revocation must not leave an address.
+    options.recheck?.()
+    if (!this.#snapshotStaticValid(agent, bindings, options.check)) return undefined
+    if (identities !== undefined) {
+      const current = this.#snapshotIdentities(agent, bindings)
+      if (
+        current === undefined ||
+        current.length !== identities.length ||
+        current.some((token, index) => token !== identities[index])
+      )
+        return undefined
+    }
+    let rows: readonly ResultEntry[]
+    try {
+      rows = this.#load(agent)
+    } catch {
+      return undefined
+    }
+    const now = this.#ports.clock.now()
+    const entries = rows.filter((row) => !resultEntryExpired(row, now))
+    const source = JSON.stringify(['memory_snapshot', stored.id])
+    const existing = entries.find((entry) => entry.source === source)
+    if (existing !== undefined) {
+      return { path: existing.path, bytes: existing.bytes, lines: existing.lines }
+    }
+    if (entries.length >= MAX_ENTRIES) return undefined
+    const snapshotBindings: ResultSnapshotBinding[] = bindings.map(
+      ({ target, nodeId, root, registration }, index) => {
+        const identity = identities?.[index]
+        return {
+          target:
+            target.kind === 'global'
+              ? { kind: 'global' }
+              : target.kind === 'node'
+                ? { kind: 'node', node: target.node }
+                : { kind: 'workspace', node: target.node, workspace: target.workspace },
+          ...(nodeId === undefined ? {} : { nodeId }),
+          ...(root === undefined ? {} : { root }),
+          ...(registration === undefined ? {} : { registration }),
+          ...(identity === undefined ? {} : { identity }),
+        }
+      },
+    )
+    const entry: ResultEntry = {
+      target: 'snapshot',
+      path: crypto.randomUUID().replaceAll('-', ''),
+      source,
+      localId: stored.id,
+      createdMs: Math.min(now, stored.createdMs ?? now),
+      touchedMs: now,
+      bytes: stored.bytes,
+      lines: stored.lines,
+      closed: true,
+      snapshot: { bindings: snapshotBindings },
+    }
+    entries.push(entry)
+    if (!this.#save(agent, entries)) return undefined
+    return { path: entry.path, bytes: entry.bytes, lines: entry.lines }
+  }
+
   /**
    * The one owner already owns the entry; visibility is not a second grant.
    * Only the stored physical identity and lifetime decide whether it can still
-   * be addressed, never the source target's current permissions.
+   * be addressed, never the source target's current permissions. Snapshot
+   * entries are the exception: they remain bound to their original Agent and
+   * every participant target, so a revoked grant makes them unreadable.
    */
-  #place(entry: ResultEntry): ResultPlace | undefined {
+  #physicalPlace(entry: ResultEntry): ResultPlace | undefined {
     if (!live(entry, this.#ports.clock.now())) return undefined
     const target = parseTarget(entry.target)
     if (target.kind === 'global') return target
@@ -168,6 +397,28 @@ export class ResultIndex {
     )
       return undefined
     return { node: location.node, workspace: target.workspace, root: location.path }
+  }
+
+  #placeSync(entry: ResultEntry, agent: string): ResultPlace | undefined {
+    if (entry.snapshot === undefined) return this.#physicalPlace(entry)
+    if (!live(entry, this.#ports.clock.now())) return undefined
+    return this.#snapshotStaticValid(agent, entry.snapshot.bindings) &&
+      this.#snapshotIdentityValid(agent, entry.snapshot.bindings)
+      ? { kind: 'global' }
+      : undefined
+  }
+
+  async #place(
+    entry: ResultEntry,
+    agent: string,
+    access?: SnapshotAccess,
+    preparations?: Map<string, Promise<boolean>>,
+  ): Promise<ResultPlace | undefined> {
+    if (entry.snapshot === undefined) return this.#physicalPlace(entry)
+    if (!live(entry, this.#ports.clock.now())) return undefined
+    return (await this.#snapshotValid(agent, entry.snapshot.bindings, access, preparations))
+      ? { kind: 'global' }
+      : undefined
   }
 
   #retention(origin: Origin): Pick<ResultEntry, 'idleMs' | 'lifetimeMs'> {
@@ -495,10 +746,12 @@ export class ResultIndex {
     }
   }
 
-  list(agent: string): ResultInfo[] {
+  async list(agent: string, access?: SnapshotAccess): Promise<ResultInfo[]> {
     const visible: ResultInfo[] = []
+    const preparations = new Map<string, Promise<boolean>>()
     for (const entry of this.#load(agent)) {
-      if (this.#place(entry) === undefined) continue
+      // oxlint-disable-next-line no-await-in-loop -- each snapshot entry checks its own captured bindings
+      if ((await this.#place(entry, agent, access, preparations)) === undefined) continue
       visible.push({
         id: entry.path,
         bytes: entry.bytes,
@@ -511,10 +764,14 @@ export class ResultIndex {
     return visible
   }
 
-  resolve(agent: string, path: string): { entry: ResultEntry; place: ResultPlace } {
+  async resolve(
+    agent: string,
+    path: string,
+    access?: SnapshotAccess,
+  ): Promise<{ entry: ResultEntry; place: ResultPlace }> {
     const entry = this.#load(agent).find((row) => row.path === path)
     if (entry === undefined) throw resultUnavailable()
-    const place = this.#place(entry)
+    const place = await this.#place(entry, agent, access, new Map())
     if (place === undefined) throw resultUnavailable()
     return { entry, place }
   }
@@ -523,7 +780,10 @@ export class ResultIndex {
   canReuse(agent: string, path: string): boolean {
     if (this.#ports.access.get(agent) === undefined) return false
     try {
-      const { entry, place } = this.resolve(agent, path)
+      const entry = this.#load(agent).find((row) => row.path === path)
+      if (entry === undefined) return false
+      const place = this.#placeSync(entry, agent)
+      if (place === undefined) return false
       if (!entry.closed) return false
       if ('kind' in place) return this.#ports.hostResults !== undefined
       // Without an admission view, resolve itself required the live store proof.
@@ -620,7 +880,7 @@ export class ResultIndex {
             touchedMs: Math.min(now, job.completed_ms ?? now),
           }
       if (!entry.closed && !this.#save(agent, rows.with(index, update))) return undefined
-      const place = this.#place(update)
+      const place = this.#placeSync(update, agent)
       return place !== undefined && !('kind' in place) && place.node === node
         ? entry.path
         : undefined
@@ -661,4 +921,31 @@ function sealedSubmission(item: ResultInfo | null | undefined): item is ResultIn
 /** Only a definite provider miss retires a result; offline is recoverable. */
 export function providerMiss(error: unknown): boolean {
   return (error instanceof CoreError || isSigilError(error)) && error.code === 'gone'
+}
+
+function snapshotBindingKey(binding: MemoryBinding): string {
+  return JSON.stringify([
+    binding.target.kind,
+    binding.target.kind === 'global' ? '' : binding.target.node,
+    binding.target.kind === 'workspace' ? binding.target.workspace : '',
+    binding.nodeId ?? '',
+    binding.root ?? '',
+    binding.registration ?? '',
+  ])
+}
+
+function completeStoredHostResult(stored: StoredHostResult): boolean {
+  return (
+    typeof stored.id === 'string' &&
+    stored.id.length > 0 &&
+    stored.closed &&
+    stored.source_complete &&
+    !stored.head_dropped &&
+    !stored.partial_first_line &&
+    stored.incomplete_reason === undefined &&
+    Number.isSafeInteger(stored.bytes) &&
+    stored.bytes >= 0 &&
+    Number.isSafeInteger(stored.lines) &&
+    stored.lines >= 0
+  )
 }

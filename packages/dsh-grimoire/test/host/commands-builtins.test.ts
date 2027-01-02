@@ -996,6 +996,84 @@ it('protects global definition groups with file proofs from the current channel 
   }
 })
 
+it('lists and reads memory snapshots only when every participant is in the shell layers', async () => {
+  const alpha = keypair()
+  const beta = keypair()
+  const host = await startPlugin({
+    agents: ['owner'],
+    trusted: [
+      { name: 'alpha', key: alpha.publicKey },
+      { name: 'beta', key: beta.publicKey },
+    ],
+    memory: { autoRecall: false },
+  })
+  const channels = new Map<string, string>()
+  function connect(name: 'alpha' | 'beta'): FakeNode {
+    const peer: FakeNode = connectFakeNode({
+      url: host.url,
+      keys: name === 'alpha' ? alpha : beta,
+      name,
+      nodeId: `id-${name}`,
+      capabilities: [CAPABILITY_COMMAND_BRIDGE],
+      answer(request) {
+        if (request.method === 'shell.start') {
+          channels.set(name, channelFrom(request))
+          return reply(peer, request, { id: '12-1', resolved_as: 'bash', workdir: '/home/test' })
+        }
+        return reply(peer, request, request.method === 'mcp.list' ? { page, servers: [] } : {})
+      },
+    })
+    return peer
+  }
+  const left = connect('alpha')
+  const right = connect('beta')
+  try {
+    await Promise.all([left.welcome, right.welcome])
+    const owner = host.agent('owner')
+    const targets = ['global', 'node:beta']
+    const text = 'note scoped to the beta shell and global'
+    await expect(
+      executeTool(host.tool('owner', 'retain')!, { targets, text }, toolExecution(owner)),
+    ).resolves.toMatchObject({ isError: false })
+    const recall = await executeTool(
+      host.tool('owner', 'recall')!,
+      { targets, match: 'all', selector: ['1'] },
+      toolExecution(owner),
+    )
+    const path = recall.execution?.stored?.path
+    if (path === undefined) throw new Error('Expected a snapshot for the remaining record')
+
+    async function open(node: string, peer: FakeNode) {
+      await expect(
+        executeTool(
+          host.tool('owner', 'shell')!,
+          { target: `node:${node}`, command: 'run', run_in_background: true },
+          toolExecution(owner),
+        ),
+      ).resolves.toMatchObject({ isError: false })
+      return client(peer, channels.get(node)!)
+    }
+    const denied = await open('alpha', left)
+    const admitted = await open('beta', right)
+    const list = ['--json', 'result', 'ls']
+    const read = ['result', 'read', '--path', path]
+    const hidden = await denied(list)
+    expect(hidden.exit_code).toBe(0)
+    expect(hidden.stdout).not.toContain(path)
+    const refused = await denied(read)
+    expect(refused).toMatchObject({ exit_code: 1, stdout: '' })
+    expect(refused.stderr).toContain('result unavailable')
+    expect((await admitted(list)).stdout).toContain(path)
+    const result = await admitted(read)
+    expect(result.exit_code).toBe(0)
+    expect(result.stdout.replaceAll('\n\u21b3', '')).toContain(text)
+  } finally {
+    left.close()
+    right.close()
+    await host.close()
+  }
+})
+
 it('uses the selected memory space and gives a node-only child paged reads but no writes', async () => {
   const keys = keypair()
   const { storageDomain, attached } = managedStorage(
@@ -1067,9 +1145,13 @@ it('uses the selected memory space and gives a node-only child paged reads but n
       exit_code: 2,
       stdout: '',
     })
+    expect(await reader(['memory', 'recall', '-j', '{"targets":["global"]}'])).toMatchObject({
+      exit_code: 2,
+      stdout: '',
+    })
     const inspected = await executeTool(
       host.tool('owner', 'recall')!,
-      { target: 'node:alpha' },
+      { targets: ['node:alpha'] },
       toolExecution(owner),
     )
     expect(inspected.value).toMatchObject({ items: [{ text: 'orchard node memo' }] })

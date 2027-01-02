@@ -1,6 +1,5 @@
 import { describeError } from 'sigil'
 
-import { CONTRACTS } from '#arcanist/contracts/catalog'
 import { requireAgentAccess } from '#arcanist/domain/access'
 import { CoreError } from '#arcanist/domain/errors'
 import { isRecord } from '#arcanist/domain/json'
@@ -30,7 +29,7 @@ import { placeTarget, resultSource } from '#arcanist/sources/result'
 import { shellSource } from '#arcanist/sources/shell'
 import { workspaceSource } from '#arcanist/sources/workspace'
 import { programBytes } from '#arcanist/tools/produced'
-import { createContractTools } from '#arcanist/tools/registry'
+import { createRuntimeTools } from '#arcanist/tools/registry'
 import { ANONYMOUS_AGENT_ID } from '#arcanist/tools/spec'
 
 import type { Json } from '#arcanist/domain/errors'
@@ -303,11 +302,7 @@ export function createArcanist(ports: RuntimePorts, options: ArcanistOptions = {
   const controller = new UnseenServant(ports.jobFinished, ports.publishOutput)
   const sending = new Sending(ports, catalog, (id) => controller.instance(id), shells)
   catalog.onRemoved(() => sending.revalidate())
-  const toolSpecs = createContractTools(
-    CONTRACTS.filter((contract) => !contract.adapter.startsWith('subagent.')),
-    targetStages,
-    OPERATIONS,
-  )
+  const toolSpecs = createRuntimeTools(targetStages, OPERATIONS, ports.memory)
   const chains = new NodeChains()
   const fanout = options.fanout ?? DEFAULT_FANOUT
   const identity = (node: string): string => nodeIdentity(ports, node)

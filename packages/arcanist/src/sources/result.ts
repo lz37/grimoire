@@ -9,7 +9,7 @@ import { programOf } from '#arcanist/tools/produced'
 import type { ResultReadResult } from 'sigil'
 
 import type { HostResultPort, RpcPort } from '#arcanist/ports/types'
-import type { ResultFacts, ResultIndex } from '#arcanist/runtime/result-index'
+import type { ResultFacts, ResultIndex, SnapshotAccess } from '#arcanist/runtime/result-index'
 import type { ResultPlace, ResultSource } from '#arcanist/sources/types'
 import type { Execution } from '#arcanist/tools/outcome'
 
@@ -99,7 +99,7 @@ export function storedHint(
 // The host otherwise spills a second copy at 50,000 bytes and tells the model to
 // open a host path. Reserve space for status, trusted read hints and advisories.
 // This is only the preview: never clip an explicitly requested result page.
-const PREVIEW_BYTES = 46_000
+export const PREVIEW_BYTES = 46_000
 
 function previewWidth(point: number, quoted: boolean): number {
   if (quoted) {
@@ -177,8 +177,12 @@ export function resultSource(
     return maxBytes === undefined ? display : { ...display, program: programOf(result, maxBytes) }
   }
   return {
-    async list(selector) {
-      const result = readResultPage(index.list(agent), selector)
+    async list(selector, options) {
+      const access: SnapshotAccess = {
+        ...(options?.signal === undefined ? {} : { signal: options.signal }),
+        ...(options?.checkSnapshot === undefined ? {} : { check: options.checkSnapshot }),
+      }
+      const result = readResultPage(await index.list(agent, access), selector)
       const { text, next_selector: next } = result.page
       return produce(
         result,
@@ -186,12 +190,16 @@ export function resultSource(
       )
     },
     async read(path, input) {
-      const { entry, place } = index.resolve(agent, path)
+      const access: SnapshotAccess = {
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        ...(input.checkSnapshot === undefined ? {} : { check: input.checkSnapshot }),
+      }
+      const { entry, place } = await index.resolve(agent, path, access)
       let page: ResultReadResult
       try {
         if ('kind' in place) {
           if (host === undefined) throw resultUnavailable()
-          page = await host.read(agent, entry.localId, input)
+          page = await host.read(agent, entry.localId, { selector: input.selector })
         } else {
           page = await rpc.request<ResultReadResult>(place.node, METHOD_RESULT_READ, {
             id: entry.localId,
@@ -204,6 +212,11 @@ export function resultSource(
         if (!providerMiss(error) || ('kind' in place && host === undefined)) throw error
         index.observe(agent, entry, undefined)
         throw resultUnavailable()
+      }
+      // Recheck a captured snapshot after the provider await: a revocation
+      // during the read must not release bytes the Agent has lost access to.
+      if (entry.snapshot !== undefined) {
+        await index.resolve(agent, path, { ...access, refresh: false })
       }
       index.observe(agent, entry, {
         bytes: page.facts.bytes_kept,

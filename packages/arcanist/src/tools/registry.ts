@@ -1,6 +1,9 @@
+import { CONTRACTS, withSourceDelete } from '#arcanist/contracts/catalog'
+import { isMemoryAdapter } from '#arcanist/memory/visibility'
 import { executeContract } from '#arcanist/tools/pipeline'
 
 import type { ContractSchema, ToolContract } from '#arcanist/contracts/types'
+import type { MemoryPort } from '#arcanist/ports/memory'
 import type { ContractStages, Operation } from '#arcanist/tools/pipeline'
 import type { ToolSpec } from '#arcanist/tools/spec'
 
@@ -100,14 +103,37 @@ export function createContractTools(
 ): readonly ToolSpec[] {
   for (const contract of contracts) assertRequiredNames(contract.parameters, contract.name)
   assertExactAdapters(contracts, operations)
-  return contracts.map((contract): ToolSpec => {
-    const operation = operations[contract.adapter]
-    return {
-      name: contract.name,
-      description: contract.description,
-      parameters: contract.parameters,
-      contract,
-      execute: (args: object, ctx) => executeContract(contract, operation, args, ctx, stages),
+  return contracts.map((contract) => toolSpec(contract, stages, operations[contract.adapter]))
+}
+
+function toolSpec(contract: ToolContract, stages: ContractStages, operation: Operation): ToolSpec {
+  return {
+    name: contract.name,
+    description: contract.description,
+    parameters: contract.parameters,
+    contract,
+    execute: (args, ctx) => executeContract(contract, operation, args, ctx, stages),
+  }
+}
+
+const CORE_CONTRACTS = CONTRACTS.filter(({ adapter }) => !adapter.startsWith('subagent.'))
+
+/** Compose the effective surface once for this runtime, not for the process. */
+export function createRuntimeTools(
+  stages: ContractStages,
+  operations: OperationTable,
+  memory: MemoryPort | undefined,
+): readonly ToolSpec[] {
+  assertExactAdapters(CORE_CONTRACTS, operations)
+  const sourceDelete = memory?.capabilities?.sourceDelete === true
+  const specs: ToolSpec[] = []
+  for (const declaration of CORE_CONTRACTS) {
+    let contract = declaration
+    if (isMemoryAdapter(contract.adapter)) {
+      if (memory === undefined) continue
+      if (sourceDelete) contract = withSourceDelete(contract)
     }
-  })
+    specs.push(toolSpec(contract, stages, operations[contract.adapter]))
+  }
+  return specs
 }

@@ -188,7 +188,7 @@ return { text, ok: true }`,
     expect(second.value).toEqual([['tools'], 'function', 'undefined'])
   })
 
-  it('forwards host and transfer calls from the real kernel without receivers', async () => {
+  it('forwards host, transfer and memory calls from the real kernel without receivers', async () => {
     const { worker } = makeWorker(64 * 1024 * 1024, 4, vi.fn(), {
       ws: [],
       node: [],
@@ -197,6 +197,7 @@ return { text, ok: true }`,
       host: ['todo_write'],
       hostGeneration: 'host-gen-1',
       transfer: true,
+      memory: ['recall'],
     })
     const calls: ProgramRequest[] = []
     const reply = await worker.run(
@@ -209,12 +210,14 @@ return { text, ok: true }`,
          to: { target: 'ws:windows', path: 'incoming' },
          overwrite: false,
        })
-       return [listed, help, todo, copied]`,
+       const recalled = await recall({ targets: ['ws:linux', 'global'], match: 'all' })
+       return [listed, help, todo, copied, recalled]`,
       5000,
       signal(),
       async (request): Promise<Json> => {
         calls.push(request)
         if (request.target === 'transfer') return { status: 'completed', files: 1 }
+        if (request.target === 'memory') return { items: [{ text: 'Note' }] }
         if (request.method === 'tools')
           return { builtin: [{ name: 'todo_write', description: 'Update todos' }] }
         if (request.method === 'describe')
@@ -228,13 +231,16 @@ return { text, ok: true }`,
       { name: 'todo_write', description: 'Update todos', parameters: { type: 'object' } },
       { ok: true },
       { status: 'completed', files: 1 },
+      { items: [{ text: 'Note' }] },
     ])
     expect(calls.map(({ target, method }) => [target, method])).toEqual([
       ['host', 'tools'],
       ['host', 'describe'],
       ['host', 'todo_write'],
       ['transfer', 'transfer'],
+      ['memory', 'recall'],
     ])
+    expect(calls[4]).toMatchObject({ args: { targets: ['ws:linux', 'global'], match: 'all' } })
     const hostHandle = calls[0]?.handle
     expect(typeof hostHandle).toBe('number')
     expect(hostHandle).toBeGreaterThan(0)

@@ -11,10 +11,12 @@ type ContractSpec = ToolSpec & { readonly contract: ToolContract }
 /** Static builtin families backed by Arcanist contracts; host tools are discovered live. */
 type ContractFamily = Exclude<BuiltinFamily, 'host'>
 
+function findContract(core: Arcanist, adapter: string): ContractSpec | undefined {
+  return core.toolSpecs.find((item): item is ContractSpec => item.contract?.adapter === adapter)
+}
+
 export function contractSpec(core: Arcanist, adapter: string): ContractSpec {
-  const spec = core.toolSpecs.find(
-    (item): item is ContractSpec => item.contract?.adapter === adapter,
-  )
+  const spec = findContract(core, adapter)
   if (spec === undefined) throw new Error(`No tool contract for ${adapter}`)
   return spec
 }
@@ -122,9 +124,15 @@ export function builtinEntries(
   if (!Object.hasOwn(routes[family], name)) return []
   if (family === 'memory' && name !== 'recall' && !memoryWritable) return []
   const route = routes[family][name]
-  const spec = contractSpec(core, route.adapter)
+  const spec =
+    family === 'memory' ? findContract(core, route.adapter) : contractSpec(core, route.adapter)
+  if (spec === undefined) return []
   const { parameters } = spec.contract
   const omit = new Set(['target', ...(route.omit ?? [])])
+  if (family === 'memory') {
+    omit.add('targets')
+    omit.add('match')
+  }
   const resource = isResource(family)
   if (resource) omit.add('path')
   if (resource && name === 'ls') omit.add('selector')
@@ -209,6 +217,10 @@ export function invokeBuiltin(
     return call.execute(adapter, 'result', name === 'ls' ? { ...input, path: '.' } : input)
   }
   if (isResource(family)) return call.resources(family, name, adapter, target, input)
+  if (family === 'memory') {
+    // The command layer fixes the only target, including for JSON input.
+    return call.execute(adapter, undefined, { ...input, targets: [target] })
+  }
   if (family === 'job') {
     // All Job verbs have a captured node-control layer, never a default target.
     const layer = target!

@@ -3,29 +3,32 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "memory_delete"
   description =
-    "Request deletion of one memory record or its input source from the selected target. Deleting a source also affects all facts derived from it; use a matching reference and revision."
+    "Delete one memory record. Select all of its original targets and use its current reference and revision."
   adapter = "memory.delete"
 
   parameters {
-    ["target"] =
-      Tool.targetParameter(
-        "Explicit memory target: global, node:<node>, or ws:<workspace>",
-        Tool.allTargetKinds,
-      )
-    ["id"] = Tool.string("Record reference for record scope; source reference for source scope")
-    ["revision"] = Tool.string("Current revision of the specified record or source")
-    ["scope"] =
-      Tool.enumeration("Delete only this record, or explicitly delete its input source", new Listing {
-        "record"
-        "source"
-      })
+    ["targets"] = Tool.explicitMemoryTargets
+    ["id"] = Tool.string("Reference for the requested deletion")
+    ["revision"] = Tool.string("Current revision of that reference")
   }
 
   required {
-    "target"
+    "targets"
     "id"
     "revision"
-    "scope"
+  }
+
+  source_delete = new Tool.SourceDeleteExtension {
+    description =
+      "Delete one memory record or its input source. Select all original targets and use the current reference and revision for the chosen scope. Deleting a source also affects facts derived from it."
+    parameters {
+      ["scope"] =
+        Tool.enumeration("Delete only this record, or explicitly delete its input source", new Listing {
+          "record"
+          "source"
+        })
+    }
+    required { "scope" }
   }
 }
 

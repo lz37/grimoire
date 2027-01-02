@@ -6,6 +6,7 @@ import { assertTargetAllowed } from '#arcanist/domain/permissions'
 import { formatTarget } from '#arcanist/domain/target'
 import { resultPath } from '#arcanist/operations/result'
 import { sameOrigin } from '#arcanist/program/catalog'
+import { PROGRAM_MEMORY } from '#arcanist/program/context'
 import { BudgetError } from '#arcanist/runtime/budget'
 import {
   admitMemory,
@@ -21,10 +22,11 @@ import type { RequestBinding } from 'sigil'
 import type { ResolvedTarget } from '#arcanist/domain/target'
 import type { MemoryBinding } from '#arcanist/ports/memory'
 import type { ObservationStore } from '#arcanist/ports/types'
+import type { ProgramOptions } from '#arcanist/program/context'
 import type { WorkspaceCatalog, WorkspaceFence } from '#arcanist/runtime/bindings'
 import type { BudgetLease } from '#arcanist/runtime/budget'
 import type { MemoryAdmission } from '#arcanist/runtime/memory'
-import type { Origin, ResultIndex } from '#arcanist/runtime/result-index'
+import type { Origin, PublishedMemorySnapshot, ResultIndex } from '#arcanist/runtime/result-index'
 import type { AdmitShell, ShellInvocation } from '#arcanist/runtime/shell-sessions'
 import type { RuntimePorts } from '#arcanist/runtime/types'
 import type { ValidatedArgs } from '#arcanist/tools/pipeline'
@@ -105,7 +107,13 @@ export class Dispatch {
     this.#call.bridge?.checkOrigin()
     if (memory !== undefined) {
       memory.checkSession?.()
-      checkMemory(this.#ports, this.#catalog, agentId, memory.binding)
+      for (const binding of memory.bindings) {
+        checkMemory(this.#ports, this.#catalog, agentId, binding)
+        const expected = memory.identities?.get(formatTarget(binding.target))
+        if (expected !== undefined && memory.port.identity?.(binding, agentId) !== expected) {
+          throw staleBinding()
+        }
+      }
       if (memory.write && !memory.port.canWrite(agentId)) {
         throw new CoreError('target_denied', 'only the root agent may write memory', {
           reason: 'memory_write_denied',
@@ -165,6 +173,19 @@ export class Dispatch {
     return this.#ports.beforeAgentUse?.(this.#call.agentId, node, signal)?.then(() => this.check())
   }
 
+  async publishMemorySnapshot(body: string): Promise<PublishedMemorySnapshot | undefined> {
+    const memory = this.#memory
+    if (memory === undefined || this.#results === undefined) return undefined
+    this.check()
+    return this.#results.publishSnapshot(this.#call.agentId, memory.bindings, body, {
+      recheck: () => this.check(),
+      ...(this.#call.checkMemorySnapshot === undefined
+        ? {}
+        : { check: this.#call.checkMemorySnapshot }),
+      signal: this.#call.signal,
+    })
+  }
+
   async executeMemory(request: MemoryRequest): Promise<MemoryResult> {
     const memory = this.#memory
     if (memory === undefined) throw memoryUnavailable()
@@ -173,7 +194,11 @@ export class Dispatch {
     check()
     memory.dispatched = true
     this.markDispatched()
-    const result = await memory.port.execute({ ...memory.binding, agentId, signal, check }, request)
+    const { bindings, identities } = memory
+    const result = await memory.port.execute(
+      { ...bindings[0], bindings, identities, agentId, signal, check },
+      request,
+    )
     check()
     return result
   }
@@ -295,8 +320,10 @@ export class Dispatch {
     adapter: string,
     args: ValidatedArgs,
     send: () => Promise<Produced>,
+    targets?: readonly ResolvedTarget[],
   ): Promise<Produced> {
-    const { agentId, bridge, program, signal } = this.#call
+    const { agentId, bridge, signal } = this.#call
+    const program: ProgramOptions | undefined = this.#call.program
     const budget = program?.budget ?? bridge?.budget
     if (
       program !== undefined &&
@@ -315,7 +342,13 @@ export class Dispatch {
     if (this.#readingResult && budget !== undefined && this.#results) {
       const path = resultPath(args)
       if (path !== '.') {
-        const { place } = this.#results.resolve(agentId, path)
+        const { place } = await this.#results.resolve(agentId, path, {
+          ...(this.#call.checkMemorySnapshot === undefined
+            ? {}
+            : { check: this.#call.checkMemorySnapshot }),
+          signal: this.#call.signal,
+          refresh: false,
+        })
         target =
           'kind' in place
             ? place
@@ -340,7 +373,7 @@ export class Dispatch {
       (adapter === 'node.info' || adapter === 'workspace.open')
         ? port.capture?.(agentId)
         : undefined
-    this.#memory = admitMemory(port, agentId, adapter, target, this.origin)
+    this.#memory = admitMemory(this.#ports, this.#catalog, agentId, adapter, targets, this.origin)
     const admitted =
       adapter === 'shell.run' && this.origin
         ? this.#results?.admitting(this.#call.agentId, this.origin)
@@ -348,6 +381,12 @@ export class Dispatch {
     let leaveShell: (() => void) | undefined
     try {
       this.check()
+      if (this.#memory !== undefined) {
+        this.#memory.identities = program?.[PROGRAM_MEMORY]?.(
+          this.#memory.bindings,
+          this.#memory.port,
+        )
+      }
       const origin = this.origin
       if (adapter === 'shell.run' && this.#admitShell !== undefined && origin?.nodeId) {
         const link = this.#ports.shellLink?.(origin.nodeId)

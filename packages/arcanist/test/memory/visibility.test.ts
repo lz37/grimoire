@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
+import { CONTRACTS } from '#arcanist/contracts/catalog'
 import { memoryVisible } from '#arcanist/memory/visibility'
-import { PROGRAM_METHODS, projectMethods } from '#arcanist/program/methods'
+import { PROGRAM_METHODS, projectMemoryMethods, projectMethods } from '#arcanist/program/methods'
 
 import type { MemoryBinding } from '#arcanist/ports/memory'
 
@@ -27,8 +28,9 @@ describe('memory visibility', () => {
   })
 
   it('exposes writes only to the root and recall only on bound targets', () => {
-    const child = projectMethods(bindings, false)
-    const root = projectMethods(bindings, true)
+    const memory = projectMemoryMethods(CONTRACTS)
+    const child = projectMethods(bindings, false, undefined, true, memory)
+    const root = projectMethods(bindings, true, undefined, true, memory)
     for (const address of bindings.keys()) {
       expect(child.targets?.[address]).toContain('recall')
       for (const method of ['retain', 'forget', 'memory_edit', 'memory_delete']) {
@@ -40,5 +42,10 @@ describe('memory visibility', () => {
       expect(PROGRAM_METHODS[receiver]).not.toContain('recall')
       expect(root[receiver]).not.toContain('recall')
     }
+    expect(child.memory).toEqual(['recall'])
+    expect(root.memory).toEqual(
+      expect.arrayContaining(['recall', 'retain', 'memory_edit', 'forget', 'memory_delete']),
+    )
+    expect(PROGRAM_METHODS.memory).toBeUndefined()
   })
 })

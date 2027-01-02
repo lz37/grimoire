@@ -9,6 +9,7 @@ import { RemoteToolInstaller } from '#dsh-grimoire/tools/install'
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { MemoryRole, ToolContract } from 'arcanist'
 
 import type { GrimoireHost } from '#dsh-grimoire/contract'
@@ -70,27 +71,31 @@ function agentToolTarget(agent: Agent): AgentToolTarget {
 function applyWithHost(ctx: Context, config: ModeConfig, host: GrimoireHost): void {
   const log = ctx.logger(name)
 
-  const definitions = [
-    ...host.toolSpecs.map((spec) =>
+  const definitions: ToolDefinition[] = []
+  const availableContracts: ToolContract[] = []
+  const maskedNames: string[] = [...MASKED_TOOL_NAMES]
+  for (const contract of CONTRACTS) {
+    if (
+      (!host.codeModeEnabled && contract.adapter === 'code_mode.run') ||
+      isMemoryAdapter(contract.adapter)
+    )
+      maskedNames.push(contract.name)
+    if (contract.adapter.startsWith('subagent.')) availableContracts.push(contract)
+  }
+  for (const spec of host.toolSpecs) {
+    const contract = spec.contract
+    if (contract === undefined || (!host.codeModeEnabled && contract.adapter === 'code_mode.run'))
+      continue
+    availableContracts.push(contract)
+    definitions.push(
       toDshTool(
         spec,
         (call) => host.contextFor(call),
         (message) => log.debug(message),
       ),
-    ),
-    ...host.subagentTools,
-  ]
-
-  const availableContracts: ToolContract[] = []
-  const maskedNames: string[] = [...MASKED_TOOL_NAMES]
-  for (const contract of CONTRACTS) {
-    if (!host.codeModeEnabled && contract.adapter === 'code_mode.run') {
-      maskedNames.push(contract.name)
-      continue
-    }
-    if (isMemoryAdapter(contract.adapter)) maskedNames.push(contract.name)
-    availableContracts.push(contract)
+    )
   }
+  definitions.push(...host.subagentTools)
   function surface(role: MemoryRole, child = false) {
     const contracts = availableContracts.filter(
       ({ adapter }) =>

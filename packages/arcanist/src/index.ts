@@ -219,6 +219,7 @@ export type {
   Precondition,
   ResultReadInput,
   RpcPort,
+  StoredHostResult,
   StoredImage,
   WorkspaceSummary,
 } from '#arcanist/ports/types'

@@ -3,10 +3,16 @@ import { isSigilError } from 'sigil'
 import { CoreError } from '#arcanist/domain/errors'
 import { isJson, isRecord } from '#arcanist/domain/json'
 import { formatTarget } from '#arcanist/domain/target'
+import { isMemoryAdapter } from '#arcanist/memory/visibility'
 import { adviceFor } from '#arcanist/tools/advisory'
 import { resultHistory } from '#arcanist/tools/history'
 
-import type { ContractParameters, ContractSchema, ToolContract } from '#arcanist/contracts/types'
+import type {
+  ContractParameters,
+  ContractSchema,
+  TargetKinds,
+  ToolContract,
+} from '#arcanist/contracts/types'
 import type { Json } from '#arcanist/domain/errors'
 import type { ResolvedTarget, Target } from '#arcanist/domain/target'
 import type { Advisory } from '#arcanist/tools/advisory'
@@ -55,10 +61,21 @@ export interface AuthorizeTargetStage {
   ): ResolvedTarget | undefined | Promise<ResolvedTarget | undefined>
 }
 
-/** The two target stages every contract call passes through, in this order. */
+/** Single-target stages and admission for contracts with an explicit target set. */
 export interface ContractStages {
   readonly resolveTarget: ResolveTargetStage
   readonly authorizeTarget: AuthorizeTargetStage
+  readonly authorizeTargets?: (
+    declaration: TargetKinds,
+    args: ValidatedArgs,
+    ctx: ToolContext,
+  ) => readonly ResolvedTarget[]
+}
+
+export function targetList(contract: ToolContract): TargetKinds | undefined {
+  return contract.targetKinds.find(
+    ({ path }) => path.length === 2 && path[0] === 'targets' && path[1] === '[]',
+  )
 }
 
 /** The object member of the contract schema union that carries required names. */
@@ -144,6 +161,9 @@ function validateNode(schema: ContractSchema, value: unknown, path: string): Jso
     case 'array': {
       if (!Array.isArray(value)) {
         return invalid(path, 'type', { expected: 'array', received: received(value) })
+      }
+      if (schema.minItems !== undefined && value.length < schema.minItems) {
+        return invalid(path, 'min_items', { minItems: schema.minItems, received: value.length })
       }
       return value.map((item, index) => validateNode(schema.items, item, `${path}[${index}]`))
     }
@@ -371,16 +391,24 @@ export async function executeContract(
   let resolved: ResolvedTarget | undefined
   try {
     args = validateArguments(contract.parameters, rawArgs)
-    const selected = stages.resolveTarget(contract, args, ctx)
-    const target = selected instanceof Promise ? await selected : selected
-    const permission = stages.authorizeTarget(contract, args, ctx, target)
-    resolved = permission instanceof Promise ? await permission : permission
+    const declaration = isMemoryAdapter(contract.adapter) ? targetList(contract) : undefined
+    let targets: readonly ResolvedTarget[] | undefined
+    if (declaration !== undefined) {
+      if (stages.authorizeTargets === undefined) throw new Error('missing target-set admission')
+      targets = stages.authorizeTargets(declaration, args, ctx)
+      resolved = targets[0]
+    } else {
+      const selected = stages.resolveTarget(contract, args, ctx)
+      const target = selected instanceof Promise ? await selected : selected
+      const permission = stages.authorizeTarget(contract, args, ctx, target)
+      resolved = permission instanceof Promise ? await permission : permission
+    }
     const validated = args
     const run = () => operation(validated, { ...ctx, target: resolved })
     const outcome =
       ctx.dispatch === undefined
         ? await run()
-        : await ctx.dispatch.run(resolved, contract.adapter, args, run)
+        : await ctx.dispatch.run(resolved, contract.adapter, args, run, targets)
     ctx.dispatch?.checkDelivery()
     return projectOutcome(contract, outcome)
   } catch (error) {

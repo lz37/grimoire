@@ -5,6 +5,7 @@ import {
   METHOD_FS_READ,
   METHOD_FS_STAT,
   METHOD_FS_WRITE,
+  METHOD_JOB_LIST,
   METHOD_MCP_CALL,
   METHOD_MCP_DESCRIBE,
   METHOD_MCP_LIST,
@@ -37,8 +38,8 @@ import { unusedWait } from '../support/wait.js'
 import type { MemoryRequest, MemoryResult } from 'legendlore'
 import type { RequestBinding } from 'sigil'
 
-import type { MemoryBinding, MemoryPort } from '#arcanist/ports/memory'
-import type { GlobalStorePort, NodeRegistryPort } from '#arcanist/ports/types'
+import type { MemoryBinding, MemoryCall, MemoryPort } from '#arcanist/ports/memory'
+import type { GlobalStorePort, HostResultPort, NodeRegistryPort } from '#arcanist/ports/types'
 import type { ProgramBudgetOptions } from '#arcanist/runtime/budget'
 import type { Arcanist, RuntimePorts } from '#arcanist/runtime/types'
 import type { ProgramData } from '#arcanist/tools/produced'
@@ -106,7 +107,11 @@ function programFor(
   }
 }
 
-function createHarness(global?: GlobalStorePort, memory?: MemoryPort) {
+function createHarness(
+  global?: GlobalStorePort,
+  memory?: MemoryPort,
+  hostResults?: HostResultPort,
+) {
   const access = new MemoryAgentAccessStore()
   access.registerRoot('parent')
   access.registerRoot('child')
@@ -292,6 +297,22 @@ function createHarness(global?: GlobalStorePort, memory?: MemoryPort) {
         program: { status: 'complete', value },
       }
     }
+    if (method === METHOD_JOB_LIST) {
+      return {
+        jobs: [
+          {
+            id: node === 'alpha' ? '3-1' : '3-2',
+            kind: 'bash',
+            status: 'running',
+            label: `job on ${node}`,
+            started_at: 1,
+            bytes: 0,
+            lines: 0,
+          },
+        ],
+        total: 1,
+      }
+    }
     if (method === METHOD_MCP_RESOURCE) {
       const raw = {
         contents: [
@@ -366,6 +387,7 @@ function createHarness(global?: GlobalStorePort, memory?: MemoryPort) {
     rpc,
     registry,
     ...(memory === undefined ? {} : { memory }),
+    ...(hostResults === undefined ? {} : { hostResults }),
     global: global ?? {
       async list() {
         return []
@@ -1026,20 +1048,22 @@ describe('dispatch B4 authority around the budget queue', () => {
   })
 })
 
-function memoryHarness() {
+function memoryHarness(capabilities?: MemoryPort['capabilities'], hostResults?: HostResultPort) {
   const executed: Array<{
     readonly agentId: string
-    readonly binding: MemoryBinding
+    readonly binding: MemoryCall
     readonly request: MemoryRequest
   }> = []
   const prepared: Array<{ readonly agentId: string; readonly binding: MemoryBinding }> = []
   let writable: ((agentId: string) => boolean) | undefined
   let available: ((binding: MemoryBinding, agentId: string) => boolean) | undefined
+  let identity: ((binding: MemoryBinding) => string | undefined) | undefined
   let generation = 0
   let prepare:
     | ((binding: MemoryBinding, agentId: string, signal: AbortSignal) => Promise<boolean>)
     | undefined
   const port: MemoryPort = {
+    ...(capabilities === undefined ? {} : { capabilities }),
     canWrite: (agentId) => (writable === undefined ? agentId === 'parent' : writable(agentId)),
     capture() {
       const current = generation
@@ -1052,6 +1076,7 @@ function memoryHarness() {
       }
     },
     available: (binding, agentId) => available === undefined || available(binding, agentId),
+    identity: (binding) => identity?.(binding),
     async prepare(binding, agentId, signal) {
       prepared.push({ agentId, binding })
       return prepare === undefined || (await prepare(binding, agentId, signal))
@@ -1076,7 +1101,7 @@ function memoryHarness() {
       return { source: 'local', id: 'memory-1', revision: 'rev-1', status: 'saved' }
     },
   }
-  const h = createHarness(undefined, port)
+  const h = createHarness(undefined, port, hostResults)
   return {
     h,
     executed,
@@ -1086,6 +1111,9 @@ function memoryHarness() {
     },
     setAvailable(next: (binding: MemoryBinding, agentId: string) => boolean): void {
       available = next
+    },
+    setIdentity(next: (binding: MemoryBinding) => string | undefined): void {
+      identity = next
     },
     setPrepare(
       next: (binding: MemoryBinding, agentId: string, signal: AbortSignal) => Promise<boolean>,
@@ -1138,6 +1166,166 @@ function builtinNames(value: unknown): string[] {
   return Array.isArray(row?.builtin) ? row.builtin.map((item) => String(recordOf(item)?.name)) : []
 }
 
+it.each([undefined, 'global'])(
+  'lists jobs across nodes with default %s and memory disabled',
+  async (target) => {
+    const { call, access } = createHarness()
+    if (target === 'global') await access.setDefaultTarget('parent', { kind: 'global' })
+    const output = await call('job_ls', {})
+    expect(output.isError).toBeUndefined()
+    expect(output.value).toMatchObject({ total: 2 })
+    expect(output.text).toContain('job on alpha')
+    expect(output.text).toContain('job on beta')
+  },
+)
+
+describe('memory target-set admission', () => {
+  it('admits one canonical set per direct request and falls back only when recall omits targets', async () => {
+    const { h, executed } = memoryHarness()
+    await h.seed()
+
+    await expect(h.call('recall', { query: 'build' })).resolves.toMatchObject({
+      value: { source: 'local' },
+    })
+    expect(executed[0]?.binding.bindings).toMatchObject([
+      {
+        target: { kind: 'workspace', node: 'alpha', workspace: 'repo' },
+        registration: 'reg-alpha-1',
+      },
+    ])
+    await expect(
+      h.call('recall', {
+        targets: ['ws:repo', 'node:alpha', 'global', 'node:alpha'],
+        match: 'all',
+      }),
+    ).resolves.toMatchObject({ value: { source: 'local' } })
+    expect(executed[1]).toMatchObject({
+      binding: {
+        target: { kind: 'global' },
+        bindings: [
+          { target: { kind: 'global' } },
+          { target: { kind: 'node', node: 'alpha' }, nodeId: 'alpha-id' },
+          {
+            target: { kind: 'workspace', node: 'alpha', workspace: 'repo' },
+            nodeId: 'alpha-id',
+            root: '/roots/alpha/repo',
+            registration: 'reg-alpha-1',
+          },
+        ],
+      },
+      request: { action: 'recall', match: 'all' },
+    })
+
+    for (const [name, args] of [
+      ['recall', { targets: [] }],
+      ['recall', { target: 'global' }],
+      ['retain', { text: 'no explicit targets' }],
+    ] as const) {
+      // oxlint-disable-next-line no-await-in-loop -- Check each malformed request against the same live default.
+      await expect(h.call(name, args)).resolves.toMatchObject({
+        isError: true,
+        value: { code: 'bad_frame' },
+      })
+    }
+    await h.call('set_default_target', {})
+    await expect(h.call('recall', {})).resolves.toMatchObject({
+      isError: true,
+      value: { code: 'target_invalid', data: { reason: 'target_missing' } },
+    })
+    expect(executed).toHaveLength(2)
+  })
+
+  it('does not read or write a permitted subset when another target is denied', async () => {
+    const { h, executed } = memoryHarness()
+    await h.seed()
+    await h.access.registerManaged('parent', {
+      permissions: { deny: [{ kind: 'workspace', workspace: 'other' }] },
+    })
+    const targets = ['global', 'ws:other']
+    await expect(h.call('recall', { targets, match: 'all' })).resolves.toMatchObject({
+      isError: true,
+      value: { code: 'target_denied' },
+    })
+    await expect(h.call('retain', { targets, text: 'not even global' })).resolves.toMatchObject({
+      isError: true,
+      value: { code: 'target_denied' },
+    })
+    expect(executed).toEqual([])
+  })
+
+  it.each([
+    ['direct', 'permissions'],
+    ['direct', 'registration'],
+    ['program', 'permissions'],
+    ['program', 'registration'],
+    ['program', 'identity'],
+    ['program', 'grant'],
+  ])('withdraws a queued %s memory write after %s changes', async (surface, change) => {
+    const mem = memoryHarness()
+    const { h, executed } = mem
+    await h.seed()
+    let identity = 'project:/example/old'
+    let granted = true
+    if (change === 'identity') {
+      mem.setIdentity((binding) =>
+        formatTarget(binding.target) === 'ws:other' ? identity : undefined,
+      )
+    }
+    const budget = makeBudget({ perAgent: 1 })
+    const program = programFor(budget)
+    const { session, call } = memoryRunner(h.arcanist, 'parent')
+    if (surface === 'program') {
+      await session.methodTable({ ...call, program }, () => {
+        if (!granted) throw new CoreError('target_denied', 'No active memory grant.')
+      })
+    }
+    const gate = h.holdRead('hold.txt')
+    try {
+      const holder = h.call('read', { path: 'hold.txt' }, { program })
+      await gate.entered
+      const args = { targets: ['global', 'ws:other'], text: 'must not save' }
+      const queued =
+        surface === 'direct'
+          ? h.call('retain', args, { program })
+          : session.invoke(
+              { ...call, program },
+              { handle: 1, target: 'memory', method: 'retain', args },
+            )
+      expect(budget.snapshot().queued).toBe(1)
+      if (change === 'permissions') {
+        await h.access.registerManaged('parent', {
+          permissions: { deny: [{ kind: 'workspace', workspace: 'other' }] },
+        })
+      } else if (change === 'registration') {
+        h.workspaces.set('beta', [
+          { name: 'other', path: '/roots/beta/other', registration: 'reg-beta-2' },
+        ])
+        await h.call('ws_ls', {})
+      } else if (change === 'identity') {
+        identity = 'project:/example/new'
+      } else {
+        granted = false
+      }
+      gate.open()
+      expect((await holder).isError).toBeUndefined()
+      expect(await queued).toMatchObject({
+        isError: true,
+        value: {
+          code:
+            change === 'permissions' || change === 'grant'
+              ? 'target_denied'
+              : 'precondition_failed',
+        },
+      })
+      expect(executed).toEqual([])
+      expect(budget.snapshot()).toMatchObject({ dispatched: 1, withdrawn: 1 })
+    } finally {
+      gate.open()
+      budget.close()
+    }
+  })
+})
+
 describe('program memory surface', () => {
   it('projects memory methods by exact target, availability and root role without leaking', async () => {
     const mem = memoryHarness()
@@ -1149,6 +1337,9 @@ describe('program memory surface', () => {
     const child = memoryRunner(mem.h.arcanist, 'child')
 
     const rootTable = await root.table()
+    expect(rootTable.memory).toEqual(
+      expect.arrayContaining(['recall', 'retain', 'memory_edit', 'forget', 'memory_delete']),
+    )
     expect(sortedKeys(rootTable.targets ?? {})).toEqual([
       'global',
       'node:alpha',
@@ -1163,6 +1354,7 @@ describe('program memory surface', () => {
     expect(mem.prepared.every(({ binding }) => binding.target.kind === 'workspace')).toBe(true)
 
     const childTable = await child.table()
+    expect(childTable.memory).toEqual(['recall'])
     expect(Object.keys(childTable.targets ?? {})).toEqual(['ws:repo'])
     expect(childTable.targets?.['ws:repo']).toContain('recall')
     expect(childTable.targets?.['ws:repo']).not.toContain('retain')
@@ -1190,6 +1382,7 @@ describe('program memory surface', () => {
     const recalled = recordOf(await child.run('describe', { name: 'recall' }))
     expect(sortedKeys(recordOf(recordOf(recalled?.parameters)?.properties) ?? {})).toEqual([
       'limit',
+      'match',
       'query',
       'receipt',
     ])
@@ -1203,6 +1396,82 @@ describe('program memory surface', () => {
       data: { field: 'method' },
     })
     await expect(root.run('fs.readFile', { path: 'a.txt' })).resolves.toBe('hello')
+  })
+
+  it('requires an explicit standalone set and rejects denied targets and child writes', async () => {
+    const { h, executed } = memoryHarness()
+    await h.seed()
+    await h.access.registerManaged('child', {
+      permissions: { allow: [{ kind: 'workspace', workspace: 'repo' }] },
+    })
+    const root = memoryRunner(h.arcanist, 'parent')
+    const child = memoryRunner(h.arcanist, 'child')
+    await root.table()
+    await child.table()
+    const standalone = { target: 'memory', handle: 3 }
+
+    await expect(
+      root.run('recall', { targets: ['ws:repo', 'global'], match: 'all' }, standalone),
+    ).resolves.toMatchObject({ items: [{ text: 'build uses pnpm' }] })
+    expect(executed[0]?.binding.bindings?.map(({ target }) => formatTarget(target))).toEqual([
+      'global',
+      'ws:repo',
+    ])
+    await expect(root.run('recall', {}, standalone)).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'targets' },
+    })
+    await expect(root.run('recall', { targets: ['global'] })).rejects.toMatchObject({
+      code: 'bad_frame',
+      data: { field: 'targets' },
+    })
+    await expect(
+      child.run('recall', { targets: ['ws:repo', 'global'] }, standalone),
+    ).rejects.toMatchObject({ code: 'target_denied' })
+    await expect(
+      child.run('retain', { targets: ['ws:repo'], text: 'forbidden' }, standalone),
+    ).rejects.toMatchObject({ code: 'target_denied' })
+    expect(executed).toHaveLength(1)
+  })
+
+  it('uses each active deletion contract in receiver discovery and standalone calls', async () => {
+    const local = memoryHarness()
+    const external = memoryHarness({ sourceDelete: true })
+    const memory = { id: 'memory-1', revision: 'rev-1' }
+    const scope = { scope: 'source' }
+    const localRunner = memoryRunner(local.h.arcanist, 'parent')
+    const externalRunner = memoryRunner(external.h.arcanist, 'parent')
+    await localRunner.table()
+    await externalRunner.table()
+    const receiver = { target: 'global' }
+    const description = { name: 'memory_delete' }
+    expect(
+      recordOf(recordOf(await localRunner.run('describe', description, receiver))?.parameters)
+        ?.required,
+    ).toEqual(['id', 'revision'])
+    expect(
+      recordOf(recordOf(await externalRunner.run('describe', description, receiver))?.parameters)
+        ?.required,
+    ).toEqual(expect.arrayContaining(['id', 'revision', 'scope']))
+
+    const standalone = { target: 'memory', handle: 2 }
+    const withTargets = { ...memory, targets: ['global'] }
+    await expect(
+      localRunner.run('memory_delete', { ...withTargets, ...scope }, standalone),
+    ).rejects.toMatchObject({ code: 'bad_frame', data: { field: 'scope' } })
+    await expect(
+      externalRunner.run('memory_delete', withTargets, standalone),
+    ).rejects.toMatchObject({ code: 'bad_frame', data: { field: 'scope' } })
+    expect(local.executed).toEqual([])
+    expect(external.executed).toEqual([])
+    await expect(localRunner.run('memory_delete', memory, receiver)).resolves.toMatchObject({
+      status: 'saved',
+    })
+    await expect(
+      externalRunner.run('memory_delete', { ...memory, ...scope }, receiver),
+    ).resolves.toMatchObject({ status: 'saved' })
+    expect(local.executed[0]?.request).toMatchObject({ scope: 'record' })
+    expect(external.executed[0]?.request).toMatchObject(scope)
   })
 
   it('preflights every authorized workspace before exposing memory methods and fails closed', async () => {
@@ -1243,9 +1512,144 @@ describe('program memory surface', () => {
     mem.setAvailable(() => false)
     const empty = await root.table()
     expect(empty.targets).toBeUndefined()
+    expect(empty.memory).toBeUndefined()
     expect(empty.ws).not.toContain('recall')
     expect(empty.node).not.toContain('recall')
     expect(empty.global).not.toContain('recall')
+  })
+
+  it.each(['global', 'node:alpha'])(
+    'keeps a saved %s receiver when its identity cache first fills',
+    async (target) => {
+      const mem = memoryHarness()
+      const root = memoryRunner(mem.h.arcanist, 'parent')
+      await root.table()
+      await expect(root.run('recall', {}, { target })).resolves.toMatchObject({ source: 'local' })
+
+      mem.setIdentity((binding) =>
+        formatTarget(binding.target) === target ? 'first identity' : undefined,
+      )
+      await root.table()
+      await expect(root.run('recall', {}, { target })).resolves.toMatchObject({ source: 'local' })
+      expect(mem.executed).toHaveLength(2)
+    },
+  )
+
+  it('keeps memory snapshots behind the saved result receiver activation, not ordinary results', async () => {
+    const bodies = new Map([['ordinary', 'ordinary output']])
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    let pause = false
+    const mem = memoryHarness(undefined, {
+      async list() {
+        throw new Error('Result listing must use the index')
+      },
+      async store(_agent, body) {
+        bodies.set('snapshot', body)
+        return {
+          id: 'snapshot',
+          bytes: Buffer.byteLength(body),
+          lines: body.split('\n').length,
+          closed: true,
+          source_complete: true,
+          head_dropped: false,
+          partial_first_line: false,
+        }
+      },
+      async read(_agent, id) {
+        const text = bodies.get(id)
+        if (text === undefined) throw new Error('No fixture body')
+        if (pause && id === 'snapshot') {
+          entered.resolve()
+          await release.promise
+        }
+        const bytes = Buffer.byteLength(text)
+        const lines = text.split('\n').length
+        return {
+          text,
+          first_line: 1,
+          last_line: lines,
+          total_lines: lines,
+          truncated: false,
+          closed: true,
+          facts: {
+            bytes_seen: bytes,
+            bytes_kept: bytes,
+            total_lines: lines,
+            source_complete: true,
+            head_dropped: false,
+            partial_first_line: false,
+          },
+        }
+      },
+    })
+    const { h } = mem
+    const recall = await h.call('recall', { targets: ['global', 'node:alpha'], selector: ['1'] })
+    const snapshot = recall.execution?.stored?.path
+    const ordinary = h.arcanist.registerProgramResult('parent', 'ordinary', {
+      bytes: Buffer.byteLength('ordinary output'),
+      lines: 1,
+      closed: true,
+    })
+    if (snapshot === undefined || ordinary === undefined) throw new Error('Expected both results')
+
+    const root = memoryRunner(h.arcanist, 'parent')
+    const generation = (await root.table()).tokens?.result
+    expect(generation).toBeDefined()
+    const receiver = { target: 'result' }
+    const listing = recordOf(await root.run('read', { path: '.' }, receiver))
+    expect(listing?.results).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: snapshot }),
+        expect.objectContaining({ id: ordinary }),
+      ]),
+    )
+    pause = true
+    const pending = root.run('read', { path: snapshot }, receiver)
+    try {
+      await Promise.race([entered.promise, pending])
+      mem.invalidateMode()
+    } finally {
+      pause = false
+      release.resolve()
+    }
+    const unavailable = { code: 'gone', data: { reason: 'result_unavailable' } }
+    await expect(pending).rejects.toMatchObject(unavailable)
+    await expect(root.run('read', { path: '.' }, receiver)).resolves.toMatchObject({
+      results: [{ id: ordinary }],
+    })
+    await expect(root.run('read', { path: ordinary }, receiver)).resolves.toMatchObject({
+      text: 'ordinary output',
+    })
+
+    await root.table()
+    // Even a result receiver not yet used in the old cell keeps its old token.
+    await expect(
+      root.run('read', { path: snapshot }, { ...receiver, handle: 2, generation }),
+    ).rejects.toMatchObject(unavailable)
+    const fresh = await root.run('read', { path: snapshot }, { ...receiver, handle: 3 })
+    expect(recordOf(fresh)?.text).toContain('build uses pnpm')
+  })
+
+  it('invalidates a saved receiver when preflight observes a different project on the same registration', async () => {
+    const mem = memoryHarness()
+    await mem.h.seed()
+    let identity = 'project:/example/old'
+    mem.setIdentity((binding) =>
+      formatTarget(binding.target) === 'ws:repo' ? identity : undefined,
+    )
+    const root = memoryRunner(mem.h.arcanist, 'parent')
+    await root.table()
+    await expect(root.run('recall')).resolves.toMatchObject({ source: 'local' })
+
+    identity = 'project:/example/new'
+    await root.table()
+    await expect(root.run('recall')).rejects.toMatchObject({
+      code: 'precondition_failed',
+      data: { reason: 'stale_registration' },
+    })
+    expect(mem.executed).toHaveLength(1)
+    await expect(root.run('recall', {}, { handle: 2 })).resolves.toMatchObject({ source: 'local' })
   })
 
   it('rechecks write authority and workspace binding on each use', async () => {

@@ -5,6 +5,7 @@
   const { defineProperty, freeze } = Object
   const hasOwn = Object.hasOwn
   const isArray = Array.isArray
+  const includes = Function.prototype.call.bind(Array.prototype.includes)
   // oxlint-disable-next-line unicorn/consistent-function-scoping -- QuickJS evaluates the bootstrap as a single private expression.
   const stringMethod = (name) => Function.prototype.call.bind(String.prototype[name])
   const startsWith = stringMethod('startsWith')
@@ -29,6 +30,7 @@
    *   host?: string[],
    *   hostGeneration?: string,
    *   transfer?: boolean,
+   *   memory?: string[],
    * }} Methods
    */
   /**
@@ -144,13 +146,35 @@
       transferInstalled = true
       defineProperty(globalThis, 'transfer', { __proto__: null, get: currentTransfer })
     }
+    let memoryBinding
+    const installedMemory = { __proto__: null }
+    function installMemory() {
+      const names = active.memory || []
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i]
+        if (hasOwn(installedMemory, name)) continue
+        const available = () => active.memory !== undefined && includes(active.memory, name)
+        const invoke = (args) => {
+          if (!available()) throw new InvalidInput(`${name} is not available`)
+          if (memoryBinding === undefined) memoryBinding = bind('memory', '')
+          return call(memoryBinding, name, input(args))
+        }
+        defineProperty(globalThis, name, {
+          __proto__: null,
+          get: () => (available() ? invoke : undefined),
+        })
+        installedMemory[name] = true
+      }
+    }
     defineProperty(globalThis, 'target', { __proto__: null, value: target })
     defineProperty(globalThis, 'host', { __proto__: null, get: currentHost })
     installTransfer()
+    installMemory()
     /** @param {Methods} next */
     function setMethods(next) {
       active = next
       installTransfer()
+      installMemory()
     }
     return setMethods
   }

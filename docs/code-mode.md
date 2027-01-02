@@ -119,11 +119,19 @@ A directly called `ask_user_question` keeps its native behavior. A programmatic 
 
 While waiting for the user, only foreground `wait_ms` clocks pause; `timeout_ms` keeps running. After the answer the remaining foreground time continues. An unanswered question expires with `interaction_timeout` (catchable inside the script) and never returns success, auto-approves, or converts the call to a background job; if the outer hard budget expires first, the round is terminated without promising a catchable error. Skipping, cancelling, a host pending response, and a late answer are kept distinct; a late answer never resumes an ended program. A question and a handoff cannot both win at the same instant. Questions are refused before the card for subagents, background jobs, nested calls, and non-interactive hosts with `interaction_unavailable`.
 
-## Memory on a receiver
+## Memory on one or more targets
 
-Use `await target('ws:proj').recall({ query: 'release procedure' })` to search one confirmed project. Omit `query` for recent records. The reply contains structured items, not display pages. Use separate calls for separate targets. A workspace grant does not give access to the node's memory.
+Use a receiver for one target. For several, pass a nonempty `targets` array to the same named function. Do not combine a receiver with `targets`. Standalone calls do not depend on a mutable default.
 
-Only the root can call `retain`, `memory_edit`, `forget` or `memory_delete`. They take the [same business arguments](memory.md) as their direct counterparts, without `target`. A captured receiver cannot authorize a later call. A Kernel reset does not clear saved memories.
+```js
+const recent = await target('ws:proj').recall({})
+const shared = await recall({ targets: ['ws:proj', 'node:dev'], match: 'all', query: 'build' })
+return shared.items
+```
+
+The functions return structured values, not display pages. Do not pass a display selector. Large script output still uses the outer Code Mode Result. A Workspace grant is not a Node grant; every selection must be authorized at the time of the call.
+
+Only Root can call `retain`, `memory_edit`, `forget` or `memory_delete`. Use the [same business arguments](memory.md) as direct calls, omitting `targets` on a receiver. Local deletion has no `scope`; Hindsight requires `record` or `source`. A captured receiver cannot authorize a later call. Resetting a Kernel does not clear saved memories.
 
 ## Kernel lifetime and state
 

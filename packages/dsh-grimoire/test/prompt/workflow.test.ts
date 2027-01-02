@@ -31,7 +31,7 @@ describe('workflow prompt', () => {
     expect(text).toContain('`wait` waits for jobs and subagents')
     expect(text).toContain('`mcp_ls` lists MCP servers and tools')
     expect(text).toContain('`read` `{target: "result", path: "."}`')
-    expect(text).toContain('`recall` searches one authorized target')
+    expect(text).toContain('`recall` searches authorized targets')
     expect(text).not.toContain('`retain`')
     expect(() => buildWorkflowSection(withoutCodeMode)).toThrow('missing Grimoire tools: code_mode')
     expect(() => buildWorkflowSection(CONTRACTS, withoutCodeMode)).toThrow(

@@ -87,7 +87,7 @@ describe('host memory', () => {
     const root = host.createAgent('root', { agentPreset: 'grimoire' })
     const resumed = host.createAgent('child', { agentPreset: 'grimoire', origin: 'subagent' })
     const standard = host.createAgent('local', { agentPreset: 'standard' })
-    const saved = await call(root, 'retain', { target: 'global', text: 'orchard verified' })
+    const saved = await call(root, 'retain', { targets: ['global'], text: 'orchard verified' })
     expect(saved.isError).toBe(false)
     expect(host.tool(resumed.id, 'recall')).toBeDefined()
     expect(host.tool(standard.id, 'recall')).toBeUndefined()
@@ -100,7 +100,7 @@ describe('host memory', () => {
       const failure = await call(
         agent,
         'retain',
-        { target: 'global', text: 'orchard forged' },
+        { targets: ['global'], text: 'orchard forged' },
         root.id,
       )
       expect(failure).toMatchObject({ isError: true, value: { code: 'target_denied' } })
@@ -108,7 +108,7 @@ describe('host memory', () => {
       expect(await step(agent, 'orchard')).toBe('')
     }
     expect(
-      (await call(root, 'recall', { target: 'global' })).value.items?.map((item) => item.text),
+      (await call(root, 'recall', { targets: ['global'] })).value.items?.map((item) => item.text),
     ).toEqual(['orchard verified'])
   })
 
@@ -152,9 +152,9 @@ describe('host memory', () => {
     const node = connectFakeNode({ url: host.url, keys, name: 'alpha', nodeId: 'memory-node' })
     try {
       await node.welcome
-      await call(root, 'retain', { target: 'node:alpha', text: 'orchard approved workflow' })
-      await call(root, 'retain', { target: 'node:alpha', text: 'river unrelated workflow' })
-      await call(root, 'retain', { target: 'global', text: 'orchard outside the child grant' })
+      await call(root, 'retain', { targets: ['node:alpha'], text: 'orchard approved workflow' })
+      await call(root, 'retain', { targets: ['node:alpha'], text: 'river unrelated workflow' })
+      await call(root, 'retain', { targets: ['global'], text: 'orchard outside the child grant' })
 
       const task = relay(root.id, 'orchard')
       const unrelated = relay(root.id, 'river')
@@ -198,15 +198,15 @@ describe('host memory', () => {
     host = await startPlugin({ trusted: [] })
     const agent = host.createAgent('writer')
     const other = host.createAgent('reader')
-    const saved = await call(agent, 'retain', { target: 'global', text: 'orchard old rule' })
+    const saved = await call(agent, 'retain', { targets: ['global'], text: 'orchard old rule' })
     expect(saved.value.id).toBeTruthy()
     expect(
-      (await call(other, 'recall', { target: 'global', receipt: saved.value.id })).value,
+      (await call(other, 'recall', { targets: ['global'], receipt: saved.value.id })).value,
     ).toMatchObject({ status: 'saved', id: saved.value.id, revision: saved.value.revision })
     expect((await call(other, 'recall', {})).value.code).toBe('target_invalid')
     await call(other, 'set_default_target', { target: 'global' })
     await expect(call(other, 'retain', { text: 'must never be saved' })).rejects.toThrow(
-      'missing required property "target"',
+      'missing required property "targets"',
     )
     expect((await call(other, 'recall', {})).value.items?.map((item) => item.text)).toEqual([
       'orchard old rule',
@@ -216,7 +216,7 @@ describe('host memory', () => {
     expect(await step(other, 'orchard')).toContain('orchard old rule')
     expect(await step(other, 'orchard')).toBe('')
     const updated = await call(agent, 'memory_edit', {
-      target: 'global',
+      targets: ['global'],
       id: saved.value.id,
       revision: saved.value.revision,
       text: 'orchard new rule',
@@ -230,7 +230,7 @@ describe('host memory', () => {
     expect(
       (
         await call(agent, 'forget', {
-          target: 'global',
+          targets: ['global'],
           id: saved.value.id,
           revision: updated.value.revision,
         })
@@ -243,7 +243,7 @@ describe('host memory', () => {
   it('skips private tasks and invalidates an old mode claim even if the same id returns', async () => {
     host = await startPlugin({ trusted: [] })
     const writer = host.createAgent('writer')
-    await call(writer, 'retain', { target: 'global', text: 'orchard password policy' })
+    await call(writer, 'retain', { targets: ['global'], text: 'orchard password policy' })
     expect(await step(writer, 'orchard password=private')).toBe('')
     const agent = host.createAgent('same', { origin: 'subagent' })
     const service = getGrimoireHost()!
@@ -268,14 +268,12 @@ describe('host memory', () => {
     expect(await step(back, 'orchard')).toContain('orchard password policy')
   })
 
-  it('shares only approved projects and fences reopens, directory changes and altered remotes', async () => {
+  it('shares a project automatically across machines and fences identity changes', async () => {
     const keys = [keypair(), keypair()]
     const remote = 'forge.example/Team/Repo'
     const names = ['alpha', 'beta']
-    const projects = names.map((node) => ({ node, path: '/work', project: 'atlas', remote }))
     host = await startPlugin({
       trusted: names.map((name, index) => ({ name, key: keys[index].publicKey })),
-      memory: { projects },
     })
     const agent = host.createAgent('root')
     const identities: WorkspaceIdentityResult[] = names.map((directory) => ({ directory, remote }))
@@ -321,9 +319,10 @@ describe('host memory', () => {
       }
       await refresh()
       expect(
-        (await call(agent, 'retain', { target: 'ws:alpha', text: 'Atlas release manual' })).isError,
+        (await call(agent, 'retain', { targets: ['ws:alpha'], text: 'Atlas release manual' }))
+          .isError,
       ).toBe(false)
-      const read = () => call(agent, 'recall', { target: 'ws:beta' })
+      const read = () => call(agent, 'recall', { targets: ['ws:beta'] })
       const shared = await read()
       expect(shared.value.items).toMatchObject([
         { text: 'Atlas release manual', differentEnvironment: true },
@@ -331,19 +330,18 @@ describe('host memory', () => {
       expect(JSON.stringify(shared)).not.toContain('alpha')
       await refresh()
       expect((await read()).value.items?.[0].text).toBe('Atlas release manual')
-      for (const changed of [
-        { directory: 'beta', remote: 'forge.example/Fork/Repo' },
-        { directory: 'beta', ambiguous: true },
-        { directory: 'replacement', remote },
-      ]) {
-        identities[1] = changed
-        // oxlint-disable-next-line no-await-in-loop -- each read observes the identity changed before it
-        expect(await read()).toMatchObject({ isError: true, value: { code: 'target_denied' } })
-      }
-      expect((await call(agent, 'recall', { target: 'ws:alpha' })).value.items?.[0].text).toBe(
+
+      identities[1] = { directory: 'beta', remote: 'forge.example/Fork/Repo' }
+      expect((await read()).value.items).toEqual([])
+      expect((await call(agent, 'recall', { targets: ['ws:alpha'] })).value.items?.[0].text).toBe(
         'Atlas release manual',
       )
-      expect((await call(agent, 'recall', { target: 'node:alpha' })).value.items).toEqual([])
+      identities[1] = { directory: 'beta', remote, ambiguous: true }
+      expect(await read()).toMatchObject({ isError: true, value: { code: 'target_denied' } })
+
+      identities[1] = { directory: 'replacement', remote }
+      expect((await read()).value.items?.[0].text).toBe('Atlas release manual')
+      expect((await call(agent, 'recall', { targets: ['node:alpha'] })).value.items).toEqual([])
     } finally {
       for (const link of links) link.close()
     }
@@ -358,7 +356,7 @@ describe('host memory', () => {
       const isolated = await startPlugin({ trusted: [], results: false })
       host = isolated
       const agent = host.createAgent('root')
-      const result = await call(agent, 'retain', { target: 'global', text: 'sample' })
+      const result = await call(agent, 'retain', { targets: ['global'], text: 'sample' })
       expect(result).toMatchObject({ isError: true, value: { code: 'upstream_error' } })
       expect(JSON.stringify(result)).not.toContain(home)
       expect(await step(agent, 'sample')).toBe('')
@@ -376,7 +374,7 @@ describe('host memory', () => {
     async ({ memory }) => {
       host = await startPlugin({ trusted: [], memory })
       const root = host.createAgent('root')
-      expect(await call(root, 'retain', { target: 'global', text: 'sample' })).toMatchObject({
+      expect(await call(root, 'retain', { targets: ['global'], text: 'sample' })).toMatchObject({
         isError: true,
         value: { code: 'scope_invalid' },
       })
@@ -395,12 +393,12 @@ describe('host memory', () => {
       },
     })
     const agent = host.createAgent('root')
-    const retained = await call(agent, 'retain', { target: 'global', text: 'orchard memo' })
+    const retained = await call(agent, 'retain', { targets: ['global'], text: 'orchard memo' })
     expect(retained.isError).toBe(false)
     expect(await step(agent, 'orchard')).toBe('')
     agent.emit('compaction/end')
     expect(await step(agent)).toBe('')
-    expect((await call(agent, 'recall', { target: 'global' })).value.items).toMatchObject([
+    expect((await call(agent, 'recall', { targets: ['global'] })).value.items).toMatchObject([
       { text: 'orchard memo' },
     ])
   })
@@ -438,10 +436,11 @@ describe('host memory', () => {
     try {
       await node.welcome
       expect(
-        (await call(root, 'retain', { target: 'node:alpha', text: 'orchard node fact' })).isError,
+        (await call(root, 'retain', { targets: ['node:alpha'], text: 'orchard node fact' }))
+          .isError,
       ).toBe(false)
       expect(
-        (await call(root, 'retain', { target: 'global', text: 'orchard global fact' })).isError,
+        (await call(root, 'retain', { targets: ['global'], text: 'orchard global fact' })).isError,
       ).toBe(false)
       const rootContext = await step(root, 'orchard')
       expect(rootContext).toContain('orchard global fact')

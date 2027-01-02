@@ -395,4 +395,49 @@ describe('the durable result index', () => {
     expect(readFileSync(liveFile)).toEqual(liveBefore)
     expect(readFileSync(unrelated, 'utf8')).toBe('keep')
   })
+
+  it('round-trips snapshot participant bindings and rejects malformed ones', () => {
+    const root = join(fresh(), 'results')
+    const index = openResultIndex(root)
+    const snapshot: ResultEntry = {
+      path: 'f'.repeat(32),
+      source: '["memory_snapshot","1-snapshot"]',
+      target: 'snapshot',
+      localId: '1-snapshot',
+      createdMs: 1_000,
+      touchedMs: 1_000,
+      bytes: 50,
+      lines: 2,
+      closed: true,
+      snapshot: {
+        bindings: [
+          { target: { kind: 'global' }, identity: '["global","global"]' },
+          {
+            target: { kind: 'node', node: 'alpha' },
+            nodeId: 'alpha-id',
+            identity: '["node:machine","alpha-id"]',
+          },
+          {
+            target: { kind: 'workspace', node: 'alpha', workspace: 'repo' },
+            nodeId: 'alpha-id',
+            root: '/roots/alpha/repo',
+            registration: 'reg-alpha-1',
+            identity: '["project:/forge.example/team/repo","workspace"]',
+          },
+        ],
+      },
+    }
+    index.save('agent-snap', [snapshot])
+    expect(openResultIndex(root).load('agent-snap')).toEqual([snapshot])
+
+    for (const invalid of [
+      { ...snapshot, snapshot: { bindings: [] } },
+      { ...snapshot, snapshot: { bindings: [{ target: { kind: 'node', node: '' } }] } },
+      { ...snapshot, snapshot: { bindings: [{ target: { kind: 'global' }, extra: true }] } },
+      { ...snapshot, snapshot: { bindings: [{ target: { kind: 'global' }, identity: '' }] } },
+    ]) {
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- invalid persisted rows are passed deliberately to exercise catalog validation
+      expect(() => index.save('agent-snap', [invalid as unknown as ResultEntry])).toThrow()
+    }
+  })
 })

@@ -1,12 +1,12 @@
 import { requireAgentAccess } from '#arcanist/domain/access'
 import { CoreError } from '#arcanist/domain/errors'
 import { authorizeTarget } from '#arcanist/domain/permissions'
-import { selectTarget } from '#arcanist/domain/target'
+import { assertTargetKind, formatTarget, parseTarget, selectTarget } from '#arcanist/domain/target'
 import { controlId } from '#arcanist/runtime/unseen-servant'
 
 import type { TargetKinds, ToolContract } from '#arcanist/contracts/types'
 import type { Json } from '#arcanist/domain/errors'
-import type { WorkspaceLocator } from '#arcanist/domain/target'
+import type { ResolvedTarget, WorkspaceLocator } from '#arcanist/domain/target'
 import type { ContractStages, ValidatedArgs } from '#arcanist/tools/pipeline'
 import type { ToolContext } from '#arcanist/tools/spec'
 
@@ -23,9 +23,9 @@ function atPath(args: ValidatedArgs, path: readonly string[]): Json | undefined 
 /**
  * The primary call target; array-item targets are not it.
  *
- * A declaration whose path descends through `[]` names one target per item — a
- * job reference, or a permission rule — never the call's single target. Such
- * contracts resolve no target here and let their operation authorize each item.
+ * A declaration whose path descends through `[]` never names the call's single
+ * target. Plural memory calls have their own admission stage; nested job or
+ * permission rules are handled by their operation.
  * Subagent keeps its top-level `default_target`, which is a real call default.
  */
 function primaryTarget(contract: ToolContract): TargetKinds | undefined {
@@ -93,6 +93,38 @@ export function createTargetStages(locator: WorkspaceLocator): ContractStages {
     authorizeTarget(_contract, _args, ctx, target) {
       const access = requireAgentAccess(ctx.access, ctx.agentId)
       return target === undefined ? undefined : authorizeTarget(access.permissions, target, locator)
+    },
+
+    authorizeTargets(declaration, args, ctx) {
+      const { permissions, defaultTarget } = requireAgentAccess(ctx.access, ctx.agentId)
+      const addresses = args.targets
+      if (addresses === undefined) {
+        if (defaultTarget === undefined) {
+          throw new CoreError('target_invalid', 'pass targets or set a default target', {
+            reason: 'target_missing',
+          })
+        }
+        return [
+          authorizeTarget(permissions, assertTargetKind(defaultTarget, declaration.kinds), locator),
+        ]
+      }
+      if (!Array.isArray(addresses)) throw new Error('validated targets are not an array')
+      const selected: ResolvedTarget[] = []
+      const seen = new Set<string>()
+      for (const address of addresses) {
+        const target = parseTarget(address, declaration.kinds)
+        const name = formatTarget(target)
+        if (seen.has(name)) continue
+        seen.add(name)
+        selected.push(authorizeTarget(permissions, target, locator))
+      }
+      // Only exact duplicate addresses collapse here; aliases remain separate grants.
+      // oxlint-disable-next-line unicorn/no-array-sort -- Sort the new admission array in place.
+      return selected.sort((a, b) => {
+        const left = formatTarget(a)
+        const right = formatTarget(b)
+        return left < right ? -1 : left > right ? 1 : 0
+      })
     },
   }
 }

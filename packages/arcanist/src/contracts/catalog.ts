@@ -9,4 +9,10 @@ import type { ToolContract } from './types.js'
  * file; the declarations stay the single source for names, schemas, execution
  * modes, advisories, and target/selector metadata.
  */
-export const CONTRACTS: readonly ToolContract[] = await loadContracts()
+const { contracts, sourceDelete } = await loadContracts()
+
+export const CONTRACTS = contracts
+
+export function withSourceDelete(contract: ToolContract): ToolContract {
+  return sourceDelete.find(({ adapter }) => adapter === contract.adapter) ?? contract
+}

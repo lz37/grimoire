@@ -3,22 +3,18 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "memory_edit"
   description =
-    "Correct one editable memory record on its original target. Use the record's current revision from `recall`; this does not replace any other facts from the same source."
+    "Correct one editable memory record. Select all of its original targets and use its current revision from `recall`; this does not replace any other facts from the same source."
   adapter = "memory.edit"
 
   parameters {
-    ["target"] =
-      Tool.targetParameter(
-        "Explicit memory target: global, node:<node>, or ws:<workspace>",
-        Tool.allTargetKinds,
-      )
+    ["targets"] = Tool.explicitMemoryTargets
     ["id"] = Tool.string("Reference to the editable record")
     ["revision"] = Tool.string("Current revision of that record")
     ["text"] = Tool.string("Non-blank replacement")
   }
 
   required {
-    "target"
+    "targets"
     "id"
     "revision"
     "text"

@@ -3,20 +3,16 @@ import "shared/Tool.pkl"
 tool = new Tool.Tool {
   name = "retain"
   description =
-    "Explicitly save reusable information in one authorized target's long-term memory. Returns a receipt identifying the saved record or source."
+    "Explicitly save reusable information as one long-term memory shared across the selected authorized targets. Returns a receipt identifying the save."
   adapter = "memory.retain"
 
   parameters {
-    ["target"] =
-      Tool.targetParameter(
-        "Explicit memory target: global, node:<node>, or ws:<workspace>",
-        Tool.allTargetKinds,
-      )
+    ["targets"] = Tool.explicitMemoryTargets
     ["text"] = Tool.string("Non-blank information to save")
   }
 
   required {
-    "target"
+    "targets"
     "text"
   }
 }

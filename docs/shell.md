@@ -127,7 +127,7 @@ targetcall help memory recall
 targetcall reload ws --component lsp --server pyright --reason "refresh config" --json
 ```
 
-Reading or editing a definition does not invoke it. A child can recall authorized memory but cannot save, correct or forget it. A job can wait for another job but not for itself. Cancelling the wait does not kill the job.
+Reading or editing a definition does not invoke it. `targetcall memory` operates on one visible layer. Use `--layer` to select it, not a `targets` array. Use direct tools or Code Mode for multi-target memory. A child can recall authorized memory but cannot save, correct or forget it. A job can wait for another job but not for itself. Cancelling the wait does not kill the job.
 
 ### Aliases and calls
 

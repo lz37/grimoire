@@ -11,6 +11,7 @@ import { unusedWait } from '../support/wait.js'
 import type { Facts, McpResult, ResultReadResult } from 'sigil'
 
 import type { Json } from '#arcanist/domain/errors'
+import type { MemoryPort } from '#arcanist/ports/memory'
 import type { HostMcpPort, HostResultPort, NodeRegistryPort } from '#arcanist/ports/types'
 import type { ResultEntry, ResultIndexStore } from '#arcanist/runtime/result-index'
 import type { Arcanist, RuntimePorts, ShellLink } from '#arcanist/runtime/types'
@@ -63,6 +64,8 @@ interface HarnessOptions {
   readonly clock?: TestClock
   readonly hostResults?: HostResultPort
   readonly hostMcp?: HostMcpPort
+  readonly memory?: MemoryPort
+  readonly checkMemorySnapshot?: NonNullable<CallContext['checkMemorySnapshot']>
   readonly retention?: (nodeId: string) => Retention | undefined
   readonly shellRecovery?: boolean
 }
@@ -288,6 +291,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     wait: unusedWait,
     clock: { now: () => clock.now() },
     metrics: { observe: () => {} },
+    ...(options.memory === undefined ? {} : { memory: options.memory }),
   }
   const arcanist = createArcanist(ports)
   const specs = new Map(arcanist.toolSpecs.map((spec) => [spec.name, spec]))
@@ -313,6 +317,9 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         log: () => {},
         ...(instance === undefined ? {} : { agentInstance: instance }),
         ...(program === undefined ? {} : { program }),
+        ...(options.checkMemorySnapshot === undefined
+          ? {}
+          : { checkMemorySnapshot: options.checkMemorySnapshot }),
       }),
     )
   }

@@ -33,6 +33,7 @@ import {
   storePage,
   storeRelease,
   storeSweep,
+  streamCreate,
   streamFinish,
   streamForeground,
   streamId,
@@ -43,7 +44,7 @@ import {
 } from '#dsh-grimoire/result/core'
 
 import type { Logger } from '@deepseek-ai/cordis'
-import type { FailureCode, HostResultPort, ResultReadInput } from 'arcanist'
+import type { FailureCode, HostResultPort, ResultReadInput, StoredHostResult } from 'arcanist'
 import type { Facts, IncompleteReason, ResultInfo, ResultListResult, ResultReadResult } from 'sigil'
 
 import type { ResultFileBridge } from '#dsh-grimoire/result/bridge'
@@ -314,6 +315,57 @@ class Results implements HostResultProvider {
     )
     this.#streams.add(stream)
     return stream
+  }
+
+  /**
+   * Store one complete UTF-8 body under its owner and always allocate an
+   * address for it. A background stream owns its file from creation, so this
+   * does not depend on an inline budget or on the body being large enough to
+   * cross one.
+   */
+  async store(agentId: string, body: string): Promise<StoredHostResult> {
+    const store = this.#live('store a result')
+    const stream = new ForegroundBody(
+      this,
+      core(() => streamCreate(store, agentId, 0)),
+    )
+    this.#streams.add(stream)
+    try {
+      stream.write(Buffer.from(body, 'utf8'))
+      const finished = stream.finish('source-end')
+      if (finished.facts.incomplete_reason === 'disconnect') {
+        throw new CoreError('gone', 'the result stream did not close; its answer is unavailable', {
+          reason: 'result_unavailable',
+        })
+      }
+      const id = finished.id
+      if (id === undefined) {
+        throw new CoreError('gone', 'the stored result has no address', {
+          reason: 'result_unavailable',
+        })
+      }
+      return {
+        id,
+        bytes: finished.facts.bytes_kept,
+        lines: finished.facts.total_lines,
+        closed: true,
+        source_complete: finished.facts.source_complete,
+        head_dropped: finished.facts.head_dropped,
+        partial_first_line: finished.facts.partial_first_line,
+        ...(finished.facts.incomplete_reason === undefined
+          ? {}
+          : { incomplete_reason: finished.facts.incomplete_reason }),
+        ...(finished.facts.created_s === undefined
+          ? {}
+          : { createdMs: finished.facts.created_s * 1000 }),
+      }
+    } finally {
+      try {
+        stream.release()
+      } catch {
+        // `release` is documented never to throw; cleanup must not mask the answer.
+      }
+    }
   }
 
   sweep(): SweepReport | undefined {

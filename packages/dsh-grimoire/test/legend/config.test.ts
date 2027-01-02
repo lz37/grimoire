@@ -41,4 +41,29 @@ it('rejects stale or misplaced memory keys when parsing the host config', () => 
       memory: { projects: [{ node: 'build', path: '/work', project: 'atlas', scope: 'global' }] },
     }),
   ).toThrow(/memory\.projects\.scope.*unrecognized key/u)
+  expect(() =>
+    Config({
+      memory: {
+        projects: [
+          { node: 'build', path: '/work', project: 'atlas', remote: 'forge.example/Team/App' },
+        ],
+      },
+    }),
+  ).toThrow(/memory\.projects\.remote.*unrecognized key/u)
+  expect(() =>
+    Config({
+      memory: {
+        projects: [{ node: 'build', path: '/work', project: 'atlas', confirmation: 'old-pin' }],
+      },
+    }),
+  ).toThrow(/memory\.projects\.confirmation.*unrecognized key/u)
+})
+
+it('accepts optional trusted project overrides without requiring mappings', () => {
+  expect(Config({ trusted: [] }).memory.projects).toEqual([])
+  const selected = Config({
+    trusted: [],
+    memory: { projects: [{ node: 'build', path: '/work', project: 'atlas' }] },
+  })
+  expect(selected.memory.projects).toEqual([{ node: 'build', path: '/work', project: 'atlas' }])
 })

@@ -185,7 +185,21 @@ export class CommandScope {
     call.signal.throwIfAborted()
     this.check()
     if (target !== undefined && target !== 'result') this.#checkLayer(target)
-    const ctx = this.#core.contextFor(call)
+    const ctx = this.#core.contextFor(
+      target !== 'result'
+        ? call
+        : {
+            ...call,
+            checkMemorySnapshot: (bindings) => {
+              call.checkMemorySnapshot?.(bindings)
+              for (const { target: participant } of bindings) {
+                if (!this.#allowed(participant)) {
+                  throw new CoreError('target_denied', 'Shell cannot read this memory snapshot')
+                }
+              }
+            },
+          },
+    )
     const result = await spec.execute(target === undefined ? args : { ...args, target }, ctx)
     call.signal.throwIfAborted()
     this.check()

@@ -2,6 +2,7 @@ import type {
   AdvisoryCarry,
   AdvisoryDelivery,
   AdvisoryOccurrence,
+  CompiledCatalog,
   ContractParameters,
   ContractSchema,
   ExecutionMode,
@@ -277,18 +278,30 @@ function normalizeParameter(
     case 'array': {
       expectKeys(
         raw,
-        ['type', 'description', 'items', 'profile'],
+        ['type', 'description', 'items', 'profile', 'minItems'],
         ['type', 'description', 'items'],
         where,
       )
       const items = normalizeParameter(raw.items, `${where}.items`, [...path, '[]'], metadata)
+      const minItems =
+        raw.minItems === null || raw.minItems === undefined
+          ? undefined
+          : expectInteger(raw.minItems, `${where}.minItems`)
+      if (minItems !== undefined && minItems < 0) {
+        fail(`${where}.minItems`, 'array minimum must not be negative')
+      }
       if (raw.profile !== null && raw.profile !== undefined) {
         metadata.selectorProfiles.push({
           path,
           profile: member(raw.profile, SELECTOR_PROFILES, `${where}.profile`),
         })
       }
-      return { type: 'array', items, ...described }
+      return {
+        type: 'array',
+        items,
+        ...described,
+        ...(minItems === undefined ? {} : { minItems }),
+      }
     }
     default:
       return fail(where, 'unknown parameter type')
@@ -386,9 +399,45 @@ function normalizeExecution(
   return { execution, executionParameter: null }
 }
 
-function normalizeTool(value: unknown, source: string): ToolContract {
+function normalizeSourceDelete(
+  value: unknown,
+  contract: ToolContract,
+  source: string,
+): ToolContract {
+  const where = `${source}.source_delete`
+  const raw = expectRecord(value, where)
+  const keys = ['description', 'parameters', 'required']
+  expectKeys(raw, keys, keys, where)
+  const metadata: SchemaMetadata = {
+    targetKinds: [...contract.targetKinds],
+    selectorProfiles: [...contract.selectorProfiles],
+  }
+  const properties = normalizeProperties(raw.parameters, `${where}.parameters`, [], metadata)
+  const names = Object.keys(properties)
+  for (const name of names) {
+    if (Object.hasOwn(contract.parameters.properties, name)) {
+      fail(`${where}.parameters.${name}`, 'already declared in base parameters')
+    }
+  }
+  const required = normalizeRequired(raw.required, `${where}.required`, names)
+  return {
+    ...contract,
+    ...metadata,
+    description: expectString(raw.description, `${where}.description`),
+    parameters: {
+      ...contract.parameters,
+      properties: { ...contract.parameters.properties, ...properties },
+      required: [...contract.parameters.required, ...required],
+    },
+  }
+}
+
+function normalizeTool(
+  value: unknown,
+  source: string,
+): { readonly contract: ToolContract; readonly sourceDelete?: ToolContract } {
   const raw = expectRecord(value, source)
-  expectKeys(raw, TOOL_KEYS, TOOL_KEYS, source)
+  expectKeys(raw, [...TOOL_KEYS, 'source_delete'], TOOL_KEYS, source)
 
   const metadata: SchemaMetadata = { targetKinds: [], selectorProfiles: [] }
   const properties = normalizeProperties(raw.parameters, `${source}.parameters`, [], metadata)
@@ -413,7 +462,7 @@ function normalizeTool(value: unknown, source: string): ToolContract {
     source,
   )
 
-  return {
+  const contract: ToolContract = {
     name: expectString(raw.name, `${source}.name`),
     description: expectString(raw.description, `${source}.description`),
     adapter: expectString(raw.adapter, `${source}.adapter`),
@@ -427,6 +476,9 @@ function normalizeTool(value: unknown, source: string): ToolContract {
     targetKinds: metadata.targetKinds,
     selectorProfiles: metadata.selectorProfiles,
   }
+  return raw.source_delete === null || raw.source_delete === undefined
+    ? { contract }
+    : { contract, sourceDelete: normalizeSourceDelete(raw.source_delete, contract, source) }
 }
 
 /**
@@ -437,12 +489,14 @@ function normalizeTool(value: unknown, source: string): ToolContract {
  */
 export function normalizeTools(
   sources: readonly { readonly source: string; readonly value: unknown }[],
-): readonly ToolContract[] {
-  const contracts = sources.map(({ source, value }) => normalizeTool(value, source))
+): CompiledCatalog {
+  const contracts: ToolContract[] = []
+  const sourceDelete: ToolContract[] = []
   const names = new Set<string>()
   const adapters = new Set<string>()
-  for (const [index, contract] of contracts.entries()) {
-    const source = sources[index].source
+  for (const { source, value } of sources) {
+    const normalized = normalizeTool(value, source)
+    const { contract } = normalized
     const expectedName = source.endsWith('.pkl') ? source.slice(0, -'.pkl'.length) : source
     if (contract.name !== expectedName) {
       fail(source, `tool name "${contract.name}" must match its filename`)
@@ -451,6 +505,8 @@ export function normalizeTools(
     names.add(contract.name)
     if (adapters.has(contract.adapter)) fail(contract.adapter, 'duplicate adapter')
     adapters.add(contract.adapter)
+    contracts.push(contract)
+    if (normalized.sourceDelete !== undefined) sourceDelete.push(normalized.sourceDelete)
   }
-  return contracts
+  return { contracts, sourceDelete }
 }

@@ -43,10 +43,14 @@ export function resultPath(args: ValidatedArgs): string {
 export const readStored: Operation = async (args, ctx) => {
   const path = resultPath(args)
   const selector = optionalStrings(args, 'selector')
+  const access = {
+    signal: ctx.signal,
+    ...(ctx.checkMemorySnapshot === undefined ? {} : { checkSnapshot: ctx.checkMemorySnapshot }),
+  }
   if (path === '.') {
     assertSelector(READ_CAPABILITIES['result.list'], selector)
-    return ctx.results.list(selector)
+    return ctx.results.list(selector, access)
   }
   assertSelector(READ_CAPABILITIES['result.read'], selector)
-  return ctx.results.read(path, { selector })
+  return ctx.results.read(path, { selector, ...access })
 }

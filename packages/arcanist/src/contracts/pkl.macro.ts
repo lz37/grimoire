@@ -6,7 +6,7 @@ import { UriSource, newEvaluator } from '@pkl-community/pkl-typescript'
 
 import { normalizeTools } from './normalize.ts'
 
-import type { ToolContract } from './types.js'
+import type { CompiledCatalog } from './types.js'
 
 /**
  * Evaluates every tool declaration at build time and returns plain JSON data.
@@ -16,7 +16,7 @@ import type { ToolContract } from './types.js'
  * resource allow-lists so a clean build evaluates only these files and Pkl
  * builtins. The evaluator is closed on every path.
  */
-export async function loadContracts(): Promise<readonly ToolContract[]> {
+export async function loadContracts(): Promise<CompiledCatalog> {
   // The macro module runs from its own URL under both the esbuild and Vite
   // runners, so the repository root does not depend on the caller's cwd.
   const repository = path.resolve(fileURLToPath(import.meta.url), '..', '..', '..', '..', '..')

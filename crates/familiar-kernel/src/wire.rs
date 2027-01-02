@@ -25,6 +25,8 @@ pub(crate) struct Methods {
   host_generation: String,
   #[serde(default)]
   transfer: bool,
+  #[serde(default)]
+  memory: Vec<String>,
 }
 
 pub(crate) enum Input {

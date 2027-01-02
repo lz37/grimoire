@@ -5,7 +5,7 @@ import type { ResolvedTarget, Target } from '#arcanist/domain/target'
 import type { TransferInput } from '#arcanist/operations/arcanegate'
 import type { CodeModeInput } from '#arcanist/operations/code-mode'
 import type { ReloadPort } from '#arcanist/operations/reload'
-import type { MemoryPort } from '#arcanist/ports/memory'
+import type { MemoryBinding, MemoryPort } from '#arcanist/ports/memory'
 import type { BindingPort, Metrics, ObservationStore } from '#arcanist/ports/types'
 import type { FileRemovalEvidence } from '#arcanist/program/context'
 import type { AdviceSeam } from '#arcanist/runtime/advice'
@@ -76,6 +76,8 @@ export interface CallContext {
   }
   /** Recheck the host's captured authority before queued work can dispatch. */
   readonly checkOrigin?: () => void
+  /** Recheck caller-specific delivery authority for a memory snapshot only. */
+  readonly checkMemorySnapshot?: (bindings: readonly MemoryBinding[]) => void
   /** Host-only receipt of the actual registration, independent of later status reads. */
   readonly onWorkspaceOpen?: (binding: {
     readonly node: string

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
+import { CONTRACTS } from '#arcanist/contracts/catalog'
 import { MemoryAgentAccessStore } from '#arcanist/domain/access'
 import { CoreError } from '#arcanist/domain/errors'
 import { isRecord } from '#arcanist/domain/json'
@@ -11,6 +12,7 @@ import { composedRuntime } from './target-stages-fixture.js'
 import type { MemoryRequest, MemoryResult } from 'legendlore'
 
 import type { MemoryBinding, MemoryPort } from '#arcanist/ports/memory'
+import type { HostResultPort, StoredHostResult } from '#arcanist/ports/types'
 
 const recallResult: MemoryResult = {
   source: 'local',
@@ -82,6 +84,7 @@ function setup(port: Partial<MemoryPort> = {}) {
     },
   )
   const memory: MemoryPort = {
+    capabilities: { sourceDelete: true },
     canWrite: (agentId) => agentId === 'root',
     available: () => false,
     ...port,
@@ -107,14 +110,71 @@ describe('memory contract calls', () => {
       { action: 'recall' },
     )
 
-    const page = await call('recall', { query: 'line', limit: 2, selector: ['2'] }, 'root')
-    expect(page.value).toMatchObject({ ...recallResult, next_selector: ['3-3'] })
+    const page = await call('recall', { query: 'line', limit: 2, selector: ['2-3'] }, 'root')
+    expect(page.value).toMatchObject({
+      ...recallResult,
+      first_line: 2,
+      last_line: 3,
+      total_lines: 3,
+      truncated: false,
+    })
+    expect(page.value).not.toHaveProperty('next_selector')
+    expect(page.execution).toBeUndefined()
     expect(page.text).toContain('2:{"id":"first-id","revision":"first-rev"')
     expect(page.text).toContain('first line\\nsecond line')
-    expect(page.text).not.toContain('second-id')
-    expect(page.text).toContain(
-      'next: recall { target: "node:alpha", query: "line", limit: 2, selector: ["3-3"] }',
-    )
+    expect(page.text).toContain('3:{"id":"second-id","revision":"second-rev"')
+    expect(page.text).not.toContain('next: ')
+    expect(execute).toHaveBeenLastCalledWith(expect.anything(), {
+      action: 'recall',
+      query: 'line',
+      limit: 2,
+    })
+
+    await expect(call('recall', { match: 'all', limit: 3 }, 'root')).resolves.toMatchObject({
+      value: { first_line: 1 },
+    })
+    expect(execute).toHaveBeenLastCalledWith(expect.anything(), {
+      action: 'recall',
+      match: 'all',
+      limit: 3,
+    })
+  })
+
+  it('publishes a continued recall page to the trusted result store', async () => {
+    const storedBodies: string[] = []
+    const hostResults: HostResultPort = {
+      async list() {
+        throw new Error('list is not part of this snapshot')
+      },
+      async read() {
+        throw new Error('read is not part of this snapshot')
+      },
+      async store(_agent, body): Promise<StoredHostResult> {
+        storedBodies.push(body)
+        return {
+          id: 'snapshot-1',
+          bytes: Buffer.byteLength(body),
+          lines: body.split('\n').length,
+          closed: true,
+          source_complete: true,
+          head_dropped: false,
+          partial_first_line: false,
+        }
+      },
+    }
+    const { access, memory, execute } = setup()
+    const { call } = composedRuntime(access, { memory, hostResults })
+    await access.setDefaultTarget('root', { kind: 'node', node: 'alpha' })
+    const page = await call('recall', { query: 'line', limit: 2, selector: ['2'] }, 'root')
+    expect(page.value).not.toHaveProperty('next_selector')
+    expect(page.value).toMatchObject({ truncated: true })
+    expect(page.execution?.stored).toMatchObject({
+      target: 'result',
+      selector: ['3-3'],
+    })
+    expect(page.text).toContain('next: read')
+    expect(storedBodies).toHaveLength(1)
+    expect(storedBodies[0]).toContain('"id":"first-id"')
     expect(execute).toHaveBeenLastCalledWith(expect.anything(), {
       action: 'recall',
       query: 'line',
@@ -128,7 +188,7 @@ describe('memory contract calls', () => {
       id: 'saved-id',
       revision: 'saved-rev',
       status: 'processing',
-      note: 'Processing. '.repeat(25),
+      note: 'Processing.',
     } satisfies MemoryResult
     const { access, memory, execute } = setup({
       async execute({ target }, request) {
@@ -144,23 +204,28 @@ describe('memory contract calls', () => {
     })
     const { call } = composedRuntime(access, { memory })
     const target = 'node:alpha'
-    const saved = await call('retain', { target, text: 'note awaiting extraction' }, 'root')
+    const saved = await call(
+      'retain',
+      { targets: [target], text: 'note awaiting extraction' },
+      'root',
+    )
     if (!isRecord(saved.value) || typeof saved.value.id !== 'string') {
       throw new Error('retain did not return an id')
     }
     const receipt = saved.value.id
-    const page = await call('recall', { target, receipt, selector: ['folded:1-1'] }, 'root')
-    expect(page.value).toMatchObject({ ...status, next_selector: ['folded:2-2'] })
+    const page = await call('recall', { targets: [target], receipt }, 'root')
+    expect(page.value).toMatchObject(status)
     expect(page.value).not.toHaveProperty('items')
+    expect(page.value).not.toHaveProperty('next_selector')
     expect(page.text).not.toContain('first-id')
-    expect(page.text).toContain(
-      `next: recall { target: "node:alpha", receipt: "${receipt}", selector: ["folded:2-2"] }`,
-    )
+    expect(page.text).toContain(`"status":"processing"`)
     expect(execute).toHaveBeenLastCalledWith(
       expect.objectContaining({ target: { kind: 'node', node: 'alpha' }, nodeId: 'alpha-id' }),
       { action: 'recall', receipt },
     )
-    await expect(call('recall', { target: 'node:beta', receipt }, 'root')).resolves.toMatchObject({
+    await expect(
+      call('recall', { targets: ['node:beta'], receipt }, 'root'),
+    ).resolves.toMatchObject({
       isError: true,
       value: { code: 'gone' },
     })
@@ -176,15 +241,15 @@ describe('memory contract calls', () => {
 
       await expect(call(name, args, 'root')).resolves.toMatchObject({
         isError: true,
-        value: { code: 'bad_frame', data: { field: 'target' } },
+        value: { code: 'bad_frame', data: { field: 'targets' } },
       })
-      await expect(call(name, { ...args, target: 'global' }, 'child')).resolves.toMatchObject({
+      await expect(call(name, { ...args, targets: ['global'] }, 'child')).resolves.toMatchObject({
         isError: true,
         value: { code: 'target_denied', data: { reason: 'memory_write_denied' } },
       })
       expect(execute).not.toHaveBeenCalled()
 
-      const write = await call(name, { ...args, target: 'global' }, 'root')
+      const write = await call(name, { ...args, targets: ['global'] }, 'root')
       expect(write).toMatchObject({
         value: { source: 'local', id: 'receipt-id', revision: 'receipt-rev' },
       })
@@ -193,11 +258,33 @@ describe('memory contract calls', () => {
         expect.objectContaining({ target: { kind: 'global' }, agentId: 'root' }),
         request,
       )
-      await expect(call('recall', { target: 'global' }, 'child')).resolves.toMatchObject({
+      await expect(call('recall', { targets: ['global'] }, 'child')).resolves.toMatchObject({
         value: recallResult,
       })
     },
   )
+
+  it('maps local deletion to record and rejects source scope without capability', async () => {
+    const { access, memory, execute } = setup({ capabilities: { sourceDelete: false } })
+    const { call } = composedRuntime(access, { memory })
+    await expect(
+      call(
+        'memory_delete',
+        { targets: ['global'], id: 'first-id', revision: 'first-rev', scope: 'source' },
+        'root',
+      ),
+    ).resolves.toMatchObject({ isError: true, value: { code: 'bad_frame' } })
+    expect(execute).not.toHaveBeenCalled()
+    await expect(
+      call('memory_delete', { targets: ['global'], id: 'first-id', revision: 'first-rev' }, 'root'),
+    ).resolves.toMatchObject({ value: { source: 'local' } })
+    expect(execute).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
+      action: 'memory_delete',
+      id: 'first-id',
+      revision: 'first-rev',
+      scope: 'record',
+    })
+  })
 
   it.each([
     ['recall', { automatic: true }, 'bad_frame'],
@@ -205,20 +292,32 @@ describe('memory contract calls', () => {
     ['recall', { receipt: '  ' }, 'bad_frame'],
     ['recall', { receipt: 'saved-id', query: 'note' }, 'bad_frame'],
     ['recall', { receipt: 'saved-id', limit: 1 }, 'bad_frame'],
+    ['recall', { receipt: 'saved-id', match: 'all' }, 'bad_frame'],
+    ['recall', { match: 'some' }, 'bad_frame'],
     ['recall', { limit: 0 }, 'bad_frame'],
     ['recall', { limit: 1.5 }, 'bad_frame'],
     ['recall', { limit: Number.MAX_SAFE_INTEGER + 1 }, 'bad_frame'],
     ['recall', { selector: ['raw', 'folded:1-2'] }, 'bad_frame'],
-    ['recall', { target: 'result' }, 'target_invalid'],
     ['retain', { text: '\n\t ' }, 'bad_frame'],
     ['forget', { id: 'first-id', revision: '' }, 'bad_frame'],
     ['memory_delete', { id: 'first-id', revision: 'first-rev', scope: 'project' }, 'bad_frame'],
+    ['memory_delete', { id: 'first-id', revision: 'first-rev' }, 'bad_frame'],
   ] as const)('rejects malformed %s arguments before the provider', async (name, args, code) => {
     const { access, memory, execute } = setup()
     const { call } = composedRuntime(access, { memory })
-    await expect(call(name, { target: 'global', ...args }, 'root')).resolves.toMatchObject({
+    await expect(call(name, { targets: ['global'], ...args }, 'root')).resolves.toMatchObject({
       isError: true,
       value: { code },
+    })
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('rejects the result target for recall before the provider', async () => {
+    const { access, memory, execute } = setup()
+    const { call } = composedRuntime(access, { memory })
+    await expect(call('recall', { targets: ['result'] }, 'root')).resolves.toMatchObject({
+      isError: true,
+      value: { code: 'target_invalid' },
     })
     expect(execute).not.toHaveBeenCalled()
   })
@@ -226,20 +325,22 @@ describe('memory contract calls', () => {
   it('forwards recall limits above 100 and memory bodies above 64 KiB', async () => {
     const { access, memory, execute } = setup()
     const { call } = composedRuntime(access, { memory })
-    await expect(call('recall', { target: 'global', limit: 101 }, 'root')).resolves.toMatchObject({
+    await expect(
+      call('recall', { targets: ['global'], limit: 101 }, 'root'),
+    ).resolves.toMatchObject({
       value: recallResult,
     })
     expect(execute).toHaveBeenLastCalledWith(expect.anything(), { action: 'recall', limit: 101 })
 
     const text = '\u754c'.repeat(21_846)
-    await expect(call('retain', { target: 'global', text }, 'root')).resolves.toMatchObject({
+    await expect(call('retain', { targets: ['global'], text }, 'root')).resolves.toMatchObject({
       value: { source: 'local', id: 'receipt-id', revision: 'receipt-rev' },
     })
     expect(execute).toHaveBeenLastCalledWith(expect.anything(), { action: 'retain', text })
     await expect(
       call(
         'memory_edit',
-        { target: 'global', id: 'first-id', revision: 'first-rev', text },
+        { targets: ['global'], id: 'first-id', revision: 'first-rev', text },
         'root',
       ),
     ).resolves.toMatchObject({
@@ -253,14 +354,16 @@ describe('memory contract calls', () => {
     })
   })
 
-  it('refuses memory when the host does not mount a provider', async () => {
+  it('does not expose memory tools when the host does not mount a provider', () => {
     const { access } = setup()
-    const { arcanist, call } = composedRuntime(access)
+    const { arcanist } = composedRuntime(access)
+    const memoryNames = new Set(
+      CONTRACTS.filter(({ adapter }) => adapter.startsWith('memory.')).map(({ name }) => name),
+    )
+    expect(memoryNames.size).toBeGreaterThan(0)
     expect(arcanist.memoryTargets('root')).toEqual([])
-    await expect(call('recall', { target: 'global' }, 'root')).resolves.toMatchObject({
-      isError: true,
-      value: { code: 'precondition_failed', data: { reason: 'memory_unavailable' } },
-    })
+    expect(arcanist.toolSpecs.filter(({ name }) => memoryNames.has(name))).toEqual([])
+    expect(arcanist.toolSpecs.some(({ name }) => name === 'read')).toBe(true)
   })
 })
 
@@ -301,15 +404,17 @@ describe('memory dispatch authority', () => {
       ['root', 'ws:unbound', 'precondition_failed'],
     ] as const) {
       // oxlint-disable-next-line no-await-in-loop -- each denial settles before the next call
-      await expect(call('recall', { target }, agent)).resolves.toMatchObject({
+      await expect(call('recall', { targets: [target] }, agent)).resolves.toMatchObject({
         isError: true,
         value: { code },
       })
     }
     expect(execute).not.toHaveBeenCalled()
-    await expect(call('recall', { target: 'ws:repo' }, 'workspace-only')).resolves.toMatchObject({
-      value: recallResult,
-    })
+    await expect(call('recall', { targets: ['ws:repo'] }, 'workspace-only')).resolves.toMatchObject(
+      {
+        value: recallResult,
+      },
+    )
     expect(execute).toHaveBeenLastCalledWith(expect.objectContaining(repo), { action: 'recall' })
 
     // Seeing the second registration invalidates a previously captured route, even
@@ -319,10 +424,12 @@ describe('memory dispatch authority', () => {
     expect(() => arcanist.checkMemory('workspace-only', repo)).toThrowError(
       expect.objectContaining({ code: 'precondition_failed' }),
     )
-    await expect(call('recall', { target: 'ws:repo' }, 'workspace-only')).resolves.toMatchObject({
-      isError: true,
-      value: { code: 'target_invalid', data: { reason: 'workspace_ambiguous' } },
-    })
+    await expect(call('recall', { targets: ['ws:repo'] }, 'workspace-only')).resolves.toMatchObject(
+      {
+        isError: true,
+        value: { code: 'target_invalid', data: { reason: 'workspace_ambiguous' } },
+      },
+    )
     expect(execute).toHaveBeenCalledTimes(1)
   })
 
@@ -342,7 +449,7 @@ describe('memory dispatch authority', () => {
       workspaceList: () => [{ name: 'repo', path: '/roots/alpha/repo', registration }],
     })
     await call('ws_ls', { target: 'node:alpha' }, 'root')
-    const pending = call('recall', { target: 'ws:repo' }, 'root')
+    const pending = call('recall', { targets: ['ws:repo'] }, 'root')
     try {
       await entered.promise
       registration = 'registration-2'
@@ -367,7 +474,7 @@ describe('memory dispatch authority', () => {
     })
     const { call } = composedRuntime(access, { memory })
     const abort = new AbortController()
-    const pending = call('retain', { target: 'global', text: 'in-flight note' }, 'root', {
+    const pending = call('retain', { targets: ['global'], text: 'in-flight note' }, 'root', {
       signal: abort.signal,
     })
     try {
@@ -408,7 +515,7 @@ describe('memory dispatch authority', () => {
     })
     try {
       const blocker = await budget.acquire({ agent: 'root' })
-      const pending = call('retain', { target: 'global', text: 'old activation' }, 'root', {
+      const pending = call('retain', { targets: ['global'], text: 'old activation' }, 'root', {
         program: { maxBytes: 1024, budget },
       })
       await admitted.promise

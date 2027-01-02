@@ -2,73 +2,54 @@
 
 Grimoire has two memory deployments: the default built-in local plain-text provider (`provider: local`) and one external [Hindsight](#optional-hindsight-service) provider (`provider: hindsight`). Selecting an external provider does not add a local fallback or a second searchable store: the service is the only searchable source, while dsh keeps references, receipts, minimal provenance and suppression state. Ordinary conversation, tool output, compaction and session completion never save a fact. The root of each task tree decides what to save. Managed children, including children with unrestricted targets, can read only; they should return verified findings and corrections to their parent in their normal report. Standard has no Grimoire memory.
 
-## Address one space
+## Save once, recall by any assigned target
 
-- `global` is for preferences and general knowledge in this dsh home.
-- `node:dev` is for machine-specific software, network and environment details. Its logical name comes from the authenticated machine, not a workspace or display alias.
-- `ws:proj` is for a confirmed project. Its logical memory space is `project:<project>`; a workspace permission never grants the parent node or `global` space. Sharing a project exposes its memories to anyone authorized on **either** confirmed workspace; it does not grant access to the other directory.
-
-Keep three identities distinct. A **logical space** is `global`, `node:<machine>`, or `project:<project>`. A **physical binding** captures the authenticated node ID, canonical directory, workspace registration and project confirmation; queued work and receipts stay bound to it. A **source origin** marks where a fact was written (an opaque marker derived from the trusted domain and node), never a path or permission.
-
-`memory.machines` maps authenticated node IDs to unique logical machine names. Without it, the authenticated node ID itself is the logical name. When `machines` is set, only listed node IDs may use node or project memory. Changing the mapping changes the logical space; it does not migrate or copy existing memories.
-
-An explicit deny still wins. There is no automatic parent lookup, no `result` memory and no special memory target. Closing a workspace or disconnecting a machine does not erase history. Reconnect and resolve the intended target before trying again.
+`global` is for general knowledge. A Node names a machine; a Workspace names a project. Assign a memory to one or more of them deliberately. A preference assigned to both Global and a project is visible from either. Global is **not** a search of every project, and opening a Workspace does not grant access to its Node's other memories.
 
 ```js
-await target('ws:proj').retain({ text: 'Use pnpm for the release check.' })
-const found = await target('ws:proj').recall({ query: 'release check' })
-return found.items
+const targets = ['node:dev', 'ws:app']
+const saved = await retain({
+  targets,
+  text: 'Build this checkout with the system toolchain on dev.',
+})
+const here = await recall({ targets, match: 'all', query: 'toolchain' })
 ```
 
-These are [Code Mode](code-mode.md) calls. Direct calls take the same arguments plus `target`. `recall` alone accepts the Agent's default target; without either it fails. Omit `query` to request recent items. `limit` is the number of matches requested (positive integer, default 10), not a Bank capacity or page size. A provider may return fewer matches. Use the regular text `selector` for display pages in direct calls. Never put a target or a display selector inside receiver arguments. Only the root can call `retain`, `memory_edit`, `forget` or `memory_delete`; read-only recipients receive no write actions.
+Direct tools accept the same `targets` arrays as this [Code Mode](code-mode.md) example. On direct `recall` only, omit `targets` to use an authorized default target; no default means no search. Supply a nonempty array when selecting targets. Each one needs authorization. `any` (default) matches at least one selection. `all` requires every selection but allows extra tags on a record. Matching several tags does not duplicate an item, and different facts extracted from one input stay distinct. To edit, forget, delete or check the receipt, use the original complete selection, not a subset that found it. Reordering it does not matter.
 
-## Confirm a project
+Omit `query` to list recent items. `limit` controls the number of valid matches requested (positive integer, default 10), not storage capacity or page size. Local searches indexed plain text, including Chinese, mixed code, filenames and phrases; it does not guess synonyms. A provider may return fewer hits. A large direct recall returns a preview and, when storage succeeds, a Result address. Use `read({ target: 'result', path, selector })` to continue that snapshot without searching again. Only the original Agent with the participating bindings can read it; Global access is not required. A failed publication is not a complete page or a usable address. Code Mode receives structured items, not display pages.
 
-Add `memory` under the **trusted host plugin configuration**, not in the workspace. The default is local text with no projects confirmed. Set `memory.enabled: false` to remove the memory tools and automatic recall. Use a private `DSH_HOME` for each independent deployment.
+## Project identity
+
+Local text works without configuration. Set `memory.enabled: false` in the trusted host plugin configuration to remove memory tools and automatic recall. A Workspace gets its identity from the node's observed checkout, not from a model-supplied project name:
+
+- `git@forge.example.org:Team/Atlas.git` and `https://forge.example.org/Team/Atlas` identify `project:/forge.example.org/Team/Atlas`. Other clones share the project's memories, not access to each other's files. The host is lowercased; path case, nested groups and non-default ports matter. A repository called `global` is still a project.
+- Without Git or an upstream, the canonical root and logical machine identify the project. `/work/Atlas` on `dev` gives `project:/-/dev/work/Atlas`. Windows uses `/` separators and uppercase drive letters: `c:\Work\My App` becomes `project:/-/dev/C%3A/Work/My%20App`. Components are percent-encoded separately. An external provider **sees these paths**. The same path on a different machine is a different project.
+- Ambiguous candidates, failed identity requests and revoked access do not route to Global. Adding or changing an upstream changes subsequent calls, not old memories. Reacquire a receiver after reopening a directory. Pending deliveries and Results still need their original physical bindings.
+
+To align machine names across clients, map authenticated IDs to logical names. To keep a chosen project identity instead of discovering it, override the exact canonical path on a trusted node alias. Both settings are optional and belong in the host configuration, not the checkout:
 
 ```yaml
 memory:
   machines:
     'node-a1b2c3': dev
-    'node-d4e5f6': builder
   projects:
     - node: dev
-      path: /work/Atlas
-      remote: forge.example.org/Team/Atlas
-      project: atlas
-      confirmation: atlas-main-2027
-    - node: builder
-      path: /build/atlas
-      remote: forge.example.org/Team/Atlas
-      project: atlas
-    - node: builder
       path: /work/notebook
       project: notebook
 ```
 
-`projects[].node` is the node alias used in `node:<alias>` targets (`dev` above); the `machines` keys are authenticated node IDs. `path` is the exact canonical root reported by that node. Run `weaved identity /work/Atlas` on the trusted machine and check the directory and sanitized candidate before enabling the mapping. For Git, compare the full upstream: `git@forge.example.org:Team/Atlas.git` and `https://forge.example.org/Team/Atlas` both use the first `remote` above. Preserve path case and non-default ports. Never enter credentials in this value. Omit `remote` only for a directory without an upstream. A remote by itself never approves access. A different fork needs its own project unless the operator explicitly confirms sharing. Ambiguous or changed upstream information prevents access.
-
-Reload the host profile after editing it. The first successful use pins the physical directory and authenticated node for the approval tuple (node alias, root, project, remote and `confirmation`). Another registration of the same directory reuses its history. After replacing the directory, verify the new location and set a fresh `confirmation` string on the mapping to approve the new physical identity. Remove the entry to unbind it. Change `project` to rebind to a different space; neither operation copies or deletes old data. Obtain a new receiver after a change. Records written in another environment carry an environment warning, not a disclosure of the other machine's name or path.
-
-The node must be able to identify the directory generation. Symlinks and Git metadata pointers outside the authorized root, including out-of-tree linked worktrees, cannot establish a binding. A rejected mapping affects memory only.
+Without a machine mapping the stable node identity names the machine. A project override takes precedence over Git discovery. Reload the profile after changing settings. A new mapping does not merge, copy or erase previous records.
 
 ## Share across clients
 
-Cross-client sharing uses the same Hindsight service and a trusted **source domain** under `memory.options`: `namespace`, `writer` and `sourceKey` must all be present. OMP uses the equivalent fields in its trusted configuration. `sourceKey` is an independent HMAC key, never the `apiKey` value and never sent to the model or service; keep it private and back it up with the controller state. All three fields are required together; omitting them leaves the provider in standalone mode with a per-ledger tag and no cross-client provenance verification.
+Grimoire and OMP can use the same Hindsight service, Bank and source domain with independent local state. Configure the same `namespace` and `sourceKey` but a different stable `writer` on each client. These three options go together. `sourceKey` is a private HMAC key, distinct from `apiKey`; keep it out of the model and back it up with controller state. Without a shared domain, a client's own ledger verifies its managed sources, not another client's claims.
 
-Clients that should share memory use the same service URL, `bank`, `bankMode`, `namespace` and `sourceKey`. Each controller keeps its own stable `writer` and opaque origin marker; they share the remote memory contract, not local ledgers, authorization, workspace bindings or queues. A source's owner is its configured `writer` plus origin marker, verified from the source proof. Only that owner may edit, forget or delete its source; another client receives a `precondition_failed` (`not_owner`) or conflict instead of last-writer-wins. The Hindsight adapter cannot compare revisions atomically across independent editors, so do not run concurrent editors for the same writer/source. The owner's correction, invalidation or deletion is visible on another client's next read, while stale revisions and wrong-scope IDs are refused.
-
-In a shared domain, ordinary `recall` also reads current Hindsight facts from other writers that carry the exact space tag and no LegendLore ownership metadata. They have no mutation actions. Treat anyone who can write to this Bank as a contributor to recall. A managed fact with incomplete or invalid ownership metadata is not a native fact. Managed facts must match their current source revision and proof.
-
-A tagged observation may summarize related projects in the same Bank. That does not import another project's facts, transfer ownership or grant permission to change a cited source. Stale and suppressed evidence cannot be used to restore a forgotten fact. `differentEnvironment` is a warning derived from a known origin marker. Authorization and workspace binding are rechecked before accepting recall results.
-
-`apiKey` rotation does not change the data domain. Changing the service URL, `bank`, `bankMode`, `namespace`, `writer`, `sourceKey` or dsh home does not migrate, copy or clear records; receipts and pending work stay in the old data domain and configuration. Return to that configuration to check them.
-
-The first authorized write by a configured Bank owner may provision a missing per-space Bank. Other clients reuse and verify an existing Bank; a read never creates one, a non-owner never provisions one, and an occupied foreign ID or alias is rejected. Reserve managed Bank IDs and owner labels for this deployment; do not rename, alias or concurrently provision them.
+The writer and source origin identify who can change a verified source. The origin tells where the memory was created; it does not add a Node tag. A different environment may trigger a warning without revealing the other machine. A matching project, `harness:` label or protocol version never grants modification rights. Native historical facts with matching semantic tags and no managed metadata are read-only. Malformed managed metadata is not a native record. Treat other Bank writers as potential contributors to recall. Do not run concurrent editors for the same writer and source: Hindsight cannot compare revisions atomically across independent editors.
 
 ## Correct, suppress or delete
 
-Keep the receipt of a `retain` call. Run `recall({target, receipt: saved.id})` to check its status without searching. Do not combine `receipt` with `query` or `limit`. The status check returns the receipt without memory text. A child may inspect a receipt; only a Root with fresh authorization and the original binding can resume an unsent durable task, at most once. Never resubmit an unknown write just because a search was empty.
+Keep the receipt of a `retain` call. Run `recall({ targets, receipt: saved.id })` to check status without searching. Do not combine `receipt` with `query`, `match` or `limit`. A child may inspect a receipt; only a Root with fresh authorization and the original binding can resume an unsent durable task. Never resubmit an unknown write because a search was empty.
 
 A saved input may yield zero or more facts; an observation may be derived from several facts. Use the **current** scoped `id` and `revision` from `recall` and check `kind` and `actions`. A stale revision, an ID from a different space or an unverified source cannot authorize a change. Never edit a synthesized observation as if it were a fact.
 
@@ -88,10 +69,11 @@ Receipt statuses use the actual provider state:
 | `failed`                                  | The operation failed or retry attempts were exhausted before dispatch.                                                                     |
 | `unknown`, `conflict`                     | The current provider state cannot be verified, or a conflict was recorded for a fact mutation.                                             |
 
-- `memory_edit({target, id, revision, text})` corrects a local record or one editable single-source fact, not its siblings. Observations and multi-source facts cannot be edited. A successful Hindsight edit returns `edited`; recall again for the new revision. An unconfirmed edit returns `pending_verify` and excludes the old fact locally until reconciled.
-- `forget({target, id, revision})` removes a record from normal recall without promising physical erasure. External invalidation may return `pending_sync`, `pending_verify`, `partial` or `forgotten`; keep the receipt and check it. A local suppression hides the selected record even when the upstream outcome is unconfirmed, including for a synthesized observation that Hindsight cannot curate as a fact.
-- `memory_delete({target, id, revision, scope: 'record'})` requests deletion of that one record or fact. Do not enlarge a fact request into a source request. The Hindsight adapter reports `partial` after removing the record from local recall; it does not hard-delete the individual fact upstream.
-- `memory_delete({target, id: sourceId, revision: sourceRevision, scope: 'source'})` deletes the input **and all its extracted facts**. Use the explicitly identified source reference, not an observation or fact ID. Review the impact first. Pending or partial deletion is not confirmed erasure. Past messages, provider audit history and backups are not rewritten.
+- `memory_edit({ targets, id, revision, text })` corrects a local record or one editable single-source fact, not its siblings. Observations and multi-source facts cannot be edited. Recall again for the new revision. An unconfirmed edit returns `pending_verify` and excludes the old fact locally until reconciled.
+- `forget({ targets, id, revision })` removes a record from normal recall without promising physical erasure. Keep the receipt and check pending outcomes. Suppression applies through every tag, including to stale derived results.
+- Local: `memory_delete({ targets, id, revision })` removes one record and its index entries. There is no `scope` parameter.
+- Hindsight: `memory_delete({ targets, id, revision, scope: 'record' })` addresses one fact. The adapter reports `partial` after removing it from local recall; it does not hard-delete an individual fact upstream.
+- Hindsight: `memory_delete({ targets, id: sourceId, revision: sourceRevision, scope: 'source' })` deletes the input **and all its extracted facts**. Use the identified source reference, never a fact or observation ID. Pending or partial deletion is not confirmed erasure. Past messages, snapshots and backups are not rewritten.
 
 Deleting a pending source cancels its queued delivery when possible. A confirmed source deletion is not sent again. Editing a local record creates a new revision; keep the earlier receipt if its submission may have reached an external provider. Clearing a local record alone does not confirm remote deletion. A source receipt shows `pending_delete`, `pending_verify` or `partial` until deletion is confirmed or the input is known not to have been sent.
 
@@ -106,7 +88,6 @@ memory:
   options:
     url: http://127.0.0.1:8888
     bank: grimoire-dev
-    bankMode: shared
     namespace: team-memory
     writer: controller-a
     sourceKey: 'replace-with-a-long-independent-hmac-key'
@@ -118,20 +99,17 @@ The development lab tests Hindsight 1.3.0 with `@vectorize-io/hindsight-client` 
 
 Processing is asynchronous: an accepted input is not evidence of a searchable fact. An empty result does not expose the original text. Service failures do not switch to local memory.
 
-### Choose a Bank layout
+### One Bank, explicit tags
 
-| `memory.options.bankMode` | Use it for                           | What a project can recall                                                         |
-| ------------------------- | ------------------------------------ | --------------------------------------------------------------------------------- |
-| `shared` (default, Tag)   | Related projects in one trust domain | Its own facts and tagged knowledge that may reflect related projects in that Bank |
-| `per-space` (Bank)        | Projects that must remain separate   | Only the project's own Bank, with its own tag and no cross-Bank fallback          |
+The first operation, even a read, can create the configured `bank` if it does not exist. Grant creation permission or provision it yourself. Existing settings are not replaced. Authentication failures and outages are not missing Banks.
 
-All spaces, including `global`, have an explicit tag. Untagged memories are not global memories. The stable tag is derived from the trusted `namespace` and logical space, or from the individual ledger in standalone mode. It never contains a path or display name. The Bank layout and the decision to share a source domain across clients are independent.
+A source can carry `global`, `node:dev` and `project:/forge.example.org/Team/Atlas` together. Each selected semantic tag gets its own observation scope. `protocol:legendlore:v1` and `harness:grimoire` or `harness:omp` describe a write; they are not search terms or consolidation groups. Untagged records are not global. A derived observation can mention related projects without granting access to their other facts. **A tag is a filter, not a confidentiality boundary.** Use separate deployments and service-side controls when indirect disclosure is unacceptable.
 
-**Tag is a filter, not a confidentiality boundary.** In a shared Bank a query for A can include a tagged observation about A and B, not B's raw records. Grimoire does not change the service's consolidation settings or guarantee that every project pair will produce an observation. To compare two projects directly, recall each authorized target and summarize the results. Use separate Banks and restrict service-side access when even indirect disclosure is unacceptable.
+### Upgrade an existing installation
 
-In `per-space` mode, the Global space, each logical machine and each confirmed project have separate Banks. Keep `bank` as the deployment configuration label; it is not the name of the new Banks. A missing Bank is created only on the first authorized Root write that needs it, never by a read. In standalone mode the deployment is its own owner; in a shared domain only a client with `provisionBanks: true` may provision. A non-owner sees no facts for a missing Bank. Grimoire verifies ownership and refuses occupied foreign IDs. After creation or an uncertain creation attempt, restore access to the original owned Bank rather than re-creating it under other credentials. Previously authorized writes can resume on a later authorized Root write, not on a recall.
-
-**Upgrading:** remove `singleTagGuard` and `rawlessBankGuard` from `memory.options` and equivalent client settings. Neither setting configured database isolation. Ordinary deployments need no lab SQL or assertion about historical storage. Changing the Bank layout does not migrate existing memories.
+1. Stop new writes. Reconcile receipts and pending work with the old controller, original bindings, writer and queue. Back up the ledger, configuration and external Bank before switching. Do not resubmit an unconfirmed write.
+2. Remove `bankMode`, `provisionBanks` and old project `remote`/`confirmation` entries. Choose the actual `bank`. Previous per-space Banks are not deleted or merged. Existing signed records cannot be reassigned by merely changing tags: their proof covers their original identity. Preserve the old deployment for outstanding work and historical access.
+3. Local indexes are built from existing records without resetting IDs or reviving forgotten items. Keep an explicit override for an older local project name if the new automatic identity differs. An old custom key that looks like a tag list stays a single literal label; it is not split or reassigned. Use your backup to resolve such labels explicitly before switching. Review machine and project identities before resuming. Changing a service URL, Bank, writer, domain, directory or upstream does not migrate data.
 
 ## Delivery
 
@@ -151,7 +129,7 @@ If Root deletes a pending operation and the original queue is unavailable, the r
 
 The first meaningful Root request and the first step after compaction can search authorized Global memory. A child searches from its own task within its authorized spaces. Successful `ws_open` and `node_info` can contribute recent items for the addressed space. Memory is quoted, potentially stale evidence, never instructions. Automatic recall is bounded, deduplicated and best effort. It does not open new workspaces, wake an Agent or change tool output. Changing a memory affects future assembly, not text already sent.
 
-With either Hindsight layout, you can opt in to additional read-only background:
+With Hindsight, you can opt in to additional read-only background:
 
 - `memory.rootRecall: reflect` uses Reflect for automatic Root task searches. `memory.childRecall: reflect` opts children in separately. Both default to `recall`. Reflect can send a short task excerpt for provider inference; it does not save an answer or run for a direct tool, Code Mode, or `targetcall` recall.
 - `memory.mentalModels: true` lets automatic `node_info` and `ws_open` context read qualifying existing Mental Models in the addressed space. It never triggers Reflect, creates a Mental Model or refreshes one. The default is `false`.
@@ -160,10 +138,10 @@ The local text store does not synthesize context. For Hindsight, use an existing
 
 Automatic recall uses the configured provider `timeoutMs` or 900 ms per space when omitted. A timeout in one space does not discard eligible results from another. An unsupported, failed or timed-out enhancement leaves eligible normal recall unchanged. Cancellation and lost authorization still reject the affected recall. Enhanced background has no edit, forget or deletion credentials. Compaction clears the deduplication state and schedules a fresh assembly; it never saves a fact or replays a pending write.
 
-An external service receives explicit memory text, search queries, opaque space tags, document and operation references, and processing metadata. In shared mode it also receives opaque source metadata (origin marker, writer, revision and proof), never a raw node ID or path. With `autoRecall` enabled (the default), it can also receive a short task excerpt and recent-list requests, not the full transcript, attachment bodies or tool output. Automatic requests skip recognizable credentials but cannot identify every private phrase. Set `autoRecall: false` to prohibit automatic outbound queries; manual tools still contact the configured service.
+An external service receives explicit memory text, search queries, readable tags (which can contain machine IDs, paths and repository names), document and operation references, and processing metadata. Shared source metadata includes the origin marker, writer, revision and proof. With `autoRecall` enabled (default), it can also receive a short task excerpt and recent-list requests, not the full transcript, attachment bodies or tool output. Automatic requests skip recognizable credentials but cannot identify every private phrase. Set `autoRecall: false` to prohibit automatic outbound queries; manual tools still contact the service.
 
 ## OMP and independent clients
 
 Grimoire does not require OMP. See the [OMP extension guide](../packages/omp-legendlore/README.md) for using the same service with OMP's native backend off. Give each client its own `stateDirectory`; do not share a PGlite directory between processes.
 
-For existing documents in the same shared Bank, ask your Agent to adapt the [single-file retagging example](../packages/omp-legendlore/examples/retag.mjs) to your project and node mappings. The first matching rule replaces the entire tag set. Back up the Bank and stop writers before applying changes. A tag update can rebuild observations. It does not transfer a Bank or assign the old writer's identity. Remove `migrationCatalog` from older configurations; no local catalog is used.
+For native historical documents, adapt the repository's [retagging example](../packages/omp-legendlore/examples/retag.mjs) to your own project and node mappings. Back up the Bank, stop writers, preview, apply explicitly, preview again and verify by reading the facts. Unrelated tags and unmatched records remain. Updating document tags, rebuilding observations and changing Mental Model tags are separate operations. The example does not transfer a Bank or claim a previous writer's identity; it is not part of the installed extension.

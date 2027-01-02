@@ -35,6 +35,15 @@ class Tool {
   next_selectable: Boolean = false
 
   advisories: Listing<Advisory> = new Listing {}
+
+  /// Only deployments that support source deletion add these fields and use this description.
+  source_delete: SourceDeleteExtension? = null
+}
+
+class SourceDeleteExtension {
+  description: String
+  parameters: Mapping<String, Parameter>
+  required: Listing<String>
 }
 
 /// The deliberately small schema vocabulary shared by every tool declaration.
@@ -78,6 +87,7 @@ class ObjectParameter extends Parameter {
 open class ArrayParameter extends Parameter {
   type = "array"
   items: Parameter
+  minItems: Int? = null
 }
 
 /// A selector plus its machine-readable coordinate profile (`logical` or `image`), removed from model JSON Schema.
@@ -143,6 +153,16 @@ workspaceTarget: TargetParameter =
     "Workspace target: ws:<workspace>; omit to use the default workspace target",
     workspaceTargetKinds,
   )
+
+function memoryTargets(text: String): ArrayParameter = new ArrayParameter {
+  description = text
+  items = targetParameter(null, allTargetKinds)
+  minItems = 1
+}
+
+explicitMemoryTargets: ArrayParameter = memoryTargets(
+  "Non-empty list of authorized memory targets: global, node:<node>, or ws:<workspace>",
+)
 
 /// All readable documents use the same logical-line, folded-line, and raw grammar.
 selector: SelectorParameter = new SelectorParameter {
