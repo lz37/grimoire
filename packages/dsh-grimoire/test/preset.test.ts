@@ -99,7 +99,7 @@ describe('the bundled declaration', () => {
     }
   })
 
-  it('keeps the command and delegation while selecting only one history owner', () => {
+  it('lets Modify Memory own its commands without changing delegation or the default preset', () => {
     const preset = grimoirePreset({ ...DEFAULT_PRESET_CONFIG, modifyMemory: { mode: 'strict' } })
     expect(preset.plugins.find((row) => row.id === 'compaction')?.config).toEqual([
       {
@@ -107,8 +107,12 @@ describe('the bundled declaration', () => {
         name: 'dsh-modify-memory',
         config: { mode: 'strict', archive: false },
       },
-      { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
     ])
+    const basic = grimoirePreset(DEFAULT_PRESET_CONFIG)
+    expect(basic.plugins.find((row) => row.id === 'compaction')?.config).toContainEqual({
+      id: 'command-compact',
+      name: '@deepseek-ai/dsh-command-compact',
+    })
     expect(preset.plugins.some((row) => row.id === 'delegation')).toBe(true)
     expect(() =>
       grimoirePreset({ ...DEFAULT_PRESET_CONFIG, groups: false, modifyMemory: {} }),

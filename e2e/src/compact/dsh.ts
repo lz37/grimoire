@@ -88,6 +88,8 @@ export interface SdkClient {
   wait(sessionId: string): Promise<void>
   query(sessionId: string, text: string): Promise<JsonRecord>
   resume(sessionId: string): Promise<void>
+  /** Unlike SDK session/query, the Web command registry accepts arbitrary command arguments. */
+  webCommand(agentId: string, line: string): Promise<JsonRecord>
   /** URL printed by a mounted Web host (`dsh web: ...`), for the real fork API. */
   webUrl(options?: { readonly timeoutMs?: number }): Promise<string>
   shutdown(): Promise<void>
@@ -144,6 +146,7 @@ export function launchSdk(options: LaunchSdkOptions): SdkClient {
   let stderrBuffer = ''
   const frames = fs.createWriteStream(framePath, { flags: 'a', mode: 0o600 })
   let webUrlValue: string | undefined
+  let webApi: DshApi | undefined
   const webUrlWaiters: {
     readonly resolve: (value: string) => void
     readonly reject: (error: Error) => void
@@ -308,6 +311,10 @@ export function launchSdk(options: LaunchSdkOptions): SdkClient {
     async resume(sessionId) {
       await request('session/resume', { sessionId })
     },
+    async webCommand(agentId, line) {
+      webApi ??= await connectDshApi(await this.webUrl())
+      return webApi.rpc('commands/execute', { agentId, line, submittedAttachments: [] })
+    },
     webUrl(waitOptions = {}) {
       if (webUrlValue !== undefined) return Promise.resolve(webUrlValue)
       if (closed) return Promise.reject(new Error('dsh exited before publishing a Web URL'))
@@ -343,16 +350,37 @@ export function launchSdk(options: LaunchSdkOptions): SdkClient {
   }
 }
 
+/** Mount the loopback Typert API alongside the SDK in profiles exercising Web-only operations. */
+export const webApiRows = [
+  '    - id: web-startup',
+  "      name: '@deepseek-ai/dsh-web-app/startup'",
+  '    - id: webserver',
+  "      name: '@deepseek-ai/dsh-host-webserver'",
+  '      config:',
+  '        host: 127.0.0.1',
+  '        port: 0',
+  '    - id: web-runtime',
+  "      name: '@deepseek-ai/dsh-web-app'",
+  '      config:',
+  '        openBrowser: false',
+  '        printUrl: true',
+  '        surfaceContext: false',
+  '    - id: authentication-token',
+  "      name: '@deepseek-ai/dsh-host-authentication-token'",
+  '    - id: session-controller',
+  "      name: '@deepseek-ai/dsh-api-session-controller'",
+]
+
 export interface DshApi {
   readonly origin: string
   readonly cookie: string
-  rpc(method: string, request: JsonRecord): Promise<JsonRecord>
+  rpc(method: string, args: JsonRecord): Promise<JsonRecord>
 }
 
 /**
  * Exchange the launch token printed by the real Web host for its API cookie
  * and return the unary `/api/<method>` client. Used only to invoke real host
- * capabilities (SessionController fork) that the SDK wire does not expose.
+ * capabilities (fork and arbitrary command execution) that the SDK wire does not expose.
  */
 export async function connectDshApi(webUrl: string): Promise<DshApi> {
   const url = new URL(webUrl)
@@ -370,7 +398,7 @@ export async function connectDshApi(webUrl: string): Promise<DshApi> {
   return {
     origin: url.origin,
     cookie,
-    async rpc(method, request) {
+    async rpc(method, args) {
       const rpcId = `compact-api-${String(++counter)}`
       const response = await fetch(new URL(`/api/${method}`, url.origin), {
         method: 'POST',
@@ -379,7 +407,7 @@ export async function connectDshApi(webUrl: string): Promise<DshApi> {
           type: 'client-request',
           rpcId,
           method,
-          payload: { args: { request } },
+          payload: { args },
         }),
       })
       if (!response.ok) {

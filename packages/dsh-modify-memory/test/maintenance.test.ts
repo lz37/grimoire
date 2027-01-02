@@ -164,6 +164,29 @@ function host() {
   return { ctx, session, exchange, run }
 }
 
+it('leaves a proposed Shake batch intact when an asynchronous history review refuses it', async () => {
+  const { ctx, session, exchange, run } = host()
+  exchange(full)
+  exchange(full)
+  const before = session.seq
+  ctx.on('modify-memory/before-compact', async ({ method, trigger, messages }) => {
+    await Promise.resolve()
+    if (method === 'shake' && trigger === 'maintenance' && messages.some((m) => m.role === 'tool'))
+      throw new Error('History changed')
+  })
+  await expect(run('maintenance')).rejects.toThrow()
+  expect(session.seq).toBe(before)
+  expect(
+    session
+      .deriveMessages()
+      .filter((m) => m.role === 'tool')
+      .map((m) => m.content[0]),
+  ).toEqual([
+    expect.objectContaining({ text: visible }),
+    expect.objectContaining({ text: visible }),
+  ])
+})
+
 it('retains the latest read, replaces only earlier exact copies and can reopen the append-only branch', async () => {
   const { session, exchange, run } = host()
   const { result } = exchange(full)

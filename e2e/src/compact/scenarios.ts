@@ -15,7 +15,7 @@ import {
   orderedIds,
   windowIds,
 } from './assertions.ts'
-import { connectDshApi, launchSdk, writeCompactProfile } from './dsh.ts'
+import { connectDshApi, launchSdk, webApiRows, writeCompactProfile } from './dsh.ts'
 import {
   assistantMessage,
   compactionItem,
@@ -193,6 +193,8 @@ function writeNativePatch(logDir: string, name: string, options: PluginPatchOpti
     '# Replaces the stock compaction backend in this isolated test profile only.',
     '- id: compaction-basic',
     '  disabled: true',
+    '- id: command-compact',
+    '  disabled: true',
     '- id: tool-result-pruner',
     '  disabled: true',
     '- insert:',
@@ -226,27 +228,7 @@ function writeNativePatch(logDir: string, name: string, options: PluginPatchOpti
     '        allowSummary: false',
     '        archive: false',
   )
-  if (options.web === true) {
-    lines.push(
-      '    - id: web-startup',
-      "      name: '@deepseek-ai/dsh-web-app/startup'",
-      '    - id: webserver',
-      "      name: '@deepseek-ai/dsh-host-webserver'",
-      '      config:',
-      '        host: 127.0.0.1',
-      '        port: 0',
-      '    - id: web-runtime',
-      "      name: '@deepseek-ai/dsh-web-app'",
-      '      config:',
-      '        openBrowser: false',
-      '        printUrl: true',
-      '        surfaceContext: false',
-      '    - id: authentication-token',
-      "      name: '@deepseek-ai/dsh-host-authentication-token'",
-      '    - id: session-controller',
-      "      name: '@deepseek-ai/dsh-api-session-controller'",
-    )
-  }
+  if (options.web) lines.push(...webApiRows)
   const patchPath = path.join(logDir, `${name}.yml`)
   fs.writeFileSync(patchPath, `${lines.join('\n')}\n`)
   return patchPath
@@ -995,10 +977,10 @@ export const forkScenario: CompactScenario = {
       sdks.push(sdk)
       const api = await connectDshApi(await sdk.webUrl())
       await promptWait(sdk, sid, SEED)
-      const earlyFork = await api.rpc('session/fork', { sessionId: sid })
+      const earlyFork = await api.rpc('session/fork', { request: { sessionId: sid } })
       const earlyId = typeof earlyFork['sessionId'] === 'string' ? earlyFork['sessionId'] : ''
       await promptWait(sdk, sid, COMPACT)
-      const lateFork = await api.rpc('session/fork', { sessionId: sid })
+      const lateFork = await api.rpc('session/fork', { request: { sessionId: sid } })
       const lateId = typeof lateFork['sessionId'] === 'string' ? lateFork['sessionId'] : ''
       await promptWait(sdk, sid, PARENT_POST)
       await sdk.shutdown()

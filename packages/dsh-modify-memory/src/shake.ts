@@ -1,6 +1,7 @@
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
 import { archiveText, historyRef, HISTORY_TOOL } from '#modify-memory/archive'
+import { beforeCompact } from '#modify-memory/lifecycle'
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolCallBlock } from '@deepseek-ai/dsh-llm'
@@ -228,7 +229,7 @@ declare module '@deepseek-ai/dsh-llm/types' {
 }
 
 /** Plan against one immutable generation, then commit every price immediately beside its replacement. */
-export function shake(
+export async function shake(
   ctx: Context,
   session: Session,
   events: readonly SessionEvent[],
@@ -237,7 +238,7 @@ export function shake(
   phase: Phase,
   goal: number,
   signal: AbortSignal,
-): number {
+): Promise<number> {
   if (events.length !== meter.logRevision || session.seq !== meter.logRevision) return 0
   const { nodes } = meter
   const rows = collect(nodes, events, policy)
@@ -303,7 +304,15 @@ export function shake(
   }
   for (const [row, { edit }] of replacements) batch.push(marker([row.node]), edit)
   signal.throwIfAborted()
-  if (!batch.length || session.seq !== meter.logRevision) return 0
+  if (!batch.length) return 0
+  await beforeCompact(ctx, {
+    session,
+    messages: session.deriveMessages(),
+    method: 'shake',
+    trigger: phase === 'cold' ? 'pressure' : phase === 'emergency' ? 'context-overflow' : phase,
+    signal,
+  })
+  if (session.seq !== meter.logRevision) return 0
   session.append(batch)
   return batch.length / 2
 }

@@ -1,5 +1,6 @@
 import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 
+import { beforeCompact } from '#modify-memory/lifecycle'
 import { buildInput } from '#modify-memory/native/input'
 import { streamResponse } from '#modify-memory/native/stream'
 import { authorize, invalidResponse, post } from '#modify-memory/native/transport'
@@ -117,6 +118,20 @@ export class ResponsesAdapter extends LlmAdapter {
     )
     const tools = toTools(options.tools)
     const threshold = binding === undefined ? undefined : this.compactThreshold
+    if (binding && threshold !== undefined) {
+      await beforeCompact(this.ctx, {
+        session: binding.session,
+        messages: binding.request.messages,
+        method: 'native',
+        trigger: 'automatic',
+        signal,
+      })
+      if (
+        this.ctx.sessions.get(binding.session.id) !== binding.session ||
+        binding.session.surface.contentGeneration !== binding.contentGeneration
+      )
+        throw invalidResponse('The session changed before automatic compaction dispatched.')
+    }
     const response = await post(
       this.ctx,
       route.endpoint,

@@ -1,9 +1,15 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 import { ManualCompactionError } from '@deepseek-ai/dsh-compaction'
 import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
+import { estimateContent, ROLE_OVERHEAD } from '@deepseek-ai/dsh-token-meter/estimate'
 import z from '@deepseek-ai/schemastery'
 
 import { historyTool } from '#modify-memory/archive'
+import { registerCommands } from '#modify-memory/commands'
+import { beforeCompact } from '#modify-memory/lifecycle'
+import { describeMethods, runManual } from '#modify-memory/manual'
 import { methods, parsePolicy, pressure } from '#modify-memory/policy'
 import { shake } from '#modify-memory/shake'
 
@@ -12,11 +18,20 @@ import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { CommandId } from '@deepseek-ai/dsh-commands/types'
 import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
-import type { ImageBlock, UserMessage } from '@deepseek-ai/dsh-llm'
+import type { ImageBlock, RequestUserInput, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { EpochHeader, Session, SessionSeq } from '@deepseek-ai/dsh-session'
 
+import type { ManualOutcome, ManualSelection } from '#modify-memory/commands'
 import type { NativeCompaction as NativeRoute } from '#modify-memory/native/index'
 import type { Policy } from '#modify-memory/policy'
+
+export type { BeforeCompact } from '#modify-memory/lifecycle'
+
+// Basic calls the same summarizer for manual transactions and automatic ranges.
+const summaryRequest = new AsyncLocalStorage<{
+  readonly trigger: CompactionTrigger | 'manual'
+  readonly focus?: string
+}>()
 
 function routeHeader(session: Session, selection: ModelSelection): EpochHeader | undefined {
   const current = session.requestHeader()
@@ -58,6 +73,14 @@ function incoming(ctx: Context, route: ModelSelection, messages: readonly UserMe
   return { images, tokens }
 }
 
+// Basic requests its own idle reservation. Reuse ours without unlocking the inbox.
+function reservedAgent(agent: Agent, signal: AbortSignal): Agent {
+  const run: Agent['runMaintenance'] = (task) => task(signal)
+  return new Proxy(agent, {
+    get: (target, key) => (key === 'runMaintenance' ? run : Reflect.get(target, key)),
+  })
+}
+
 function unsupported(message: string): never {
   throw LlmError.fromFailure({ code: 'NATIVE_UNSUPPORTED', message })
 }
@@ -83,6 +106,18 @@ export default class ModifyMemory extends BasicCompactionEngine {
     })
     this.policy = policy
     if (policy.archive) this.ctx.tools.register(historyTool)
+    this.ctx.inject(['commands'], (scope) => {
+      registerCommands(
+        scope,
+        ({ agent, signal, commandId }, selection) =>
+          this.reserveManual(agent, signal, selection, commandId),
+        async (agent, signal) => {
+          const route = agent.model.current()
+          if (!route) return 'No active model.'
+          return describeMethods({ ctx, agent, route, policy, signal, native: this.native(route) })
+        },
+      )
+    })
     if (!policy.auto) return
     this.ctx.on('agent/pre-step', async ({ agent, signal, modelSelection, turn }, next) => {
       const decision = await next()
@@ -229,7 +264,16 @@ export default class ModifyMemory extends BasicCompactionEngine {
       )
     if (!budget.needed || (!window && !overflow)) {
       if (local) {
-        shake(this.ctx, session, events, meter, policy, 'maintenance', meter.totalTokens, signal)
+        await shake(
+          this.ctx,
+          session,
+          events,
+          meter,
+          policy,
+          'maintenance',
+          meter.totalTokens,
+          signal,
+        )
         this.maintained.set(session, revision)
       }
       return null
@@ -237,7 +281,16 @@ export default class ModifyMemory extends BasicCompactionEngine {
     const phase = overflow ? 'emergency' : cold ? 'cold' : 'pressure'
     const estimate = () => this.ctx.tokenMeter.measure(session, header).totalTokens
     if (local) {
-      const changes = shake(this.ctx, session, events, meter, policy, phase, budget.goal, signal)
+      const changes = await shake(
+        this.ctx,
+        session,
+        events,
+        meter,
+        policy,
+        phase,
+        budget.goal,
+        signal,
+      )
       if (changes) {
         const after = estimate()
         this.ctx.logger.info(
@@ -254,6 +307,7 @@ export default class ModifyMemory extends BasicCompactionEngine {
       const result = await snap(this.ctx, agent, policy, signal, {
         manual: false,
         goal: budget.goal,
+        trigger,
         pendingImages,
         ...route,
       })
@@ -279,7 +333,10 @@ export default class ModifyMemory extends BasicCompactionEngine {
       )
       const first = span[0]
       const last = span.at(-1)
-      if (first && last) return super.compactRegion(first.node.seq, last.node.seq, agent, signal)
+      if (first && last)
+        return summaryRequest.run({ trigger }, () =>
+          super.compactRegion(first.node.seq, last.node.seq, agent, signal),
+        )
     }
     this.ctx.logger.warn(
       'modify-memory: %s %s, no further safe reduction (%d estimated tokens, target %d)',
@@ -301,11 +358,32 @@ export default class ModifyMemory extends BasicCompactionEngine {
     signal: AbortSignal,
     sourceCommandId?: CommandId,
   ): Promise<CompactionResult | null> {
-    signal.throwIfAborted()
+    return (await this.reserveManual(agent, signal, {}, sourceCommandId)).result
+  }
+
+  private reserveManual(
+    agent: Agent,
+    request: AbortSignal,
+    selection: ManualSelection,
+    sourceCommandId?: CommandId,
+  ): Promise<ManualOutcome> {
+    request.throwIfAborted()
     try {
-      return agent.runMaintenance((current) =>
-        this.manual(agent, AbortSignal.any([current, signal]), sourceCommandId),
-      )
+      return agent.runMaintenance(async (current) => {
+        const signal = AbortSignal.any([current, request])
+        signal.throwIfAborted()
+        const route = agent.model.current()
+        if (!route) throw new ManualCompactionError('changed', 'No active model.')
+        return runManual(
+          { ctx: this.ctx, agent, route, policy: this.policy, signal, native: this.native(route) },
+          selection,
+          sourceCommandId,
+          () =>
+            summaryRequest.run({ trigger: 'manual', focus: selection.focus }, () =>
+              super.compactNow(reservedAgent(agent, signal), signal, sourceCommandId),
+            ),
+        )
+      })
     } catch (cause) {
       throw new ManualCompactionError('busy', 'History maintenance requires an idle agent.', {
         cause,
@@ -313,75 +391,34 @@ export default class ModifyMemory extends BasicCompactionEngine {
     }
   }
 
-  private async manual(
+  protected override async summarize(
+    input: Parameters<BasicCompactionEngine['summarize']>[0],
     agent: Agent,
-    signal: AbortSignal,
-    sourceCommandId?: CommandId,
-  ): Promise<CompactionResult | null> {
-    const route = agent.model.current()
-    if (!route) return null
-    const native = this.native(route)
-    const policy = this.policy
-    const configured = methods(policy, route.provider, route.model, false)
-    if (native && (configured.method === 'auto' || configured.method === 'native')) {
-      try {
-        return await native.compactManual(agent, signal, sourceCommandId)
-      } catch (error) {
-        if (
-          !(error instanceof LlmError) ||
-          error.code !== 'NATIVE_UNSUPPORTED' ||
-          policy.mode === 'strict' ||
-          configured.method === 'native'
-        )
-          throw error
-        this.ctx.logger.warn(
-          'modify-memory: native checkpoint unsupported. Local compaction may break reasoning continuity.',
-        )
-      }
-    }
-    if (
-      configured.method === 'native' ||
-      (await native?.inspectWindow(agent.session, signal))?.pinned
-    )
-      unsupported('Cannot replace an active native window with local history.')
-    const { session } = agent
-    if (configured.method === 'shake') {
-      const events = await session.readEvents()
-      const meter = this.ctx.tokenMeter.measure(session)
-      const changed = shake(this.ctx, session, events, meter, policy, 'manual', 0, signal)
-      if (changed && !(await this.ctx.sessions.flush(session)))
-        throw new ManualCompactionError('persistence', 'Shake could not persist its replacements.')
-      this.ctx.logger.info(
-        'modify-memory: manual shake replaced %d groups without a full checkpoint',
-        changed,
-      )
-      return null
-    }
-    if (configured.method !== 'summary') {
-      const info = await this.ctx.llm.resolveModelInfo(route.provider, route.model, signal)
-      if (info?.inputModalities?.includes('image')) {
-        const { snap } = await import('#modify-memory/snap/index')
-        const result = await snap(this.ctx, agent, policy, signal, {
-          manual: true,
-          sourceCommandId,
-          goal: 0,
-          ...route,
-        })
-        if (result && !(await this.ctx.sessions.flush(session)))
-          throw new ManualCompactionError('persistence', 'Snap could not persist its checkpoint.')
-        if (result) return result
-      }
-      if (!configured.summary) return null
-    }
-    if (!configured.summary)
-      throw new ManualCompactionError('summary', 'Model summaries are not enabled.')
-    // Basic's public manual transaction requests the idle phase itself. Delegate
-    // that capability to the existing reservation without unlocking the inbox.
-    const run: Agent['runMaintenance'] = (task) => task(signal)
-    const owner = new Proxy(agent, {
-      get: (target, key) => (key === 'runMaintenance' ? run : Reflect.get(target, key)),
+    signal: AbortSignal = new AbortController().signal,
+  ): ReturnType<BasicCompactionEngine['summarize']> {
+    const request = summaryRequest.getStore()
+    await beforeCompact(this.ctx, {
+      session: agent.session,
+      messages: input.messages,
+      signal,
+      method: 'summary',
+      trigger: request?.trigger ?? 'region',
     })
-    return super.compactNow(owner, signal, sourceCommandId)
+    if (!request?.focus) return super.summarize(input, agent, signal)
+    // Request-only guidance: preserve the cacheable prefix and the durable session surface.
+    const focus: RequestUserInput = {
+      role: 'user',
+      content: [{ type: 'text', text: `Focus the summary on: ${request.focus}` }],
+    }
+    return super.summarize(
+      {
+        ...input,
+        messages: [...input.messages, focus],
+        inputTokens: input.inputTokens + estimateContent(focus.content) + ROLE_OVERHEAD,
+      },
+      agent,
+      signal,
+    )
   }
 
   override async compactRegion(

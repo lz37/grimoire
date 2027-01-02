@@ -4,7 +4,7 @@ import path from 'node:path'
 import { object } from '../harness/arguments.ts'
 
 import { functionOutputs, messageItems } from './assertions.ts'
-import { launchSdk, writeCompactProfile } from './dsh.ts'
+import { launchSdk, webApiRows, writeCompactProfile } from './dsh.ts'
 import { itemText } from './protocol.ts'
 import { startResponsesProvider } from './provider.ts'
 
@@ -132,6 +132,7 @@ function providerYaml(baseURL: string, model: LocalModel): readonly string[] {
 }
 
 export interface LocalPatchOptions {
+  readonly web?: boolean
   readonly baseURL: string
   readonly model: LocalModel
   /** Raw YAML policy lines placed under the modify-memory row's `config:`. */
@@ -140,7 +141,15 @@ export interface LocalPatchOptions {
   readonly unloaded?: boolean
 }
 
+export interface LocalPluginSpec {
+  readonly id: string
+  readonly name: string
+  /** Raw YAML config lines placed under the inserted plugin row's `config:`. */
+  readonly config?: string
+}
+
 export interface NativePatchOptions {
+  readonly web?: boolean
   readonly provider: string
   readonly baseURL: string
   readonly model: string
@@ -150,6 +159,7 @@ export interface NativePatchOptions {
   readonly allowExplicitCompaction?: boolean
   readonly compactThreshold?: number
   readonly policy: string
+  readonly plugins?: readonly LocalPluginSpec[]
 }
 
 /**
@@ -164,7 +174,12 @@ export function writeLocalPatch(logDir: string, name: string, options: LocalPatc
     '  disabled: true',
     ...(options.unloaded === true
       ? ['- id: compaction-basic', '  config:', '    auto: false']
-      : ['- id: compaction-basic', '  disabled: true']),
+      : [
+          '- id: compaction-basic',
+          '  disabled: true',
+          '- id: command-compact',
+          '  disabled: true',
+        ]),
     ...providerYaml(options.baseURL, options.model),
     ...(options.unloaded === true
       ? []
@@ -174,6 +189,7 @@ export function writeLocalPatch(logDir: string, name: string, options: LocalPatc
           '      name: dsh-modify-memory',
           ...yamlPolicy(options.config ?? ''),
         ]),
+    ...(options.web ? ['- insert:', ...webApiRows] : []),
   ]
   const patchPath = path.join(logDir, `${name}.yml`)
   fs.writeFileSync(patchPath, `${lines.join('\n')}\n`)
@@ -194,6 +210,8 @@ export function writeNativeLocalPatch(
   const lines: readonly string[] = [
     '# Isolated native-pressure profile; synthetic loopback only.',
     '- id: compaction-basic',
+    '  disabled: true',
+    '- id: command-compact',
     '  disabled: true',
     '- id: tool-result-pruner',
     '  disabled: true',
@@ -224,10 +242,27 @@ export function writeNativeLocalPatch(
     '    - id: modify-memory',
     '      name: dsh-modify-memory',
     ...yamlPolicy(options.policy),
+    ...(options.web ? webApiRows : []),
+    ...(options.plugins ?? []).flatMap((plugin) =>
+      [`    - id: ${plugin.id}`, `      name: ${plugin.name}`].concat(
+        yamlPolicy(plugin.config ?? ''),
+      ),
+    ),
   ]
   const patchPath = path.join(logDir, `${name}.yml`)
   fs.writeFileSync(patchPath, `${lines.join('\n')}\n`)
   return patchPath
+}
+
+/** Write a disposable local plugin package into the isolated compact profile. */
+export function writeLocalPlugin(layout: LocalLayout, name: string, source: string): void {
+  const directory = path.join(layout.dshHome, 'profiles', 'compact', 'node_modules', name)
+  fs.mkdirSync(directory, { recursive: true })
+  fs.writeFileSync(
+    path.join(directory, 'package.json'),
+    `${JSON.stringify({ name, type: 'module', main: 'index.js' })}\n`,
+  )
+  fs.writeFileSync(path.join(directory, 'index.js'), source)
 }
 
 /**

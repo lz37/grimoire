@@ -6,6 +6,7 @@ import { PACKAGE_ROOT, REPO_ROOT } from '../harness/context.ts'
 import { runSync } from '../harness/process.ts'
 
 import { localClassifyScenario } from './local-classify.ts'
+import { localCommandsScenario } from './local-commands.ts'
 import { localConfigScenario } from './local-config.ts'
 import { localExplicitScenario } from './local-explicit.ts'
 import { localMinimalScenario } from './local-minimal.ts'
@@ -20,6 +21,7 @@ import type { LocalContext, LocalScenario } from './local-kit.ts'
 
 export const LOCAL_SCENARIOS: readonly LocalScenario[] = [
   localClassifyScenario,
+  localCommandsScenario,
   localConfigScenario,
   localExplicitScenario,
   localMinimalScenario,

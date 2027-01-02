@@ -22,7 +22,7 @@ export interface Handling {
   readonly recovery?: string
 }
 
-const methodSchema = z.enum(['auto', 'native', 'shake', 'snap', 'summary'])
+export const methodSchema = z.enum(['auto', 'native', 'shake', 'snap', 'summary'])
 const ratio = z.number().gt(0).lt(1)
 const positive = z.number().int().positive()
 const route = z.strictObject({
@@ -92,9 +92,10 @@ export function methods(
   provider: string,
   model: string,
   vision: boolean,
+  override?: Method,
 ): { method: Method; snap: boolean; summary: boolean } {
   const match = policy.routes.find((row) => row.provider === provider && row.model === model)
-  const method = match?.method ?? policy.method
+  const method = override ?? match?.method ?? policy.method
   return {
     method,
     snap: vision && (method === 'auto' || method === 'snap'),

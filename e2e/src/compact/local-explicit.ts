@@ -127,6 +127,19 @@ export const localExplicitScenario: LocalScenario = {
           `explicit /compact succeeds under paid-summary disabled (${compactError ?? 'no error'})`,
         ),
       )
+      const compactText = object(result) && typeof result['text'] === 'string' ? result['text'] : ''
+      const replacements = /(\d+)\s+replacements?/iu.exec(compactText)?.[1]
+      checks.push(
+        check(
+          /shake/iu.test(compactText) &&
+            !/no gain|no compactable/iu.test(compactText) &&
+            replacements !== undefined &&
+            Number(replacements) > 0 &&
+            /tokens:\s*[\d,]+\s*->\s*[\d,]+/iu.test(compactText) &&
+            /%\s*saved/iu.test(compactText),
+          `bare /compact follows the configured shake route and reports actual changes (${compactText})`,
+        ),
+      )
       checks.push(
         check(
           provider.requests.length === requestsBefore &&

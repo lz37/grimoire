@@ -120,7 +120,6 @@ export function grimoirePreset(config: PresetConfig): PresetDefinition {
                       name: 'dsh-modify-memory',
                       config: { ...config.modifyMemory, archive: false },
                     },
-                    { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
                   ]
                 : [
                     {

@@ -12,7 +12,7 @@ dsh plugin --profile headless add @grimoire-lab/dsh-modify-memory@nightly --igno
 
 If you use a [verified Release tarball](../../docs/deployment.md#anonymous-release-tarballs) instead, use `@lz37/dsh-modify-memory/native` for the optional native adapter below.
 
-Use a dedicated single-agent profile with the base compaction group. The bundle replaces the basic engine and tool-result pruner there, keeping the host's `/compact` command. Do not add the standalone bundle to a Web preset host: Web selects independent engines per preset. No script or model summary is required. In a profile patch, use the entry ID (not the package scope):
+Use a dedicated single-agent profile with the base compaction group. The bundle replaces the basic engine, tool-result pruner and `/compact` command. If composing the plugins by hand, disable `command-compact` alongside `compaction-basic` and `tool-result-pruner`. Do not add the standalone bundle to a Web preset host: Web selects independent engines per preset. No script or model summary is required. In a profile patch, use the entry ID (not the package scope):
 
 ```yaml
 - id: dsh-modify-memory
@@ -36,6 +36,25 @@ For **Grimoire only**, use the managed controller, or install both packages from
 ```
 
 Leave preset groups on. Omit `modifyMemory` to keep the existing engine and delegated agents. A deployment must supply the selected package; a load error is not a successful activation. The standalone Nix bundle is `dsh-modify-memory`. The managed controller ships its module without activating that bundle globally.
+
+## Manual compaction
+
+Run `/compact help` to see the current route's default method and availability. Run the other commands while the Agent is idle. They work even when automatic maintenance is off and never change the saved policy.
+
+Use the dsh Web command interface for the full syntax below. The dsh 0.4.0-rc.1 stdio SDK recognizes only bare `/compact` via `session/query`. It sends `/shake` and `/compact` with arguments as ordinary prompts. Clients with access to the Web API can use `commands/execute` instead.
+
+| Command                      | Effect                                                                                                  |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `/compact`                   | Use the configured method for this model.                                                               |
+| `/compact auto`              | Prefer explicit Native, then Snap, then a permitted model summary. If no summary is enabled, try Shake. |
+| `/compact native`            | Ask the configured provider to compact the whole window. Requires `allowExplicitCompaction`.            |
+| `/compact snap`              | Render a visual checkpoint on a route with priced PNG input.                                            |
+| `/compact shake` or `/shake` | Shorten eligible tool results in place without a model request.                                         |
+| `/compact summary [focus]`   | Ask the model for a text summary, optionally specifying what to preserve. Requires `allowSummary`.      |
+
+For example, `/compact keep the migration decisions` is shorthand for `/compact summary keep the migration decisions`. Only summaries take focus text. Use `summary` explicitly if the first word is a method name or `help`. A named method never silently switches to another. An active native window cannot be replaced with a local method.
+
+The reply distinguishes a checkpoint, Shake replacements and no gain. Token counts and savings are estimates; a provider may omit the usage needed to price an opaque window.
 
 ## Policy and costs
 

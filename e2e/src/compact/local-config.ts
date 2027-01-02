@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { object } from '../harness/arguments.ts'
+
 import { check } from './assertions.ts'
 import {
   bootLocal,
@@ -133,6 +135,7 @@ export const localConfigScenario: LocalScenario = {
       baseURL: provider.baseURL,
       model,
       unloaded: true,
+      web: true,
     })
     const checks: Check[] = []
     let sdk1: SdkClient | undefined
@@ -216,6 +219,23 @@ export const localConfigScenario: LocalScenario = {
           unloadRequest !== undefined &&
             JSON.stringify(unloadRequest.body).includes('Recover: read_history('),
           'previously committed local replacement remains in the resumed history after unload',
+        ),
+      )
+      const stockRequests = provider.requests.length
+      const stock = await sdk3.webCommand(id, '/compact help')
+      await sdk3.wait(id)
+      const stockResult = stock['result']
+      checks.push(
+        check(
+          object(stockResult) &&
+            stockResult['kind'] === 'error' &&
+            typeof stockResult['text'] === 'string' &&
+            stockResult['text'].includes('Usage: /compact (no arguments)') &&
+            provider.requests.length === stockRequests &&
+            pruneEvents(sdk3, id).length === 0 &&
+            compactionStarts(sdk3, id).length === 0 &&
+            compactionEnds(sdk3, id).length === 0,
+          'unloaded profile keeps the stock /compact command instead of the plugin takeover',
         ),
       )
       return checks

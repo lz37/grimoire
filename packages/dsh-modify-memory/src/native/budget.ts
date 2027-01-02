@@ -48,6 +48,20 @@ function retainedTokens(items: readonly Item[]): number | undefined {
   return items.length * ROLE_OVERHEAD + Math.ceil(bytes / 4)
 }
 
+/** Price the returned window, not the still-intact portable history or ciphertext bytes. */
+export function checkpointTokens(
+  items: readonly Item[],
+  outputTokens: number,
+  first: Message | undefined,
+  toolTokens: number,
+): number | undefined {
+  if (outputTokens === 0) return undefined
+  const retained = retainedTokens(items)
+  if (retained === undefined) return undefined
+  const head = first?.role === 'system' ? estimateMessage(first) : 0
+  return outputTokens + retained + head + toolTokens
+}
+
 export function inspectBudget(
   plan: Plan,
   messages: readonly Message[],
@@ -72,11 +86,11 @@ export function inspectBudget(
     suffix += estimateMessage(message)
   }
   if (plan.outputTokens === undefined) return { pinned: true }
-  const retained = retainedTokens(plan.base)
-  if (retained === undefined) return { pinned: true }
-  const head = messages[0]?.role === 'system' ? estimateMessage(messages[0]) : 0
-  return {
-    pinned: true,
-    tokens: plan.outputTokens + retained + head + estimateToolsTokens(header) + suffix,
-  }
+  const tokens = checkpointTokens(
+    plan.base,
+    plan.outputTokens,
+    messages[0],
+    estimateToolsTokens(header),
+  )
+  return tokens === undefined ? { pinned: true } : { pinned: true, tokens: tokens + suffix }
 }

@@ -482,6 +482,21 @@ describe('Snap over the installed dsh Session', () => {
     expect(f.attachments.images.size).toBe(0)
   })
 
+  it('does not publish a page when the selected history fails asynchronous authorization', async () => {
+    const f = fixture()
+    exchange(f.session, 1)
+    user(f.session, 'Next request')
+    const before = f.session.seq
+    f.ctx.on('modify-memory/before-compact', async ({ method, trigger, messages }) => {
+      await Promise.resolve()
+      if (method === 'snap' && trigger === 'manual' && messages.some((m) => m.role === 'tool'))
+        throw new Error('Stale context')
+    })
+    await expect(run(f)).rejects.toThrow('not approved')
+    expect(f.session.seq).toBe(before)
+    expect(f.attachments.images.size).toBe(0)
+  })
+
   it('cancellation during image publication leaves no compaction transaction', async () => {
     const f = fixture()
     exchange(f.session, 1)

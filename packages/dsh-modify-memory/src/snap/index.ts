@@ -9,13 +9,14 @@ import {
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 
+import { beforeCompact } from '#modify-memory/lifecycle'
 import { renderPages } from '#modify-memory/snap/bitmap'
 import { preview, project, selectSpan, SNAP_ID_PREFIX } from '#modify-memory/snap/source'
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandId } from '@deepseek-ai/dsh-commands'
-import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
+import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 import type { ContentBlock, ImageBlock, LlmImageRequestPricing } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
@@ -26,6 +27,7 @@ import type { Row } from '#modify-memory/snap/source'
 
 type SnapOptions = {
   manual: boolean
+  trigger?: CompactionTrigger
   sourceCommandId?: CommandId
   goal: number
   provider: string
@@ -263,6 +265,15 @@ export async function snap(
     if (estimates.length === 0)
       return skip('no net gain at the route image price and exact-index cost')
 
+    await beforeCompact(ctx, {
+      session,
+      messages: selected.flatMap(({ message }) => message ?? []),
+      method: 'snap',
+      trigger:
+        options.trigger ??
+        (options.manual ? 'manual' : options.start === undefined ? 'pressure' : 'region'),
+      signal,
+    })
     const frames: ImageBlock[] = []
     let frameBytes = 0
     let storedBytes = 0

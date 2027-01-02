@@ -3,9 +3,11 @@ import { randomUUID } from 'node:crypto'
 import { CompactionId, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
 import { isAgentLoopRequest, LlmError } from '@deepseek-ai/dsh-llm'
 import { SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 
+import { beforeCompact } from '#modify-memory/lifecycle'
 import { ResponsesAdapter } from '#modify-memory/native/adapter'
-import { inspectBudget } from '#modify-memory/native/budget'
+import { checkpointTokens, inspectBudget } from '#modify-memory/native/budget'
 import { compactWindow } from '#modify-memory/native/compact'
 import { Config, resolveConfig } from '#modify-memory/native/config'
 import {
@@ -42,6 +44,11 @@ export interface NativeCapabilities {
   readonly threshold?: number
 }
 
+interface NativeResult extends CompactionResult {
+  readonly before?: number
+  readonly after?: number
+}
+
 export interface NativeCompaction {
   owns(provider: string | undefined): boolean
   supports(provider: string | undefined, model: string | undefined): NativeCapabilities
@@ -53,7 +60,7 @@ export interface NativeCompaction {
     agent: Agent,
     signal: AbortSignal,
     sourceCommandId?: CommandId,
-  ): Promise<CompactionResult | null>
+  ): Promise<NativeResult | null>
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -313,7 +320,7 @@ export function apply(ctx: Context, config: Config): void {
     signal: AbortSignal,
     turn: number | null,
     sourceCommandId?: CommandId,
-  ): Promise<CompactionResult | null> {
+  ): Promise<NativeResult | null> {
     const { session } = agent
     signal.throwIfAborted()
     history.assertWritable(session)
@@ -337,7 +344,8 @@ export function apply(ctx: Context, config: Config): void {
     const route =
       auth.accountId === undefined ? model.route : { ...model.route, accountId: auth.accountId }
     const selected = ctx.agents.get(session.id)?.model.current()
-    const tools = session.requestHeader()?.tools
+    const header = session.requestHeader()
+    const tools = header?.tools
     const plan = await history.plan(session, messages, route)
     const { input, newItems, instructions } = await buildInput(
       ctx,
@@ -367,6 +375,15 @@ export function apply(ctx: Context, config: Config): void {
         )
       }
     }
+    // Explicit requests bypass llm/stream. Review the original IDs, including any
+    // covered by a prior opaque window, after resolving credentials and attachments.
+    await beforeCompact(ctx, {
+      session,
+      messages,
+      signal,
+      method: 'native',
+      trigger: turn === null ? 'manual' : 'pressure',
+    })
     if (turn !== null) await assertPressureBoundary(session, turn)
     assertCurrent()
     const compactionId = CompactionId(randomUUID())
@@ -379,6 +396,8 @@ export function apply(ctx: Context, config: Config): void {
     let installed = false
     let receipt: WindowReceipt
     let shadowedTokenCount: number
+    let before: number | undefined
+    let after: number | undefined
     try {
       const { items, usage: tokens } = await compactWindow(ctx, {
         route,
@@ -395,6 +414,13 @@ export function apply(ctx: Context, config: Config): void {
         (tokens?.inputTokens ?? 0) +
         (tokens?.cacheReadTokens ?? 0) +
         (tokens?.cacheWriteTokens ?? 0)
+      if (turn === null && tokens) {
+        // Compare full windows. Standalone Responses omits tools; Codex already bills them.
+        const toolTokens = estimateToolsTokens(header)
+        if (shadowedTokenCount)
+          before = shadowedTokenCount + (route.protocol === 'codex' ? 0 : toolTokens)
+        after = checkpointTokens(items, tokens.outputTokens, messages[0], toolTokens)
+      }
       assertCurrent()
       appendWindow(session, {
         version: 1,
@@ -438,6 +464,7 @@ export function apply(ctx: Context, config: Config): void {
       summary: [],
       ...span,
       shadowedTokenCount,
+      ...(turn === null ? { before, after } : {}),
     }
   }
 
