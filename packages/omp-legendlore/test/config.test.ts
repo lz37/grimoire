@@ -5,7 +5,13 @@ import { join } from 'node:path'
 import { memoryTags, projectSpace } from 'legendlore'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { ConfigError, configFingerprint, parseConfig, resolveSpace } from '#omp-legendlore/config'
+import {
+  ConfigError,
+  configFingerprint,
+  memoryOptions,
+  parseConfig,
+  resolveSpace,
+} from '#omp-legendlore/config'
 
 import { initProject, SYNTHETIC_PROJECT, SYNTHETIC_REMOTE } from './omp-runtime.js'
 
@@ -149,8 +155,15 @@ describe('trusted OMP space admission', () => {
     const baseline = configFingerprint(parseConfig(raw))
     const rotated = parseConfig({
       ...raw,
-      hindsight: { ...raw.hindsight, apiKey: 'synthetic-new-credential', timeoutMs: 1000 },
-      recall: { timeoutMs: 1500 },
+      hindsight: {
+        ...raw.hindsight,
+        apiKey: 'synthetic-new-credential',
+        timeoutMs: 1000,
+        recallCacheMs: 0,
+        mentalModelsCacheMs: 600000,
+        autoRecall: { budget: 'low', maxTokens: 512, rerank: { prune: true, dedup: false } },
+      },
+      recall: { timeoutMs: 1500, enhance: 'mental_models' },
     })
     expect(configFingerprint(rotated)).toBe(baseline)
     expect(configFingerprint(parseConfig({ ...raw, spaces: { project: false } }))).not.toBe(
@@ -168,5 +181,37 @@ describe('trusted OMP space admission', () => {
     expect(() => parseConfig({ ...raw, recall: { timeoutMs: 2_147_483_648 } })).toThrow(
       'recall.timeoutMs',
     )
+  })
+
+  it('forwards optional Hindsight provider options without requiring them', () => {
+    const raw = rawConfig()
+    const defaults = memoryOptions(parseConfig(raw))
+    expect(defaults).toMatchObject({ provider: 'hindsight' })
+    expect(defaults.options).not.toHaveProperty('recallCacheMs')
+    expect(defaults.options).not.toHaveProperty('mentalModelsCacheMs')
+    expect(defaults.options).not.toHaveProperty('autoRecall')
+
+    const autoRecall = { budget: 'high', maxTokens: 2048, rerank: { prune: true, dedup: true } }
+    const configured = parseConfig({
+      ...raw,
+      hindsight: {
+        ...raw.hindsight,
+        recallCacheMs: 0,
+        mentalModelsCacheMs: 600000,
+        autoRecall,
+      },
+      recall: { enhance: 'reflect' },
+    })
+    expect(configured.recall.enhance).toBe('reflect')
+    expect(memoryOptions(configured).options).toMatchObject({
+      recallCacheMs: 0,
+      mentalModelsCacheMs: 600000,
+      autoRecall,
+    })
+  })
+
+  it('rejects an invalid automatic enhancement selection', () => {
+    const raw = rawConfig()
+    expect(() => parseConfig({ ...raw, recall: { enhance: 'both' } })).toThrow('recall.enhance')
   })
 })

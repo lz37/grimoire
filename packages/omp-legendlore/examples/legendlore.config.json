@@ -10,7 +10,9 @@
     "bank": "shared-memory",
     "namespace": "team-memory",
     "sourceKey": "replace-with-a-long-independent-hmac-key",
-    "timeoutMs": 5000
+    "timeoutMs": 5000,
+    "recallCacheMs": 30000,
+    "mentalModelsCacheMs": 600000
   },
   "spaces": {
     "global": true,

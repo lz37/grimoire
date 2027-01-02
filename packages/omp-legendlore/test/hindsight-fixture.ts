@@ -51,7 +51,11 @@ export interface HindsightFixture {
     metadata: Record<string, string>
   }>
   readonly deleted: string[]
-  readonly control: { offline: boolean; documentPageSize?: number }
+  readonly control: {
+    offline: boolean
+    documentPageSize?: number
+    before?: (request: RecordedRequest, response: ServerResponse) => boolean
+  }
   close(): Promise<void>
   open(directory: string, config: OmpLegendConfig): MemoryService
 }
@@ -172,6 +176,7 @@ export async function hindsightFixture(bankName = 'test-bank'): Promise<Hindsigh
         reply(res, { error: 'synthetic offline' }, 503)
         return
       }
+      if (control.before?.(request, res) === true) return
       if (request.method === 'GET' && request.pathname === '/version') {
         reply(res, { api_version: '1.3.0', features: FEATURES })
         return

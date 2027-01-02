@@ -29,12 +29,17 @@ export interface HindsightConfig {
   readonly sourceKey: string
   readonly apiKey?: string
   readonly timeoutMs: number
+  /** Provider-owned tuning options, validated by the memory service. */
+  readonly providerOptions: Readonly<Record<string, unknown>>
 }
+
+export type RecallEnhancement = 'mental_models' | 'reflect'
 
 export interface RecallConfig {
   readonly auto: boolean
   readonly limit: number
   readonly timeoutMs: number
+  readonly enhance?: RecallEnhancement
 }
 
 export interface OmpLegendConfig {
@@ -80,9 +85,18 @@ const TOP_KEYS = [
   'spaces',
   'recall',
 ] as const
-const HINDSIGHT_KEYS = ['url', 'bank', 'namespace', 'sourceKey', 'apiKey', 'timeoutMs'] as const
+const HINDSIGHT_PROVIDER_KEYS = ['recallCacheMs', 'mentalModelsCacheMs', 'autoRecall'] as const
+const HINDSIGHT_KEYS = [
+  'url',
+  'bank',
+  'namespace',
+  'sourceKey',
+  'apiKey',
+  'timeoutMs',
+  ...HINDSIGHT_PROVIDER_KEYS,
+] as const
 const SPACE_KEYS = ['global', 'node', 'project', 'extra'] as const
-const RECALL_KEYS = ['auto', 'limit', 'timeoutMs'] as const
+const RECALL_KEYS = ['auto', 'limit', 'timeoutMs', 'enhance'] as const
 
 const NODE_PREFIX = 'node:'
 const PROJECT_PREFIX = 'project:'
@@ -183,12 +197,17 @@ function hindsightConfig(value: unknown): HindsightConfig {
     throw new ConfigError('hindsight.apiKey')
   }
   if (apiKey === sourceKey) throw new ConfigError('hindsight.sourceKey')
+  const providerOptions: Record<string, unknown> = {}
+  for (const key of HINDSIGHT_PROVIDER_KEYS) {
+    if (value[key] !== undefined) providerOptions[key] = value[key]
+  }
   return {
     url,
     bank,
     namespace,
     sourceKey,
     timeoutMs: timerDelay(value.timeoutMs, 'hindsight.timeoutMs', 5000),
+    providerOptions,
     ...(apiKey === undefined ? {} : { apiKey }),
   }
 }
@@ -220,10 +239,15 @@ function recallConfig(value: unknown): RecallConfig {
   assertKeys(value, RECALL_KEYS, 'recall')
   const limit = value.limit === undefined ? 5 : value.limit
   if (!isPositiveSafeInteger(limit)) throw new ConfigError('recall.limit')
+  const enhance = value.enhance
+  if (enhance !== undefined && enhance !== 'mental_models' && enhance !== 'reflect') {
+    throw new ConfigError('recall.enhance')
+  }
   return {
     auto: boolean(value.auto, 'recall.auto', true),
     limit,
     timeoutMs: timerDelay(value.timeoutMs, 'recall.timeoutMs', DEFAULT_AUTO_RECALL_MS),
+    ...(enhance === undefined ? {} : { enhance }),
   }
 }
 
@@ -469,5 +493,6 @@ export function memoryOptions(config: OmpLegendConfig): MemoryOptions {
     timeoutMs: hindsight.timeoutMs,
   }
   if (hindsight.apiKey !== undefined) options.apiKey = hindsight.apiKey
+  Object.assign(options, hindsight.providerOptions)
   return { provider: 'hindsight', options }
 }

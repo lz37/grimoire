@@ -485,6 +485,263 @@ describe('node bridge protocol', () => {
     ])
   })
 
+  it('revalidates an automatic snapshot without searching and replaces it when it mismatches', async () => {
+    const remote = await hindsightFixture()
+    cleanups.push(() => remote.close())
+    const root = tempDir()
+    const workspace = join(root, 'workspace')
+    initProject(workspace, SYNTHETIC_REMOTE)
+    const path = join(root, 'bridge.json')
+    writeClientConfig(path, {
+      clientId: 'bridge-x',
+      nodeId: 'node-x',
+      writer: 'writer-x',
+      stateDirectory: join(root, 'state'),
+      hindsightUrl: remote.url,
+      bank: 'test-bank',
+      namespace: 'atlas-synthetic-team',
+      sourceKey: 'synthetic-source-domain-key-0001',
+    })
+    const bridge = new BridgeProcess()
+    const request = { configPath: path, cwd: workspace, root: true }
+    const retained = await bridge.call({
+      ...request,
+      op: 'retain',
+      text: 'Restorable automatic snapshot fact',
+    })
+    expect(retained.ok, JSON.stringify(retained)).toBe(true)
+    const recalls = () =>
+      remote.requests.filter(
+        ({ method, pathname }) => method === 'POST' && pathname.endsWith('/memories/recall'),
+      ).length
+    const first = await bridge.call({
+      ...request,
+      op: 'recall',
+      query: 'Restorable snapshot',
+      automatic: true,
+    })
+    expect(first.ok, JSON.stringify(first)).toBe(true)
+    expect(first.result?.result.items?.map(({ text }) => text)).toEqual([
+      'Restorable automatic snapshot fact',
+    ])
+    const snapshotKey = first.result?.snapshotKey
+    const binding = first.result?.binding
+    expect(typeof snapshotKey).toBe('string')
+    expect(typeof binding).toBe('string')
+    expect(first.result?.reused).toBeUndefined()
+    const afterFirst = recalls()
+    expect(afterFirst).toBe(1)
+
+    const snapshot = { snapshotKey, space: first.result?.space, binding }
+    const reused = await bridge.call({
+      ...request,
+      op: 'recall',
+      query: 'Restorable snapshot',
+      automatic: true,
+      restore: snapshot,
+    })
+    expect(reused.ok, JSON.stringify(reused)).toBe(true)
+    expect(reused.result?.reused).toBe(true)
+    expect(reused.result?.snapshotKey).toBe(snapshotKey)
+
+    const providerCalls = remote.requests.length
+    const valid = await bridge.call({ ...request, op: 'validate_snapshot', snapshot })
+    expect(valid.result?.reused).toBe(true)
+    const invalid = await bridge.call({
+      ...request,
+      op: 'validate_snapshot',
+      snapshot: { ...snapshot, snapshotKey: 'another-snapshot' },
+    })
+    expect(invalid.result?.reused).toBe(false)
+    expect(invalid.result?.result.items).toEqual([])
+    const denied = await bridge.call({ ...request, root: false, op: 'validate_snapshot', snapshot })
+    expect(denied.error?.code).toBe('target_denied')
+    expect(remote.requests).toHaveLength(providerCalls)
+    expect(recalls()).toBe(afterFirst)
+
+    const changed = await bridge.call({
+      ...request,
+      op: 'recall',
+      query: 'Restorable snapshot',
+      automatic: true,
+      restore: { snapshotKey: 'another-snapshot', space: first.result?.space, binding },
+    })
+    expect(changed.ok, JSON.stringify(changed)).toBe(true)
+    expect(changed.result?.reused).toBeUndefined()
+    expect(changed.result?.result.items?.map(({ text }) => text)).toEqual([
+      'Restorable automatic snapshot fact',
+    ])
+    await bridge.close()
+  })
+
+  it('keeps ordinary automatic recall when enhancement exceeds its earlier deadline', async () => {
+    const remote = await hindsightFixture()
+    cleanups.push(() => remote.close())
+    const root = tempDir()
+    const workspace = join(root, 'workspace')
+    initProject(workspace, SYNTHETIC_REMOTE)
+    remote.control.before = ({ pathname }, response) => {
+      if (!pathname.endsWith('/mental-models')) return false
+      response.writeHead(200, { 'content-type': 'application/json' }).write('{')
+      return true
+    }
+    const configPath = join(root, 'bridge.json')
+    writeClientConfig(configPath, {
+      clientId: 'bridge-x',
+      nodeId: 'node-x',
+      writer: 'writer-x',
+      stateDirectory: join(root, 'state'),
+      hindsightUrl: remote.url,
+      bank: 'test-bank',
+      namespace: 'atlas-synthetic-team',
+      sourceKey: 'synthetic-source-domain-key-0001',
+      recallCacheMs: 0,
+      recall: { enhance: 'mental_models', timeoutMs: 900 },
+    })
+    const bridge = new BridgeProcess()
+    const seeded = await bridge.call({
+      op: 'retain',
+      configPath,
+      cwd: workspace,
+      root: true,
+      text: 'Deadline synthetic fact',
+    })
+    expect(seeded.ok, JSON.stringify(seeded)).toBe(true)
+    const automatic = await bridge.call({
+      op: 'recall',
+      configPath,
+      cwd: workspace,
+      root: true,
+      automatic: true,
+      query: 'Deadline automatic query',
+    })
+    expect(automatic.ok, JSON.stringify(automatic)).toBe(true)
+    expect(automatic.result?.result.items?.map(({ text }) => text)).toEqual([
+      'Deadline synthetic fact',
+    ])
+    expect(automatic.result?.result.context).toBeUndefined()
+    await bridge.close()
+  })
+
+  it('applies configured automatic enhancement only to automatic recall with a query', async () => {
+    const remote = await hindsightFixture()
+    cleanups.push(() => remote.close())
+    const root = tempDir()
+    const workspace = join(root, 'workspace')
+    initProject(workspace, SYNTHETIC_REMOTE)
+    const configPath = join(root, 'bridge.json')
+    writeClientConfig(configPath, {
+      clientId: 'bridge-x',
+      nodeId: 'node-x',
+      writer: 'writer-x',
+      stateDirectory: join(root, 'state'),
+      hindsightUrl: remote.url,
+      bank: 'test-bank',
+      namespace: 'atlas-synthetic-team',
+      sourceKey: 'synthetic-source-domain-key-0001',
+      recall: { enhance: 'mental_models' },
+    })
+    const bridge = new BridgeProcess()
+    const seeded = await bridge.call({
+      op: 'retain',
+      configPath,
+      cwd: workspace,
+      root: true,
+      text: 'Enhanced synthetic fact',
+    })
+    expect(seeded.ok, JSON.stringify(seeded)).toBe(true)
+    const automatic = await bridge.call({
+      op: 'recall',
+      configPath,
+      cwd: workspace,
+      root: true,
+      automatic: true,
+      query: 'Enhanced automatic query',
+    })
+    expect(automatic.ok, JSON.stringify(automatic)).toBe(true)
+    expect(automatic.result?.result.items?.map(({ text }) => text)).toEqual([
+      'Enhanced synthetic fact',
+    ])
+    const models = () =>
+      remote.requests.filter(({ pathname }) => pathname.endsWith('/mental-models')).length
+    expect(models()).toBeGreaterThan(0)
+    const afterAutomatic = models()
+    const manual = await bridge.call({
+      op: 'recall',
+      configPath,
+      cwd: workspace,
+      root: true,
+      query: 'Enhanced manual query',
+      limit: 5,
+    })
+    expect(manual.ok, JSON.stringify(manual)).toBe(true)
+    expect(manual.result?.result.items?.map(({ text }) => text)).toEqual([
+      'Enhanced synthetic fact',
+    ])
+    expect(models()).toBe(afterAutomatic)
+    await bridge.close()
+  })
+
+  it('uses the default recall cache but bypasses it when recallCacheMs is zero', async () => {
+    const remote = await hindsightFixture()
+    cleanups.push(() => remote.close())
+    const root = tempDir()
+    const workspace = join(root, 'workspace')
+    initProject(workspace, SYNTHETIC_REMOTE)
+    const configPath = join(root, 'bridge.json')
+    const base = {
+      clientId: 'bridge-x',
+      nodeId: 'node-x',
+      writer: 'writer-x',
+      stateDirectory: join(root, 'state'),
+      hindsightUrl: remote.url,
+      bank: 'test-bank',
+      namespace: 'atlas-synthetic-team',
+      sourceKey: 'synthetic-source-domain-key-0001',
+    }
+    writeClientConfig(configPath, base)
+    const first = new BridgeProcess()
+    const seeded = await first.call({
+      op: 'retain',
+      configPath,
+      cwd: workspace,
+      root: true,
+      text: 'Cached synthetic fact',
+    })
+    expect(seeded.ok, JSON.stringify(seeded)).toBe(true)
+    const request = {
+      op: 'recall',
+      configPath,
+      cwd: workspace,
+      root: true,
+      query: 'cached synthetic',
+      limit: 5,
+    }
+    const recalled = await first.call(request)
+    expect(recalled.ok, JSON.stringify(recalled)).toBe(true)
+    const recalls = () =>
+      remote.requests.filter(
+        ({ method, pathname }) => method === 'POST' && pathname.endsWith('/memories/recall'),
+      ).length
+    const afterFirst = recalls()
+    expect(afterFirst).toBe(1)
+    const cached = await first.call(request)
+    expect(cached.ok, JSON.stringify(cached)).toBe(true)
+    expect(recalls()).toBe(afterFirst)
+    await first.close()
+
+    writeClientConfig(configPath, { ...base, recallCacheMs: 0 })
+    const second = new BridgeProcess()
+    const one = await second.call(request)
+    expect(one.ok, JSON.stringify(one)).toBe(true)
+    const afterOne = recalls()
+    expect(afterOne).toBe(afterFirst + 1)
+    const two = await second.call(request)
+    expect(two.ok, JSON.stringify(two)).toBe(true)
+    expect(recalls()).toBe(afterOne + 1)
+    await second.close()
+  })
+
   it('correlates malformed request errors without affecting another pending request', async () => {
     const bridge = new BridgeProcess()
     const request = {
@@ -559,9 +816,10 @@ describe('node bridge protocol', () => {
       query: 'Deletable',
     })
     expect(recalled.ok).toBe(true)
-    const item = recalled.result?.result.items?.[0]
-    expect(item?.text).toBe('Deletable synthetic fact')
-    if (item === undefined) throw new Error('expected recalled item')
+    const hit = recalled.result?.result.items?.[0]
+    expect(hit?.text).toBe('Deletable synthetic fact')
+    expect(hit?.revision).toBeUndefined()
+    expect(hit?.actions).toEqual([])
     const subset = await bridge.call({
       op: 'memory_delete',
       configPath: path,
@@ -574,6 +832,17 @@ describe('node bridge protocol', () => {
     })
     expect(subset.ok).toBe(false)
     expect(remote.deleted).toEqual([])
+    const owned = await bridge.call({
+      op: 'recall',
+      configPath: path,
+      cwd: workspace,
+      root: true,
+      spaces: ['project', 'global'],
+      query: 'Deletable',
+    })
+    const item = owned.result?.result.items?.[0]
+    expect(item?.id).toBe(hit?.id)
+    if (!item?.revision) throw new Error('expected a full-space management reference')
     const recordDelete = await bridge.call({
       op: 'memory_delete',
       configPath: path,

@@ -57,6 +57,18 @@ file outside the model's workspace and supply credentials only in your private c
 | `spaces.extra`                                   | Optional explicit grants for exact additional `node:` or `project:` tags. This does not authorize access to files elsewhere.                                                       |
 | `recall`                                         | Automatic first-prompt `auto` switch, optional `limit` (default 5), and `timeoutMs` (default 900). The separate Hindsight deadline can end recall sooner.                          |
 
+In `hindsight`, `recallCacheMs` defaults to 30000 and `mentalModelsCacheMs`
+to 600000. Set either to `0` for fresh reads. Concurrent equivalent lookups can
+still share a request. Each process keeps its own cache; another client's changes
+may take until expiry to appear. Changes made here invalidate old answers.
+
+`hindsight.autoRecall` optionally sets a service budget (`low`, `mid`, or `high`),
+`maxTokens`, or `rerank` options (`prune`, `dedup`) for automatic searches only.
+Omit these to keep the service defaults. Use `recall.enhance: "mental_models"`
+to add qualifying existing Mental Models or `"reflect"` to allow a generated
+answer for the automatic task. Both are off by default. Reflect can send the
+query for inference; it does not run for a manual tool or populate a shared cache.
+
 Changes to authorization or the source domain require a fresh session. The bridge
 rechecks authorization and workspace identity before use, including before queued
 work can resume. A pending delivery keeps the original space set, current
@@ -95,6 +107,9 @@ recall({ spaces: ['node', 'project'], match: 'all' })
 - `recall(query?, limit?, spaces?, match?)` searches full query text or lists
   recent items without a query. `match` defaults to `any`; `all` requires every
   selected tag, allowing a record to have additional tags.
+  Read-only facts and observations may lack a timestamp or revision. Only use
+  actions actually offered by an explicit lookup of the full original space set;
+  if a revision cannot be confirmed, do not substitute a date or source revision.
 - `retain(text, spaces?)` saves one source. `learn(memory, context?, spaces?)`
   saves a lesson and appends optional context. To create a Skill, use `manage_skill`;
   a `skill` payload in `learn` is rejected before any write.
@@ -111,9 +126,15 @@ recall({ spaces: ['node', 'project'], match: 'all' })
 
 Only the host-confirmed main agent can write. Subagents can recall and check
 status but cannot retain, edit, forget or delete. Automatic recall only adds
-untrusted context on the first ordinary main-session prompt. It rechecks a
-retried admission and never retains a transcript, tool response or summary.
-Without advertised observation support, only verified facts are recalled.
+untrusted context on the first ordinary main-session prompt and refreshes it
+after compaction. An accepted excerpt belongs to the session, not a separate
+memory archive. Restoring a matching session can reuse the excerpt once, subject
+to current access and local invalidation. Retried admissions are checked again.
+With a custom model provider, restoration requires OMP's request payload hook
+and an acknowledgement. Without these, a saved message alone does not prove
+delivery, so the next session load searches again.
+No transcript, tool response or summary is implicitly retained. Without advertised
+observation support, recall returns facts only.
 
 ## Sharing and Historical Data
 

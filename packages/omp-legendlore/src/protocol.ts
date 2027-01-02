@@ -22,7 +22,7 @@ export function isSpaceSelection(value: unknown): value is readonly string[] {
   )
 }
 
-export type BridgeOp = 'recall' | 'retain' | 'memory_edit' | 'forget' | 'memory_delete' | 'status'
+export type BridgeOp = BridgeRequest['op']
 
 export interface BridgeRequestBase {
   readonly id: number
@@ -41,6 +41,21 @@ export interface BridgeRecallRequest extends BridgeRequestBase {
   readonly limit?: number
   readonly match?: 'any' | 'all'
   readonly automatic?: boolean
+  readonly refresh?: boolean
+  /** A previously delivered automatic snapshot to revalidate before searching. */
+  readonly restore?: RecallSnapshot
+}
+
+/** The bridge's validity evidence for automatic recall. Not a credential. */
+export interface RecallSnapshot {
+  readonly snapshotKey: string
+  readonly space: string
+  readonly binding: string
+}
+
+interface BridgeValidateSnapshotRequest extends BridgeRequestBase {
+  readonly op: 'validate_snapshot'
+  readonly snapshot: RecallSnapshot
 }
 
 export interface BridgeRetainRequest extends BridgeRequestBase {
@@ -76,6 +91,7 @@ export interface BridgeStatusRequest extends BridgeRequestBase {
 
 export type BridgeRequest =
   | BridgeRecallRequest
+  | BridgeValidateSnapshotRequest
   | BridgeRetainRequest
   | BridgeEditRequest
   | BridgeForgetRequest
@@ -92,6 +108,11 @@ export interface BridgeResult {
   readonly result: MemoryResult
   /** Present when an automatic recall ran but the space was not configured. */
   readonly skipped?: boolean
+  /** Present on automatic recall results; opaque local identity for restore validation. */
+  readonly snapshotKey?: string
+  readonly binding?: string
+  /** True when a supplied automatic snapshot was revalidated without another search. */
+  readonly reused?: boolean
 }
 
 export interface BridgeErrorPayload {

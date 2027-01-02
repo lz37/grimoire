@@ -21,6 +21,9 @@ export interface FixtureClientConfig {
   readonly sourceKey: string
   readonly apiKey?: string
   readonly delivery?: 'direct' | 'durable'
+  readonly recallCacheMs?: number
+  readonly mentalModelsCacheMs?: number
+  readonly autoRecall?: Readonly<Record<string, unknown>>
   readonly project?: boolean
   readonly global?: boolean
   readonly node?: boolean
@@ -29,6 +32,7 @@ export interface FixtureClientConfig {
     readonly auto?: boolean
     readonly limit?: number
     readonly timeoutMs?: number
+    readonly enhance?: 'mental_models' | 'reflect'
   }
   readonly timeoutMs?: number
 }
@@ -94,6 +98,11 @@ export function writeClientConfig(path: string, options: FixtureClientConfig): v
       sourceKey: options.sourceKey,
       ...(options.apiKey === undefined ? {} : { apiKey: options.apiKey }),
       timeoutMs: options.timeoutMs ?? 3000,
+      ...(options.recallCacheMs === undefined ? {} : { recallCacheMs: options.recallCacheMs }),
+      ...(options.mentalModelsCacheMs === undefined
+        ? {}
+        : { mentalModelsCacheMs: options.mentalModelsCacheMs }),
+      ...(options.autoRecall === undefined ? {} : { autoRecall: options.autoRecall }),
     },
     spaces: {
       global: options.global,
@@ -105,6 +114,7 @@ export function writeClientConfig(path: string, options: FixtureClientConfig): v
       auto: options.recall?.auto ?? true,
       limit: options.recall?.limit ?? 5,
       timeoutMs: options.recall?.timeoutMs ?? 900,
+      ...(options.recall?.enhance === undefined ? {} : { enhance: options.recall.enhance }),
     },
   }
   mkdirSync(join(path, '..'), { recursive: true, mode: 0o700 })

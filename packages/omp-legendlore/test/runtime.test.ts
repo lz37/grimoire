@@ -58,6 +58,19 @@ function tempDir(prefix = 'omp-legendlore-runtime-'): string {
   return canonical
 }
 
+function sessionFiles(directory: string): string[] {
+  const files: string[] = []
+  const walk = (current: string): void => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const full = join(current, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (entry.name.endsWith('.jsonl')) files.push(full)
+    }
+  }
+  walk(directory)
+  return files
+}
+
 async function fixtureAndModel(
   script: (request: ModelRequest) => ModelTurn | undefined,
 ): Promise<{ remote: HindsightFixture; modelUrl: string; requests: ModelRequest[] }> {
@@ -492,6 +505,7 @@ describe.skipIf(!ompAvailable)('real OMP extension runtime', () => {
       bank: 'test-bank',
       namespace: SYNTHETIC_NAMESPACE,
       sourceKey: SYNTHETIC_SOURCE_KEY,
+      recallCacheMs: 0,
     })
     const b = grimoire(root, remote, 'b', bConfig.config)
     const ctxB = legendContext(bConfig.config, SYNTHETIC_PROJECT)
@@ -610,19 +624,26 @@ describe.skipIf(!ompAvailable)('real OMP extension runtime', () => {
       action: 'retain',
       text: 'Grimoire A guarded fact',
     })
+    const owner = await a.execute(legendContext(aConfig.config, SYNTHETIC_PROJECT), {
+      action: 'recall',
+      query: 'guarded',
+    })
+    const guardedFact = owner.items?.find(({ text }) => text === 'Grimoire A guarded fact')
+    if (!guardedFact?.revision) throw new Error('expected the owner to have a current reference')
+    const { id, revision } = guardedFact
+    let foreignHit = ''
     let lastTamperText = ''
     const tamperModel = await modelFixture((request) => {
       if (request.index === 0) {
         return { toolCalls: [{ name: 'recall', arguments: { query: 'guarded' } }] }
       }
       if (request.index === 1) {
-        lastTamperText = lastToolResultText(request)
-        const ref = recallReference(lastTamperText)
+        foreignHit = lastToolResultText(request)
         return {
           toolCalls: [
             {
               name: 'memory_edit',
-              arguments: { id: ref.id, revision: ref.revision, text: 'Tampered synthetic fact' },
+              arguments: { id, revision, text: 'Tampered synthetic fact' },
             },
           ],
         }
@@ -648,7 +669,9 @@ describe.skipIf(!ompAvailable)('real OMP extension runtime', () => {
       prompt: 'Attempt cross-writer edit.',
     })
     expect(tamper.status, `${tamper.stderr}\n${tamper.stdout}`).toBe(0)
-    expect(lastTamperText).toMatch(/precondition_failed|another writer|target_denied/u)
+    expect(foreignHit).toContain(`id: ${id}`)
+    expect(foreignHit).not.toContain('revision: ')
+    expect(lastTamperText).toMatch(/gone|precondition_failed|another writer|target_denied/u)
     const guarded = await b.execute(ctxB, { action: 'recall' })
     expect(guarded.items?.map((item) => item.text)).toEqual(
       expect.arrayContaining(['Grimoire A guarded fact']),
@@ -1086,7 +1109,8 @@ describe.skipIf(!ompAvailable)('real OMP extension runtime', () => {
       // oxlint-disable-next-line no-await-in-loop -- Capture this scenario's revision for the later correction or forget.
       const initial = await seed.execute(seedCtx, { action: 'recall' })
       const item = initial.items?.[0]
-      if (item === undefined) throw new Error('expected seeded retry fact')
+      if (!item?.revision) throw new Error('expected a versioned retry fact')
+      const revision = item.revision
 
       const home = ompHome(root, modelUrl)
       const base = {
@@ -1098,6 +1122,7 @@ describe.skipIf(!ompAvailable)('real OMP extension runtime', () => {
         bank: 'test-bank',
         namespace: SYNTHETIC_NAMESPACE,
         sourceKey: SYNTHETIC_SOURCE_KEY,
+        recallCacheMs: 0,
       }
       const configPath = join(root, 'omp-retry.json')
       writeClientConfig(configPath, base)
@@ -1115,7 +1140,7 @@ describe.skipIf(!ompAvailable)('real OMP extension runtime', () => {
           const edited = await seed.execute(seedCtx, {
             action: 'memory_edit',
             id: item.id,
-            revision: item.revision,
+            revision,
             text: 'Retry corrected synthetic fact',
           })
           expect(edited.status).toBe('edited')
@@ -1123,7 +1148,7 @@ describe.skipIf(!ompAvailable)('real OMP extension runtime', () => {
           const forgotten = await seed.execute(seedCtx, {
             action: 'forget',
             id: item.id,
-            revision: item.revision,
+            revision,
           })
           expect(forgotten.status).toBe('forgotten')
         } else {
@@ -1157,6 +1182,100 @@ describe.skipIf(!ompAvailable)('real OMP extension runtime', () => {
       // The unfiltered seed read uses list, not necessarily recall. Only count OMP requests.
       expect(recalls() - seeded, scenario).toBe(scenario === 'revoked' ? 1 : 2)
     }
+  })
+
+  it('restores an accepted snapshot without searching and revokes it before the next model call', async () => {
+    const root = tempDir()
+    let revokeOnRequest: (() => void) | undefined
+    const { remote, modelUrl, requests } = await fixtureAndModel(() => {
+      if (revokeOnRequest !== undefined) {
+        revokeOnRequest()
+        revokeOnRequest = undefined
+        return { toolCalls: [{ name: 'recall', arguments: { query: 'Denied follow-up' } }] }
+      }
+      return { text: 'Resume snapshot complete.' }
+    })
+    const seedConfig = writeConfig(root, 'resume-seed', {
+      clientId: 'resume-seed',
+      nodeId: 'node-a',
+      writer: 'writer-a',
+      stateDirectory: join(root, 'state-resume-seed'),
+      hindsightUrl: remote.url,
+      bank: 'test-bank',
+      namespace: SYNTHETIC_NAMESPACE,
+      sourceKey: SYNTHETIC_SOURCE_KEY,
+    })
+    const seed = grimoire(root, remote, 'resume-seed', seedConfig.config)
+    const seeded = await seed.execute(legendContext(seedConfig.config, SYNTHETIC_PROJECT), {
+      action: 'retain',
+      text: 'Resume snapshot synthetic fact',
+    })
+    expect(seeded.status).toBe('accepted')
+
+    const home = ompHome(root, modelUrl)
+    const base = {
+      clientId: 'omp-resume',
+      nodeId: 'node-x',
+      writer: 'writer-x',
+      stateDirectory: join(root, 'state-omp-resume'),
+      hindsightUrl: remote.url,
+      bank: 'test-bank',
+      namespace: SYNTHETIC_NAMESPACE,
+      sourceKey: SYNTHETIC_SOURCE_KEY,
+    }
+    const config = writeConfig(root, 'omp-resume', base)
+    const recalls = () =>
+      remote.requests.filter(
+        ({ method, pathname }) => method === 'POST' && pathname.endsWith('/memories/recall'),
+      ).length
+
+    const first = await runOmp({
+      ompHome: home,
+      configPath: config.path,
+      prompt: 'Resume snapshot synthetic task.',
+    })
+    expect(first.status, `${first.stderr}\n${first.stdout}`).toBe(0)
+    expect(requests).toHaveLength(1)
+    const firstRequest = requests[0]
+    if (firstRequest === undefined) throw new Error('expected a first resume model request')
+    expect(requestMessagesText(firstRequest)).toContain('Resume snapshot synthetic fact')
+    expect(recalls()).toBe(1)
+    const files = sessionFiles(home.sessionDir)
+    expect(files).toHaveLength(1)
+    const sessionPath = files[0]
+    if (sessionPath === undefined) throw new Error('expected an OMP session file')
+
+    revokeOnRequest = () => writeClientConfig(config.path, { ...base, project: false })
+    const second = await runOmp({
+      ompHome: home,
+      configPath: config.path,
+      prompt: 'Second resumed task.',
+      extraArgs: ['--resume', sessionPath],
+    })
+    expect(second.status, `${second.stderr}\n${second.stdout}`).toBe(0)
+    expect(requests).toHaveLength(3)
+    const secondRequest = requests[1]
+    if (secondRequest === undefined) throw new Error('expected a second resume model request')
+    const resumeText = requestMessagesText(secondRequest)
+    expect((resumeText.match(/Resume snapshot synthetic fact/gu) ?? []).length).toBe(1)
+    const continuation = requests[2]
+    if (continuation === undefined) throw new Error('expected a continuation after the recall tool')
+    expect(lastToolResultText(continuation)).toContain('target_denied')
+    expect(requestMessagesText(continuation)).not.toContain('Resume snapshot synthetic fact')
+    expect(recalls()).toBe(1)
+
+    const third = await runOmp({
+      ompHome: home,
+      configPath: config.path,
+      prompt: 'Third revoked task.',
+      extraArgs: ['--resume', sessionPath],
+    })
+    expect(third.status, `${third.stderr}\n${third.stdout}`).toBe(0)
+    expect(requests).toHaveLength(4)
+    const reopened = requests[3]
+    if (reopened === undefined) throw new Error('expected a model request after revoked resume')
+    expect(requestMessagesText(reopened)).not.toContain('Resume snapshot synthetic fact')
+    expect(recalls()).toBe(1)
   })
 
   it('denies writes from an OMP subagent while allowing reads', async () => {

@@ -2,16 +2,21 @@ import { resolve } from 'node:path'
 
 import { BridgeClient, BridgeClientError } from '#omp-legendlore/client'
 import { isPositiveSafeInteger, isRecord, isSpaceSelection } from '#omp-legendlore/protocol'
-import { createAutomaticRecall } from '#omp-legendlore/recall'
+import {
+  createAutomaticRecall,
+  formatRecall,
+  RECALL_CUSTOM_TYPE,
+  RECALL_DELIVERY_TYPE,
+} from '#omp-legendlore/recall'
 
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent'
 
 import type { BridgeCallRequest, BridgeResult } from '#omp-legendlore/protocol'
+import type { RecallDelivery } from '#omp-legendlore/recall'
 
 type ToolResult = AgentToolResult<Record<string, unknown>>
 
 const WRITE_TOOLS = new Set(['retain', 'memory_edit', 'forget', 'memory_delete', 'learn'])
-const RECALL_CUSTOM_TYPE = 'omp-legendlore-recall'
 
 class ToolInputError extends Error {
   readonly code = 'invalid_arguments' as const
@@ -111,31 +116,6 @@ function hasSkillPayload(value: unknown): boolean {
   return false
 }
 
-function formatRecall(space: string, result: BridgeResult): string {
-  const { result: memory } = result
-  const items = memory.items ?? []
-  const partial = memory.status === 'partial'
-  if (items.length === 0) {
-    const heading = partial
-      ? `Partial recall in ${space}: no items recovered from the completed part.`
-      : `No relevant memories found in ${space}.`
-    return `${heading}${memory.note === undefined ? '' : ` ${memory.note}`}`
-  }
-  const heading = `Found ${items.length} memory item(s) in ${space} (source: ${memory.source}):`
-  const lines = [partial ? `Partial recall. ${heading}` : heading]
-  for (const item of items) {
-    lines.push(`- [${item.kind}] ${item.text}`)
-    const meta = [`id: ${item.id}`, `revision: ${item.revision}`, `time: ${item.time}`]
-    if (item.sourceId !== undefined) meta.push(`sourceId: ${item.sourceId}`)
-    if (item.sourceRevision !== undefined) meta.push(`sourceRevision: ${item.sourceRevision}`)
-    if (item.differentEnvironment === true) meta.push('differentEnvironment: true')
-    if (item.actions.length > 0) meta.push(`actions: ${item.actions.join(', ')}`)
-    lines.push(`  ${meta.join(' | ')}`)
-  }
-  if (memory.note !== undefined) lines.push(memory.note)
-  return lines.join('\n')
-}
-
 function formatReceipt(result: BridgeResult): string {
   const { result: receipt } = result
   const head = receipt.status ?? (receipt.id === undefined ? 'memory operation completed' : 'ok')
@@ -169,6 +149,7 @@ export default function ompLegendLore(pi: ExtensionAPI): void {
     client.call(request, undefined, signal)
 
   pi.on('session_start', async (_event, ctx) => {
+    autoRecall.reset()
     if (ctx.agent?.kind === 'sub') {
       const active = pi.getActiveTools()
       const kept = active.filter((name) => !WRITE_TOOLS.has(name))
@@ -185,10 +166,47 @@ export default function ompLegendLore(pi: ExtensionAPI): void {
   pi.on('session_branch', () => {
     autoRecall.reset()
   })
+  pi.on('session_tree', () => {
+    autoRecall.reset()
+  })
+  pi.on('session_compact', () => {
+    autoRecall.compacted()
+  })
   pi.on('agent_start', () => {
     autoRecall.accepted()
   })
+
+  const appendRecallDelivery = (data: RecallDelivery): void => {
+    pi.appendEntry(RECALL_DELIVERY_TYPE, data)
+  }
+  pi.on('before_provider_request', (event, ctx) => {
+    if (rootOf(ctx)) autoRecall.providerRequest(event.payload)
+  })
+  pi.on('after_provider_response', (event, ctx) => {
+    if (!rootOf(ctx) || event.status < 200 || event.status >= 300) return
+    autoRecall.providerAcknowledged()
+    autoRecall.recordDelivery(ctx.sessionManager, appendRecallDelivery)
+  })
+  pi.on('assistant_message', (event, ctx) => {
+    // Persistent transports need not emit response headers for each generation.
+    if (
+      !rootOf(ctx) ||
+      event.message.stopReason === 'aborted' ||
+      event.message.stopReason === 'error'
+    ) {
+      return
+    }
+    autoRecall.providerAcknowledged()
+    autoRecall.recordDelivery(ctx.sessionManager, appendRecallDelivery)
+  })
+  pi.on('agent_end', (_event, ctx) => {
+    if (!rootOf(ctx)) return
+    // Input persistence runs separately from provider callbacks.
+    autoRecall.recordDelivery(ctx.sessionManager, appendRecallDelivery)
+    autoRecall.ended()
+  })
   pi.on('session_shutdown', async () => {
+    autoRecall.reset()
     await client.close()
   })
 
@@ -208,16 +226,23 @@ export default function ompLegendLore(pi: ExtensionAPI): void {
     return undefined
   })
 
+  pi.on('context', async (event, ctx) => {
+    const messages = await autoRecall.filterContext(event.messages, rootOf(ctx) ? ctx : undefined)
+    return messages === undefined ? undefined : { messages }
+  })
+
   pi.on('before_agent_start', async (event, ctx) => {
     if (event.reason !== 'prompt' || !rootOf(ctx) || event.prompt.trim() === '') return undefined
-    const content = await autoRecall.prepare(event.prompt, ctx.cwd)
-    return content === undefined
+    const prepared = await autoRecall.prepare(event.prompt, ctx.cwd, ctx.sessionManager.getBranch())
+    return prepared === undefined
       ? undefined
       : {
           message: {
             customType: RECALL_CUSTOM_TYPE,
-            content,
+            content: prepared.content,
             display: false,
+            attribution: 'agent',
+            details: prepared.details,
           },
         }
   })
@@ -265,7 +290,7 @@ export default function ompLegendLore(pi: ExtensionAPI): void {
     name: 'recall',
     label: 'Recall Memory',
     description:
-      'Search shared LegendLore memory across authorized spaces. Returns item ids and revisions for correction.',
+      'Search shared LegendLore memory across authorized spaces. Read-only hits may lack revisions; use only the returned actions and references for changes.',
     fields: {
       query: z.string().describe('Search query; omit for recent items').optional(),
       limit: z.number().int().min(1).describe('Maximum items to return (default 10)').optional(),

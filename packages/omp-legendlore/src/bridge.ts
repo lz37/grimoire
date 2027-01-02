@@ -28,6 +28,7 @@ import type {
   BridgeRequestBase,
   BridgeResponse,
   BridgeResult,
+  RecallSnapshot,
 } from '#omp-legendlore/protocol'
 
 class BridgeError extends Error {
@@ -148,8 +149,8 @@ function parseRequest(value: Record<string, unknown>, id: number): BridgeRequest
   if (spaces !== undefined && !isSpaceSelection(spaces)) {
     throw new BridgeError('invalid_arguments', 'spaces must be a non-empty array of strings')
   }
-  if (value.op !== 'recall' && 'match' in value) {
-    throw new BridgeError('invalid_arguments', 'Only recall accepts a match mode')
+  if (value.op !== 'recall' && ('match' in value || 'refresh' in value || 'restore' in value)) {
+    throw new BridgeError('invalid_arguments', 'Only recall accepts these options')
   }
   const timeoutValue = value.timeoutMs
   if (timeoutValue !== undefined && !isTimerDelay(timeoutValue)) {
@@ -183,6 +184,11 @@ function parseBody(
       if (automatic !== undefined && typeof automatic !== 'boolean') {
         throw new BridgeError('invalid_arguments', 'Invalid automatic recall flag')
       }
+      const refresh = value.refresh
+      if (refresh !== undefined && typeof refresh !== 'boolean') {
+        throw new BridgeError('invalid_arguments', 'Invalid recall refresh flag')
+      }
+      const restore = value.restore === undefined ? undefined : parseSnapshot(value.restore)
       return {
         ...common,
         op,
@@ -190,8 +196,12 @@ function parseBody(
         ...(limit === undefined ? {} : { limit }),
         ...(match === undefined ? {} : { match }),
         ...(automatic === undefined ? {} : { automatic }),
+        ...(refresh === undefined ? {} : { refresh }),
+        ...(restore === undefined ? {} : { restore }),
       }
     }
+    case 'validate_snapshot':
+      return { ...common, op, snapshot: parseSnapshot(value.snapshot) }
     case 'retain':
       return { ...common, op, text: assertString(value.text, 'text') }
     case 'memory_edit':
@@ -234,6 +244,30 @@ function parseBody(
     default:
       throw new BridgeError('invalid_arguments', 'Unknown bridge operation')
   }
+}
+
+function parseSnapshot(value: unknown): RecallSnapshot {
+  if (!isRecord(value)) {
+    throw new BridgeError('invalid_arguments', 'Invalid recall snapshot')
+  }
+  const snapshotKey = value.snapshotKey
+  if (typeof snapshotKey !== 'string' || snapshotKey.length === 0) {
+    throw new BridgeError('invalid_arguments', 'Invalid recall snapshot key')
+  }
+  return {
+    snapshotKey,
+    space: assertString(value.space, 'snapshot.space'),
+    binding: assertString(value.binding, 'snapshot.binding'),
+  }
+}
+
+function enhancementDeadlineMs(timeoutMs: number): number {
+  const reserved = Math.min(
+    1500,
+    Math.max(100, Math.floor(timeoutMs / 4)),
+    Math.floor(timeoutMs / 2),
+  )
+  return Math.max(1, timeoutMs - reserved)
 }
 
 function isEvent(value: unknown): value is { id: number; op: 'cancel' | 'shutdown' } {
@@ -308,6 +342,7 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
   const controller = new AbortController()
   inFlight.set(request.id, controller)
   let timer: NodeJS.Timeout | undefined
+  let enhancementTimer: NodeJS.Timeout | undefined
   try {
     if (disposed) throw new BridgeError('cancelled', 'Memory bridge is shutting down.')
     const config = loadConfig(request.configPath)
@@ -321,10 +356,14 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
         'Trusted memory configuration changed; restart the session.',
       )
     }
-    if (!request.root && request.op !== 'recall' && request.op !== 'status') {
-      throw new BridgeError('target_denied', 'Only the main agent can change shared memory.')
+    const automatic =
+      request.op === 'validate_snapshot' || (request.op === 'recall' && request.automatic === true)
+    if (!request.root) {
+      if (automatic) throw denied()
+      if (request.op !== 'recall' && request.op !== 'status') {
+        throw new BridgeError('target_denied', 'Only the main agent can change shared memory.')
+      }
     }
-    const automatic = request.op === 'recall' && request.automatic === true
     if (automatic && !config.recall.auto) {
       return { space: '', result: { source: 'hindsight', items: [] }, skipped: true }
     }
@@ -348,13 +387,39 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
       }, timeout)
       timer.unref?.()
     }
-    const service = await serviceFor(config)
     const signal = controller.signal
     const check = (): void => {
-      if (controller.signal.aborted) {
+      if (signal.aborted) {
         throw new BridgeError('cancelled', 'Memory operation was cancelled.')
       }
       authorize(request, resolved)
+    }
+    const service = await serviceFor(config)
+    const restore =
+      request.op === 'validate_snapshot'
+        ? request.snapshot
+        : request.op === 'recall' && automatic && request.refresh !== true
+          ? request.restore
+          : undefined
+    if (restore !== undefined) check()
+    const reused =
+      restore !== undefined &&
+      resolved.space === restore.space &&
+      resolved.binding === restore.binding &&
+      service.snapshotKey === restore.snapshotKey
+    if (reused || request.op === 'validate_snapshot') {
+      return {
+        space: resolved.space,
+        result: { source: 'hindsight', items: [] },
+        ...(reused ? { snapshotKey: restore.snapshotKey, binding: resolved.binding } : {}),
+        reused,
+      }
+    }
+    const enhance = automatic ? config.recall.enhance : undefined
+    const enhancement = enhance === undefined ? undefined : new AbortController()
+    if (enhancement !== undefined && timeout !== undefined) {
+      enhancementTimer = setTimeout(() => enhancement.abort(), enhancementDeadlineMs(timeout))
+      enhancementTimer.unref?.()
     }
     const ctx: LegendContext = {
       space: resolved.space,
@@ -364,6 +429,7 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
       harness: 'omp',
       signal,
       check,
+      ...(enhancement === undefined ? {} : { enhancementSignal: enhancement.signal }),
       verify: async (scopeSignal?: AbortSignal): Promise<void> => {
         if (scopeSignal?.aborted) {
           throw new MemoryError('cancelled', 'Memory verification was cancelled.')
@@ -382,6 +448,8 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
       },
     }
     let result: MemoryResult
+    let snapshotKey: string | undefined
+    let binding: string | undefined
     switch (request.op) {
       case 'recall': {
         // Only prompt-derived context uses an excerpt. Explicit searches keep the entire query.
@@ -393,12 +461,15 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
           throw new BridgeError('scope_invalid', 'memory recall query must not be empty')
         }
         const limit = request.automatic === true ? config.recall.limit : request.limit
+        const refresh = request.refresh === true
         result = await service.execute(ctx, {
           action: 'recall',
           ...(query === undefined ? {} : { query }),
           ...(limit === undefined ? {} : { limit }),
           ...(request.match === undefined ? {} : { match: request.match }),
           ...(automatic ? { automatic: true } : {}),
+          ...(enhance === undefined ? {} : { enhance }),
+          ...(refresh ? { refresh: true } : {}),
         })
         if (result.items !== undefined) {
           const items = result.items.filter((item) => service.current(resolved.space, item))
@@ -406,6 +477,10 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
             for (const item of items) item.actions = []
           }
           result = { ...result, items }
+        }
+        if (automatic) {
+          snapshotKey = service.snapshotKey
+          binding = resolved.binding
         }
         break
       }
@@ -443,9 +518,15 @@ async function execute(request: BridgeRequest): Promise<BridgeResult> {
         )
         break
     }
-    return { space: resolved.space, result }
+    return {
+      space: resolved.space,
+      result,
+      ...(snapshotKey === undefined ? {} : { snapshotKey }),
+      ...(binding === undefined ? {} : { binding }),
+    }
   } finally {
-    if (timer !== undefined) clearTimeout(timer)
+    clearTimeout(timer)
+    clearTimeout(enhancementTimer)
     inFlight.delete(request.id)
   }
 }
